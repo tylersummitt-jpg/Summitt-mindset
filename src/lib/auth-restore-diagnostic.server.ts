@@ -15,6 +15,7 @@ import {
   AUTH_RESTORE_TRACE_COOKIE,
   AUTH_RESTORE_WINDOW_DAYS,
   authRestoreIdempotencyKey,
+  classifyPlatform,
   AUTH_RESTORE_HANDSHAKE_NONCE_PARAM,
   AUTH_RESTORE_HANDSHAKE_TOKEN_PARAM,
   AUTH_RESTORE_REDIRECT_COUNT_COOKIE,
@@ -30,34 +31,11 @@ import {
 } from "@/lib/auth-restore-diagnostic";
 
 const WRITE_TIMEOUT_MS = 250;
-const TRACE_MAX_AGE = 60 * 60 * 24 * 400;
-const PROMPT_MAX_AGE = 60 * 60 * 24;
 
 type CookieStore = {
   get(name: string): { value: string } | undefined;
   getAll?(): Array<{ name: string; value: string }>;
-  set(
-    name: string,
-    value: string,
-    options: {
-      path: string;
-      httpOnly: boolean;
-      sameSite: "lax";
-      secure: boolean;
-      maxAge: number;
-    }
-  ): void;
 };
-
-function cookieOptions(maxAge: number) {
-  return {
-    path: "/",
-    httpOnly: true,
-    sameSite: "lax" as const,
-    secure: process.env.NODE_ENV === "production",
-    maxAge,
-  };
-}
 
 function cookiePresent(jar: CookieStore, name: string): boolean {
   const entry = jar.get(name);
@@ -103,22 +81,19 @@ function redirectCountValue(jar: CookieStore, names: string[] | null): string | 
   }
 }
 
-function remember(jar: CookieStore, name: string, value: string, maxAge: number): void {
-  jar.set(name, value, cookieOptions(maxAge));
-}
-
-async function persist(row: Record<string, unknown>): Promise<void> {
+async function persist(row: Record<string, unknown>): Promise<boolean> {
   try {
     const { error } = await supabaseServer.from("v2_event").insert(row);
-    if (error && error.code !== "23505") {
-      console.warn("[auth-restore] write failed", { code: error.code ?? "unknown" });
-    }
+    if (!error || error.code === "23505") return true;
+    console.warn("[auth-restore] write failed", { code: error.code ?? "unknown" });
+    return false;
   } catch {
     console.warn("[auth-restore] write failed", { code: "threw" });
+    return false;
   }
 }
 
-function schedule(row: Record<string, unknown>): Promise<void> {
+function schedule(row: Record<string, unknown>): Promise<boolean> {
   const work = persist(row);
   try {
     after(() => work);
@@ -176,10 +151,19 @@ function classificationPayload(classification: AuthRestoreClassification): Recor
   };
 }
 
+async function readCookieStore(): Promise<CookieStore | null> {
+  try {
+    return (await cookies()) as CookieStore;
+  } catch {
+    console.warn("[auth-restore] cookie read failed", { code: "threw" });
+    return null;
+  }
+}
+
 /**
- * Records one /app/sign-in observation. Never throws.
- * Sets a random trace cookie and, when the form is served, a prompt marker.
- * Neither cookie grants access.
+ * Records one /app/sign-in observation. Never throws and never sets a cookie.
+ * Returns the opaque trace when the signed-out entry was stored or is still in flight.
+ * A returned trace does not grant access. A null return means the entry was not confirmed.
  */
 export async function observeAppSignIn(input: {
   userId: string | null;
@@ -188,16 +172,18 @@ export async function observeAppSignIn(input: {
   handshakeReason: string | null;
   handshakeNonceOnQuery?: boolean;
   handshakeTokenOnQuery?: boolean;
-}): Promise<void> {
+}): Promise<string | null> {
   try {
-    const jar = (await cookies()) as CookieStore;
+    const jar = await readCookieStore();
     const headerList = await headers();
     const userAgent = headerList.get("user-agent");
-    const names = listedNames(jar);
-    const redirect = safeRedirectCount(redirectCountValue(jar, names));
-    const existingTrace = validAuthTrace(jar.get(AUTH_RESTORE_TRACE_COOKIE)?.value);
+    const names = jar ? listedNames(jar) : null;
+    const redirect = jar
+      ? safeRedirectCount(redirectCountValue(jar, names))
+      : { redirectCount: null, redirectCountUnreadable: false };
+    const existingTrace = jar ? validAuthTrace(jar.get(AUTH_RESTORE_TRACE_COOKIE)?.value) : null;
     const traceId = existingTrace ?? crypto.randomUUID();
-    const priorAuthMarker = jar.get(AUTH_RESTORE_PRIOR_COOKIE)?.value === "1";
+    const priorAuthMarker = jar?.get(AUTH_RESTORE_PRIOR_COOKIE)?.value === "1";
     const signedIn = typeof input.userId === "string" && input.userId.length > 0;
     const classification = classifyAuthRestore({
       authenticated: signedIn,
@@ -210,45 +196,43 @@ export async function observeAppSignIn(input: {
         headerList.get("accept")
       ),
       cookieNamesChecked: names ? "listed" : "exact_names_only",
+      cookiesReadable: jar !== null,
       cookies: {
-        sessionCookiePresent: namedCookiePresent(jar, "__session", names),
-        refreshCookiePresent: namedCookiePresent(jar, "__refresh", names),
-        clientUatPresent: namedCookiePresent(jar, "__client_uat", names),
+        sessionCookiePresent: jar ? namedCookiePresent(jar, "__session", names) : false,
+        refreshCookiePresent: jar ? namedCookiePresent(jar, "__refresh", names) : false,
+        clientUatPresent: jar ? namedCookiePresent(jar, "__client_uat", names) : false,
         handshakeTokenPresent:
           input.handshakeTokenOnQuery === true ||
-          namedCookiePresent(jar, AUTH_RESTORE_HANDSHAKE_TOKEN_PARAM, names, AUTH_RESTORE_HANDSHAKE_NONCE_PARAM),
+          (jar ? namedCookiePresent(jar, AUTH_RESTORE_HANDSHAKE_TOKEN_PARAM, names, AUTH_RESTORE_HANDSHAKE_NONCE_PARAM) : false),
         handshakeNoncePresent:
           input.handshakeNonceOnQuery === true ||
-          namedCookiePresent(jar, AUTH_RESTORE_HANDSHAKE_NONCE_PARAM, names),
+          (jar ? namedCookiePresent(jar, AUTH_RESTORE_HANDSHAKE_NONCE_PARAM, names) : false),
         redirectCount: redirect.redirectCount,
         redirectCountUnreadable: redirect.redirectCountUnreadable,
         priorAuthMarker,
       },
     });
-    if (!existingTrace) remember(jar, AUTH_RESTORE_TRACE_COOKIE, traceId, TRACE_MAX_AGE);
-    if (classification.outcome === "authenticated") {
-      remember(jar, AUTH_RESTORE_PRIOR_COOKIE, "1", TRACE_MAX_AGE);
-      remember(jar, AUTH_RESTORE_PROMPT_COOKIE, "", 0);
-    } else {
-      remember(jar, AUTH_RESTORE_PROMPT_COOKIE, "1", PROMPT_MAX_AGE);
+    const row = eventRow({
+      eventType: AUTH_RESTORE_ENTRY_EVENT,
+      traceId,
+      clerkUserId: signedIn ? validDiagnosticClerkId(input.userId) : null,
+      cause: classification.cause,
+      payload: classificationPayload(classification),
+      nowMs: Date.now(),
+    });
+    if (signedIn) {
+      schedule(row);
+      return null;
     }
-    const nowMs = Date.now();
-    const work = schedule(
-      eventRow({
-        eventType: AUTH_RESTORE_ENTRY_EVENT,
-        traceId,
-        clerkUserId:
-          classification.outcome === "authenticated" ? validDiagnosticClerkId(input.userId) : null,
-        cause: classification.cause,
-        payload: classificationPayload(classification),
-        nowMs,
-      })
-    );
-    if (classification.outcome !== "authenticated") {
-      await failOpenWithTimeout(work, undefined, WRITE_TIMEOUT_MS);
+    const stored = await failOpenWithTimeout<boolean | "pending">(schedule(row), "pending", WRITE_TIMEOUT_MS);
+    if (stored === false) {
+      console.warn("[auth-restore] entry not stored", { code: "rejected" });
+      return null;
     }
+    return traceId;
   } catch {
-    console.warn("[auth-restore] observe failed");
+    console.warn("[auth-restore] observe failed", { code: "threw" });
+    return null;
   }
 }
 
@@ -257,71 +241,71 @@ export async function observeAppSignIn(input: {
  * A cold launch that was already authenticated does not record completion.
  * Never throws and never changes where the member is sent.
  */
+/**
+ * After the paint route has set the trace, attach the verified Clerk user.
+ * Never throws, never sets a cookie, and never accepts an id from the client body.
+ */
 export async function noteAuthRestoreAfterSignIn(clerkUserId: string): Promise<void> {
   try {
     const userId = validDiagnosticClerkId(clerkUserId);
     if (!userId) return;
-    const jar = (await cookies()) as CookieStore;
-    const userAgent = (await headers()).get("user-agent");
-    remember(jar, AUTH_RESTORE_PRIOR_COOKIE, "1", TRACE_MAX_AGE);
+    const jar = await readCookieStore();
+    if (!jar) return;
     const prompted = jar.get(AUTH_RESTORE_PROMPT_COOKIE)?.value === "1";
     const traceId = validAuthTrace(jar.get(AUTH_RESTORE_TRACE_COOKIE)?.value);
     if (!prompted || !traceId) return;
-    remember(jar, AUTH_RESTORE_PROMPT_COOKIE, "", 0);
-    const classification = classifyAuthRestore({
-      authenticated: false,
-      userAgent,
-      entryParam: null,
-      clerkReason: null,
-      handshakeReason: null,
-      cookies: {
-        sessionCookiePresent: cookiePresent(jar, "__session"),
-        refreshCookiePresent: cookiePresent(jar, "__refresh"),
-        clientUatPresent: cookiePresent(jar, "__client_uat"),
-        priorAuthMarker: true,
-      },
-    });
-    const nowMs = Date.now();
-    const work = schedule(
-      eventRow({
-        eventType: AUTH_RESTORE_COMPLETED_EVENT,
-        traceId,
-        clerkUserId: userId,
-        cause: "unknown",
-        payload: {
-          platform: classification.platform,
-          outcome: "completed",
+    const userAgent = (await headers()).get("user-agent");
+    const stored = await failOpenWithTimeout(
+      schedule(
+        eventRow({
+          eventType: AUTH_RESTORE_COMPLETED_EVENT,
+          traceId,
+          clerkUserId: userId,
           cause: "unknown",
-        },
-        nowMs,
-      })
+          payload: {
+            platform: classifyPlatform(userAgent),
+            outcome: "completed",
+            cause: "unknown",
+          },
+          nowMs: Date.now(),
+        })
+      ),
+      false,
+      WRITE_TIMEOUT_MS
     );
-    await failOpenWithTimeout(work, undefined, WRITE_TIMEOUT_MS);
+    if (stored === false) console.warn("[auth-restore] completion not stored", { code: "rejected" });
   } catch {
-    console.warn("[auth-restore] completion failed");
+    console.warn("[auth-restore] completion failed", { code: "threw" });
   }
 }
 
-/** The sign-in form's script ran. No body is trusted. Never throws. */
-export async function noteAuthRestoreFormPainted(): Promise<void> {
+/**
+ * The sign-in form's script ran for this trace. Never throws.
+ * The account id is always null. An invalid trace stores nothing.
+ */
+export async function noteAuthRestoreFormPainted(traceId: string): Promise<boolean> {
   try {
-    const jar = (await cookies()) as CookieStore;
-    const traceId = validAuthTrace(jar.get(AUTH_RESTORE_TRACE_COOKIE)?.value);
-    if (!traceId) return;
-    const nowMs = Date.now();
-    const work = schedule(
-      eventRow({
-        eventType: AUTH_RESTORE_PAINTED_EVENT,
-        traceId,
-        clerkUserId: null,
-        cause: "unknown",
-        payload: { outcome: "form_painted", cause: "unknown" },
-        nowMs,
-      })
+    const id = validAuthTrace(traceId);
+    if (!id) return false;
+    const stored = await failOpenWithTimeout(
+      schedule(
+        eventRow({
+          eventType: AUTH_RESTORE_PAINTED_EVENT,
+          traceId: id,
+          clerkUserId: null,
+          cause: "unknown",
+          payload: { outcome: "form_painted", cause: "unknown" },
+          nowMs: Date.now(),
+        })
+      ),
+      false,
+      WRITE_TIMEOUT_MS
     );
-    await failOpenWithTimeout(work, undefined, WRITE_TIMEOUT_MS);
+    if (stored === false) console.warn("[auth-restore] paint not stored", { code: "rejected" });
+    return stored === true;
   } catch {
-    console.warn("[auth-restore] paint failed");
+    console.warn("[auth-restore] paint failed", { code: "threw" });
+    return false;
   }
 }
 

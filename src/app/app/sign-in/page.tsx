@@ -41,7 +41,7 @@ export default async function AppSignInPage({
 }) {
   const authState = await auth();
   const params = searchParams ? await searchParams : {};
-  await observeAppSignIn({
+  const traceId = await observeAppSignIn({
     userId: authState.userId,
     clerkReason: readClerkReason(authState),
     entryParam: oneQueryValue(params[AUTH_RESTORE_GATE_PARAM]),
@@ -56,7 +56,7 @@ export default async function AppSignInPage({
   return (
     <main className="min-h-[70vh] w-full overflow-x-hidden bg-[var(--bg)]">
       <InteractiveAuthMarker />
-      <AuthRestoreFormBeacon />
+      {traceId ? <AuthRestoreFormBeacon traceId={traceId} /> : null}
       <AppEmailCodeSignIn />
     </main>
   );

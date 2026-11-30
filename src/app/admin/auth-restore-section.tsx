@@ -37,9 +37,9 @@ export function AuthRestoreRetentionSection({ view }: { view: AuthRestoreAdminSu
         or build, and it does not report navigation. These are server observations.
       </p>
       <p>
-        The prior-sign-in marker starts empty. It becomes true only after this browser reaches
-        the signed-in router once this diagnostic is deployed. A missing marker does not mean the
-        member never signed in. An unknown row is not a diagnosis.
+        A missing prior-sign-in marker is not a first visit, and it is not an expired or revoked
+        session. The arrival is recorded before the form paints and before anyone signs in. An
+        unknown row is not a diagnosis.
       </p>
       {view.status === "unavailable" ? (
         <p>These sign-in facts could not be read. That is not zero.</p>

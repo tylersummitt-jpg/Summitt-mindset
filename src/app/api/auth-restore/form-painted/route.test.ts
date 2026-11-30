@@ -9,6 +9,8 @@ vi.mock("@/lib/auth-restore-diagnostic.server", () => ({
 
 import { POST } from "@/app/api/auth-restore/form-painted/route";
 
+const TRACE = "11111111-1111-4111-8111-111111111111";
+
 function request(body: string, headers: Record<string, string> = {}): Request {
   return new Request("https://summittmindset.com/api/auth-restore/form-painted", {
     method: "POST",
@@ -17,16 +19,28 @@ function request(body: string, headers: Record<string, string> = {}): Request {
   });
 }
 
+function cookieNames(response: Response): string {
+  const headers = response.headers as Headers & { getSetCookie?: () => string[] };
+  return (headers.getSetCookie?.() ?? [response.headers.get("set-cookie") ?? ""]).join("\n");
+}
+
 describe("POST /api/auth-restore/form-painted", () => {
   beforeEach(() => {
     painted.mockReset();
     painted.mockResolvedValue(undefined);
   });
 
-  it("accepts an empty same-origin body and returns 204", async () => {
-    const response = await POST(request("{}", { "sec-fetch-site": "same-origin" }));
+  it("accepts a same-origin trace and sets only the opaque cookies", async () => {
+    const response = await POST(
+      request(JSON.stringify({ traceId: TRACE }), { "sec-fetch-site": "same-origin" })
+    );
     expect(response.status).toBe(204);
-    expect(painted).toHaveBeenCalledOnce();
+    expect(painted).toHaveBeenCalledWith(TRACE);
+    const cookies = cookieNames(response);
+    expect(cookies).toContain("sm_auth_trace=");
+    expect(cookies).toContain("sm_auth_prompt=1");
+    expect(cookies).not.toContain("user_");
+    expect(cookies).not.toContain("eyJ");
   });
 
   it("does not record a cross-site call or a body that names an account", async () => {
@@ -41,12 +55,29 @@ describe("POST /api/auth-restore/form-painted", () => {
     expect(crossSite.status).toBe(204);
     expect(named.status).toBe(204);
     expect(painted).not.toHaveBeenCalled();
+    expect(cookieNames(crossSite)).not.toContain("sm_auth_trace");
+    expect(cookieNames(named)).not.toContain("sm_auth_trace");
+  });
+
+  it("rejects a missing or invalid trace without setting a cookie", async () => {
+    const empty = await POST(request("{}", { "sec-fetch-site": "same-origin" }));
+    const invalid = await POST(
+      request(JSON.stringify({ traceId: "not-a-trace" }), { "sec-fetch-site": "same-origin" })
+    );
+    expect(empty.status).toBe(204);
+    expect(invalid.status).toBe(204);
+    expect(painted).not.toHaveBeenCalled();
+    expect(cookieNames(empty)).not.toContain("sm_auth_trace");
+    expect(cookieNames(invalid)).not.toContain("sm_auth_trace");
   });
 
   it("still returns 204 when the recorder throws", async () => {
     painted.mockRejectedValue(new Error("db down"));
-    const response = await POST(request("{}"));
+    const response = await POST(
+      request(JSON.stringify({ traceId: TRACE }), { "sec-fetch-site": "same-origin" })
+    );
     expect(response.status).toBe(204);
+    expect(cookieNames(response)).toContain("sm_auth_trace=");
   });
 });
 
@@ -82,5 +113,7 @@ describe("auth restore source boundaries", () => {
     expect(middleware).toContain('"/api/auth-restore/form-painted"');
     expect(middleware).toContain("AUTH_RESTORE_GATE_VALUE");
     expect(middleware).not.toMatch(/["']\/dashboard\(\.\*\)["']/);
+    expect(readFileSync("src/lib/auth-restore-diagnostic.server.ts", "utf8")).not.toContain(".set(");
+    expect(readFileSync("src/app/app/sign-in/page.tsx", "utf8")).not.toContain(".set(");
   });
 });

@@ -283,6 +283,7 @@ export function classifyAuthRestore(input: {
   handshakeReason: string | null | undefined;
   handshakeEligible?: boolean | null;
   cookieNamesChecked?: "listed" | "exact_names_only";
+  cookiesReadable?: boolean;
   cookies: AuthRestoreCookieFlags;
 }): AuthRestoreClassification {
   const platform = classifyPlatform(input.userAgent);
@@ -365,7 +366,7 @@ export function classifyAuthRestore(input: {
         clerkReason === "session-token-and-uat-missing" ? "not_requested" : "not_observed",
     };
   }
-  if (cookiesAbsent) {
+  if (cookiesAbsent && input.cookiesReadable !== false) {
     return {
       ...shared,
       outcome: "unauthenticated",

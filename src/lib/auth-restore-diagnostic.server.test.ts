@@ -7,21 +7,27 @@ const state = vi.hoisted(() => ({
   cookies: new Map<string, string>(),
   headers: new Map<string, string>(),
   userAgent: "Mozilla/5.0 SummittMindsetiOS",
+  setCalls: 0,
+  cookiesThrow: false,
 }));
 
 vi.mock("next/headers", () => ({
-  cookies: async () => ({
+  cookies: async () => {
+    if (state.cookiesThrow) throw new Error("cookie read unavailable");
+    return {
     get(name: string) {
       const value = state.cookies.get(name);
       return value === undefined ? undefined : { value };
     },
-    set(name: string, value: string) {
-      state.cookies.set(name, value);
+    set() {
+      state.setCalls += 1;
+      throw new Error("Cookies can only be modified in a Server Action or Route Handler.");
     },
     getAll() {
       return [...state.cookies.entries()].map(([name, value]) => ({ name, value }));
     },
-  }),
+  };
+  },
   headers: async () => ({
     get(name: string) {
       const key = name.toLowerCase();
@@ -72,6 +78,8 @@ describe("auth restore writes", () => {
     state.throwOnInsert = false;
     state.cookies.clear();
     state.headers.clear();
+    state.setCalls = 0;
+    state.cookiesThrow = false;
     state.userAgent = "Mozilla/5.0 SummittMindsetiOS";
   });
 
@@ -101,7 +109,8 @@ describe("auth restore writes", () => {
         clientUatPresent: true,
       },
     });
-    expect(state.cookies.get("sm_auth_prompt")).toBe("1");
+    expect(state.setCalls).toBe(0);
+    expect(state.cookies.get("sm_auth_prompt")).toBeUndefined();
     expect(state.cookies.get("sm_prior_auth")).toBeUndefined();
   });
 
@@ -118,8 +127,9 @@ describe("auth restore writes", () => {
       clerk_user_id: "user_brooke",
       payload_json: { outcome: "authenticated", cause: "session_token_accepted" },
     });
-    expect(state.cookies.get("sm_prior_auth")).toBe("1");
-    expect(state.cookies.get("sm_auth_prompt")).toBe("");
+    expect(state.setCalls).toBe(0);
+    expect(state.cookies.get("sm_prior_auth")).toBeUndefined();
+    expect(state.cookies.get("sm_auth_prompt")).toBe("1");
     await noteAuthRestoreAfterSignIn("user_brooke");
     expect(state.inserts.filter((row) => row.event_type === "auth_restore_completed")).toHaveLength(0);
   });
@@ -132,6 +142,8 @@ describe("auth restore writes", () => {
       handshakeReason: null,
     });
     state.userAgent = "Mozilla/5.0 SummittMindsetiOS";
+    state.cookies.set("sm_auth_trace", String(state.inserts[0]?.correlation_id));
+    state.cookies.set("sm_auth_prompt", "1");
     await noteAuthRestoreAfterSignIn("user_tyler");
     const completed = state.inserts.find((row) => row.event_type === "auth_restore_completed");
     expect(completed).toMatchObject({
@@ -139,7 +151,7 @@ describe("auth restore writes", () => {
       correlation_id: state.inserts[0]?.correlation_id,
       payload_json: { outcome: "completed", cause: "unknown", platform: "ios" },
     });
-    expect(state.cookies.get("sm_auth_prompt")).toBe("");
+    expect(state.setCalls).toBe(0);
     state.inserts.length = 0;
     await noteAuthRestoreAfterSignIn("not-a-user");
     expect(state.inserts).toHaveLength(0);
@@ -201,6 +213,54 @@ describe("auth restore writes", () => {
     });
   });
 
+  it("stores a signed-out arrival when cookie writes are forbidden and no trace exists", async () => {
+    const traceId = await observeAppSignIn({
+      userId: null,
+      clerkReason: null,
+      entryParam: null,
+      handshakeReason: null,
+    });
+    expect(traceId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(state.setCalls).toBe(0);
+    expect(state.inserts).toHaveLength(1);
+    expect(state.inserts[0]).toMatchObject({
+      clerk_user_id: null,
+      event_type: "auth_restore_entry",
+      correlation_id: traceId,
+      payload_json: { outcome: "unauthenticated", priorAuthMarker: false },
+    });
+    expect(JSON.stringify(state.inserts[0])).not.toMatch(/first visit|session expired|session revoked/i);
+  });
+
+  it("still stores the entry when the cookie jar cannot be read", async () => {
+    state.cookiesThrow = true;
+    const traceId = await observeAppSignIn({
+      userId: null,
+      clerkReason: "session-token-and-uat-missing",
+      entryParam: null,
+      handshakeReason: null,
+    });
+    expect(traceId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(state.setCalls).toBe(0);
+    expect(state.inserts[0]).toMatchObject({
+      clerk_user_id: null,
+      correlation_id: traceId,
+      payload_json: { cause: "clerk_cookies_absent", priorAuthMarker: false },
+    });
+  });
+
+  it("does not report a failed write as stored", async () => {
+    state.insertError = { code: "42501" };
+    const traceId = await observeAppSignIn({
+      userId: null,
+      clerkReason: "session-token-and-uat-missing",
+      entryParam: null,
+      handshakeReason: null,
+    });
+    expect(traceId).toBeNull();
+    expect(state.setCalls).toBe(0);
+  });
+
   it("survives a database failure", async () => {
     state.throwOnInsert = true;
     await expect(
@@ -210,6 +270,6 @@ describe("auth restore writes", () => {
         entryParam: null,
         handshakeReason: null,
       })
-    ).resolves.toBeUndefined();
+    ).resolves.toBeNull();
   });
 });

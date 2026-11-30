@@ -123,6 +123,21 @@ describe("auth restore classification", () => {
     expect(JSON.stringify(result)).not.toContain("__client");
   });
 
+  it("does not call an unreadable cookie jar a missing session or a first visit", () => {
+    const result = classifyAuthRestore({
+      authenticated: false,
+      userAgent: IOS,
+      entryParam: null,
+      clerkReason: null,
+      handshakeReason: null,
+      cookiesReadable: false,
+      cookies: emptyCookies,
+    });
+    expect(result.cause).toBe("unknown");
+    expect(result.priorAuthMarker).toBe(false);
+    expect(JSON.stringify(result)).not.toMatch(/first visit|revoked/);
+  });
+
   it("does not treat a browser opening the app address as an iPhone launch", () => {
     const result = classifyAuthRestore({
       authenticated: false,

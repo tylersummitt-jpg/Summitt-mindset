@@ -3,17 +3,18 @@
 import { useEffect } from "react";
 
 /**
- * Confirms the sign-in form was painted. Failure changes nothing on screen.
+ * Confirms the sign-in form was painted and lets the response set the trace cookie.
+ * Failure changes nothing on screen. The trace is an opaque id, not an account.
  */
-export function AuthRestoreFormBeacon() {
+export function AuthRestoreFormBeacon({ traceId }: { traceId: string }) {
   useEffect(() => {
     void fetch("/api/auth-restore/form-painted", {
       method: "POST",
       headers: { "content-type": "application/json" },
       credentials: "same-origin",
       keepalive: true,
-      body: "{}",
+      body: JSON.stringify({ traceId }),
     }).catch(() => undefined);
-  }, []);
+  }, [traceId]);
   return null;
 }
