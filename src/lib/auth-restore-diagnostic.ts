@@ -4,6 +4,13 @@
  */
 
 import { detectSummittMindsetPlatform } from "@/lib/native-app/platform";
+import {
+  AUTH_RESTORE_NATIVE_EVENT,
+  applyNativeReport,
+  parseAuthRestoreNativeReport,
+  type AuthRestoreNativeReport,
+} from "@/lib/auth-restore-native";
+export { AUTH_RESTORE_NATIVE_EVENT };
 
 export const AUTH_RESTORE_SOURCE = "auth_restore" as const;
 export const AUTH_RESTORE_ENTRY_EVENT = "auth_restore_entry" as const;
@@ -762,6 +769,7 @@ export function summarizeAuthRestore(
       unauthenticated: boolean;
       painted: boolean;
       completedUserId: string | null;
+      native: AuthRestoreNativeReport | null;
     }
   >();
 
@@ -800,12 +808,17 @@ export function summarizeAuthRestore(
         unauthenticated: false,
         painted: false,
         completedUserId: null,
+        native: null,
       };
       groups.set(trace, group);
     }
     if (row.eventType === AUTH_RESTORE_PAINTED_EVENT) group.painted = true;
     if (row.eventType === AUTH_RESTORE_COMPLETED_EVENT) {
       group.completedUserId = validDiagnosticClerkId(row.clerkUserId);
+    }
+    if (row.eventType === AUTH_RESTORE_NATIVE_EVENT && !group.native) {
+      group.native = parseAuthRestoreNativeReport(row.payload);
+      continue;
     }
     if (row.eventType !== AUTH_RESTORE_ENTRY_EVENT || !payload) continue;
     const platform = isPlatform(payload.platform) ? payload.platform : "unknown";
@@ -909,7 +922,10 @@ export function summarizeAuthRestore(
         completed: Boolean(group.completedUserId),
         tracePrefix: trace.slice(0, 8),
       };
-      return { ...incident, explanation: explainAuthRestoreIncident(incident) };
+      return {
+        ...incident,
+        explanation: applyNativeReport(explainAuthRestoreIncident(incident), group.native),
+      };
     });
 
   return {

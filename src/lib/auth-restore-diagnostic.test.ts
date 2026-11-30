@@ -289,7 +289,81 @@ describe("auth restore summary", () => {
     expect(summary.recentIosPrompts[0]?.explanation.verdict).toBe("app_origin_cookies_absent");
     expect(summary.recentIosPrompts[0]?.explanation.proven).not.toMatch(/session expired|session revoked/i);
     expect(summary.recentIosPrompts[0]?.longLivedClientCookie).toBe("not_recorded");
+    expect(summary.recentIosPrompts[0]?.explanation.evidence.join(" ")).toContain(
+      "The released app did not report"
+    );
     expect(JSON.stringify(summary.recentIosPrompts)).not.toContain("user_tyler");
     expect(JSON.stringify(summary.recentIosPrompts)).not.toContain("user_brooke");
+  });
+
+  it("shows an app report without turning cookie presence into a proven cause", () => {
+    const summary = summarizeAuthRestore([
+      {
+        eventType: "auth_restore_native",
+        clerkUserId: "user_forged",
+        correlationId: trace,
+        occurredAt: "2026-11-30T17:25:24.000Z",
+        payload: {
+          appVersion: "1.0.4",
+          appBuild: "12",
+          persistentStore: "default",
+          dataStorePersistent: true,
+          clientBefore: "present",
+          clientAfter: "absent",
+          clientChange: "disappeared",
+          navigationFailed: true,
+          openedOutsideApp: false,
+          finalSurface: "sign_in",
+          finalHost: "summittmindset.com",
+          finalPath: "/app/sign-in",
+          statusCodes: [200],
+          decisions: [{ action: "allow", host: "summittmindset.com", path: "/app/sign-in" }],
+          redirects: [{ host: "clerk.summittmindset.com", path: "/v1/client/handshake" }],
+          errorDomain: "url",
+          errorCode: -1009,
+          traceId: trace,
+          observationWindowMs: 8000,
+          handshakeObservedFinished: false,
+          cookies: [
+            {
+              name: "__client",
+              domain: "clerk.summittmindset.com",
+              secure: true,
+              httpOnly: true,
+              expires: "future",
+              when: "before",
+              suffixed: false,
+            },
+          ],
+        },
+      },
+      {
+        eventType: "auth_restore_entry",
+        clerkUserId: null,
+        correlationId: trace,
+        occurredAt: "2026-11-30T17:25:23.000Z",
+        payload: {
+          platform: "ios",
+          entry: "direct_entry",
+          outcome: "unauthenticated",
+          cause: "unknown",
+          clerkReason: "none",
+          sessionCookiePresent: true,
+          refreshCookiePresent: true,
+          clientUatPresent: true,
+          priorAuthMarker: false,
+        },
+      },
+    ]);
+    const prompt = summary.recentIosPrompts[0];
+    expect(prompt?.explanation.verdict).toBe("unknown");
+    expect(prompt?.explanation.proven).toBeNull();
+    expect(prompt?.explanation.evidence.join(" ")).toContain("did not see it afterward");
+    expect(prompt?.explanation.evidence.join(" ")).toContain("1.0.4");
+    expect(prompt?.explanation.evidence.join(" ")).toContain("main-frame failure");
+    expect(prompt?.explanation.unknown.join(" ")).toContain("does not prove a cookie was valid");
+    expect(prompt?.explanation.evidence.join(" ")).toContain("does not prove a Clerk handshake finished");
+    expect(JSON.stringify(prompt)).not.toContain("user_forged");
+    expect(JSON.stringify(prompt)).not.toContain("secret-value");
   });
 });

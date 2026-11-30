@@ -9,6 +9,8 @@ const state = vi.hoisted(() => ({
   userAgent: "Mozilla/5.0 SummittMindsetiOS",
   setCalls: 0,
   cookiesThrow: false,
+  entryHits: [{ id: "entry" }] as Array<Record<string, unknown>>,
+  lookupError: null as { code?: string } | null,
 }));
 
 vi.mock("next/headers", () => ({
@@ -51,21 +53,37 @@ vi.mock("@/lib/supabase-server", () => ({
         state.inserts.push(row);
         return { error: state.insertError };
       },
-      select: () => ({
-        in: () => ({
-          gte: () => ({
-            order: () => ({
-              limit: async () => ({ data: state.inserts, error: state.insertError }),
-            }),
-          }),
-        }),
-      }),
+      select: () => {
+        const query = {
+          entryLookup: false,
+          eq(column: string, value: string) {
+            if (column === "event_type" && value === "auth_restore_entry") query.entryLookup = true;
+            return query;
+          },
+          in() {
+            return query;
+          },
+          gte() {
+            return query;
+          },
+          order() {
+            return query;
+          },
+          limit: async () =>
+            query.entryLookup
+              ? { data: state.entryHits, error: state.lookupError }
+              : { data: state.inserts, error: state.insertError },
+        };
+        return query;
+      },
     }),
   },
 }));
 
+import { parseAuthRestoreNativeReport } from "@/lib/auth-restore-native";
 import {
   noteAuthRestoreAfterSignIn,
+  noteAuthRestoreNative,
   observeAppSignIn,
 } from "@/lib/auth-restore-diagnostic.server";
 
@@ -80,6 +98,8 @@ describe("auth restore writes", () => {
     state.headers.clear();
     state.setCalls = 0;
     state.cookiesThrow = false;
+    state.entryHits = [{ id: "entry" }];
+    state.lookupError = null;
     state.userAgent = "Mozilla/5.0 SummittMindsetiOS";
   });
 
@@ -271,5 +291,55 @@ describe("auth restore writes", () => {
         handshakeReason: null,
       })
     ).resolves.toBeNull();
+  });
+
+  it("stores a native report without a member id and does not block on a database failure", async () => {
+    const report = parseAuthRestoreNativeReport({
+      appVersion: "1.0.3",
+      appBuild: "11",
+      persistentStore: "default",
+      dataStorePersistent: true,
+      clientBefore: "absent",
+      clientAfter: "absent",
+      clientChange: "missing_before",
+      navigationFailed: false,
+      openedOutsideApp: false,
+      finalSurface: "sign_in",
+      finalHost: "summittmindset.com",
+      finalPath: "/app/sign-in",
+      statusCodes: [],
+      decisions: [],
+      redirects: [],
+      errorDomain: null,
+      errorCode: null,
+      traceId: "11111111-1111-4111-8111-111111111111",
+      observationWindowMs: 8000,
+      handshakeObservedFinished: false,
+      cookies: [],
+    });
+    expect(report).not.toBeNull();
+    const stored = await noteAuthRestoreNative("11111111-1111-4111-8111-111111111111", report!);
+    expect(stored).toBe(true);
+    expect(state.inserts[0]).toMatchObject({
+      clerk_user_id: null,
+      event_type: "auth_restore_native",
+      correlation_id: "11111111-1111-4111-8111-111111111111",
+    });
+    expect(JSON.stringify(state.inserts[0])).not.toContain(SECRET);
+    expect(state.inserts[0]?.idempotency_key).toBe(
+      "auth_restore:native:11111111-1111-4111-8111-111111111111"
+    );
+    expect(state.setCalls).toBe(0);
+    state.entryHits = [];
+    state.inserts.length = 0;
+    await expect(
+      noteAuthRestoreNative("11111111-1111-4111-8111-111111111111", report!)
+    ).resolves.toBe(false);
+    expect(state.inserts).toHaveLength(0);
+    state.entryHits = [{ id: "entry" }];
+    state.throwOnInsert = true;
+    await expect(
+      noteAuthRestoreNative("11111111-1111-4111-8111-111111111111", report!)
+    ).resolves.toBe(false);
   });
 });

@@ -33,8 +33,9 @@ export function AuthRestoreRetentionSection({ view }: { view: AuthRestoreAdminSu
       </p>
       <p>
         A direct open is what a cold launch does. Reloading that page looks the same, so a direct
-        open is not proof of a cold launch by itself. The released app does not send its version
-        or build, and it does not report navigation. These are server observations.
+        open is not proof of a cold launch by itself. The installed App Store build does not send
+        its version, build, or navigation. When a newer build reports them, that report is listed
+        on the arrival. Cookie presence in an app report is not proof the cookie was valid.
       </p>
       <p>
         A missing prior-sign-in marker is not a first visit, and it is not an expired or revoked

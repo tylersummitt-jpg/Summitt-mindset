@@ -135,6 +135,9 @@ const isPublicRoute = createRouteMatcher([
   // Paint confirmation for the app sign-in form. The handler grants nothing.
   "/api/auth-restore/form-painted",
 
+  // App-reported cookie and navigation facts for an existing trace. The handler grants nothing.
+  "/api/auth-restore/native",
+
   // Exact Supabase health probe. The route owns 200/503. No session, no cookies.
   "/api/health/supabase",
 ]);

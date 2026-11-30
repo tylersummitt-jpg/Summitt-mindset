@@ -4,9 +4,11 @@ import { after } from "next/server";
 import { cookies, headers } from "next/headers";
 import { supabaseServer } from "@/lib/supabase-server";
 import { failOpenWithTimeout } from "@/lib/meta-capi-fail-open-timeout";
+import { type AuthRestoreNativeReport } from "@/lib/auth-restore-native";
 import {
   AUTH_RESTORE_COMPLETED_EVENT,
   AUTH_RESTORE_ENTRY_EVENT,
+  AUTH_RESTORE_NATIVE_EVENT,
   AUTH_RESTORE_PAINTED_EVENT,
   AUTH_RESTORE_PRIOR_COOKIE,
   AUTH_RESTORE_PROMPT_COOKIE,
@@ -112,12 +114,15 @@ function eventRow(args: {
   nowMs: number;
 }): Record<string, unknown> {
   return {
-    idempotency_key: authRestoreIdempotencyKey({
-      eventType: args.eventType,
-      traceId: args.traceId,
-      cause: args.cause,
-      nowMs: args.nowMs,
-    }),
+    idempotency_key:
+      args.eventType === AUTH_RESTORE_NATIVE_EVENT
+        ? `auth_restore:native:${args.traceId}`
+        : authRestoreIdempotencyKey({
+            eventType: args.eventType,
+            traceId: args.traceId,
+            cause: args.cause,
+            nowMs: args.nowMs,
+          }),
     clerk_user_id: args.clerkUserId,
     event_type: args.eventType,
     source: AUTH_RESTORE_SOURCE,
@@ -309,6 +314,59 @@ export async function noteAuthRestoreFormPainted(traceId: string): Promise<boole
   }
 }
 
+async function recentEntryExists(traceId: string, nowMs: number): Promise<boolean> {
+  const since = new Date(nowMs - 30 * 60 * 1000).toISOString();
+  const { data, error } = await supabaseServer
+    .from("v2_event")
+    .select("id")
+    .eq("source", AUTH_RESTORE_SOURCE)
+    .eq("event_type", AUTH_RESTORE_ENTRY_EVENT)
+    .eq("correlation_id", traceId)
+    .gte("occurred_at", since)
+    .limit(1);
+  if (error || !Array.isArray(data)) return false;
+  return data.length > 0;
+}
+
+/**
+ * Attaches an app report to a sign-in observation from the last 30 minutes.
+ * One row per trace. The member id is always null. Never throws and never sets a cookie.
+ */
+export async function noteAuthRestoreNative(
+  traceId: string,
+  report: AuthRestoreNativeReport
+): Promise<boolean> {
+  try {
+    const id = validAuthTrace(traceId);
+    if (!id || id !== report.traceId) return false;
+    const nowMs = Date.now();
+    const matched = await recentEntryExists(id, nowMs);
+    if (!matched) {
+      console.warn("[auth-restore] native not stored", { code: "no-entry" });
+      return false;
+    }
+    const stored = await failOpenWithTimeout(
+      schedule(
+        eventRow({
+          eventType: AUTH_RESTORE_NATIVE_EVENT,
+          traceId: id,
+          clerkUserId: null,
+          cause: "unknown",
+          payload: report as unknown as Record<string, unknown>,
+          nowMs,
+        })
+      ),
+      false,
+      WRITE_TIMEOUT_MS
+    );
+    if (stored === false) console.warn("[auth-restore] native not stored", { code: "rejected" });
+    return stored === true;
+  } catch {
+    console.warn("[auth-restore] native failed", { code: "threw" });
+    return false;
+  }
+}
+
 export async function loadAuthRestoreAdminSummary(nowMs = Date.now()): Promise<AuthRestoreAdminSummary> {
   const unavailable: AuthRestoreAdminSummary = {
     status: "unavailable",
@@ -325,6 +383,7 @@ export async function loadAuthRestoreAdminSummary(nowMs = Date.now()): Promise<A
         AUTH_RESTORE_ENTRY_EVENT,
         AUTH_RESTORE_PAINTED_EVENT,
         AUTH_RESTORE_COMPLETED_EVENT,
+        AUTH_RESTORE_NATIVE_EVENT,
       ])
       .gte("occurred_at", since)
       .order("occurred_at", { ascending: false })

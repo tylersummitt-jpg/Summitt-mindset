@@ -86,6 +86,8 @@ describe("auth restore source boundaries", () => {
     "src/lib/auth-restore-diagnostic.ts",
     "src/lib/auth-restore-diagnostic.server.ts",
     "src/app/api/auth-restore/form-painted/route.ts",
+    "src/app/api/auth-restore/native/route.ts",
+    "src/lib/auth-restore-native.ts",
     "src/components/app-sign-in/AuthRestoreFormBeacon.tsx",
     "src/app/admin/auth-restore-section.tsx",
   ];
@@ -111,6 +113,7 @@ describe("auth restore source boundaries", () => {
     expect(page).toContain("AuthRestoreFormBeacon");
     expect(page).not.toContain("redirect_url");
     expect(middleware).toContain('"/api/auth-restore/form-painted"');
+    expect(middleware).toContain('"/api/auth-restore/native"');
     expect(middleware).toContain("AUTH_RESTORE_GATE_VALUE");
     expect(middleware).not.toMatch(/["']\/dashboard\(\.\*\)["']/);
     expect(readFileSync("src/lib/auth-restore-diagnostic.server.ts", "utf8")).not.toContain(".set(");
