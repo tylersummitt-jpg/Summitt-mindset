@@ -26,6 +26,7 @@ import {
 } from "@/lib/stripe-first-checkout/activate";
 import { CHECKOUT_BINDING_COOKIE } from "@/lib/stripe-first-checkout/constants";
 import { noteAuthObserved } from "@/lib/stripe-first-checkout/signup-diagnostics";
+import { noteAuthRestoreAfterSignIn } from "@/lib/auth-restore-diagnostic.server";
 
 /**
  * ======================================================
@@ -61,6 +62,8 @@ export default async function PostSignInPage() {
   if (!user) {
     redirect(signInPathForClient(isNativeApp));
   }
+
+  await noteAuthRestoreAfterSignIn(user.id);
 
   const md = (user.publicMetadata || {}) as Record<string, any>;
   let effectiveMd = md;

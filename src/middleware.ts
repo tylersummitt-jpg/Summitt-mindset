@@ -13,6 +13,7 @@ import { isLandingExperimentEntryPath } from "@/lib/landing-experiment-shared";
 import { attachMarketingCookies } from "@/lib/marketing-middleware-cookies";
 import { isNativeSummittMindsetApp } from "@/lib/native-app/platform";
 import { signInPathForClient } from "@/lib/native-app/membership-paths";
+import { AUTH_RESTORE_GATE_PARAM, AUTH_RESTORE_GATE_VALUE } from "@/lib/auth-restore-diagnostic";
 
 /**
  * ======================================================
@@ -131,6 +132,9 @@ const isPublicRoute = createRouteMatcher([
   // auth().userId → 401 JSON; not an unauthenticated mutation allow.
   "/api/account/delete",
 
+  // Paint confirmation for the app sign-in form. The handler grants nothing.
+  "/api/auth-restore/form-painted",
+
   // Exact Supabase health probe. The route owns 200/503. No session, no cookies.
   "/api/health/supabase",
 ]);
@@ -181,10 +185,10 @@ export default clerkMiddleware(async (auth, req) => {
   const { userId } = await auth();
 
   if (!userId) {
-    const signInPath = signInPathForClient(
-      isNativeSummittMindsetApp(req.headers.get("user-agent"))
-    );
+    const nativeApp = isNativeSummittMindsetApp(req.headers.get("user-agent"));
+    const signInPath = signInPathForClient(nativeApp);
     const signInUrl = new URL(signInPath, req.url);
+    if (nativeApp) signInUrl.searchParams.set(AUTH_RESTORE_GATE_PARAM, AUTH_RESTORE_GATE_VALUE);
     const res = NextResponse.redirect(signInUrl);
     if (shouldSetCoachAttributionCookie) {
       res.cookies.set(COACH_ATTRIBUTION_COOKIE_NAME, COACH_ATTRIBUTION_COOKIE_VALUE_COACH, {

@@ -5,6 +5,8 @@ import {
   type DeletionCommentView,
 } from "@/lib/account-deletion/account-deletion-comment.server";
 import { loadOperatingSnapshot } from "@/lib/admin-operating-snapshot.server";
+import { loadAuthRestoreAdminSummary } from "@/lib/auth-restore-diagnostic.server";
+import type { AuthRestoreAdminSummary } from "@/lib/auth-restore-diagnostic";
 
 import { OperatingScreen } from "../operating-screen";
 
@@ -31,6 +33,17 @@ export default async function AdminRetentionPage({
   } catch {
     deletionComments = { status: "unavailable" };
   }
+  let authRestore: AuthRestoreAdminSummary = {
+    status: "unavailable",
+    windowDays: 7,
+    platforms: [],
+    recentIosPrompts: [],
+  };
+  try {
+    authRestore = await loadAuthRestoreAdminSummary();
+  } catch {
+    authRestore = { status: "unavailable", windowDays: 7, platforms: [], recentIosPrompts: [] };
+  }
   return (
     <OperatingScreen
       focus="retention"
@@ -38,6 +51,7 @@ export default async function AdminRetentionPage({
       canGenerateReport={canGenerateReport}
       cancellationComments={cancellationComments}
       deletionComments={deletionComments}
+      authRestore={authRestore}
     />
   );
 }

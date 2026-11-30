@@ -1,0 +1,280 @@
+import { describe, expect, it } from "vitest";
+import {
+  AUTH_RESTORE_CAUSE_LABEL,
+  authRestoreIdempotencyKey,
+  classifyAuthRestore,
+  explainAuthRestoreIncident,
+  readClerkReason,
+  safeRedirectCount,
+  sanitizeClerkReason,
+  summarizeAuthRestore,
+  validAuthTrace,
+} from "@/lib/auth-restore-diagnostic";
+
+const IOS = "Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 SummittMindsetiOS";
+const emptyCookies = {
+  sessionCookiePresent: false,
+  refreshCookiePresent: false,
+  clientUatPresent: false,
+  priorAuthMarker: false,
+};
+
+describe("auth restore classification", () => {
+  it("treats an authenticated direct open as an accepted session token", () => {
+    const result = classifyAuthRestore({
+      authenticated: true,
+      userAgent: IOS,
+      entryParam: null,
+      clerkReason: null,
+      handshakeReason: null,
+      cookies: { ...emptyCookies, sessionCookiePresent: true },
+    });
+    expect(result).toMatchObject({
+      platform: "ios",
+      entry: "direct_entry",
+      outcome: "authenticated",
+      cause: "session_token_accepted",
+    });
+  });
+
+  it("records a documented handshake only when the following request is authenticated", () => {
+    const restored = classifyAuthRestore({
+      authenticated: true,
+      userAgent: IOS,
+      entryParam: null,
+      clerkReason: null,
+      handshakeReason: "session-token-expired",
+      cookies: emptyCookies,
+    });
+    const failed = classifyAuthRestore({
+      authenticated: false,
+      userAgent: IOS,
+      entryParam: null,
+      clerkReason: null,
+      handshakeReason: "session-token-expired",
+      cookies: { ...emptyCookies, clientUatPresent: true },
+    });
+    expect(restored.cause).toBe("handshake_completed");
+    expect(failed.cause).toBe("handshake_not_completed");
+    expect(failed.outcome).toBe("unauthenticated");
+  });
+
+  it("names a short-lived token expiry without calling the session revoked", () => {
+    const result = classifyAuthRestore({
+      authenticated: false,
+      userAgent: IOS,
+      entryParam: "gate",
+      clerkReason: "token-expired",
+      handshakeReason: null,
+      cookies: { ...emptyCookies, sessionCookiePresent: true, priorAuthMarker: true },
+    });
+    expect(result.entry).toBe("auth_gate");
+    expect(result.cause).toBe("short_lived_token_expired");
+    expect(result.priorAuthMarker).toBe(true);
+    expect(AUTH_RESTORE_CAUSE_LABEL[result.cause]).toContain("does not establish that the session was revoked");
+    expect(result.cause).not.toBe("unknown");
+    expect(result.handshakeDisposition).toBe("not_observed");
+    const explanation = explainAuthRestoreIncident({
+      ...result,
+      authenticated: false,
+      painted: true,
+      completed: false,
+      cookieNamesChecked: "listed",
+      longLivedClientCookie: "not_visible_on_app_origin",
+    });
+    expect(explanation.verdict).toBe("short_lived_token_unresolved");
+    expect(explanation.proven).toContain("60-second");
+    expect(explanation.proven).not.toMatch(/180-day session was confirmed expired/);
+    expect(explanation.unknown.join(" ")).toContain("Whether the 180-day Clerk session expired");
+    expect(explanation.unknown.join(" ")).toContain("Whether the 180-day Clerk session was revoked");
+  });
+
+  it("keeps an undocumented reason unknown and does not store it", () => {
+    const token = "eyJhbGciOiJub25lIn0.payload.signature";
+    expect(sanitizeClerkReason(token)).toBe("unrecognized");
+    const result = classifyAuthRestore({
+      authenticated: false,
+      userAgent: IOS,
+      entryParam: null,
+      clerkReason: token,
+      handshakeReason: null,
+      cookies: { ...emptyCookies, sessionCookiePresent: true },
+    });
+    expect(result.cause).toBe("unknown");
+    expect(result.clerkReason).toBe("unrecognized");
+    expect(JSON.stringify(result)).not.toContain(token);
+    expect(JSON.stringify(result)).not.toContain("revoked");
+  });
+
+  it("calls missing Clerk cookies absent even when a prior sign-in marker exists", () => {
+    const result = classifyAuthRestore({
+      authenticated: false,
+      userAgent: "Mozilla/5.0 (Linux) SummittMindsetAndroid",
+      entryParam: null,
+      clerkReason: "session-token-and-uat-missing",
+      handshakeReason: null,
+      cookies: { ...emptyCookies, priorAuthMarker: true },
+    });
+    expect(result.platform).toBe("android");
+    expect(result.cause).toBe("clerk_cookies_absent");
+    expect(result.handshakeDisposition).toBe("not_requested");
+    expect(result.longLivedClientCookie).toBe("not_visible_on_app_origin");
+    expect(result.priorAuthMarker).toBe(true);
+    expect(JSON.stringify(result)).not.toContain("__client");
+  });
+
+  it("does not treat a browser opening the app address as an iPhone launch", () => {
+    const result = classifyAuthRestore({
+      authenticated: false,
+      userAgent: "Mozilla/5.0 (Macintosh) Safari/605.1.15",
+      entryParam: null,
+      clerkReason: null,
+      handshakeReason: null,
+      cookies: emptyCookies,
+    });
+    expect(result.platform).toBe("browser");
+    expect(result.entry).toBe("direct_entry");
+    expect(result.cause).toBe("clerk_cookies_absent");
+  });
+
+  it("reads only the Clerk reason from a debug object", () => {
+    const secret = "eyJhbGciOiJIUzI1NiJ9.payload.signature";
+    expect(
+      readClerkReason({
+        debug: () => ({ reason: "session-token-missing", sessionToken: secret, secretKey: "sk_live_secret" }),
+      })
+    ).toBe("session-token-missing");
+    expect(readClerkReason({ debug: () => { throw new Error(secret); } })).toBeNull();
+  });
+
+  it("rejects a trace that is not a random id", () => {
+    expect(validAuthTrace("user_12345678")).toBeNull();
+    expect(validAuthTrace("not-a-uuid")).toBeNull();
+    expect(validAuthTrace("11111111-1111-4111-8111-111111111111")).toBe(
+      "11111111-1111-4111-8111-111111111111"
+    );
+  });
+
+  it("keeps a handshake loop and a discarded redirect counter free of secrets", () => {
+    const secret = "eyJhbGciOiJub25lIn0.payload.signature";
+    expect(safeRedirectCount(secret)).toEqual({ redirectCount: null, redirectCountUnreadable: true });
+    expect(safeRedirectCount("3")).toEqual({ redirectCount: 3, redirectCountUnreadable: false });
+    const loop = classifyAuthRestore({
+      authenticated: false,
+      userAgent: IOS,
+      entryParam: null,
+      clerkReason: "token-expired",
+      handshakeReason: null,
+      handshakeEligible: true,
+      cookieNamesChecked: "listed",
+      cookies: { ...emptyCookies, redirectCount: 3 },
+    });
+    expect(loop.cause).toBe("handshake_not_completed");
+    expect(loop.handshakeDisposition).toBe("loop_stopped");
+    expect(JSON.stringify(loop)).not.toContain(secret);
+    const explanation = explainAuthRestoreIncident({
+      ...loop,
+      authenticated: false,
+      painted: false,
+      completed: false,
+    });
+    expect(explanation.verdict).toBe("handshake_not_established");
+    expect(explanation.proven).toContain("three handshake redirects");
+    expect(explanation.proven).not.toContain("revoked");
+  });
+
+  it("collapses the same arrival inside one five-minute bucket", () => {
+    const first = authRestoreIdempotencyKey({
+      eventType: "auth_restore_entry",
+      traceId: "11111111-1111-4111-8111-111111111111",
+      cause: "unknown",
+      nowMs: 1_700_000_000_000,
+    });
+    const second = authRestoreIdempotencyKey({
+      eventType: "auth_restore_entry",
+      traceId: "11111111-1111-4111-8111-111111111111",
+      cause: "unknown",
+      nowMs: 1_700_000_000_000 + 60_000,
+    });
+    expect(second).toBe(first);
+    expect(first).not.toContain("eyJ");
+  });
+});
+
+describe("auth restore summary", () => {
+  const trace = "11111111-1111-4111-8111-111111111111";
+
+  it("separates a restored open from a repeat prompt and leaves the member unknown until sign-in", () => {
+    const summary = summarizeAuthRestore([
+      {
+        eventType: "auth_restore_completed",
+        clerkUserId: "user_tyler",
+        correlationId: trace,
+        occurredAt: "2026-11-30T15:00:00.000Z",
+        payload: { outcome: "completed", cause: "unknown", platform: "ios" },
+      },
+      {
+        eventType: "auth_restore_form_painted",
+        clerkUserId: null,
+        correlationId: trace,
+        occurredAt: "2026-11-30T14:59:00.000Z",
+        payload: { outcome: "form_painted", cause: "unknown" },
+      },
+      {
+        eventType: "auth_restore_entry",
+        clerkUserId: null,
+        correlationId: trace,
+        occurredAt: "2026-11-30T14:58:00.000Z",
+        payload: {
+          platform: "ios",
+          entry: "direct_entry",
+          outcome: "unauthenticated",
+          cause: "clerk_cookies_absent",
+          clerkReason: "session-token-and-uat-missing",
+          sessionCookiePresent: false,
+          refreshCookiePresent: false,
+          clientUatPresent: false,
+          priorAuthMarker: true,
+        },
+      },
+      {
+        eventType: "auth_restore_entry",
+        clerkUserId: "user_brooke",
+        correlationId: "22222222-2222-4222-8222-222222222222",
+        occurredAt: "2026-11-30T14:00:00.000Z",
+        payload: {
+          platform: "ios",
+          entry: "direct_entry",
+          outcome: "authenticated",
+          cause: "session_token_accepted",
+          clerkReason: "none",
+          sessionCookiePresent: true,
+          refreshCookiePresent: false,
+          clientUatPresent: true,
+          priorAuthMarker: true,
+        },
+      },
+    ]);
+    const ios = summary.platforms.find((platform) => platform.platform === "ios");
+    expect(ios).toMatchObject({
+      directAuthenticated: 1,
+      directUnauthenticated: 1,
+      formPainted: 1,
+      completedAfterPrompt: 1,
+      repeatPromptTraces: 1,
+      repeatMembers: 1,
+    });
+    expect(summary.recentIosPrompts[0]).toMatchObject({
+      cause: "clerk_cookies_absent",
+      priorAuthMarker: true,
+      painted: true,
+      completed: true,
+      tracePrefix: "11111111",
+    });
+    expect(summary.recentIosPrompts[0]?.explanation.verdict).toBe("app_origin_cookies_absent");
+    expect(summary.recentIosPrompts[0]?.explanation.proven).not.toMatch(/session expired|session revoked/i);
+    expect(summary.recentIosPrompts[0]?.longLivedClientCookie).toBe("not_recorded");
+    expect(JSON.stringify(summary.recentIosPrompts)).not.toContain("user_tyler");
+    expect(JSON.stringify(summary.recentIosPrompts)).not.toContain("user_brooke");
+  });
+});

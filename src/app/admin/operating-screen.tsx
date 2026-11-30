@@ -1,5 +1,6 @@
 import Link from "next/link";
 
+import { AuthRestoreRetentionSection } from "@/app/admin/auth-restore-section";
 import { CopyBusinessReportButton } from "@/app/admin/copy-business-report-button";
 import { GenerateRetentionReportButton } from "@/app/admin/generate-retention-report-button";
 import { EmailRepresentativePanel } from "@/app/admin/email-representative-panel";
@@ -23,6 +24,7 @@ import { formatCompleteRetentionFacts } from "@/lib/retention-intelligence";
 import { formatYoureInVideoEngagement, type YoureInVideoEngagement } from "@/lib/youre-in-video";
 import { formatChurnSurveyLines } from "@/lib/churn-survey-facts";
 import type { CancellationCommentView } from "@/lib/cancellation-comments.server";
+import type { AuthRestoreAdminSummary } from "@/lib/auth-restore-diagnostic";
 import type { DeletionCommentView } from "@/lib/account-deletion/account-deletion-comment.server";
 import { NO_CONTROLLED_EXPERIMENTS } from "@/lib/admin-operating-snapshot";
 import type { MemberActivity } from "@/lib/retention-activity-periods";
@@ -63,6 +65,7 @@ export function OperatingScreen({
   canGenerateReport = false,
   cancellationComments = null,
   deletionComments = null,
+  authRestore = null,
 }: {
   focus: "distribution" | "retention";
   snapshot: OperatingSnapshot;
@@ -72,6 +75,7 @@ export function OperatingScreen({
   canGenerateReport?: boolean;
   cancellationComments?: CancellationCommentView | null;
   deletionComments?: DeletionCommentView | null;
+  authRestore?: AuthRestoreAdminSummary | null;
 }) {
   const href = (range: GrowthDateRange) => {
     if (focus !== "distribution") return `/admin/retention?range=${range}`;
@@ -96,6 +100,8 @@ export function OperatingScreen({
           {snapshot.timezone}.
         </p>
       </div>
+
+      {focus === "retention" && authRestore ? <AuthRestoreRetentionSection view={authRestore} /> : null}
 
       <nav className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
         <Link href="/admin/distribution" className="text-gray-800 underline">
