@@ -20,6 +20,13 @@ export const AUTH_RESTORE_COMPLETED_EVENT = "auth_restore_completed" as const;
 export const AUTH_RESTORE_TRACE_COOKIE = "sm_auth_trace" as const;
 export const AUTH_RESTORE_PRIOR_COOKIE = "sm_prior_auth" as const;
 export const AUTH_RESTORE_PROMPT_COOKIE = "sm_auth_prompt" as const;
+/**
+ * Two-minute diagnostic cookie. It is not an authentication cookie.
+ * Middleware expires it on the first website response after the handshake.
+ */
+export const AUTH_RESTORE_HANDSHAKE_REASON_COOKIE = "sm_auth_hs_reason" as const;
+export const AUTH_RESTORE_HANDSHAKE_REASON_HEADER = "x-sm-auth-hs-reason" as const;
+export const AUTH_RESTORE_HANDSHAKE_REASON_MAX_AGE = 120 as const;
 export const AUTH_RESTORE_GATE_PARAM = "sm_auth_entry" as const;
 export const AUTH_RESTORE_GATE_VALUE = "gate" as const;
 export const AUTH_RESTORE_HANDSHAKE_PARAM = "__clerk_hs_reason" as const;
@@ -82,6 +89,7 @@ export const AUTH_RESTORE_CAUSES = [
   "session_token_missing",
   "client_uat_without_session_token",
   "handshake_not_completed",
+  "token_refresh_failed",
   "clerk_verification_failed",
   "unknown",
 ] as const;
@@ -135,6 +143,8 @@ export const AUTH_RESTORE_CAUSE_LABEL: Record<AuthRestoreCause, string> = {
     "Clerk reported an app-domain client timestamp and no session token.",
   handshake_not_completed:
     "A handshake marker reached this page and Clerk still returned no user. This does not establish that the 180-day session expired or was revoked.",
+  token_refresh_failed:
+    "Clerk reported a failure while refreshing the 60-second session token. This does not establish that the 180-day session expired or was revoked.",
   clerk_verification_failed: "Clerk could not verify the token.",
   unknown: "The available signals do not establish a cause.",
 };
@@ -165,6 +175,7 @@ export type AuthRestoreVerdict =
   | "short_lived_token_unresolved"
   | "token_rejected"
   | "verification_failed"
+  | "token_refresh_failed"
   | "unknown";
 
 export type AuthRestoreExplanation = {
@@ -187,6 +198,7 @@ export type AuthRestoreClassification = {
   handshakeEligible: boolean | null;
   handshakeTokenPresent: boolean;
   handshakeNoncePresent: boolean;
+  handshakeRequestReason: string;
   redirectCount: 1 | 2 | 3 | null;
   redirectCountUnreadable: boolean;
   cookieNamesChecked: "listed" | "exact_names_only";
@@ -213,11 +225,247 @@ export function readClerkReason(authState: unknown): string | null {
   return typeof reason === "string" ? reason : null;
 }
 
+const REFRESH_REASON_PREFIX = "session-token-expired-refresh-";
+
+/** Clerk's RefreshTokenErrorReason values that mean a refresh was attempted and failed. */
+const REFRESH_FAILURE_SUFFIXES = new Set([
+  "invalid-session-token",
+  "missing-api-client",
+  "missing-session-token",
+  "missing-refresh-token",
+  "expired-session-token-decode-failed",
+  "expired-session-token-missing-sid-claim",
+  "fetch-error",
+  "unexpected-sdk-error",
+  "unexpected-bapi-error",
+]);
+
+/** Suffixes Clerk attaches when it did not attempt a refresh. These are not refresh failures. */
+const REFRESH_NOT_ATTEMPTED_SUFFIXES = new Set([
+  "non-eligible-no-refresh-cookie",
+  "non-eligible-non-get",
+  "null",
+]);
+
 export function sanitizeClerkReason(value: string | null | undefined): string {
+  const handshakeReason = sanitizeHandshakeRequestReason(value);
+  if (handshakeReason !== "unrecognized") return handshakeReason;
   if (typeof value !== "string" || value.length === 0 || value.length > 80) {
     return value ? "unrecognized" : "none";
   }
   return DOCUMENTED_CLERK_REASONS.has(value) ? value : "unrecognized";
+}
+
+/**
+ * Keeps a documented handshake reason, including Clerk's refresh suffix.
+ * Anything else, including a token or a URL, becomes "unrecognized".
+ */
+export function sanitizeHandshakeRequestReason(value: string | null | undefined): string {
+  if (typeof value !== "string" || value.length === 0) return "none";
+  if (value === "none" || value === "unrecognized") return value;
+  if (value.length > 120) return "unrecognized";
+  if (DOCUMENTED_CLERK_REASONS.has(value)) return value;
+  if (value.startsWith(REFRESH_REASON_PREFIX)) {
+    const suffix = value.slice(REFRESH_REASON_PREFIX.length);
+    if (REFRESH_FAILURE_SUFFIXES.has(suffix) || REFRESH_NOT_ATTEMPTED_SUFFIXES.has(suffix)) return value;
+  }
+  return "unrecognized";
+}
+
+export function handshakeRefreshFailed(reason: string): boolean {
+  return (
+    reason.startsWith(REFRESH_REASON_PREFIX) &&
+    REFRESH_FAILURE_SUFFIXES.has(reason.slice(REFRESH_REASON_PREFIX.length))
+  );
+}
+
+/**
+ * Reads only the documented reason on a handshake redirect Clerk already created.
+ * The redirect address, session token, and return URL are discarded.
+ * Returns null when the response is not a Clerk handshake redirect.
+ */
+export function clerkHandshakeRequestReason(location: string | null): string | null {
+  if (typeof location !== "string" || location.length === 0 || location.length > 8000) return null;
+  let url: URL;
+  try {
+    url = new URL(location);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" || url.pathname !== "/v1/client/handshake") return null;
+  return sanitizeHandshakeRequestReason(url.searchParams.get("__clerk_hs_reason"));
+}
+
+export function isAppSignInPath(pathname: string | null | undefined): boolean {
+  return pathname === "/app/sign-in" || (typeof pathname === "string" && pathname.startsWith("/app/sign-in/"));
+}
+
+function sameHex(left: string, right: string): boolean {
+  if (left.length !== right.length) return false;
+  let diff = 0;
+  for (let index = 0; index < left.length; index += 1) {
+    diff |= left.charCodeAt(index) ^ right.charCodeAt(index);
+  }
+  return diff === 0;
+}
+
+async function signPayload(key: string, payload: string): Promise<string> {
+  const encoded = new TextEncoder();
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    encoded.encode(key),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const signature = await crypto.subtle.sign("HMAC", cryptoKey, encoded.encode(payload));
+  return [...new Uint8Array(signature)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** Signs a documented reason. The cookie value contains no URL and no token. */
+export async function signHandshakeReasonCookie(
+  reason: string,
+  nowMs: number,
+  key: string | null
+): Promise<string | null> {
+  const safe = sanitizeHandshakeRequestReason(reason);
+  if (!key || safe === "unrecognized") return null;
+  const exp = Math.floor(nowMs / 1000) + AUTH_RESTORE_HANDSHAKE_REASON_MAX_AGE;
+  const payload = `v1.${safe}.${exp}`;
+  return `${payload}.${await signPayload(key, payload)}`;
+}
+
+/**
+ * Returns a documented reason only when this server signed the cookie and it has not expired.
+ * A raw reason, a query value, or a tampered signature returns null.
+ */
+export async function readHandshakeReasonCookie(
+  value: string | null | undefined,
+  nowMs: number,
+  key: string | null
+): Promise<string | null> {
+  if (!key || typeof value !== "string" || value.length === 0 || value.length > 300) return null;
+  const parts = value.split(".");
+  if (parts.length !== 4 || parts[0] !== "v1") return null;
+  const reason = sanitizeHandshakeRequestReason(parts[1]);
+  const exp = Number(parts[2]);
+  if (!Number.isInteger(exp) || reason === "unrecognized" || reason === "none") return null;
+  const payload = `v1.${reason}.${exp}`;
+  const expected = await signPayload(key, payload);
+  if (!sameHex(expected, parts[3] ?? "")) return null;
+  if (exp * 1000 <= nowMs) return null;
+  return reason;
+}
+
+export type HandshakeReasonPlan = {
+  cookie: "set" | "clear" | "leave";
+  cookieValue: string | null;
+  /** When true, this response renders /app/sign-in and the reason header must be overwritten. */
+  sealSignInReason: boolean;
+  reason: string | null;
+};
+
+/**
+ * Associates a handshake reason with the one website return that still has the cookie.
+ * A new handshake redirect stores a signed cookie. Any other response expires that cookie.
+ * The reason is sealed only when this same response renders /app/sign-in.
+ * A redirect, including a protected page sending the browser to sign-in, does not forward it.
+ */
+export async function planHandshakeReasonCarry(input: {
+  location: string | null;
+  requestPath: string;
+  incomingCookie: string | null | undefined;
+  nowMs: number;
+  key: string | null;
+}): Promise<HandshakeReasonPlan> {
+  const outbound = clerkHandshakeRequestReason(input.location);
+  if (outbound && input.key) {
+    const cookieValue = await signHandshakeReasonCookie(outbound, input.nowMs, input.key);
+    if (cookieValue) {
+      return { cookie: "set", cookieValue, sealSignInReason: false, reason: null };
+    }
+  }
+  const hasIncoming = typeof input.incomingCookie === "string" && input.incomingCookie.length > 0;
+  const rendersSignIn = !input.location && isAppSignInPath(input.requestPath);
+  if (rendersSignIn) {
+    const reason = hasIncoming
+      ? await readHandshakeReasonCookie(input.incomingCookie, input.nowMs, input.key)
+      : null;
+    return {
+      cookie: hasIncoming ? "clear" : "leave",
+      cookieValue: null,
+      sealSignInReason: true,
+      reason,
+    };
+  }
+  if (hasIncoming) {
+    return { cookie: "clear", cookieValue: null, sealSignInReason: false, reason: null };
+  }
+  return { cookie: "leave", cookieValue: null, sealSignInReason: false, reason: null };
+}
+
+export function sealSignInHandshakeReasonHeader(
+  headers: { get(name: string): string | null; set(name: string, value: string): void },
+  reason: string | null
+): void {
+  const current = headers.get("x-middleware-override-headers") ?? "";
+  const parts = current
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (!parts.includes(AUTH_RESTORE_HANDSHAKE_REASON_HEADER)) {
+    parts.push(AUTH_RESTORE_HANDSHAKE_REASON_HEADER);
+  }
+  headers.set("x-middleware-override-headers", parts.join(","));
+  headers.set(`x-middleware-request-${AUTH_RESTORE_HANDSHAKE_REASON_HEADER}`, reason ?? "");
+}
+
+export function writeHandshakeReasonCookie(
+  cookies: {
+    set: (
+      name: string,
+      value: string,
+      options: {
+        httpOnly: true;
+        sameSite: "lax";
+        secure: boolean;
+        path: "/";
+        maxAge: number;
+        expires?: Date;
+      }
+    ) => void;
+  },
+  plan: HandshakeReasonPlan,
+  secure: boolean
+): void {
+  if (plan.cookie === "leave") return;
+  const base = { httpOnly: true as const, sameSite: "lax" as const, secure, path: "/" as const };
+  if (plan.cookie === "clear") {
+    cookies.set(AUTH_RESTORE_HANDSHAKE_REASON_COOKIE, "", {
+      ...base,
+      maxAge: 0,
+      expires: new Date(0),
+    });
+    return;
+  }
+  if (!plan.cookieValue) return;
+  cookies.set(AUTH_RESTORE_HANDSHAKE_REASON_COOKIE, plan.cookieValue, {
+    ...base,
+    maxAge: AUTH_RESTORE_HANDSHAKE_REASON_MAX_AGE,
+  });
+}
+
+/** Returns the original response even when the diagnostic cookie cannot be written. */
+export async function applyHandshakeReasonDirective<T>(
+  response: T,
+  apply: () => Promise<void>
+): Promise<T> {
+  try {
+    await apply();
+  } catch {
+    // A diagnostic cookie failure must leave Clerk's redirect and session decision untouched.
+  }
+  return response;
 }
 
 const HANDSHAKE_TRIGGER_REASONS = new Set([
@@ -288,6 +536,7 @@ export function classifyAuthRestore(input: {
   entryParam: string | null | undefined;
   clerkReason: string | null | undefined;
   handshakeReason: string | null | undefined;
+  handshakeRequestReason?: string | null;
   handshakeEligible?: boolean | null;
   cookieNamesChecked?: "listed" | "exact_names_only";
   cookiesReadable?: boolean;
@@ -297,6 +546,9 @@ export function classifyAuthRestore(input: {
   const entry = classifyEntry(platform, input.entryParam);
   const clerkReason = sanitizeClerkReason(input.clerkReason);
   const handshakeReason = sanitizeClerkReason(input.handshakeReason);
+  const handshakeRequestReason = sanitizeHandshakeRequestReason(input.handshakeRequestReason);
+  const refreshFailure = [handshakeRequestReason, clerkReason].find((reason) => handshakeRefreshFailed(reason));
+  const handshakeWasRequested = handshakeRequestReason !== "none" && handshakeRequestReason !== "unrecognized";
   const handshakeTokenPresent = input.cookies.handshakeTokenPresent === true;
   const handshakeNoncePresent = input.cookies.handshakeNoncePresent === true;
   const redirectCount =
@@ -323,6 +575,7 @@ export function classifyAuthRestore(input: {
     entry,
     clerkReason,
     handshakeReason,
+    handshakeRequestReason,
     handshakeEligible,
     handshakeTokenPresent,
     handshakeNoncePresent,
@@ -338,20 +591,51 @@ export function classifyAuthRestore(input: {
   };
 
   if (input.authenticated) {
+    const handshakeSeen = handshakeMarked || handshakeWasRequested;
     return {
       ...shared,
       outcome: "authenticated",
-      cause: handshakeMarked ? "handshake_completed" : "session_token_accepted",
-      handshakeDisposition: handshakeMarked ? "completed" : "not_observed",
+      cause: handshakeSeen ? "handshake_completed" : "session_token_accepted",
+      handshakeDisposition: handshakeSeen ? "completed" : "not_observed",
     };
   }
 
-  if (redirectCount === 3 || handshakeMarked) {
+  if (redirectCount === 3) {
     return {
       ...shared,
       outcome: "unauthenticated",
       cause: "handshake_not_completed",
-      handshakeDisposition: redirectCount === 3 ? "loop_stopped" : "not_established",
+      handshakeDisposition: "loop_stopped",
+    };
+  }
+
+  if (refreshFailure) {
+    return {
+      ...shared,
+      outcome: "unauthenticated",
+      cause: "token_refresh_failed",
+      handshakeDisposition: "not_established",
+    };
+  }
+
+  if (handshakeWasRequested && !handshakeMarked) {
+    const expiredToken =
+      handshakeRequestReason === "session-token-expired" ||
+      handshakeRequestReason.startsWith(REFRESH_REASON_PREFIX);
+    return {
+      ...shared,
+      outcome: "unauthenticated",
+      cause: expiredToken ? "short_lived_token_expired" : "handshake_not_completed",
+      handshakeDisposition: "not_established",
+    };
+  }
+
+  if (handshakeMarked) {
+    return {
+      ...shared,
+      outcome: "unauthenticated",
+      cause: "handshake_not_completed",
+      handshakeDisposition: "not_established",
     };
   }
 
@@ -473,11 +757,23 @@ export const AUTH_RESTORE_VERDICT_LABEL: Record<AuthRestoreVerdict, string> = {
   short_lived_token_unresolved: "60-second token expired. The long-lived session was not confirmed",
   token_rejected: "Session token rejected. Revocation was not established",
   verification_failed: "Token verification failed. Expiry and revocation were not established",
+  token_refresh_failed: "60-second token refresh failed. The long-lived session was not confirmed",
   unknown: "Unknown / insufficient evidence",
 };
 
 function presentWord(value: boolean): string {
   return value ? "present" : "absent";
+}
+
+function handshakeRequestEvidence(reason: string | undefined): string {
+  if (!reason || reason === "not_recorded") {
+    return "The reason Clerk attached to its handshake redirect was not recorded on this row.";
+  }
+  if (reason === "none") return "No handshake-redirect reason was carried to this page.";
+  if (reason === "unrecognized") {
+    return "A handshake redirect reason was carried, but it was not a documented Clerk reason. The raw value was discarded.";
+  }
+  return `This sign-in return carried Clerk handshake reason ${reason}. The redirect address and session token were not stored. The temporary cookie expires on this response, so a later sign-in does not inherit it.`;
 }
 
 export function explainAuthRestoreIncident(input: {
@@ -491,6 +787,7 @@ export function explainAuthRestoreIncident(input: {
   handshakeEligible: boolean | null;
   handshakeTokenPresent: boolean;
   handshakeNoncePresent: boolean;
+  handshakeRequestReason?: string;
   redirectCount: 1 | 2 | 3 | null;
   redirectCountUnreadable: boolean;
   cookieNamesChecked: "listed" | "exact_names_only" | "not_recorded";
@@ -546,6 +843,7 @@ export function explainAuthRestoreIncident(input: {
       input.redirectCount ?? "not visible"
     }.${input.redirectCountUnreadable ? " A redirect-count cookie was present but was not 1, 2, or 3, so its value was discarded." : ""}`,
     eligible,
+    handshakeRequestEvidence(input.handshakeRequestReason),
     `Prior sign-in marker ${presentWord(input.priorAuthMarker)}.`,
   ];
 
@@ -575,6 +873,45 @@ export function explainAuthRestoreIncident(input: {
       ],
       next: "No sign-in failure on this arrival.",
       verdict: "authentication_succeeded",
+    };
+  }
+
+  if (input.cause === "token_refresh_failed") {
+    return {
+      happened,
+      evidence,
+      proven: handshakeRefreshFailed(input.clerkReason)
+        ? "Clerk's reason on this request says the 60-second token refresh failed, and this page has no user. The 180-day session was not confirmed expired or revoked."
+        : "The diagnostic cookie carried a 60-second token refresh failure from Clerk's handshake redirect, and this page has no user. The handshake response was not visible. The 180-day session was not confirmed expired or revoked.",
+      unknown: [
+        ...sharedUnknown,
+        "The handshake response was not visible. This reason came from the redirect Clerk had already created.",
+      ],
+      next: "This is a failed refresh of the short-lived token, not an expired or revoked Clerk session.",
+      verdict: "token_refresh_failed",
+    };
+  }
+
+  if (input.cause === "short_lived_token_expired") {
+    return {
+      happened,
+      evidence,
+      proven:
+        input.handshakeDisposition === "not_established"
+          ? "Clerk reported that the 60-second session token was expired and requested a handshake. This page still has no user. The 180-day session was not confirmed expired or revoked."
+          : "Clerk reported that the 60-second session token was expired on the request that reached this page. The 180-day session was not confirmed expired or revoked.",
+      unknown: [
+        ...sharedUnknown,
+        input.handshakeDisposition === "not_established"
+          ? "The handshake response itself was not visible."
+          : input.handshakeEligible === true
+            ? "Clerk normally redirects a document request with this reason into a handshake before the page runs. This page still rendered, and no handshake marker was visible."
+            : input.handshakeEligible === false
+              ? "This request was not a document navigation, so Clerk does not start a handshake for it."
+              : "Document-handshake eligibility was not recorded on this row.",
+      ],
+      next: "Do not treat this 60-second token as an expired or revoked Clerk session.",
+      verdict: "short_lived_token_unresolved",
     };
   }
 
@@ -625,25 +962,6 @@ export function explainAuthRestoreIncident(input: {
       ],
       next: "Do not assign a cause. The evidence on this request is not sufficient.",
       verdict: "unknown",
-    };
-  }
-
-  if (input.cause === "short_lived_token_expired") {
-    return {
-      happened,
-      evidence,
-      proven:
-        "Clerk reported that the 60-second session token was expired on the request that reached this page. The 180-day session was not confirmed expired or revoked.",
-      unknown: [
-        ...sharedUnknown,
-        input.handshakeEligible === true
-          ? "Clerk normally redirects a document request with this reason into a handshake before the page runs. This page still rendered, and no handshake marker was visible."
-          : input.handshakeEligible === false
-            ? "This request was not a document navigation, so Clerk does not start a handshake for it."
-            : "Document-handshake eligibility was not recorded on this row.",
-      ],
-      next: "Do not treat this 60-second token as an expired or revoked Clerk session.",
-      verdict: "short_lived_token_unresolved",
     };
   }
 
@@ -759,6 +1077,7 @@ export function summarizeAuthRestore(
       handshakeEligible: boolean | null;
       handshakeTokenPresent: boolean;
       handshakeNoncePresent: boolean;
+      handshakeRequestReason: string;
       redirectCount: 1 | 2 | 3 | null;
       redirectCountUnreadable: boolean;
       cookieNamesChecked: "listed" | "exact_names_only" | "not_recorded";
@@ -793,6 +1112,7 @@ export function summarizeAuthRestore(
         handshakeEligible: null,
         handshakeTokenPresent: false,
         handshakeNoncePresent: false,
+        handshakeRequestReason: "not_recorded",
         redirectCount: null,
         redirectCountUnreadable: false,
         cookieNamesChecked: "not_recorded",
@@ -838,6 +1158,10 @@ export function summarizeAuthRestore(
         payload.handshakeEligible === true ? true : payload.handshakeEligible === false ? false : null;
       group.handshakeTokenPresent = flag(payload, "handshakeTokenPresent");
       group.handshakeNoncePresent = flag(payload, "handshakeNoncePresent");
+      group.handshakeRequestReason =
+        typeof payload.handshakeRequestReason === "string"
+          ? sanitizeHandshakeRequestReason(payload.handshakeRequestReason)
+          : "not_recorded";
       group.redirectCount = storedRedirectCount(payload.redirectCount);
       group.redirectCountUnreadable = flag(payload, "redirectCountUnreadable");
       group.cookieNamesChecked =
@@ -909,6 +1233,7 @@ export function summarizeAuthRestore(
         handshakeEligible: group.handshakeEligible,
         handshakeTokenPresent: group.handshakeTokenPresent,
         handshakeNoncePresent: group.handshakeNoncePresent,
+        handshakeRequestReason: group.handshakeRequestReason,
         redirectCount: group.redirectCount,
         redirectCountUnreadable: group.redirectCountUnreadable,
         cookieNamesChecked: group.cookieNamesChecked,

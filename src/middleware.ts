@@ -13,7 +13,16 @@ import { isLandingExperimentEntryPath } from "@/lib/landing-experiment-shared";
 import { attachMarketingCookies } from "@/lib/marketing-middleware-cookies";
 import { isNativeSummittMindsetApp } from "@/lib/native-app/platform";
 import { signInPathForClient } from "@/lib/native-app/membership-paths";
-import { AUTH_RESTORE_GATE_PARAM, AUTH_RESTORE_GATE_VALUE } from "@/lib/auth-restore-diagnostic";
+import {
+  AUTH_RESTORE_GATE_PARAM,
+  AUTH_RESTORE_GATE_VALUE,
+  AUTH_RESTORE_HANDSHAKE_REASON_COOKIE,
+  applyHandshakeReasonDirective,
+  isAppSignInPath,
+  planHandshakeReasonCarry,
+  sealSignInHandshakeReasonHeader,
+  writeHandshakeReasonCookie,
+} from "@/lib/auth-restore-diagnostic";
 
 /**
  * ======================================================
@@ -142,7 +151,7 @@ const isPublicRoute = createRouteMatcher([
   "/api/health/supabase",
 ]);
 
-export default clerkMiddleware(async (auth, req) => {
+const handleClerkRequest = clerkMiddleware(async (auth, req) => {
   if (req.nextUrl.pathname === "/api/health/supabase") {
     return NextResponse.next();
   }
@@ -217,6 +226,38 @@ export default clerkMiddleware(async (auth, req) => {
   }
   return attachMarketingCookies(req, res);
 });
+
+function handshakeReasonSigningKey(): string | null {
+  const key = process.env.CLERK_SECRET_KEY;
+  return typeof key === "string" && key.length >= 16 ? key : null;
+}
+
+export default async function middleware(
+  request: Parameters<typeof handleClerkRequest>[0],
+  event: Parameters<typeof handleClerkRequest>[1]
+) {
+  const response = await handleClerkRequest(request, event);
+  return applyHandshakeReasonDirective(response, async () => {
+    if (!response?.headers || !("cookies" in response)) return;
+    const rendersSignIn =
+      !response.headers.get("location") && isAppSignInPath(request.nextUrl.pathname);
+    let plan: Awaited<ReturnType<typeof planHandshakeReasonCarry>>;
+    try {
+      plan = await planHandshakeReasonCarry({
+        location: response.headers.get("location"),
+        requestPath: request.nextUrl.pathname,
+        incomingCookie: request.cookies.get(AUTH_RESTORE_HANDSHAKE_REASON_COOKIE)?.value,
+        nowMs: Date.now(),
+        key: handshakeReasonSigningKey(),
+      });
+    } catch {
+      if (rendersSignIn) sealSignInHandshakeReasonHeader(response.headers, null);
+      return;
+    }
+    if (plan.sealSignInReason) sealSignInHandshakeReasonHeader(response.headers, plan.reason);
+    writeHandshakeReasonCookie(response.cookies, plan, process.env.NODE_ENV === "production");
+  });
+}
 
 export const config = {
   matcher: ["/((?!_next|.*\\..*).*)"],

@@ -6,7 +6,13 @@ import {
   explainAuthRestoreIncident,
   readClerkReason,
   safeRedirectCount,
+  applyHandshakeReasonDirective,
+  clerkHandshakeRequestReason,
+  planHandshakeReasonCarry,
+  readHandshakeReasonCookie,
   sanitizeClerkReason,
+  sealSignInHandshakeReasonHeader,
+  signHandshakeReasonCookie,
   summarizeAuthRestore,
   validAuthTrace,
 } from "@/lib/auth-restore-diagnostic";
@@ -87,6 +93,191 @@ describe("auth restore classification", () => {
     expect(explanation.proven).not.toMatch(/180-day session was confirmed expired/);
     expect(explanation.unknown.join(" ")).toContain("Whether the 180-day Clerk session expired");
     expect(explanation.unknown.join(" ")).toContain("Whether the 180-day Clerk session was revoked");
+  });
+
+  it("keeps the handshake reason and drops the session token on Clerk's redirect", () => {
+    const token = "eyJhbGciOiJub25lIn0.payload.signature";
+    const location =
+      "https://clerk.summittmindset.com/v1/client/handshake" +
+      `?redirect_url=${encodeURIComponent("https://summittmindset.com/app/sign-in?__session=" + token)}` +
+      `&__session=${token}` +
+      "&__clerk_hs_reason=session-token-expired-refresh-fetch-error";
+    expect(clerkHandshakeRequestReason(location)).toBe("session-token-expired-refresh-fetch-error");
+    expect(clerkHandshakeRequestReason(location)).not.toContain(token);
+    expect(clerkHandshakeRequestReason(location)).not.toContain("redirect_url");
+    expect(
+      clerkHandshakeRequestReason(`https://clerk.summittmindset.com/v1/client/handshake?__clerk_hs_reason=${token}`)
+    ).toBe("unrecognized");
+    expect(clerkHandshakeRequestReason("https://summittmindset.com/app/sign-in")).toBeNull();
+
+    const failed = classifyAuthRestore({
+      authenticated: false,
+      userAgent: IOS,
+      entryParam: null,
+      clerkReason: null,
+      handshakeReason: null,
+      handshakeRequestReason: "session-token-expired-refresh-fetch-error",
+      cookies: { ...emptyCookies, sessionCookiePresent: true, refreshCookiePresent: true },
+    });
+    expect(failed.cause).toBe("token_refresh_failed");
+    expect(failed.handshakeDisposition).toBe("not_established");
+    const explanation = explainAuthRestoreIncident({
+      ...failed,
+      authenticated: false,
+      painted: true,
+      completed: false,
+    });
+    expect(explanation.verdict).toBe("token_refresh_failed");
+    expect(explanation.proven).toContain("60-second");
+    expect(explanation.proven).toContain("not confirmed expired or revoked");
+    expect(explanation.proven).not.toMatch(/session was revoked/);
+    expect(JSON.stringify(explanation)).not.toContain(token);
+
+    const notAttempted = classifyAuthRestore({
+      authenticated: false,
+      userAgent: IOS,
+      entryParam: null,
+      clerkReason: null,
+      handshakeReason: null,
+      handshakeRequestReason: "session-token-expired-refresh-non-eligible-no-refresh-cookie",
+      cookies: { ...emptyCookies, sessionCookiePresent: true },
+    });
+    expect(notAttempted.cause).toBe("short_lived_token_expired");
+    expect(notAttempted.cause).not.toBe("token_refresh_failed");
+  });
+
+  it("records one handshake return and does not lend that reason to a later sign-in", async () => {
+    const key = "test-handshake-reason-key";
+    const nowMs = 1_700_000_000_000;
+    const token = "eyJhbGciOiJub25lIn0.payload.signature";
+    const location =
+      "https://clerk.summittmindset.com/v1/client/handshake" +
+      `?redirect_url=${encodeURIComponent("https://summittmindset.com/app/sign-in?__session=" + token)}` +
+      `&__session=${token}&__clerk_hs_reason=session-token-expired-refresh-fetch-error`;
+    const issued = await planHandshakeReasonCarry({
+      location,
+      requestPath: "/app/sign-in",
+      incomingCookie: null,
+      nowMs,
+      key,
+    });
+    expect(issued.cookie).toBe("set");
+    expect(issued.cookieValue).not.toContain(token);
+    expect(issued.cookieValue).not.toContain("redirect_url");
+    expect(issued.sealSignInReason).toBe(false);
+
+    const returned = await planHandshakeReasonCarry({
+      location: null,
+      requestPath: "/app/sign-in",
+      incomingCookie: issued.cookieValue,
+      nowMs: nowMs + 1_000,
+      key,
+    });
+    expect(returned.cookie).toBe("clear");
+    expect(returned.sealSignInReason).toBe(true);
+    expect(returned.reason).toBe("session-token-expired-refresh-fetch-error");
+
+    const headers = new Headers();
+    headers.set("x-middleware-request-x-sm-auth-hs-reason", token);
+    sealSignInHandshakeReasonHeader(headers, returned.reason);
+    expect(headers.get("x-middleware-request-x-sm-auth-hs-reason")).toBe(
+      "session-token-expired-refresh-fetch-error"
+    );
+    expect(headers.get("x-middleware-request-x-sm-auth-hs-reason")).not.toContain(token);
+
+    const later = await planHandshakeReasonCarry({
+      location: null,
+      requestPath: "/app/sign-in",
+      incomingCookie: null,
+      nowMs: nowMs + 2_000,
+      key,
+    });
+    expect(later.cookie).toBe("leave");
+    expect(later.reason).toBeNull();
+    expect(later.sealSignInReason).toBe(true);
+  });
+
+  it("drops a protected-page refresh before a later sign-in and rejects forged reasons", async () => {
+    const key = "test-handshake-reason-key";
+    const nowMs = 1_700_000_000_000;
+    const signed = await signHandshakeReasonCookie(
+      "session-token-expired-refresh-fetch-error",
+      nowMs,
+      key
+    );
+    const refresh = await planHandshakeReasonCarry({
+      location: null,
+      requestPath: "/dashboard",
+      incomingCookie: signed,
+      nowMs: nowMs + 1_000,
+      key,
+    });
+    expect(refresh.cookie).toBe("clear");
+    expect(refresh.reason).toBeNull();
+    expect(refresh.sealSignInReason).toBe(false);
+
+    const gate = await planHandshakeReasonCarry({
+      location: "https://summittmindset.com/app/sign-in?sm_auth_entry=gate&__clerk_hs_reason=session-token-expired-refresh-fetch-error",
+      requestPath: "/dashboard",
+      incomingCookie: signed,
+      nowMs: nowMs + 1_000,
+      key,
+    });
+    expect(gate.cookie).toBe("clear");
+    expect(gate.reason).toBeNull();
+    expect(gate.sealSignInReason).toBe(false);
+
+    const signIn = await planHandshakeReasonCarry({
+      location: null,
+      requestPath: "/app/sign-in",
+      incomingCookie: null,
+      nowMs: nowMs + 2_000,
+      key,
+    });
+    expect(signIn.reason).toBeNull();
+
+    expect(await readHandshakeReasonCookie("session-token-expired-refresh-fetch-error", nowMs, key)).toBeNull();
+    expect(await readHandshakeReasonCookie(`${signed}ff`, nowMs + 1_000, key)).toBeNull();
+    expect(await readHandshakeReasonCookie(signed, nowMs + 121_000, key)).toBeNull();
+    const forgedHeaders = new Headers({
+      "x-middleware-override-headers": "x-sm-auth-hs-reason",
+      "x-middleware-request-x-sm-auth-hs-reason": "session-token-expired-refresh-fetch-error",
+    });
+    sealSignInHandshakeReasonHeader(forgedHeaders, null);
+    expect(forgedHeaders.get("x-middleware-request-x-sm-auth-hs-reason")).toBe("");
+  });
+
+  it("keeps a successful handshake from being called a failed session", () => {
+    const restored = classifyAuthRestore({
+      authenticated: true,
+      userAgent: IOS,
+      entryParam: null,
+      clerkReason: null,
+      handshakeReason: null,
+      handshakeRequestReason: "session-token-expired-refresh-fetch-error",
+      cookies: emptyCookies,
+    });
+    expect(restored.cause).toBe("handshake_completed");
+    expect(restored.cause).not.toBe("token_refresh_failed");
+    const explanation = explainAuthRestoreIncident({
+      ...restored,
+      authenticated: true,
+      painted: false,
+      completed: false,
+    });
+    expect(explanation.verdict).toBe("authentication_succeeded");
+    expect(explanation.proven).toContain("Authentication succeeded");
+  });
+
+  it("returns the original response when the diagnostic cookie cannot be written", async () => {
+    const response = {
+      headers: new Headers({ location: "https://clerk.summittmindset.com/v1/client/handshake" }),
+    };
+    const same = await applyHandshakeReasonDirective(response, async () => {
+      throw new Error("cookie write failed");
+    });
+    expect(same).toBe(response);
+    expect(same.headers.get("location")).toBe("https://clerk.summittmindset.com/v1/client/handshake");
   });
 
   it("keeps an undocumented reason unknown and does not store it", () => {

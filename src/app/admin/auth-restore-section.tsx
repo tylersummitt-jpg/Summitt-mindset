@@ -27,9 +27,12 @@ export function AuthRestoreRetentionSection({ view }: { view: AuthRestoreAdminSu
       <h2 className="text-xl font-semibold text-gray-900">App sign-in restoration</h2>
       <p>
         Last {view.windowDays} days. Each arrival is the request that reached the sign-in page
-        after Clerk had already decided whether to handshake. This server cannot see the
-        long-lived __client cookie on the Clerk domain. A 60-second token is not a 180-day
-        session. Expired and revoked are shown only when this evidence proves them. It does not.
+        after Clerk had already decided whether to handshake. A documented handshake reason is
+        recorded only when this sign-in page is the return from that handshake. The temporary
+        cookie then expires. A later sign-in does not inherit it, and a refresh on another page
+        is not attached here. A missing reason is unknown. This server cannot see the long-lived
+        __client cookie on the Clerk domain. A 60-second token is not a 180-day session. Expired
+        and revoked are shown only when this evidence proves them. It does not.
       </p>
       <p>
         A direct open is what a cold launch does. Reloading that page looks the same, so a direct
@@ -118,7 +121,7 @@ export function AuthRestoreRetentionSection({ view }: { view: AuthRestoreAdminSu
             {view.recentIosPrompts.map((prompt) => (
               <li key={`${prompt.at}-${prompt.tracePrefix}`} className="space-y-1">
                 <p>
-                  {prompt.at}. iPhone app. Version and build not sent. Trace {prompt.tracePrefix}.{" "}
+                  {prompt.at}. iPhone app. Trace {prompt.tracePrefix}.{" "}
                   {AUTH_RESTORE_VERDICT_LABEL[prompt.explanation.verdict]}.
                 </p>
                 <p>
@@ -127,7 +130,7 @@ export function AuthRestoreRetentionSection({ view }: { view: AuthRestoreAdminSu
                 </p>
                 <p>
                   <span className="font-medium text-gray-900">Evidence. </span>
-                  Server observation. {AUTH_RESTORE_CAUSE_LABEL[prompt.cause]}
+                  {AUTH_RESTORE_CAUSE_LABEL[prompt.cause]}
                 </p>
                 <ul className="list-disc pl-5">
                   {prompt.explanation.evidence.map((line) => (

@@ -233,6 +233,37 @@ describe("auth restore writes", () => {
     });
   });
 
+  it("stores only a sealed handshake reason and ignores a raw or query-forged value", async () => {
+    const token = "eyJhbGciOiJub25lIn0.payload.signature";
+    state.cookies.set("sm_auth_hs_reason", "session-token-expired-refresh-fetch-error");
+    state.cookies.set("__session", token);
+    state.headers.set("x-sm-auth-hs-reason", "session-token-expired-refresh-fetch-error");
+    await observeAppSignIn({
+      userId: null,
+      clerkReason: null,
+      entryParam: null,
+      handshakeReason: null,
+    });
+    const stored = JSON.stringify(state.inserts[0]);
+    expect(stored).toContain("session-token-expired-refresh-fetch-error");
+    expect(stored).toContain("token_refresh_failed");
+    expect(stored).not.toContain(token);
+    expect(stored).not.toContain("redirect_url");
+    expect(stored).not.toContain("/v1/client/handshake");
+    expect(state.setCalls).toBe(0);
+
+    state.inserts.length = 0;
+    state.headers.delete("x-sm-auth-hs-reason");
+    await observeAppSignIn({
+      userId: null,
+      clerkReason: null,
+      entryParam: null,
+      handshakeReason: "session-token-expired-refresh-fetch-error",
+    });
+    expect(JSON.stringify(state.inserts[0])).not.toContain("token_refresh_failed");
+    expect(state.setCalls).toBe(0);
+  });
+
   it("stores a signed-out arrival when cookie writes are forbidden and no trace exists", async () => {
     const traceId = await observeAppSignIn({
       userId: null,

@@ -14,6 +14,7 @@ import {
   AUTH_RESTORE_PROMPT_COOKIE,
   AUTH_RESTORE_READ_LIMIT,
   AUTH_RESTORE_SOURCE,
+  AUTH_RESTORE_HANDSHAKE_REASON_HEADER,
   AUTH_RESTORE_TRACE_COOKIE,
   AUTH_RESTORE_WINDOW_DAYS,
   authRestoreIdempotencyKey,
@@ -24,6 +25,7 @@ import {
   classifyAuthRestore,
   clerkDocumentHandshakeEligible,
   safeRedirectCount,
+  sanitizeHandshakeRequestReason,
   summarizeAuthRestore,
   validAuthTrace,
   validDiagnosticClerkId,
@@ -146,6 +148,7 @@ function classificationPayload(classification: AuthRestoreClassification): Recor
     priorAuthMarker: classification.priorAuthMarker,
     handshakeTokenPresent: classification.handshakeTokenPresent,
     handshakeNoncePresent: classification.handshakeNoncePresent,
+    handshakeRequestReason: classification.handshakeRequestReason,
     redirectCount: classification.redirectCount,
     redirectCountUnreadable: classification.redirectCountUnreadable,
     handshakeDisposition: classification.handshakeDisposition,
@@ -196,6 +199,9 @@ export async function observeAppSignIn(input: {
       entryParam: input.entryParam,
       clerkReason: input.clerkReason,
       handshakeReason: input.handshakeReason,
+      handshakeRequestReason: sanitizeHandshakeRequestReason(
+        headerList.get(AUTH_RESTORE_HANDSHAKE_REASON_HEADER)
+      ),
       handshakeEligible: clerkDocumentHandshakeEligible(
         headerList.get("sec-fetch-dest"),
         headerList.get("accept")

@@ -115,6 +115,15 @@ describe("auth restore source boundaries", () => {
     expect(middleware).toContain('"/api/auth-restore/form-painted"');
     expect(middleware).toContain('"/api/auth-restore/native"');
     expect(middleware).toContain("AUTH_RESTORE_GATE_VALUE");
+    expect(middleware).toContain("planHandshakeReasonCarry");
+    expect(middleware).toContain("applyHandshakeReasonDirective");
+    expect(middleware.indexOf("sealSignInHandshakeReasonHeader")).toBeLessThan(
+      middleware.indexOf("writeHandshakeReasonCookie")
+    );
+    expect(middleware).toContain("AUTH_RESTORE_HANDSHAKE_REASON_COOKIE");
+    expect(page).toContain("handshakeReason: null");
+    expect(page).not.toContain("AUTH_RESTORE_HANDSHAKE_PARAM");
+    expect(middleware).not.toContain("__session");
     expect(middleware).not.toMatch(/["']\/dashboard\(\.\*\)["']/);
     expect(readFileSync("src/lib/auth-restore-diagnostic.server.ts", "utf8")).not.toContain(".set(");
     expect(readFileSync("src/app/app/sign-in/page.tsx", "utf8")).not.toContain(".set(");
