@@ -25,9 +25,17 @@ function noContent(): NextResponse {
   return new NextResponse(null, { status: 204 });
 }
 
+function acknowledgement(stored: boolean): NextResponse {
+  return NextResponse.json(
+    stored ? { stored: true } : { stored: false, retry: true },
+    { status: 200, headers: { "cache-control": "no-store" } }
+  );
+}
+
 /**
  * Stores an app report for a trace that already has a sign-in observation.
- * Always 204. It does not accept an account id, set a cookie, or grant access.
+ * A stored report returns a small acknowledgement. A rejected report returns 204.
+ * It does not accept an account id, set a cookie, or grant access.
  */
 export async function POST(req: Request) {
   if (!acceptedCaller(req)) return noContent();
@@ -50,9 +58,9 @@ export async function POST(req: Request) {
     const jar = await cookies();
     const cookieTrace = validAuthTrace(jar.get(AUTH_RESTORE_TRACE_COOKIE)?.value);
     if (cookieTrace && cookieTrace !== report.traceId) return noContent();
-    await noteAuthRestoreNative(report.traceId, report);
+    const stored = await noteAuthRestoreNative(report.traceId, report);
+    return acknowledgement(stored);
   } catch {
-    // The member is already on the page. A diagnostic failure stays invisible.
+    return acknowledgement(false);
   }
-  return noContent();
 }

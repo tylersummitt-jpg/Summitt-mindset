@@ -315,7 +315,7 @@ function navigationLine(report: AuthRestoreNativeReport): string {
 const OBSERVED_UNKNOWNS = new Set([
   "Whether __client was present on the Clerk domain.",
   "Whether the app cancelled navigation or opened an external browser.",
-  "App version and build. The released app does not send them.",
+  "App version and build were not attached to this arrival.",
   "The long-lived __client cookie was not visible to this server.",
 ]);
 
@@ -330,9 +330,10 @@ export function applyNativeReport<T extends Explanation>(explanation: T, report:
   evidence[0] = `iPhone app ${report.appVersion} (${report.appBuild}) reported this launch. ${store} Cookie values were not included.`;
   evidence.push(clientLine(report));
   evidence.push(navigationLine(report));
-  const next = explanation.next.includes("future app release")
-    ? "The app report is attached to this arrival. Cookie presence is not proof the cookie was valid."
-    : explanation.next;
+  const next =
+    explanation.next.includes("future app release") || explanation.next.includes("No app report is attached")
+      ? "The app report is attached to this arrival. Cookie presence is not proof the cookie was valid."
+      : explanation.next;
   return {
     ...explanation,
     evidence,

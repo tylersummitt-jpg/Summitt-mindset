@@ -26,7 +26,7 @@ export function AuthRestoreRetentionSection({ view }: { view: AuthRestoreAdminSu
     <section className="space-y-3 rounded border border-gray-200 bg-white px-4 py-4 text-sm text-gray-800">
       <h2 className="text-xl font-semibold text-gray-900">App sign-in restoration</h2>
       <p>
-        Last {view.windowDays} days. Each arrival is the request that reached the sign-in page
+        {view.windowLabel}. Each arrival is the request that reached the sign-in page
         after Clerk had already decided whether to handshake. A documented handshake reason is
         recorded only when this sign-in page is the return from that handshake. The temporary
         cookie then expires. A later sign-in does not inherit it, and a refresh on another page
@@ -36,9 +36,10 @@ export function AuthRestoreRetentionSection({ view }: { view: AuthRestoreAdminSu
       </p>
       <p>
         A direct open is what a cold launch does. Reloading that page looks the same, so a direct
-        open is not proof of a cold launch by itself. The installed App Store build does not send
-        its version, build, or navigation. When a newer build reports them, that report is listed
-        on the arrival. Cookie presence in an app report is not proof the cookie was valid.
+        open is not proof of a cold launch by itself. Unauthenticated arrivals are listed first.
+        Signed-in arrivals stay below them for comparison. When the app report is missing, this
+        section says no report is attached. It does not call that build an old release. Cookie
+        presence in an app report is not proof the cookie was valid.
       </p>
       <p>
         A missing prior-sign-in marker is not a first visit, and it is not an expired or revoked
@@ -116,7 +117,8 @@ export function AuthRestoreRetentionSection({ view }: { view: AuthRestoreAdminSu
       ) : null}
       {view.recentIosPrompts.length > 0 ? (
         <div className="space-y-3">
-          <h3 className="font-medium text-gray-900">Newest iPhone arrivals</h3>
+          <h3 className="font-medium text-gray-900">iPhone arrivals</h3>
+          <p>Unauthenticated arrivals are first. Signed-in arrivals follow for comparison.</p>
           <ul className="space-y-4">
             {view.recentIosPrompts.map((prompt) => (
               <li key={`${prompt.at}-${prompt.tracePrefix}`} className="space-y-1">

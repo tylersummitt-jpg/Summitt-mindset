@@ -481,7 +481,7 @@ describe("auth restore summary", () => {
     expect(summary.recentIosPrompts[0]?.explanation.proven).not.toMatch(/session expired|session revoked/i);
     expect(summary.recentIosPrompts[0]?.longLivedClientCookie).toBe("not_recorded");
     expect(summary.recentIosPrompts[0]?.explanation.evidence.join(" ")).toContain(
-      "The released app did not report"
+      "No app report is attached"
     );
     expect(JSON.stringify(summary.recentIosPrompts)).not.toContain("user_tyler");
     expect(JSON.stringify(summary.recentIosPrompts)).not.toContain("user_brooke");
@@ -556,5 +556,39 @@ describe("auth restore summary", () => {
     expect(prompt?.explanation.evidence.join(" ")).toContain("does not prove a Clerk handshake finished");
     expect(JSON.stringify(prompt)).not.toContain("user_forged");
     expect(JSON.stringify(prompt)).not.toContain("secret-value");
+  });
+
+  it("lists an older unauthenticated iPhone arrival before a newer signed-in launch", () => {
+    const summary = summarizeAuthRestore([
+      {
+        eventType: "auth_restore_entry",
+        clerkUserId: "user_member",
+        correlationId: "22222222-2222-4222-8222-222222222222",
+        occurredAt: "2026-11-30T18:00:00.000Z",
+        payload: {
+          platform: "ios",
+          entry: "direct_entry",
+          outcome: "authenticated",
+          cause: "session_token_accepted",
+          clerkReason: "none",
+        },
+      },
+      {
+        eventType: "auth_restore_entry",
+        clerkUserId: null,
+        correlationId: trace,
+        occurredAt: "2026-11-30T12:00:00.000Z",
+        payload: {
+          platform: "ios",
+          entry: "direct_entry",
+          outcome: "unauthenticated",
+          cause: "unknown",
+          clerkReason: "none",
+        },
+      },
+    ]);
+    expect(summary.recentIosPrompts.map((prompt) => prompt.authenticated)).toEqual([false, true]);
+    expect(summary.recentIosPrompts[0]?.tracePrefix).toBe("11111111");
+    expect(summary.windowLabel).toBe("Last 7 days");
   });
 });

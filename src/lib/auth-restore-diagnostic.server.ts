@@ -373,15 +373,21 @@ export async function noteAuthRestoreNative(
   }
 }
 
-export async function loadAuthRestoreAdminSummary(nowMs = Date.now()): Promise<AuthRestoreAdminSummary> {
+export async function loadAuthRestoreAdminSummary(
+  nowMs = Date.now(),
+  window?: { days?: number; label?: string }
+): Promise<AuthRestoreAdminSummary> {
+  const windowDays = window?.days && window.days > 0 ? window.days : AUTH_RESTORE_WINDOW_DAYS;
+  const windowLabel = window?.label || `Last ${windowDays} days`;
   const unavailable: AuthRestoreAdminSummary = {
     status: "unavailable",
-    windowDays: AUTH_RESTORE_WINDOW_DAYS,
+    windowDays,
+    windowLabel,
     platforms: [],
     recentIosPrompts: [],
   };
   try {
-    const since = new Date(nowMs - AUTH_RESTORE_WINDOW_DAYS * 24 * 60 * 60 * 1000).toISOString();
+    const since = new Date(nowMs - windowDays * 24 * 60 * 60 * 1000).toISOString();
     const { data, error } = await supabaseServer
       .from("v2_event")
       .select("event_type, clerk_user_id, correlation_id, occurred_at, payload_json, source")
@@ -412,7 +418,8 @@ export async function loadAuthRestoreAdminSummary(nowMs = Date.now()): Promise<A
         payload: record.payload_json,
       });
     }
-    return summarizeAuthRestore(rows, { partial: (data ?? []).length >= AUTH_RESTORE_READ_LIMIT });
+    const summary = summarizeAuthRestore(rows, { partial: (data ?? []).length >= AUTH_RESTORE_READ_LIMIT });
+    return { ...summary, windowDays, windowLabel };
   } catch {
     console.warn("[auth-restore] read failed", { code: "threw" });
     return unavailable;

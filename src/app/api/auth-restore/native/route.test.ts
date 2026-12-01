@@ -69,7 +69,8 @@ describe("POST /api/auth-restore/native", () => {
 
   it("stores a same-origin report and does not accept an account id", async () => {
     const response = await POST(request(JSON.stringify(report)));
-    expect(response.status).toBe(204);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ stored: true });
     expect(noted).toHaveBeenCalledWith(state.trace, expect.objectContaining({ clientChange: "remained" }));
     expect(response.headers.get("set-cookie")).toBeNull();
   });
@@ -86,7 +87,8 @@ describe("POST /api/auth-restore/native", () => {
     expect(crossSite.status).toBe(204);
     expect(forged.status).toBe(204);
     expect(mismatched.status).toBe(204);
-    expect(unsigned.status).toBe(204);
+    expect(unsigned.status).toBe(200);
+    expect(await unsigned.json()).toEqual({ stored: true });
     expect(noted).toHaveBeenCalledTimes(1);
   });
 
@@ -98,7 +100,8 @@ describe("POST /api/auth-restore/native", () => {
     expect(noted).not.toHaveBeenCalled();
     noted.mockRejectedValue(new Error("db down"));
     const response = await POST(request(JSON.stringify(report)));
-    expect(response.status).toBe(204);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ stored: false, retry: true });
     expect(response.headers.get("set-cookie")).toBeNull();
   });
 });

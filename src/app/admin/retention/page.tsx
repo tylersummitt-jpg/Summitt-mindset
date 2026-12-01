@@ -33,16 +33,31 @@ export default async function AdminRetentionPage({
   } catch {
     deletionComments = { status: "unavailable" };
   }
+  const authWindow =
+    snapshot.range === "today"
+      ? { days: 1, label: "Today" }
+      : snapshot.range === "last_30"
+        ? { days: 30, label: "Last 30 days" }
+        : snapshot.range === "all_time"
+          ? { days: 120, label: "Last 120 days" }
+          : { days: 7, label: "Last 7 days" };
   let authRestore: AuthRestoreAdminSummary = {
     status: "unavailable",
-    windowDays: 7,
+    windowDays: authWindow.days,
+    windowLabel: authWindow.label,
     platforms: [],
     recentIosPrompts: [],
   };
   try {
-    authRestore = await loadAuthRestoreAdminSummary();
+    authRestore = await loadAuthRestoreAdminSummary(undefined, authWindow);
   } catch {
-    authRestore = { status: "unavailable", windowDays: 7, platforms: [], recentIosPrompts: [] };
+    authRestore = {
+      status: "unavailable",
+      windowDays: authWindow.days,
+      windowLabel: authWindow.label,
+      platforms: [],
+      recentIosPrompts: [],
+    };
   }
   return (
     <OperatingScreen

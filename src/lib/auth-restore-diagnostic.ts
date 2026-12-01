@@ -834,7 +834,7 @@ export function explainAuthRestoreIncident(input: {
         ? "Only the exact app-domain cookie names were checked. A suffixed name could still have been present."
         : "Which cookie names were checked was not recorded.";
   const evidence = [
-    "Server observation of the request that reached summittmindset.com. The released app did not report cookies, navigation, or a version.",
+    "No app report is attached to this arrival. The lines below are the website's observation only.",
     `Clerk reason: ${input.clerkReason}. Handshake reason on the return URL: ${input.handshakeReason}.`,
     `App-domain __session ${presentWord(input.sessionCookiePresent)}. __refresh ${presentWord(input.refreshCookiePresent)}. __client_uat ${presentWord(input.clientUatPresent)}.`,
     names,
@@ -853,7 +853,7 @@ export function explainAuthRestoreIncident(input: {
     "Whether __client was present on the Clerk domain.",
     "Whether the app cancelled navigation or opened an external browser.",
     "Whether Clerk's token refresh failed. That error is not on this request.",
-    "App version and build. The released app does not send them.",
+    "App version and build were not attached to this arrival.",
   ];
 
   if (input.authenticated) {
@@ -869,7 +869,7 @@ export function explainAuthRestoreIncident(input: {
           ? "The handshake marker shows a handshake touched this request. Earlier steps in that handshake were not replayed."
           : "A handshake may have finished before this request and left no marker. That was not visible.",
         "The long-lived __client cookie was not visible to this server.",
-        "App version and build. The released app does not send them.",
+        "App version and build were not attached to this arrival.",
       ],
       next: "No sign-in failure on this arrival.",
       verdict: "authentication_succeeded",
@@ -928,7 +928,7 @@ export function explainAuthRestoreIncident(input: {
           ? "Clerk counted three handshake redirects and then returned no user. The handshake did not establish a session."
           : "A handshake marker reached this page and Clerk returned no user. The handshake did not establish a session.",
       unknown: sharedUnknown,
-      next: "The website cannot see the Clerk-domain hop. A future app release can record a cancelled top-level navigation by host only, without the address or any cookie value.",
+      next: "No app report is attached, so a cancelled navigation or external browser was not observed.",
       verdict: "handshake_not_established",
     };
   }
@@ -948,7 +948,7 @@ export function explainAuthRestoreIncident(input: {
           ? "Clerk's reason was session-token-and-uat-missing, so Clerk did not start a handshake. The long-lived session was not consulted from this request."
           : "The listed app-domain session, refresh, and client-timestamp cookies were absent, so a handshake was not started from this request. The long-lived session was not consulted.",
         unknown: sharedUnknown,
-        next: "The released app cannot show whether __client exists. A future app release can report that cookie's presence for the Clerk domain without reading its value.",
+        next: "No app report is attached, so the Clerk-domain __client cookie is unknown.",
         verdict: "app_origin_cookies_absent",
       };
     }
@@ -1000,6 +1000,7 @@ export function explainAuthRestoreIncident(input: {
 export type AuthRestoreAdminSummary = {
   status: "ready" | "unavailable" | "partial";
   windowDays: number;
+  windowLabel: string;
   platforms: AuthRestorePlatformCount[];
   recentIosPrompts: AuthRestoreRecentPrompt[];
 };
@@ -1216,10 +1217,13 @@ export function summarizeAuthRestore(
     bucket.causes.sort((a, b) => b.count - a.count || a.cause.localeCompare(b.cause));
   }
 
-  const recentIosPrompts = [...groups.entries()]
+  const iosArrivals = [...groups.entries()]
     .filter(([, group]) => group.platform === "ios" && group.sawEntry)
-    .sort((a, b) => (a[1].at < b[1].at ? 1 : -1))
-    .slice(0, 8)
+    .sort((a, b) => (a[1].at < b[1].at ? 1 : -1));
+  const recentIosPrompts = [
+    ...iosArrivals.filter(([, group]) => group.unauthenticated).slice(0, 8),
+    ...iosArrivals.filter(([, group]) => !group.unauthenticated).slice(0, 4),
+  ]
     .map(([trace, group]): AuthRestoreRecentPrompt => {
       const authenticated = !group.unauthenticated;
       const incident = {
@@ -1256,6 +1260,7 @@ export function summarizeAuthRestore(
   return {
     status: options?.partial ? "partial" : "ready",
     windowDays: AUTH_RESTORE_WINDOW_DAYS,
+    windowLabel: `Last ${AUTH_RESTORE_WINDOW_DAYS} days`,
     platforms: PLATFORMS.map((platform) => counts.get(platform) ?? emptyPlatform(platform)),
     recentIosPrompts,
   };
