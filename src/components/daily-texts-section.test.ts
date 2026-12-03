@@ -4,14 +4,23 @@ import { describe, expect, it } from "vitest";
 
 describe("Daily Texts account section", () => {
   const account = readFileSync("src/app/user/[[...user]]/user-account-client.tsx", "utf8");
+  const page = readFileSync("src/app/user/[[...user]]/page.tsx", "utf8");
   const section = readFileSync("src/components/daily-texts-section.tsx", "utf8");
 
-  it("is the first section in the existing account card", () => {
-    expect(account.indexOf("DailyTextsSection")).toBeGreaterThan(-1);
+  it("is the first section in the existing account card for entitled members", () => {
+    expect(page).toContain("isSubscribedFromPublicMetadata");
+    expect(page).toContain("showDailyTexts={showDailyTexts}");
+    expect(page).not.toContain("recomputeSummittMembershipEntitlement");
+    expect(account).toContain("showDailyTexts ? (");
+    expect(account).toContain("<DailyTextsSection />");
     expect(account.indexOf("DailyTextsSection")).toBeLessThan(account.indexOf("Need help?"));
+    expect(account).toContain("showDailyTexts ? utCardDivider : \"\"");
     expect(account).toContain("Text STOP to stop text messages");
     expect(account).toContain("Text START to resume text messages");
     expect(account).toContain("Text HELP for info");
+    expect(account).toContain("UserProfile");
+    expect(account).toContain("ManageMembershipButton");
+    expect(account).toContain("Subscribe Again");
     expect(account).not.toContain("AccountSmsBlock");
     expect(account).not.toContain("text-check-ins-section");
     expect(account).toContain('summittPlan === "paused"');

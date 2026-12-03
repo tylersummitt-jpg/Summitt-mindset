@@ -2,6 +2,7 @@ import { auth, currentUser } from "@clerk/nextjs/server";
 import { NextResponse } from "next/server";
 
 import { evaluateEntitlementRestorationForAccountDeletion } from "@/lib/account-deletion/deletion-guards";
+import { isSubscribedFromPublicMetadata } from "@/lib/onboarding-subscription-metadata";
 import { isValidIanaTimezone } from "@/lib/timezone";
 import {
   assertSmsPreferencesPatchAllowed,
@@ -23,6 +24,10 @@ function unauthorizedResponse() {
   return NextResponse.json({ ok: false, error: "Unauthorized" }, { status: 401 });
 }
 
+function unentitledResponse() {
+  return NextResponse.json({ ok: false, error: "Forbidden" }, { status: 403 });
+}
+
 async function loadClerkSmsContext(userId: string) {
   const user = await currentUser();
   if (!user || user.id !== userId) {
@@ -34,6 +39,7 @@ async function loadClerkSmsContext(userId: string) {
     phoneNumber: md.phoneNumber,
     timezoneRaw: md.timezone,
     smsDisclosureAccepted: md.smsDisclosureAccepted === true,
+    entitled: isSubscribedFromPublicMetadata(md),
   };
 }
 
@@ -129,6 +135,7 @@ export async function GET() {
 
     const clerk = await loadClerkSmsContext(userId);
     if (!clerk) return unauthorizedResponse();
+    if (!clerk.entitled) return unentitledResponse();
 
     const read = await readV2UserSmsCommsPreferences(userId);
     if (!read.ok) {
@@ -156,6 +163,7 @@ export async function PATCH(req: Request) {
 
     const clerk = await loadClerkSmsContext(userId);
     if (!clerk) return unauthorizedResponse();
+    if (!clerk.entitled) return unentitledResponse();
 
     let body: unknown;
     try {

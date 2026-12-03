@@ -45,6 +45,8 @@ describe("/api/sms/preferences", () => {
       smsTimePreference: "morning",
       timezone: "America/New_York",
       smsDisclosureAccepted: true,
+      summittSubscribed: true,
+      summittPlan: "monthly",
     },
   };
 
@@ -82,6 +84,39 @@ describe("/api/sms/preferences", () => {
     const { GET } = await import("./route");
     const res = await GET();
     expect(res.status).toBe(401);
+    expect(readPrefsMock).not.toHaveBeenCalled();
+  });
+
+  it("GET 403 for an authenticated user without membership entitlement and does not read preferences", async () => {
+    currentUserMock.mockResolvedValue({
+      ...clerkUser,
+      publicMetadata: { ...clerkUser.publicMetadata, summittSubscribed: false, summittPlan: null },
+    });
+    const { GET } = await import("./route");
+    const res = await GET();
+    expect(res.status).toBe(403);
+    expect(readPrefsMock).not.toHaveBeenCalled();
+    expect(upsertPrefsMock).not.toHaveBeenCalled();
+  });
+
+  it("GET keeps existing membership metadata semantics", async () => {
+    const { GET } = await import("./route");
+    for (const publicMetadata of [
+      { ...clerkUser.publicMetadata, summittSubscribed: true, summittPlan: null },
+      { ...clerkUser.publicMetadata, summittSubscribed: "true", summittPlan: null },
+      { ...clerkUser.publicMetadata, summittSubscribed: false, summittPlan: "monthly" },
+      { ...clerkUser.publicMetadata, summittSubscribed: false, summittPlan: "annual" },
+    ]) {
+      currentUserMock.mockResolvedValue({ ...clerkUser, publicMetadata });
+      const res = await GET();
+      expect(res.status).toBe(200);
+    }
+    currentUserMock.mockResolvedValue({
+      ...clerkUser,
+      publicMetadata: { ...clerkUser.publicMetadata, summittSubscribed: false, summittPlan: "paused" },
+    });
+    const paused = await GET();
+    expect(paused.status).toBe(403);
   });
 
   it("GET does not require SMS_PREFS_UI_ENABLED", async () => {
@@ -137,6 +172,37 @@ describe("/api/sms/preferences", () => {
       })
     );
     expect(res.status).toBe(401);
+    expect(readPrefsMock).not.toHaveBeenCalled();
+    expect(upsertPrefsMock).not.toHaveBeenCalled();
+  });
+
+  it("PATCH 403 for an authenticated user without membership entitlement and does not write preferences", async () => {
+    currentUserMock.mockResolvedValue({
+      ...clerkUser,
+      publicMetadata: { ...clerkUser.publicMetadata, summittSubscribed: false, summittPlan: null },
+    });
+    const { PATCH } = await import("./route");
+    const res = await PATCH(
+      new Request("http://localhost/api/sms/preferences", {
+        method: "PATCH",
+        body: JSON.stringify({
+          weekly_schedule: {
+            monday: 420,
+            tuesday: 420,
+            wednesday: 420,
+            thursday: 420,
+            friday: 420,
+            saturday: 420,
+            sunday: 420,
+          },
+          schedule_timezone: "America/New_York",
+        }),
+      })
+    );
+    expect(res.status).toBe(403);
+    expect(readPrefsMock).not.toHaveBeenCalled();
+    expect(upsertPrefsMock).not.toHaveBeenCalled();
+    expect(deletionDecisionMock).not.toHaveBeenCalled();
   });
 
   it("PATCH does not require SMS_PREFS_UI_ENABLED", async () => {
@@ -263,6 +329,21 @@ describe("/api/sms/preferences", () => {
     expect(routeSrc).not.toContain("v3-inbound");
     expect(routeSrc).not.toContain("isSmsPrefsUiEnabled");
     expect(routeSrc).not.toContain("SMS_PREFS_UI_ENABLED");
+    expect(routeSrc).toContain("isSubscribedFromPublicMetadata");
+    expect(routeSrc).not.toContain("recomputeSummittMembershipEntitlement");
+  });
+
+  it("GET still returns the stopped state for an entitled member who opted out", async () => {
+    currentUserMock.mockResolvedValue({
+      ...clerkUser,
+      publicMetadata: { ...clerkUser.publicMetadata, smsEnabled: false },
+    });
+    const { GET } = await import("./route");
+    const res = await GET();
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.smsEnabled).toBe(false);
+    expect(readPrefsMock).toHaveBeenCalled();
   });
 
   it("GET distinguishes a failed read from a missing preference row", async () => {

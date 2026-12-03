@@ -149,9 +149,11 @@ function UpdatePaymentMethodButton() {
 }
 
 function AccountTopCard({
+  showDailyTexts,
   showSubscribeAgain,
   showUpdatePaymentMethod,
 }: {
+  showDailyTexts: boolean;
   showSubscribeAgain: boolean;
   showUpdatePaymentMethod: boolean;
 }) {
@@ -161,11 +163,13 @@ function AccountTopCard({
 
   return (
     <div className={`w-full text-sm text-left ${utCard}`}>
-      <section className="px-4 py-4">
-        <DailyTextsSection />
-      </section>
+      {showDailyTexts ? (
+        <section className="px-4 py-4">
+          <DailyTextsSection />
+        </section>
+      ) : null}
 
-      <section className={`space-y-2 px-4 py-4 ${utCardDivider}`}>
+      <section className={`space-y-2 px-4 py-4 ${showDailyTexts ? utCardDivider : ""}`}>
         <h2 className={utSectionTitle}>Need help?</h2>
         <p className={utBody}>
           Email us anytime —{" "}
@@ -212,10 +216,12 @@ function AccountTopCard({
 
 export default function UserAccountClient({
   dangerZone,
+  showDailyTexts = false,
   showSubscribeAgain = false,
   showUpdatePaymentMethod = false,
 }: {
   dangerZone?: ReactNode;
+  showDailyTexts?: boolean;
   showSubscribeAgain?: boolean;
   showUpdatePaymentMethod?: boolean;
 }) {
@@ -229,6 +235,7 @@ export default function UserAccountClient({
             </header>
 
             <AccountTopCard
+              showDailyTexts={showDailyTexts}
               showSubscribeAgain={showSubscribeAgain}
               showUpdatePaymentMethod={showUpdatePaymentMethod}
             />

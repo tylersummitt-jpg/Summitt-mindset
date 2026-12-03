@@ -3,6 +3,7 @@ import { auth, currentUser } from "@clerk/nextjs/server";
 import AccountDeletionDangerZone from "@/components/account-deletion-danger-zone";
 import { shouldShowAccountDeletionDangerZone } from "@/lib/account-deletion/account-deletion-initiation-access.server";
 import { isNativeSummittMindsetAppRequest } from "@/lib/native-app/is-native-summitt-mindset-app-request";
+import { isSubscribedFromPublicMetadata } from "@/lib/onboarding-subscription-metadata";
 import { resolveShowSubscribeAgain } from "@/lib/subscribe-again-eligibility.server";
 import { showUpdatePaymentMethodFromMetadata } from "@/lib/update-payment-method-visibility";
 
@@ -27,12 +28,14 @@ export default async function UserProfilePage() {
 
   let showSubscribeAgain = false;
   let showUpdatePaymentMethod = false;
+  let showDailyTexts = false;
   if (userId) {
     const [user, isNativeApp] = await Promise.all([
       currentUser(),
       isNativeSummittMindsetAppRequest(),
     ]);
     const publicMetadata = (user?.publicMetadata || {}) as Record<string, unknown>;
+    showDailyTexts = isSubscribedFromPublicMetadata(publicMetadata);
     showSubscribeAgain = await resolveShowSubscribeAgain({
       userId,
       isNativeApp,
@@ -43,6 +46,7 @@ export default async function UserProfilePage() {
 
   return (
     <UserAccountClient
+      showDailyTexts={showDailyTexts}
       showSubscribeAgain={showSubscribeAgain}
       showUpdatePaymentMethod={showUpdatePaymentMethod}
       dangerZone={
