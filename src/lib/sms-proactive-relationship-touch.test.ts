@@ -48,6 +48,11 @@ function makeChain(table: "sms_send_events" | "sms_weekly_send_events") {
     return self;
   });
   self.eq = vi.fn(() => self);
+  self.or = vi.fn(() => self);
+  self.in = vi.fn(() => self);
+  self.is = vi.fn(() => self);
+  self.gte = vi.fn(() => self);
+  self.lte = vi.fn(() => self);
   self.order = vi.fn(() => self);
   self.limit = vi.fn(() => self);
   self.then = thenable.then.bind(thenable);

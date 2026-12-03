@@ -278,13 +278,13 @@ describe("unresolved coaching-focus choice — prompt law", () => {
   it("Morning/Evening prompt encodes the semantic law without a phrase matcher", () => {
     const p = MORNING_BRIEF_INTERPRETER_SYSTEM_PROMPT;
     expect(p).toContain("UNRESOLVED COACHING-FOCUS CHOICE");
-    expect(p).toContain("continue, change, pause, or redefine the current coaching focus");
+    expect(p).toContain("continue, change, pause, or redefine a named goal");
     expect(p).toContain("preserve the unresolved choice");
     expect(p).toContain("Read that meaning from the exact thread");
     expect(p).toContain("Do not use a phrase list");
-    expect(p).toContain("Current Goal remains canonical state");
+    expect(p).toContain("A named goal remains its saved statement");
     expect(p).toContain("Do not invent pending confirmation");
-    expect(p).toContain("Do not assign new work on that disputed focus merely because it remains canonical");
+    expect(p).toContain("Do not assign new work on that disputed focus merely because it remains saved");
     expect(p).toContain("independent reason");
     expect(p).toContain("Do not re-ask the same coaching-focus choice");
     expect(p).not.toContain("does not freeze ordinary unanswered outcome questions");
@@ -297,7 +297,9 @@ describe("unresolved coaching-focus choice — prompt law", () => {
   it("Weekly prompt carries the same unresolved-focus meaning and the shared quiet law", () => {
     const p = WEEKLY_BRIEF_INTERPRETER_SYSTEM_PROMPT;
     expect(p).toContain("UNRESOLVED COACHING-FOCUS CHOICE");
-    expect(p).toContain("continue, change, pause, or redefine the current coaching focus");
+    expect(p).toContain(
+      "continue, change, pause, or redefine the current coaching focus / Current Goal"
+    );
     expect(p).toContain("preserve the unresolved choice");
     expect(p).toContain("Do not recap or coach the disputed focus as though it was reaffirmed");
     expect(p).toContain("Do not create intentional SPACE from this law");
@@ -310,7 +312,9 @@ describe("unresolved coaching-focus choice — prompt law", () => {
   it("writer prompt is unchanged and still follows Brief goal_role_today", () => {
     expect(MORNING_TTO_SYSTEM_PROMPT).not.toContain("UNRESOLVED COACHING-FOCUS CHOICE");
     expect(MORNING_TTO_SYSTEM_PROMPT).toContain("Follow goal_role_today");
-    expect(MORNING_TTO_SYSTEM_PROMPT).toContain("Pending/unconfirmed goal is not Current Goal");
+    expect(MORNING_TTO_SYSTEM_PROMPT).toContain(
+      "A pending change is not that goal's current statement."
+    );
     const writerSrc = readFileSync(
       path.join(process.cwd(), "src/lib/morning-tto-writer.ts"),
       "utf8"

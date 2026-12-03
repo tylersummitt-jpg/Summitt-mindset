@@ -5,11 +5,16 @@ import path from "path";
 const authMock = vi.fn();
 const currentUserMock = vi.fn();
 const loadOwnedSeasonMock = vi.fn();
+const readGoalForMemberMock = vi.fn();
 const persistMock = vi.fn();
 
 vi.mock("@clerk/nextjs/server", () => ({
   auth: () => authMock(),
   currentUser: () => currentUserMock(),
+}));
+
+vi.mock("@/lib/v2-goal-operations", () => ({
+  readGoalForMember: (...args: unknown[]) => readGoalForMemberMock(...args),
 }));
 
 vi.mock("@/lib/v2-win-manual-persist", () => ({
@@ -73,8 +78,7 @@ describe("POST /api/v2/wins/manual", () => {
     expect(persistMock).not.toHaveBeenCalled();
   });
 
-  it("rejects another user's / invalid season without falling back to Overall", async () => {
-    loadOwnedSeasonMock.mockResolvedValue(null);
+  it("a stray season id does not attach a Proud Moment to a goal", async () => {
     const { POST } = await import("./route");
     const res = await POST(
       new Request("http://localhost/api/v2/wins/manual", {
@@ -89,8 +93,11 @@ describe("POST /api/v2/wins/manual", () => {
         headers: { "Content-Type": "application/json" },
       })
     );
-    expect(res.status).toBe(404);
-    expect(persistMock).not.toHaveBeenCalled();
+    expect(res.status).toBe(200);
+    expect(persistMock).toHaveBeenCalledWith(
+      expect.objectContaining({ winKind: "proud_moment", commitmentId: null })
+    );
+    expect(readGoalForMemberMock).not.toHaveBeenCalled();
   });
 
   it("Overall success persists with null season and redirects to Victory Room", async () => {
@@ -112,19 +119,19 @@ describe("POST /api/v2/wins/manual", () => {
       expect.objectContaining({
         clerkUserId: "user_1",
         title: "Done",
-        season: null,
+        commitmentId: null,
         winKind: "proud_moment",
       })
     );
     const json = await res.json();
     expect(json.redirect_to).toBe("/dashboard/victory-room");
-    expect(json.season_id).toBeNull();
   });
 
-  it("Season success resolves owned commitment and redirects to season detail", async () => {
-    loadOwnedSeasonMock.mockResolvedValue({
-      id: "season-1",
-      commitment_id: "c-owned",
+  it("goal win resolves the owned goal and redirects to Victory Room", async () => {
+    const goalId = "550e8400-e29b-41d4-a716-446655440001";
+    readGoalForMemberMock.mockResolvedValue({
+      ok: true,
+      goal: { id: goalId, behaviorStatement: "Lift" },
     });
     const { POST } = await import("./route");
     const res = await POST(
@@ -134,7 +141,7 @@ describe("POST /api/v2/wins/manual", () => {
           client_request_id: REQ,
           title: "Lifted",
           occurred_on: "2026-08-01",
-          season_id: "season-1",
+          goal_id: goalId,
           win_kind: "goal_win",
         }),
         headers: { "Content-Type": "application/json" },
@@ -143,12 +150,12 @@ describe("POST /api/v2/wins/manual", () => {
     expect(res.status).toBe(200);
     expect(persistMock).toHaveBeenCalledWith(
       expect.objectContaining({
-        season: { seasonId: "season-1", commitmentId: "c-owned" },
+        commitmentId: goalId,
         winKind: "goal_win",
       })
     );
     const json = await res.json();
-    expect(json.redirect_to).toBe("/dashboard/victory-room/seasons/season-1");
+    expect(json.redirect_to).toBe("/dashboard/victory-room");
   });
 
   it.each([
@@ -185,6 +192,11 @@ describe("POST /api/v2/wins/manual", () => {
   });
 
   it("accepts goal_win and ignores client source_type", async () => {
+    const goalId = "550e8400-e29b-41d4-a716-446655440001";
+    readGoalForMemberMock.mockResolvedValue({
+      ok: true,
+      goal: { id: goalId, behaviorStatement: "Lift" },
+    });
     const { POST } = await import("./route");
     const res = await POST(
       new Request("http://localhost/api/v2/wins/manual", {
@@ -194,6 +206,7 @@ describe("POST /api/v2/wins/manual", () => {
           title: "Done",
           occurred_on: "2026-08-01",
           win_kind: "goal_win",
+          goal_id: goalId,
           source_type: "sms_inbound",
         }),
         headers: { "Content-Type": "application/json" },
@@ -203,7 +216,7 @@ describe("POST /api/v2/wins/manual", () => {
     expect(persistMock).toHaveBeenCalledWith(
       expect.objectContaining({
         winKind: "goal_win",
-        season: null,
+        commitmentId: goalId,
       })
     );
     expect(persistMock.mock.calls[0]?.[0]).not.toHaveProperty("source_type");

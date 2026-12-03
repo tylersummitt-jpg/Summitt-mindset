@@ -102,7 +102,7 @@ describe("scheduleInboundMmsD2cSemanticClaim", () => {
     clerkUserId: USER,
     currentMessageSid: BODY_SID,
     context: oneClarification(),
-    relation: { relation: "current_turn_win" as const, target_win_id: null },
+    relation: { relation: "current_turn_win" as const, target_win_id: null, target_grounded_action: null },
     winResult: persist(WIN_A),
   };
 

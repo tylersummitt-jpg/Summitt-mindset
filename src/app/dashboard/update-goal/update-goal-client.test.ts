@@ -20,7 +20,13 @@ function renderUpdateGoal(
     React.createElement(UpdateGoalClient, {
       identityAnchor: IDENTITY,
       personalizationContext: { ingredientIds: ["dad"], identityAnchor: IDENTITY },
-      currentBehaviorStatement: LIVE_BAR,
+      goals: [
+        {
+          id: "goal-1",
+          behaviorStatement: LIVE_BAR,
+          updatedAt: "2026-08-01T00:00:00.000Z",
+        },
+      ],
       effectiveCoachingAsk: null,
       ...props,
     })
@@ -33,7 +39,7 @@ describe("UpdateGoalClient", () => {
     expect(html).toContain("My Identity");
     expect(html).toContain(IDENTITY);
     expect(html).toContain(LIVE_BAR);
-    expect(html).toContain("My Current Goal");
+    expect(html).toContain("Same goal, clearer wording");
   });
 
   it("does not load v2_commitment_intake on page", () => {
@@ -43,21 +49,22 @@ describe("UpdateGoalClient", () => {
     );
     expect(pageSrc).not.toContain("v2_commitment_intake");
     expect(pageSrc).toContain("loadIdentityEditDraft");
-    expect(pageSrc).toContain("behavior_statement");
+    expect(pageSrc).toContain("readActiveGoals");
+    expect(pageSrc).toContain("behaviorStatement");
     expect(pageSrc).not.toContain("hasActiveAccountabilitySeasonForCommitment");
     expect(pageSrc).not.toContain("requiresNewChapter");
     expect(pageSrc).not.toContain("deriveSeasonModeForSmsGoalChange");
   });
 
-  it("saves through goal-change API with new_chapter and client_request_id", () => {
+  it("saves the same goal through the goal operation", () => {
     const clientSrc = fs.readFileSync(
       path.join(process.cwd(), "src/app/dashboard/update-goal/update-goal-client.tsx"),
       "utf8"
     );
-    expect(clientSrc).toContain("/api/v2/commitment/goal-change");
-    expect(clientSrc).toContain("behavior_statement");
-    expect(clientSrc).toContain('season_mode: "new_chapter"');
-    expect(clientSrc).toContain("client_request_id");
+    expect(clientSrc).toContain("/api/v2/goals/operate");
+    expect(clientSrc).toContain('operation: "refine"');
+    expect(clientSrc).toContain("commitmentId");
+    expect(clientSrc).toContain("expectedUpdatedAt");
     expect(clientSrc).not.toContain("/api/onboarding/commitment");
     expect(clientSrc).not.toContain("supabase");
   });

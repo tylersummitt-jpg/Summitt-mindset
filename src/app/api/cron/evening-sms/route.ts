@@ -7,6 +7,7 @@
 
 import crypto from "crypto";
 import { NextResponse } from "next/server";
+import { loadEnabledSubscribedSmsAudience } from "@/lib/sms-audience-sync";
 import { supabaseServer } from "@/lib/supabase-server";
 import {
   evaluateOutboundSmsForAccountDeletion,
@@ -17,12 +18,14 @@ import {
 import {
   deliverScheduledDailyCoaching,
   orderPotentiallyDueMembers,
+  SCHEDULED_SEND_CONCURRENCY,
   SCHEDULED_SEND_MEMBER_BUDGET_MS,
   SCHEDULED_SEND_TICK_BUDGET_MS,
 } from "@/lib/tyler-text-overview-send";
 import { SMS_DAILY_EVENING_PREVIEW_SEND_SLOT } from "@/lib/tyler-text-overview-types";
 
 export const runtime = "nodejs";
+export const maxDuration = 300;
 export const dynamic = "force-dynamic";
 
 const CRON_SECRET = process.env.CRON_SECRET;
@@ -186,20 +189,15 @@ export async function GET(req: Request) {
     skippedDeletionBlocked: 0,
   };
 
-  const { data: audienceRows, error: audienceError } = await supabaseServer
-    .from("sms_audience")
-    .select("clerk_user_id, phone_number, sms_enabled, stopped_at, timezone, summitt_subscribed")
-    .eq("sms_enabled", true)
-    .eq("summitt_subscribed", true)
-    .is("stopped_at", null);
-
-  if (audienceError) {
-    console.error("[evening-sms] sms_audience load failed", audienceError.message);
+  const audiencePage = await loadEnabledSubscribedSmsAudience({ requireNotStopped: true });
+  if (!audiencePage.ok) {
+    console.error("[evening-sms] sms_audience load failed", audiencePage.error);
     return NextResponse.json(
-      { ok: false, error: `sms_audience_load_failed:${audienceError.message}` },
+      { ok: false, error: `sms_audience_load_failed:${audiencePage.error}` },
       { status: 500 }
     );
   }
+  const audienceRows = audiencePage.rows;
 
   const rows = (audienceRows ?? []).filter(
     (r): r is SmsAudienceCronRow =>
@@ -220,8 +218,12 @@ export async function GET(req: Request) {
   });
   const tickDeadline = Date.now() + SCHEDULED_SEND_TICK_BUDGET_MS;
   const audienceById = new Map(rows.map((audienceUser) => [audienceUser.clerk_user_id, audienceUser]));
-  for (const clerkUserId of dueIds) {
-    if (Date.now() >= tickDeadline) break;
+  let dueCursor = 0;
+  async function sendNextDueMember(): Promise<void> {
+    while (dueCursor < dueIds.length && Date.now() < tickDeadline) {
+      const clerkUserId = dueIds[dueCursor];
+      dueCursor += 1;
+      if (!clerkUserId) continue;
     const audienceUser = audienceById.get(clerkUserId);
     if (!audienceUser) continue;
     stats.scanned += 1;
@@ -266,7 +268,13 @@ export async function GET(req: Request) {
     else if (scheduledDelivery.outcome === "not_due" || scheduledDelivery.outcome === "not_this_owner") stats.skippedNotTime += 1;
     else if (scheduledDelivery.outcome === "unscheduled" && (scheduledDelivery.reason === "pause_indefinite" || scheduledDelivery.reason === "pause_until")) stats.skippedUserPause += 1;
     else stats.skippedOther += 1;
+    }
   }
+  await Promise.all(
+    Array.from({ length: Math.min(SCHEDULED_SEND_CONCURRENCY, Math.max(dueIds.length, 1)) }, () =>
+      sendNextDueMember()
+    )
+  );
 
   return NextResponse.json({
     ...stats,

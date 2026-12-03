@@ -4,10 +4,13 @@
  */
 
 import { getEffectiveCoachingAsk } from "@/lib/v2-adaptive-contract";
-import { getActiveCommitment, type ActiveV2CommitmentRow } from "@/lib/v2-commitment";
+import { loadCommitmentById, type ActiveV2CommitmentRow } from "@/lib/v2-commitment";
+import { readActiveGoals, readGoalForMember, readSavedAndHistoricalGoals } from "@/lib/v2-goal-operations";
 import { loadV2CoachingMemoryForPrompt } from "@/lib/v2-coaching-memory";
 import { isQuotableIdentitySource } from "@/lib/v2-identity-anchor";
+import { LIFETIME_INCREMENTAL_INDEX_NOT_BEFORE } from "@/lib/lifetime-memory";
 import { supabaseServer } from "@/lib/supabase-server";
+import { lookupTwilioMessageAcceptance } from "@/lib/twilio";
 
 const RECENT_SCAN = 180;
 const SPINE_LIMIT = 80;
@@ -57,6 +60,9 @@ export type OperatorSmsQaLoaded = {
   target_clerk_user_id: string;
   profile: OperatorSmsQaProfileHeader;
   commitment: ActiveV2CommitmentRow | null;
+  goalRead: "ready" | "failed";
+  selectedGoalNote: string | null;
+  goals: Array<{ id: string; status: string; behaviorStatement: string }>;
   effective_coaching_ask: string | null;
   coaching_summary: string | null;
   latest_blocker_preview: string | null;
@@ -309,7 +315,10 @@ export async function loadOperatorSmsQaRecentUsers(args: {
   return merged;
 }
 
-export async function loadOperatorSmsQaDetail(targetClerkUserId: string): Promise<OperatorSmsQaView> {
+export async function loadOperatorSmsQaDetail(
+  targetClerkUserId: string,
+  selectedGoalId?: string | null
+): Promise<OperatorSmsQaView> {
   const target = targetClerkUserId.trim();
   if (!target) return { kind: "needs_target" };
 
@@ -321,7 +330,7 @@ export async function loadOperatorSmsQaDetail(targetClerkUserId: string): Promis
       )
       .eq("clerk_user_id", target)
       .maybeSingle(),
-    getActiveCommitment(target),
+    readActiveGoals(target),
     supabaseServer
       .from("sms_inbound_messages")
       .select("message_sid, raw_body, received_at")
@@ -342,10 +351,50 @@ export async function loadOperatorSmsQaDetail(targetClerkUserId: string): Promis
       .limit(16),
   ]);
 
-  const coachingMem =
-    commitment?.id != null ? await loadV2CoachingMemoryForPrompt(commitment.id) : null;
+  const goalRead = commitment.ok ? "ready" : "failed";
+  const goals = commitment.ok
+    ? commitment.goals.map((goal) => ({
+        id: goal.id,
+        status: goal.status,
+        behaviorStatement: goal.behaviorStatement,
+      }))
+    : [];
+  const saved = commitment.ok ? await readSavedAndHistoricalGoals({ clerkUserId: target, pageSize: 50 }) : null;
+  if (saved?.ok) {
+    for (const goal of saved.goals) {
+      goals.push({ id: goal.id, status: goal.status, behaviorStatement: goal.behaviorStatement });
+    }
+  }
+  const requestedGoalId = selectedGoalId?.trim() ?? "";
+  let selectedGoalNote: string | null = null;
+  let chosenGoalId: string | null = null;
+  if (requestedGoalId) {
+    const owned = await readGoalForMember(target, requestedGoalId);
+    if (!owned.ok) {
+      selectedGoalNote = "That goal could not be read. No other goal was substituted.";
+    } else if (!owned.goal) {
+      selectedGoalNote = "That goal id is not on this member. No other goal was substituted.";
+    } else {
+      chosenGoalId = owned.goal.id;
+    }
+  } else if (commitment.ok && commitment.goals.length === 1) {
+    chosenGoalId = commitment.goals[0]?.id ?? null;
+  }
+  const loadedCommitment = chosenGoalId
+    ? await loadCommitmentById({ clerkUserId: target, commitmentId: chosenGoalId })
+    : { ok: true as const, commitment: null };
+  const resolvedCommitment = loadedCommitment.ok ? loadedCommitment.commitment : null;
 
-  if (!profileRes.data && !commitment && (inboundRes.data ?? []).length === 0 && (sendRes.data ?? []).length === 0) {
+  const coachingMem =
+    resolvedCommitment?.id != null ? await loadV2CoachingMemoryForPrompt(resolvedCommitment.id) : null;
+
+  if (
+    !profileRes.data &&
+    goalRead === "ready" &&
+    goals.length === 0 &&
+    (inboundRes.data ?? []).length === 0 &&
+    (sendRes.data ?? []).length === 0
+  ) {
     return { kind: "user_not_found", target };
   }
 
@@ -394,11 +443,11 @@ export async function loadOperatorSmsQaDetail(targetClerkUserId: string): Promis
   let spine: OperatorSmsQaSpineRow[] = [];
   const globalFlags = new Set<string>();
 
-  if (commitment?.id) {
+  if (resolvedCommitment?.id) {
     const evRes = await supabaseServer
       .from("v2_commitment_event")
       .select("event_type, occurred_at, payload_json")
-      .eq("commitment_id", commitment.id)
+      .eq("commitment_id", resolvedCommitment.id)
       .order("occurred_at", { ascending: false })
       .limit(SPINE_LIMIT);
 
@@ -420,7 +469,7 @@ export async function loadOperatorSmsQaDetail(targetClerkUserId: string): Promis
     });
   }
 
-  if (commitment?.pending_resolution_kind) globalFlags.add("Pending resolution active");
+  if (resolvedCommitment?.pending_resolution_kind) globalFlags.add("Pending resolution active");
 
   const weekly_send_events: OperatorSmsQaWeeklyRow[] = (weeklyRes.data ?? []).map((row) => {
     const r = row as Record<string, unknown>;
@@ -439,7 +488,7 @@ export async function loadOperatorSmsQaDetail(targetClerkUserId: string): Promis
   }
 
   const nowMs = Date.now();
-  const effectiveAsk = commitment ? getEffectiveCoachingAsk(commitment, nowMs) : null;
+  const effectiveAsk = resolvedCommitment ? getEffectiveCoachingAsk(resolvedCommitment, nowMs) : null;
 
   let yesNoPartialHint: string | null = null;
   if (coachingMem) {
@@ -459,16 +508,236 @@ export async function loadOperatorSmsQaDetail(targetClerkUserId: string): Promis
       relationship_context_note:
         "people_summary & responsibility are relationship/context hints — not the canonical identity line.",
     },
-    commitment: commitment ?? null,
+    commitment: resolvedCommitment,
+    goalRead: loadedCommitment.ok ? goalRead : "failed",
+    selectedGoalNote,
+    goals,
     effective_coaching_ask: effectiveAsk,
     coaching_summary: coachingMem?.coaching_summary ?? null,
     latest_blocker_preview: coachingMem?.latest_blocker_preview ?? null,
-    accountability_phase: commitment?.accountability_phase ?? null,
-    pending_resolution_kind: commitment?.pending_resolution_kind ?? null,
+    accountability_phase: resolvedCommitment?.accountability_phase ?? null,
+    pending_resolution_kind: resolvedCommitment?.pending_resolution_kind ?? null,
     yes_no_partial_hint: yesNoPartialHint,
     timeline,
     spine,
     weekly_send_events,
     global_flags: [...globalFlags].sort(),
   };
+}
+
+export type SmsOperationsFacts = {
+  uncertain: Array<{
+    status: string;
+    lastError: string | null;
+    outboundSid: string | null;
+    updatedAt: string | null;
+    messageSid: string | null;
+    clerkUserId: string | null;
+    age: string;
+    lookup: string | null;
+  }>;
+  uncertainNote: string | null;
+  memoryNote: string;
+  indexed: number | null;
+  pending: number | null;
+  oldestPending: string | null;
+  attempts: number | null;
+  review: string;
+  retrievalSample: string;
+};
+
+export async function reconcileConfirmedOutboundAcceptance(args: {
+  messageSid: string;
+  clerkUserId: string;
+  outboundMessageSid: string;
+  acceptedAt: string;
+}): Promise<"reconciled" | "unchanged"> {
+  const acceptedAt = args.acceptedAt.trim();
+  if (!Number.isFinite(Date.parse(acceptedAt))) return "unchanged";
+  const { data, error } = await supabaseServer
+    .from("sms_inbound_coach_jobs")
+    .update({
+      status: "sent",
+      sent_at: acceptedAt,
+      updated_at: new Date().toISOString(),
+      last_error: null,
+    })
+    .eq("message_sid", args.messageSid)
+    .eq("clerk_user_id", args.clerkUserId)
+    .eq("outbound_message_sid", args.outboundMessageSid)
+    .in("status", ["provider_uncertain", "sending"])
+    .is("sent_at", null)
+    .select("message_sid");
+  if (error || !data || data.length !== 1) return "unchanged";
+  return "reconciled";
+}
+
+export async function loadSmsOperationsFacts(): Promise<SmsOperationsFacts> {
+  const uncertainRows = await supabaseServer
+    .from("sms_inbound_coach_jobs")
+    .select("status, last_error, outbound_message_sid, updated_at, message_sid, clerk_user_id, sent_at")
+    .eq("status", "provider_uncertain")
+    .order("updated_at", { ascending: true })
+    .limit(40);
+  const abandonedRows = await supabaseServer
+    .from("sms_inbound_coach_jobs")
+    .select("status, last_error, outbound_message_sid, updated_at, message_sid, clerk_user_id, sent_at")
+    .eq("status", "sending")
+    .is("outbound_message_sid", null)
+    .is("sent_at", null)
+    .order("updated_at", { ascending: true })
+    .limit(40);
+  const sendingWithSid = await supabaseServer
+    .from("sms_inbound_coach_jobs")
+    .select("status, last_error, outbound_message_sid, updated_at, message_sid, clerk_user_id, sent_at")
+    .eq("status", "sending")
+    .not("outbound_message_sid", "is", null)
+    .is("sent_at", null)
+    .order("updated_at", { ascending: true })
+    .limit(40);
+  const rows = [...(uncertainRows.data ?? []), ...(sendingWithSid.data ?? []), ...(abandonedRows.data ?? [])].slice(0, 40);
+  const uncertainNote =
+    uncertainRows.error || abandonedRows.error || sendingWithSid.error
+      ? "Uncertain submissions could not be read. That is not zero."
+      : "A missing SID, an unknown lookup, or a later delivery failure does not mean the text was never accepted. This page does not resend.";
+  let lookups = 0;
+  const uncertain = [];
+  for (const row of rows) {
+    const record = row as Record<string, unknown>;
+    const sid =
+      typeof record.outbound_message_sid === "string" && record.outbound_message_sid.trim()
+        ? record.outbound_message_sid.trim()
+        : null;
+    let lookup: string | null = null;
+    if (sid && lookups < 10) {
+      lookups += 1;
+      const result = await lookupTwilioMessageAcceptance(sid);
+      if (result.result === "accepted" && result.acceptedAt) {
+        const messageSid = typeof record.message_sid === "string" ? record.message_sid : "";
+        const clerkUserId = typeof record.clerk_user_id === "string" ? record.clerk_user_id : "";
+        const reconciled =
+          messageSid && clerkUserId
+            ? await reconcileConfirmedOutboundAcceptance({
+                messageSid,
+                clerkUserId,
+                outboundMessageSid: sid,
+                acceptedAt: result.acceptedAt,
+              })
+            : "unchanged";
+        lookup =
+          reconciled === "reconciled"
+            ? `Provider accepted this SID at ${result.acceptedAt}. The original job was reconciled. No second message was sent.`
+            : `Provider has this SID (${result.messageStatus}, accepted ${result.acceptedAt}). The job was not changed. A later delivery failure is not a new send.`;
+      } else if (result.result === "accepted") {
+        lookup = `Provider has this SID (${result.messageStatus}), but no provider acceptance time was available. The job was not stamped with the current time.`;
+      } else {
+        lookup =
+          result.result === "not_found"
+            ? "Twilio returned not found for this SID. That is not permission to send again."
+            : "Lookup did not establish acceptance or refusal.";
+      }
+    }
+    const updatedAt = typeof record.updated_at === "string" ? record.updated_at : null;
+    const ageMs = updatedAt ? Date.now() - Date.parse(updatedAt) : Number.NaN;
+    uncertain.push({
+      status: typeof record.status === "string" ? record.status : "unknown",
+      lastError: typeof record.last_error === "string" ? record.last_error : null,
+      outboundSid: sid,
+      updatedAt,
+      messageSid: typeof record.message_sid === "string" ? record.message_sid : null,
+      clerkUserId: typeof record.clerk_user_id === "string" ? record.clerk_user_id : null,
+      age: Number.isFinite(ageMs) ? `${Math.max(0, Math.floor(ageMs / 60000))} minutes` : "Unknown",
+      lookup,
+    });
+  }
+
+  const memory = await loadMemoryHealth();
+  return { uncertain, uncertainNote, ...memory };
+}
+
+async function loadMemoryHealth(): Promise<
+  Pick<
+    SmsOperationsFacts,
+    "memoryNote" | "indexed" | "pending" | "oldestPending" | "attempts" | "review" | "retrievalSample"
+  >
+> {
+  const pendingCount = await supabaseServer
+    .from("v2_member_memory_index_queue")
+    .select("*", { count: "exact", head: true });
+  if (relationMissing(pendingCount.error)) {
+    return {
+      memoryNote: "Lifetime-memory tables are not available yet. These are not zeros.",
+      indexed: null,
+      pending: null,
+      oldestPending: null,
+      attempts: null,
+      review: "Not available.",
+      retrievalSample: "Not available.",
+    };
+  }
+  const indexed = await supabaseServer
+    .from("v2_member_memory_embedding")
+    .select("*", { count: "exact", head: true })
+    .eq("status", "active");
+  const attempts = await supabaseServer
+    .from("v2_member_memory_index_queue")
+    .select("*", { count: "exact", head: true })
+    .gt("attempts", 0);
+  const oldest = await supabaseServer
+    .from("v2_member_memory_index_queue")
+    .select("enqueued_at")
+    .order("enqueued_at", { ascending: true })
+    .limit(1);
+  const reviewRows = await Promise.all(
+    ["confirmed", "incomplete", "ambiguous"].map((status) =>
+      supabaseServer
+        .from("v2_member_memory_review")
+        .select("*", { count: "exact", head: true })
+        .eq("status", status)
+    )
+  );
+  const review = reviewRows.some((row) => row.error)
+    ? "Review status could not be read. That is not zero."
+    : `Confirmed ${reviewRows[0]?.count ?? 0}, incomplete ${reviewRows[1]?.count ?? 0}, ambiguous ${reviewRows[2]?.count ?? 0}.`;
+  const sample = await supabaseServer
+    .from("sms_daily_draft_generations")
+    .select("generation_metadata")
+    .order("created_at", { ascending: false })
+    .limit(40);
+  let failed = 0;
+  let seen = 0;
+  for (const row of sample.data ?? []) {
+    const metadata = (row as { generation_metadata?: unknown }).generation_metadata;
+    if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) continue;
+    const retrieval = (metadata as { lifetime_memory_retrieval?: unknown }).lifetime_memory_retrieval;
+    if (!retrieval || typeof retrieval !== "object") continue;
+    seen += 1;
+    const failure = (retrieval as { failure?: unknown; status?: unknown }).failure;
+    const status = (retrieval as { status?: unknown }).status;
+    if (failure || status === "failed" || status === "boundary_excluded") failed += 1;
+  }
+  return {
+    memoryNote:
+      LIFETIME_INCREMENTAL_INDEX_NOT_BEFORE == null
+        ? "Eligible historical messages are not counted until the indexing floor is set. Pending work below is the queue that exists now."
+        : "Eligible historical messages use the configured indexing floor.",
+    indexed: indexed.error ? null : indexed.count ?? 0,
+    pending: pendingCount.error ? null : pendingCount.count ?? 0,
+    oldestPending:
+      oldest.error || !oldest.data?.[0]
+        ? null
+        : typeof (oldest.data[0] as { enqueued_at?: unknown }).enqueued_at === "string"
+          ? (oldest.data[0] as { enqueued_at: string }).enqueued_at
+          : null,
+    attempts: attempts.error ? null : attempts.count ?? 0,
+    review,
+    retrievalSample: sample.error
+      ? "Retrieval sample could not be read. That is not zero."
+      : `Newest 40 generations, not all history: ${seen} recorded a retrieval result and ${failed} of those recorded a failure or timeout.`,
+  };
+}
+
+function relationMissing(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  return error.code === "42P01" || error.code === "PGRST205" || /does not exist|schema cache/i.test(error.message ?? "");
 }

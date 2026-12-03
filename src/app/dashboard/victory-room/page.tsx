@@ -1,26 +1,20 @@
 import { currentUser } from "@clerk/nextjs/server";
 import Link from "next/link";
 import { redirect } from "next/navigation";
-import {
-  AcknowledgeLaunchWithoutVictoryRoom,
-  UsableScreenMarker,
-} from "@/components/mobile-measurement-client";
+import { UsableScreenMarker } from "@/components/mobile-measurement-client";
 import { VictoryCalendarSection } from "@/components/VictoryCalendarSection";
 import { VictoryRecentProofSection } from "@/components/VictoryRecentProofSection";
+import { VictoryRoomInfoButton, VICTORY_ROOM_INFO_SLOT_ID } from "@/components/VictoryRoomInfoButton";
 import { VictoryRoomTopCard } from "@/components/VictoryRoomTopCard";
-import { VictorySeasonsSection } from "@/components/VictorySeasonsSection";
 import {
   vrAccentLink,
   vrEvolutionNudge,
   vrPageGlow,
   vrPageInner,
   vrPageOuter,
-  vrSectionCard,
-  vrSectionSubtitle,
-  vrSectionTitle,
 } from "@/components/victory-room-visual";
-import { loadVictorySeasonListForRoom } from "@/lib/v2-victory-season-list";
 import { getDateKeyInTimezone, resolveUserTimezone } from "@/lib/timezone";
+import { readActiveGoals, readCoachedGoalCap, readSavedAndHistoricalGoals } from "@/lib/v2-goal-operations";
 import { isSubscribedFromPublicMetadata } from "@/lib/onboarding-subscription-metadata";
 import { detectSummittMindsetPlatformRequest } from "@/lib/native-app/is-native-summitt-mindset-app-request";
 import {
@@ -29,17 +23,31 @@ import {
 } from "@/lib/member-experience-event";
 import { resolveVictoryCalendarPageState } from "@/lib/v2-victory-calendar";
 import { loadVictoryEvolutionNudge } from "@/lib/v2-victory-evolution-nudge";
-import { getActiveCommitment } from "@/lib/v2-commitment";
-import { getPendingResolutionOrNull, isSmsInboundPendingResolutionActionable } from "@/lib/v2-guided-resolution";
-import { PROUD_MOMENT_STAT_QUOTE } from "@/lib/v2-victory-room-display";
 import { loadVictoryRoomView } from "@/lib/v2-victory-room-view";
+import { dailyGoalCompletionId } from "@/lib/v2-victory-room-progress";
 import {
+  countActiveGoalWinsForCommitments,
+  loadGoalWinCommitmentIdsOnLocalDay,
   loadPublicVictoryWinsForUser,
   loadPublicVictoryWinsForUserLocalDay,
   loadVictoryWinMonthMarkersForUser,
   type PublicWinDto,
   type VictoryWinMonthDayMarker,
 } from "@/lib/v2-win-public-read";
+
+function memberLocalDateLabel(timeZone: string): string {
+  const options: Intl.DateTimeFormatOptions = {
+    weekday: "long",
+    month: "long",
+    day: "numeric",
+    year: "numeric",
+  };
+  try {
+    return new Intl.DateTimeFormat("en-US", { ...options, timeZone }).format(new Date());
+  } catch {
+    return new Intl.DateTimeFormat("en-US", options).format(new Date());
+  }
+}
 
 export const dynamic = "force-dynamic";
 
@@ -74,58 +82,76 @@ export default async function VictoryRoomPage({ searchParams }: PageProps) {
     todayKey,
   }) ?? { monthKey: currentMonthKey, selectedDay: null };
 
-  const [view, publicWins] = await Promise.all([
+  const [view, publicWins, activeResult, capResult, futureResult] = await Promise.all([
     loadVictoryRoomView(user.id, { timeZone }),
     loadPublicVictoryWinsForUser({
       clerkUserId: user.id,
       recentLimit: 3,
     }),
+    readActiveGoals(user.id),
+    readCoachedGoalCap(),
+    readSavedAndHistoricalGoals({
+      clerkUserId: user.id,
+      pageSize: 20,
+      savedForLaterOnly: true,
+    }),
   ]);
 
-  let showUpdateGoalLink = false;
-  let showEditIdentityLink = false;
-  if (view.hasActiveV2Commitment) {
-    const activeCommitment = await getActiveCommitment(user.id);
-    const pending = activeCommitment ? getPendingResolutionOrNull(activeCommitment) : null;
-    const pendingBlocksEdit =
-      Boolean(pending) ||
-      Boolean(activeCommitment && isSmsInboundPendingResolutionActionable(activeCommitment));
-    const canEditFoundation =
-      Boolean(activeCommitment?.id) &&
-      !pendingBlocksEdit &&
-      activeCommitment?.accountability_phase !== "low_pressure_reactivation";
-    showUpdateGoalLink = canEditFoundation;
-    showEditIdentityLink = canEditFoundation;
-  }
+  const activeGoals = activeResult.ok ? activeResult.goals : [];
+  const futureGoals = futureResult.ok ? futureResult.goals : [];
+  const cap =
+    capResult.ok && Number.isInteger(capResult.cap) && capResult.cap > 0 ? capResult.cap : null;
+  const [winCounts, completedToday] = await Promise.all([
+    countActiveGoalWinsForCommitments({
+      clerkUserId: user.id,
+      commitmentIds: [...activeGoals, ...futureGoals].map((goal) => goal.id),
+    }),
+    activeResult.ok
+      ? loadGoalWinCommitmentIdsOnLocalDay({
+          clerkUserId: user.id,
+          commitmentIds: activeGoals.map((goal) => goal.id),
+          timeZone,
+          dayKey: todayKey,
+        })
+      : Promise.resolve(new Set<string>()),
+  ]);
+  const progressKnown = activeResult.ok && completedToday != null;
+  const goalCards = activeGoals.map((goal) => ({
+    id: goal.id,
+    behaviorStatement: goal.behaviorStatement,
+    overarchingObjective: goal.overarchingObjective ?? null,
+    objectivePosture: goal.objectivePosture ?? null,
+    goalWinCount: winCounts.get(goal.id) ?? null,
+    completedToday: completedToday?.has(goal.id) ?? false,
+    completionId: dailyGoalCompletionId(goal.id, todayKey),
+  }));
+  const futureCards = futureGoals.map((goal) => ({
+    id: goal.id,
+    behaviorStatement: goal.behaviorStatement,
+    overarchingObjective: goal.overarchingObjective ?? null,
+    objectivePosture: goal.objectivePosture ?? null,
+    goalWinCount: winCounts.get(goal.id) ?? null,
+  }));
 
-  const seasonList = view.hasActiveV2Commitment
-    ? await loadVictorySeasonListForRoom(user.id)
-    : null;
+  const evolutionNudge =
+    activeGoals.length > 0 ? await loadVictoryEvolutionNudge({ clerkUserId: user.id }) : null;
 
-  const evolutionNudge = view.hasActiveV2Commitment
-    ? await loadVictoryEvolutionNudge({ clerkUserId: user.id })
-    : null;
-
-  let calendarMarkers: Record<string, VictoryWinMonthDayMarker> = {};
-  let selectedWins: PublicWinDto[] = [];
-  if (view.hasActiveV2Commitment) {
-    const [markers, dayWins] = await Promise.all([
-      loadVictoryWinMonthMarkersForUser({
-        clerkUserId: user.id,
-        timeZone,
-        monthKey: calendarState.monthKey,
-      }),
-      calendarState.selectedDay
-        ? loadPublicVictoryWinsForUserLocalDay({
-            clerkUserId: user.id,
-            timeZone,
-            dayKey: calendarState.selectedDay,
-          })
-        : Promise.resolve([] as PublicWinDto[]),
-    ]);
-    calendarMarkers = markers.markers;
-    selectedWins = dayWins;
-  }
+  const [markers, dayWins] = await Promise.all([
+    loadVictoryWinMonthMarkersForUser({
+      clerkUserId: user.id,
+      timeZone,
+      monthKey: calendarState.monthKey,
+    }),
+    calendarState.selectedDay
+      ? loadPublicVictoryWinsForUserLocalDay({
+          clerkUserId: user.id,
+          timeZone,
+          dayKey: calendarState.selectedDay,
+        })
+      : Promise.resolve([] as PublicWinDto[]),
+  ]);
+  const calendarMarkers: Record<string, VictoryWinMonthDayMarker> = markers.markers;
+  const selectedWins = dayWins;
 
   if (isSubscribedFromPublicMetadata(md)) {
     try {
@@ -147,76 +173,55 @@ export default async function VictoryRoomPage({ searchParams }: PageProps) {
     <div className={`victory-room-route-canvas ${vrPageOuter}`}>
       <div className={vrPageGlow} aria-hidden />
       <main className={vrPageInner}>
-        {!view.hasActiveV2Commitment ? (
-          <section className={`${vrSectionCard} border-amber-500/30`}>
-            <AcknowledgeLaunchWithoutVictoryRoom />
-            <h2 className="font-serif text-xl font-semibold text-stone-50">Not quite ready</h2>
-            <p className="mt-3 text-sm leading-relaxed text-stone-300">
-              Victory Room reads your <strong className="font-semibold text-stone-100">active commitment</strong>{" "}
-              and the honest back-and-forth in your text check-ins. If you do not have an active commitment yet,
-              there is nothing to show — and that is okay.
-            </p>
-            <p className="mt-5">
-              <Link href="/dashboard/commitment-setup" className={vrAccentLink}>
-                Set up your commitment
-              </Link>
-            </p>
-          </section>
-        ) : (
-          <>
-            {evolutionNudge ? (
-              <section className={vrEvolutionNudge}>
-                <h2 className="text-base font-semibold text-amber-100 sm:text-lg">{evolutionNudge.headline}</h2>
-                <p className="mt-3 text-base leading-relaxed text-stone-300">{evolutionNudge.body}</p>
-                <Link href={evolutionNudge.href} className={`${vrAccentLink} mt-4 inline-block`}>
-                  Review recommendation
-                </Link>
-              </section>
-            ) : null}
+        <UsableScreenMarker surface="victory_room" startup />
+        <header className="mb-5 sm:mb-6">
+          <div className="flex items-center gap-3">
+            <h1 className="min-w-0 flex-1 text-3xl font-bold tracking-tight text-white sm:text-4xl">Victory Room</h1>
+            <VictoryRoomInfoButton />
+          </div>
+          <div id={VICTORY_ROOM_INFO_SLOT_ID} />
+          <p className="mt-2 text-base text-stone-400">{memberLocalDateLabel(timeZone)}</p>
+        </header>
 
-            <UsableScreenMarker surface="victory_room" startup />
-            <header className="mb-5 sm:mb-6">
-              <h1 className={vrSectionTitle}>Victory Room</h1>
-              <p className={vrSectionSubtitle}>
-                “{PROUD_MOMENT_STAT_QUOTE}” — Pat Summitt
-              </p>
-            </header>
+        <VictoryRoomTopCard
+          profile={view.profile}
+          goals={goalCards}
+          showEditIdentityLink={true}
+          showAddGoal={cap != null && activeResult.ok}
+          goalsUnavailable={!activeResult.ok}
+          progressKnown={progressKnown}
+          completedCount={goalCards.filter((goal) => goal.completedToday).length}
+          futureGoals={futureResult.ok ? futureCards : null}
+          futureTotal={futureResult.ok ? futureResult.totalCount : null}
+          futureHasMore={futureResult.ok ? futureResult.hasMore : false}
+        />
 
-            {view.commitment ? (
-              <VictoryRoomTopCard
-                profile={view.profile}
-                commitment={view.commitment}
-                showUpdateGoalLink={showUpdateGoalLink}
-                showEditIdentityLink={showEditIdentityLink}
-              />
-            ) : null}
-
-            <VictoryRecentProofSection
-              summaryCounts={publicWins.summaryCounts}
-              wins={publicWins.recentWins}
+        <VictoryRecentProofSection
+          summaryCounts={publicWins.summaryCounts}
+          wins={publicWins.recentWins}
+          timeZone={timeZone}
+          calendar={
+            <VictoryCalendarSection
+              monthKey={calendarState.monthKey}
+              currentMonthKey={currentMonthKey}
+              todayKey={todayKey}
+              selectedDay={calendarState.selectedDay}
+              markers={calendarMarkers}
+              selectedWins={selectedWins}
               timeZone={timeZone}
-              calendar={
-                <VictoryCalendarSection
-                  monthKey={calendarState.monthKey}
-                  currentMonthKey={currentMonthKey}
-                  todayKey={todayKey}
-                  selectedDay={calendarState.selectedDay}
-                  markers={calendarMarkers}
-                  selectedWins={selectedWins}
-                  timeZone={timeZone}
-                />
-              }
             />
+          }
+        />
 
-            {seasonList ? (
-              <VictorySeasonsSection
-                currentSeason={seasonList.currentSeason}
-                pastSeasons={seasonList.pastSeasons}
-                timeZone={timeZone}
-              />
-            ) : null}
-          </>
-        )}
+        {evolutionNudge ? (
+          <section className={`${vrEvolutionNudge} mt-5`}>
+            <h2 className="text-base font-bold text-white sm:text-lg">{evolutionNudge.headline}</h2>
+            <p className="mt-3 text-base leading-relaxed text-stone-300">{evolutionNudge.body}</p>
+            <Link href={evolutionNudge.href} className={`${vrAccentLink} mt-4 inline-flex min-h-11 items-center`}>
+              Review recommendation
+            </Link>
+          </section>
+        ) : null}
       </main>
     </div>
   );

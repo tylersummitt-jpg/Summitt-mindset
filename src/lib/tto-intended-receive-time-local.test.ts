@@ -242,9 +242,10 @@ describe("tto intended / current local time contracts", () => {
     );
     const cron = readSrc("src/app/api/cron/sms-inbound-coach/route.ts");
     const solCalls = cron.split("await runInboundSolRelationshipTurn({");
-    expect(solCalls.length - 1).toBe(2);
+    expect(solCalls.length - 1).toBe(3);
     expect(solCalls[1]).toContain("receivedAt: job.created_at ?? null");
     expect(solCalls[2]).toContain("receivedAt: job.created_at ?? null");
+    expect(solCalls[3]).toContain("receivedAt: job.created_at ?? null");
   });
 
   it("F: scheduling window constants are unchanged", () => {
@@ -272,7 +273,9 @@ describe("tto intended / current local time contracts", () => {
     }
     const generate = readSrc("src/lib/tyler-text-overview-generate.ts");
     expect(generate).toContain("intended_receive_time_local");
-    expect(generate).toContain("generationEffectiveAsk: packet.current_goal.text");
+    expect(generate).toContain(
+      "generationEffectiveAsk: packet.goal_facts_fingerprint?.trim() || packet.current_goal.text"
+    );
   });
 
   it("H: no DB migration/schema change for the new field", () => {

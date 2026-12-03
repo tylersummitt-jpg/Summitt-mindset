@@ -1,4 +1,5 @@
 import { supabaseServer } from "@/lib/supabase-server";
+import { readActiveGoals } from "@/lib/v2-goal-operations";
 import type { V2AccountabilityPhase } from "@/lib/v2-accountability-phase";
 
 export type V2AccountabilityOutcome = "user_yes" | "user_no" | "user_partial";
@@ -34,6 +35,8 @@ export type ActiveV2CommitmentRow = {
   updated_at: string | null;
   /** Commitment activation time (used for Wave 1 refresh cold-start maturity gate). */
   started_at: string | null;
+  overarching_objective?: string | null;
+  objective_posture?: string | null;
 };
 
 /** Bounded rows for V2 AI + rule engine (newest first). */
@@ -46,12 +49,13 @@ export type V2EventRowForAi = {
 const BLOCKER_CAPTURE_TTL_MS = 6 * 60 * 60 * 1000;
 
 const ACTIVE_COMMITMENT_COLUMNS =
-  "id, clerk_user_id, status, behavior_statement, title, success_criteria, blocker_capture_expires_at, blocker_capture_after_event, adaptive_ask_text, adaptive_ask_active_from, adaptive_ask_expires_at, adaptive_proposal_text, adaptive_proposal_created_at, adaptive_proposal_expires_at, accountability_phase, reactivation_entered_at, reactivation_last_sent_at, reactivation_entry_reason_code, refresh_session, commitment_refresh_last_prompted_at, pending_resolution_kind, pending_resolution_created_at, pending_resolution_expires_at, pending_resolution_payload, updated_at, started_at";
+  "id, clerk_user_id, status, behavior_statement, title, success_criteria, blocker_capture_expires_at, blocker_capture_after_event, adaptive_ask_text, adaptive_ask_active_from, adaptive_ask_expires_at, adaptive_proposal_text, adaptive_proposal_created_at, adaptive_proposal_expires_at, accountability_phase, reactivation_entered_at, reactivation_last_sent_at, reactivation_entry_reason_code, refresh_session, commitment_refresh_last_prompted_at, pending_resolution_kind, pending_resolution_created_at, pending_resolution_expires_at, pending_resolution_payload, updated_at, started_at, overarching_objective, objective_posture";
 
 /**
- * Returns the user's active V2 commitment, if any.
- * Legacy SMS paths should treat a null result as "not on V2 accountability".
- * A null result does not distinguish a missing row from a failed read.
+ * Legacy singular active-goal read. A null result does not distinguish a missing
+ * row, a failed read, or more than one active goal. Do not use it to decide that
+ * a member has zero goals. Callers that already know the commitment id use
+ * loadCommitmentById. Callers that need every active goal use readActiveCommitments.
  */
 export async function getActiveCommitment(
   clerkUserId: string
@@ -80,9 +84,97 @@ export async function getActiveCommitment(
 }
 
 /**
+ * One owned commitment row by id. A failed read is not a missing row.
+ * Does not require the row to be the singular active goal.
+ */
+export async function loadCommitmentById(args: {
+  clerkUserId: string;
+  commitmentId: string;
+}): Promise<
+  | { ok: true; commitment: ActiveV2CommitmentRow | null }
+  | { ok: false; error: "database_failure" }
+> {
+  const clerkUserId = args.clerkUserId.trim();
+  const commitmentId = args.commitmentId.trim();
+  if (!clerkUserId || !commitmentId) return { ok: true, commitment: null };
+  const { data, error } = await supabaseServer
+    .from("v2_commitment")
+    .select(ACTIVE_COMMITMENT_COLUMNS)
+    .eq("clerk_user_id", clerkUserId)
+    .eq("id", commitmentId)
+    .maybeSingle();
+  if (error) {
+    console.error("[v2-commitment] loadCommitmentById failed", {
+      clerk_user_id: clerkUserId,
+      message: error.message,
+    });
+    return { ok: false, error: "database_failure" };
+  }
+  if (!data || typeof data.behavior_statement !== "string") {
+    return { ok: true, commitment: null };
+  }
+  return { ok: true, commitment: mapRowToActiveV2Commitment(data as Record<string, unknown>) };
+}
+
+/**
+ * Every non-deleted active goal for this member.
+ * A failed or truncated read is not an empty list.
+ */
+export async function readActiveCommitments(
+  clerkUserId: string
+): Promise<
+  | { ok: true; commitments: ActiveV2CommitmentRow[] }
+  | { ok: false; error: "database_failure" }
+> {
+  const clerk = clerkUserId.trim();
+  if (!clerk) return { ok: false, error: "database_failure" };
+  const { data, error, count } = await supabaseServer
+    .from("v2_commitment")
+    .select(ACTIVE_COMMITMENT_COLUMNS, { count: "exact" })
+    .eq("clerk_user_id", clerk)
+    .eq("status", "active")
+    .is("member_deleted_at", null)
+    .order("created_at", { ascending: false })
+    .order("id", { ascending: true });
+  if (error || typeof count !== "number" || (data ?? []).length !== count) {
+    console.error("[v2-commitment] readActiveCommitments failed", {
+      clerk_user_id: clerk,
+      message: error?.message ?? "count_mismatch",
+    });
+    return { ok: false, error: "database_failure" };
+  }
+  const commitments: ActiveV2CommitmentRow[] = [];
+  for (const row of data ?? []) {
+    if (!row || typeof (row as { behavior_statement?: unknown }).behavior_statement !== "string") {
+      return { ok: false, error: "database_failure" };
+    }
+    commitments.push(mapRowToActiveV2Commitment(row as Record<string, unknown>));
+  }
+  return { ok: true, commitments };
+}
+
+/**
+ * Reload the commitment the caller already identified.
+ * A failed read throws. It does not substitute another active goal.
+ */
+export async function reloadOwnedCommitment(
+  commitment: ActiveV2CommitmentRow
+): Promise<ActiveV2CommitmentRow> {
+  const loaded = await loadCommitmentById({
+    clerkUserId: commitment.clerk_user_id,
+    commitmentId: commitment.id,
+  });
+  if (!loaded.ok || !loaded.commitment) {
+    throw new Error(loaded.ok ? "commitment_missing" : "commitment_reload_failed");
+  }
+  return loaded.commitment;
+}
+
+/**
  * Same active-commitment query as getActiveCommitment.
  * Distinguishes a failed read from a successful read with no active commitment.
- * getActiveCommitment is unchanged for existing callers.
+ * More than one active row is a failed read, not a chosen goal.
+ * Cadence no longer uses this to decide whether a member is due.
  */
 export async function readActiveCommitmentForCadence(
   clerkUserId: string
@@ -194,6 +286,14 @@ function mapRowToActiveV2Commitment(row: Record<string, unknown>): ActiveV2Commi
       row.updated_at != null && typeof row.updated_at === "string" ? row.updated_at : null,
     started_at:
       row.started_at != null && typeof row.started_at === "string" ? row.started_at : null,
+    overarching_objective:
+      row.overarching_objective != null && typeof row.overarching_objective === "string"
+        ? row.overarching_objective
+        : null,
+    objective_posture:
+      row.objective_posture != null && typeof row.objective_posture === "string"
+        ? row.objective_posture
+        : null,
   };
 }
 
@@ -204,7 +304,7 @@ export async function getV2CommitmentByIdForCoaching(
   const { data, error } = await supabaseServer
     .from("v2_commitment")
     .select(
-      "id, clerk_user_id, status, behavior_statement, title, success_criteria, blocker_capture_expires_at, blocker_capture_after_event, adaptive_ask_text, adaptive_ask_active_from, adaptive_ask_expires_at, adaptive_proposal_text, adaptive_proposal_created_at, adaptive_proposal_expires_at, accountability_phase, reactivation_entered_at, reactivation_last_sent_at, reactivation_entry_reason_code, refresh_session, commitment_refresh_last_prompted_at, pending_resolution_kind, pending_resolution_created_at, pending_resolution_expires_at, pending_resolution_payload, updated_at, started_at"
+      "id, clerk_user_id, status, behavior_statement, title, success_criteria, blocker_capture_expires_at, blocker_capture_after_event, adaptive_ask_text, adaptive_ask_active_from, adaptive_ask_expires_at, adaptive_proposal_text, adaptive_proposal_created_at, adaptive_proposal_expires_at, accountability_phase, reactivation_entered_at, reactivation_last_sent_at, reactivation_entry_reason_code, refresh_session, commitment_refresh_last_prompted_at, pending_resolution_kind, pending_resolution_created_at, pending_resolution_expires_at, pending_resolution_payload, updated_at, started_at, overarching_objective, objective_posture"
     )
     .eq("id", commitmentId)
     .eq("status", "active")
@@ -596,4 +696,29 @@ export async function hasRecentInboundAccountabilityExchange(
     return false;
   }
   return Boolean(data && data.length > 0);
+}
+
+/**
+ * Member-level recent accountability exchange.
+ * A failed goal or event read is not "no recent exchange."
+ */
+export async function memberHasRecentInboundAccountabilityExchange(
+  clerkUserId: string
+): Promise<"recent" | "none" | "unreadable"> {
+  const active = await readActiveGoals(clerkUserId);
+  if (!active.ok) return "unreadable";
+  if (active.goals.length === 0) return "none";
+  for (const goal of active.goals) {
+    const cutoff = new Date(Date.now() - RECENT_INBOUND_ACCOUNTABILITY_MS).toISOString();
+    const { data, error } = await supabaseServer
+      .from("v2_commitment_event")
+      .select("id")
+      .eq("commitment_id", goal.id)
+      .in("event_type", [...INBOUND_ACCOUNTABILITY_EVENT_TYPES])
+      .gte("occurred_at", cutoff)
+      .limit(1);
+    if (error) return "unreadable";
+    if (data && data.length > 0) return "recent";
+  }
+  return "none";
 }

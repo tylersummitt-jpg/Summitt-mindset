@@ -4,7 +4,12 @@
  */
 
 import { supabaseServer } from "@/lib/supabase-server";
-import { getActiveCommitment, type ActiveV2CommitmentRow } from "@/lib/v2-commitment";
+import {
+  getActiveCommitment,
+  loadCommitmentById,
+  readActiveCommitments,
+  type ActiveV2CommitmentRow,
+} from "@/lib/v2-commitment";
 import type { SmsSeasonMode } from "@/lib/v2-sms-season-mode";
 
 /** Time window to complete the in-app handoff (PR1). */
@@ -99,6 +104,13 @@ export type V2SmsPendingResolutionPayload = {
    * Slice 7B — Sol-owned temporary overlay pending (kind remains commitment_tighten).
    * JSON-only; no migration. Leftover tighten must skip when this is true.
    */
+  sol_goal_intent?: string | null;
+  sol_goal_id?: string | null;
+  sol_pause_goal_id?: string | null;
+  /** Row version written in the same update that staged this pending. */
+  sol_expected_updated_at?: string | null;
+  /** Outgoing goal version captured when that goal was named. Not refreshed after a stale conflict. */
+  sol_pause_expected_updated_at?: string | null;
   sol_temporary_overlay?: true;
   /** Slice 7F-2 — tagged temp pending will replace the live overlay, not stack. */
   replaces_active_temporary_overlay?: true;
@@ -295,6 +307,26 @@ function parsePayload(raw: unknown): V2PendingResolutionPayload | null {
       ...(typeof o.temporary_interpreted_at === "string"
         ? { temporary_interpreted_at: o.temporary_interpreted_at }
         : {}),
+      ...(typeof o.sol_goal_intent === "string" ? { sol_goal_intent: o.sol_goal_intent } : {}),
+      ...(typeof o.sol_goal_id === "string" ? { sol_goal_id: o.sol_goal_id } : {}),
+      ...(typeof o.sol_pause_goal_id === "string" || o.sol_pause_goal_id === null
+        ? {
+            sol_pause_goal_id:
+              typeof o.sol_pause_goal_id === "string" ? o.sol_pause_goal_id : null,
+          }
+        : {}),
+      ...(typeof o.sol_expected_updated_at === "string"
+        ? { sol_expected_updated_at: o.sol_expected_updated_at }
+        : {}),
+      ...(typeof o.sol_pause_expected_updated_at === "string" ||
+      o.sol_pause_expected_updated_at === null
+        ? {
+            sol_pause_expected_updated_at:
+              typeof o.sol_pause_expected_updated_at === "string"
+                ? o.sol_pause_expected_updated_at
+                : null,
+          }
+        : {}),
     };
   }
   if (o.source === "app_goal_change") {
@@ -360,6 +392,47 @@ export function getPendingResolutionOrNull(row: ActiveV2CommitmentRow): {
     expiresAt: expires,
     payload: parsePayload(row.pending_resolution_payload),
   };
+}
+
+/**
+ * The member already named a goal, or exactly one active goal has this pending.
+ * Several matches stay unresolved. A failed read is not "no goal".
+ */
+export async function loadPendingCommitmentForMember(args: {
+  clerkUserId: string;
+  kind?: V2PendingResolutionKind | null;
+  commitmentId?: string | null;
+}): Promise<
+  | { status: "found"; commitment: ActiveV2CommitmentRow }
+  | { status: "none" }
+  | { status: "ambiguous" }
+  | { status: "database_failure" }
+> {
+  const requestedId = args.commitmentId?.trim() || "";
+  if (requestedId) {
+    const loaded = await loadCommitmentById({
+      clerkUserId: args.clerkUserId,
+      commitmentId: requestedId,
+    });
+    if (!loaded.ok) return { status: "database_failure" };
+    if (!loaded.commitment || loaded.commitment.status !== "active") return { status: "none" };
+    if (args.kind) {
+      const pending = getPendingResolutionOrNull(loaded.commitment);
+      if (!pending || pending.kind !== args.kind) return { status: "none" };
+    }
+    return { status: "found", commitment: loaded.commitment };
+  }
+
+  const list = await readActiveCommitments(args.clerkUserId);
+  if (!list.ok) return { status: "database_failure" };
+  const matches = list.commitments.filter((row) => {
+    const pending = getPendingResolutionOrNull(row);
+    if (args.kind) return pending?.kind === args.kind;
+    return pending != null;
+  });
+  if (matches.length === 0) return { status: "none" };
+  if (matches.length > 1) return { status: "ambiguous" };
+  return { status: "found", commitment: matches[0]! };
 }
 
 export function isPendingResolutionExpired(row: ActiveV2CommitmentRow, nowMs: number): boolean {

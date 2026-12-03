@@ -553,6 +553,8 @@ export async function runSolTemporaryOverlayConfirmForInbound(args: {
   mutationClock?: () => number;
   recentExactThread?: SolGoalChangeSemanticThreadMessage[] | null;
   client?: OpenAI | null;
+  /** Already accepted interpretation. Skips another interpreter call. */
+  semanticResult?: SolGoalChangeSemanticResult | null;
 }): Promise<SolTemporaryConfirmResult> {
   const inbound = args.inboundRaw.trim();
   const now = args.now ?? new Date();
@@ -627,14 +629,16 @@ export async function runSolTemporaryOverlayConfirmForInbound(args: {
     timezone: args.timezone,
   });
 
-  let semantic: SolGoalChangeSemanticResult | null = null;
-  let interpreterOk = false;
+  let semantic: SolGoalChangeSemanticResult | null = args.semanticResult ?? null;
+  let interpreterOk = args.semanticResult != null;
   let interpreterError: string | null = null;
   try {
-    const interpreted = await runSolGoalChangeSemanticInterpreter({
-      input: semanticInput,
-      client: args.client,
-    });
+    const interpreted = args.semanticResult
+      ? { ok: true as const, result: args.semanticResult, error: null }
+      : await runSolGoalChangeSemanticInterpreter({
+          input: semanticInput,
+          client: args.client,
+        });
     interpreterOk = interpreted.ok;
     if (interpreted.ok) {
       semantic = interpreted.result;

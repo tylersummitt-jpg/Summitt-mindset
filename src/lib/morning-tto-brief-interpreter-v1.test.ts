@@ -188,7 +188,7 @@ describe("morning-tto-brief-interpreter-v1", () => {
     expect(MORNING_BRIEF_INTERPRETER_SYSTEM_PROMPT).toMatch(
       /family, faith, grief, work, celebration/
     );
-    expect(MORNING_BRIEF_INTERPRETER_SYSTEM_PROMPT).toMatch(/may outrank Current Goal/);
+    expect(MORNING_BRIEF_INTERPRETER_SYSTEM_PROMPT).toMatch(/may outrank any goal/);
     expect(MORNING_BRIEF_INTERPRETER_SYSTEM_PROMPT).toMatch(/Do not manufacture engagement/);
     expect(MORNING_BRIEF_INTERPRETER_SYSTEM_PROMPT).toContain(
       "A stylistic variation alone is not replace."
@@ -209,16 +209,16 @@ describe("morning-tto-brief-interpreter-v1", () => {
       "Choose the one coaching move that best advances the relationship from where the recent conversation actually stands. Treat recent Coach questions, lessons, tactics, reframes, and challenges as moves already made; return to them only when new evidence, timing, or context makes doing so useful."
     );
     expect(p).toContain(
-      "Before choosing another tactic, principle, generic encouragement, or standalone perspective, consider whether there is a specific grounded part of the member's Current Goal, recent conversation, historical evidence, identity, important relationships, or life context whose story, meaning, motivation, feeling, or useful detail remains genuinely unexplored. Unanswered does not by itself make the same missing information unexplored. When no more important live coaching responsibility exists, prefer one easy, concrete question that lets the member supply that genuinely unexplored information and deepens the relationship. Before pursuing another unexplored detail, zoom out: if the current conversational lane has already produced the useful coaching it needed to produce, do not keep mining it merely because another adjacent question is available or the member is still replying; choose the best next move for the relationship instead. For a member who is actively replying, a grounded question about another part of their life they have already talked about can be more useful than another principle about the finished topic. Do not use this preference to displace a direct question, live or urgent problem, clear-miss accountability, imminent action, pending Goal Change, grief or crisis support, or a more useful specific coaching move. Do not force pride, family, identity, history, or Victory Room into the conversation. conversation_continuity.open_loop may remain unresolved without asking again."
+      "Before choosing another tactic, principle, generic encouragement, or standalone perspective, consider whether there is a specific grounded part of one coached goal, when one is actually relevant, recent conversation, historical evidence, identity, important relationships, or life context whose story, meaning, motivation, feeling, or useful detail remains genuinely unexplored."
     );
     expect(p).toContain(
-      "Before choosing another tactic, principle, generic encouragement, or standalone perspective, consider whether there is a specific grounded part of the member's Current Goal, recent conversation, historical evidence, identity, important relationships, or life context whose story, meaning, motivation, feeling, or useful detail remains genuinely unexplored."
+      "when one is actually relevant, recent conversation, historical evidence, identity, important relationships, or life context"
     );
     expect(p).toContain(
       "Unanswered does not by itself make the same missing information unexplored."
     );
     expect(p).toContain(
-      "When no more important live coaching responsibility exists, prefer one easy, concrete question that lets the member supply that genuinely unexplored information and deepens the relationship."
+      "When no more important live coaching responsibility exists, choose the most valuable coaching move for the member. The mere existence of an active coached goal does not make another routine goal reminder that move. An active goal remains a priority when there is a meaningful new accountability opportunity. When that goal is settled and there is no meaningful new accountability opportunity, a historical aspiration, passion, accomplishment, relationship, or experience may be the most valuable focus. One easy, concrete question remains available when it is the more valuable move."
     );
     expect(p).toContain(
       "For a member who is actively replying, a grounded question about another part of their life they have already talked about can be more useful than another principle about the finished topic."
@@ -250,12 +250,12 @@ describe("morning-tto-brief-interpreter-v1", () => {
       "Important people may be selected only when naturally relevant to the live conversation or when a specific open question about that known relationship is itself a grounded, useful coaching move. Never infer current events, feelings, or behavior from the person's mere existence."
     );
     expect(p).toContain(
-      "Historical evidence is not a prompt to recite old facts or treat them as current. When no stronger live priority exists, a dated historical fact may be a grounded doorway to one new question that meaningfully advances the relationship."
+      "Historical evidence is not a prompt to recite old facts or treat them as current. When no stronger live priority exists, a dated historical fact or a grounded lifetime episode may be a doorway to one new question that meaningfully advances the relationship."
     );
     expect(p).toContain("At most one useful question (question_policy none or one_useful_question).");
     expect(p).toContain("Answer direct user questions when present");
-    expect(p).toContain("Current Goal is context, not a compulsory subject");
-    expect(p).toContain("may outrank Current Goal");
+    expect(p).toContain("Coached goals are context, not a compulsory subject");
+    expect(p).toContain("may outrank any goal");
     expect(p).toContain("Do not manufacture engagement");
     expect(p).toContain("Prefer honest unknown");
     expect(p).toContain("Do not invent pending confirmation");
@@ -301,7 +301,7 @@ describe("morning-tto-brief-interpreter-v1", () => {
     expect(p).toContain("Do not treat a linked user message as an unanswered direct question");
     expect(p).toContain("Do not infer additional links from wording, timestamps, adjacency, or topic");
     expect(p).toContain("Do not overwrite or weaken deterministic linkage");
-    expect(p).toContain("Current Goal is context, not a compulsory subject");
+    expect(p).toContain("Coached goals are context, not a compulsory subject");
     expect(p).toContain(
       "Return a single JSON object with sections: version, confidence, human_situation, truth_and_evidence, conversation_continuity, goal_role_today, coaching_direction, boundaries"
     );
@@ -309,7 +309,7 @@ describe("morning-tto-brief-interpreter-v1", () => {
     expect(p).toContain("primary_move=reconnect AND pressure=low");
     expect(p).toContain("never low_pressure_reconnection");
     expect(p).toContain("UNRESOLVED COACHING-FOCUS CHOICE");
-    expect(p).toContain("Do not assign new work on that disputed focus merely because it remains canonical");
+    expect(p).toContain("Do not assign new work on that disputed focus merely because it remains saved");
     expect(p).not.toMatch(/Never say ['"]what'?s your plan/i);
     expect(p).not.toMatch(/Never say ['"]how did today go/i);
     expect(p).not.toMatch(/if \(.*daypart/);
@@ -693,7 +693,7 @@ describe("morning-tto-brief-interpreter-v1", () => {
     );
     expect(generateSrc).toMatch(/runObservationalMorningBriefInterpreter/);
     expect(generateSrc).toMatch(/morning-tto-brief-interpreter/);
-    expect(generateSrc).toMatch(/writeMorningTtoBody\(\{\s*packet,\s*morningCoachingBrief/);
+    expect(generateSrc).toMatch(/writeMorningTtoBody\(\{[\s\S]*morningCoachingBrief/);
     const writerSrc = readFileSync(
       path.join(process.cwd(), "src/lib/morning-tto-writer.ts"),
       "utf8"

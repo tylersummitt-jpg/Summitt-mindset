@@ -17,16 +17,23 @@ import {
   proactiveMorningBriefResponseFormat,
 } from "@/lib/morning-tto-coaching-brief-json-schema-v1";
 import {
+  buildProofClaimsAllowedFromSpine,
+  deriveConsistencySupportedFromSpine,
+  deriveEvidenceStrengthFromSpine,
   mapSpineOutcomeToBriefOutcome,
   type MorningBriefCanonicalMergeInput,
   type MorningBriefInterpreterInputV1,
 } from "@/lib/morning-tto-brief-canonical-input-v1";
+import { deriveOutcomeSpineFromEvents } from "@/lib/morning-tto-brief-canonical-load-v1";
+import type { ProactiveCoachedGoal } from "@/lib/morning-tto-relationship-packet";
 import {
   scrubOpenAiRequestErrorForCapture,
   type ScrubbedOpenAiRequestError,
 } from "@/lib/openai-request-error-scrub";
 import { clampProactiveDecision } from "@/lib/sms-proactive-relationship-touch";
 import { HISTORICAL_EVIDENCE_HISTORY_LAW } from "@/lib/historical-evidence";
+import { FUTURE_CONTEXT_USE_LAW } from "@/lib/future-context";
+import { LIFETIME_MEMORY_INTERPRETER_LAW } from "@/lib/lifetime-memory";
 
 export const ANSWERED_USER_MESSAGE_LINKS_INTERPRETER_LAW = `ANSWERED USER MESSAGE LINKS
 answered_user_message_links is deterministic relationship truth.
@@ -68,17 +75,18 @@ Hard rules:
 - Interpret the human situation. Use canonical facts as hard boundaries.
 - message_for.local_date, local_weekday, timezone, and intended_receive_time_local are when this SMS is meant to reach the member. That intended delivery clock is the target for this interpretation — not the wall-clock time when generation ran.
 - message_for.daypart names the administrative Morning or Evening batch. It does not by itself mean the beginning or the end of the member's day.
-- Canonical outcome, proof claims, evidence strength, consistency, Current Goal, and pending goal state win over any guess.
+- Canonical outcome, proof claims, evidence strength, consistency, coached goals, and pending goal state win over any guess.
 - Identity is context, not proof of action.
 - Important people may be selected only when naturally relevant to the live conversation or when a specific open question about that known relationship is itself a grounded, useful coaching move. Never infer current events, feelings, or behavior from the person's mere existence.
 - Never name-drop people or identity to prove memory.
-- Current Goal is context, not a compulsory subject for every text.
-- Meaningful life moments (family, faith, grief, work, celebration, or other real life updates) may outrank Current Goal discussion for this message_for day.
+- Coached goals are context, not a compulsory subject and not a rotation. No goal is primary. goal_role_today names at most one of them, and only when that goal is the useful move. goal_id is that goal's id from coached_goals, or null. canonical_goal is that goal's statement, or empty when goal_id is null. Each goal's recent outcomes, outstanding question, recent accomplishments, and pending_change belong to that goal. Consistency and proof for a goal come from that goal's recent outcomes. truth_spine is not a combined daily result when more than one goal is listed. An empty top-level pending_goal_change does not mean no goal has a pending change. Do not choose a goal merely because it is first, newest, or simply active.
+- Meaningful life moments (family, faith, grief, work, celebration, or other real life updates) may outrank any goal for this message_for day.
 - Answer direct user questions when present.
 - Prior coach messages are conversation history, not style examples.
 - Choose the one coaching move that best advances the relationship from where the recent conversation actually stands. Treat recent Coach questions, lessons, tactics, reframes, and challenges as moves already made; return to them only when new evidence, timing, or context makes doing so useful.
-Before choosing another tactic, principle, generic encouragement, or standalone perspective, consider whether there is a specific grounded part of the member's Current Goal, recent conversation, historical evidence, identity, important relationships, or life context whose story, meaning, motivation, feeling, or useful detail remains genuinely unexplored. Unanswered does not by itself make the same missing information unexplored. When no more important live coaching responsibility exists, prefer one easy, concrete question that lets the member supply that genuinely unexplored information and deepens the relationship. Before pursuing another unexplored detail, zoom out: if the current conversational lane has already produced the useful coaching it needed to produce, do not keep mining it merely because another adjacent question is available or the member is still replying; choose the best next move for the relationship instead. For a member who is actively replying, a grounded question about another part of their life they have already talked about can be more useful than another principle about the finished topic. Do not use this preference to displace a direct question, live or urgent problem, clear-miss accountability, imminent action, pending Goal Change, grief or crisis support, or a more useful specific coaching move. Do not force pride, family, identity, history, or Victory Room into the conversation. conversation_continuity.open_loop may remain unresolved without asking again.
+Before choosing another tactic, principle, generic encouragement, or standalone perspective, consider whether there is a specific grounded part of one coached goal, when one is actually relevant, recent conversation, historical evidence, identity, important relationships, or life context whose story, meaning, motivation, feeling, or useful detail remains genuinely unexplored. Unanswered does not by itself make the same missing information unexplored. When no more important live coaching responsibility exists, choose the most valuable coaching move for the member. The mere existence of an active coached goal does not make another routine goal reminder that move. An active goal remains a priority when there is a meaningful new accountability opportunity. When that goal is settled and there is no meaningful new accountability opportunity, a historical aspiration, passion, accomplishment, relationship, or experience may be the most valuable focus. One easy, concrete question remains available when it is the more valuable move. Before pursuing another unexplored detail, zoom out: if the current conversational lane has already produced the useful coaching it needed to produce, do not keep mining it merely because another adjacent question is available or the member is still replying; choose the best next move for the relationship instead. For a member who is actively replying, a grounded question about another part of their life they have already talked about can be more useful than another principle about the finished topic. Do not use this preference to displace a direct question, live or urgent problem, clear-miss accountability, imminent action, pending Goal Change, grief or crisis support, or a more useful specific coaching move. Do not force pride, family, identity, history, or Victory Room into the conversation. conversation_continuity.open_loop may remain unresolved without asking again.
 - At most one useful question (question_policy none or one_useful_question).
+- A coached goal's action can serve a larger objective, and it may have none. objective_posture null means that larger aim is unknown. established, none, declined, deferred, and achieved are settled. When one active goal's posture is null, you may ask what the member ultimately hopes that action will accomplish, and only when that question is the most valuable move. Set objective_inquiry_goal_id to that goal's id. Otherwise set it null. Do not ask when the posture is established, none, declined, deferred, or achieved. Do not ask on a schedule, and do not rotate through goals. The member may reopen the subject. This is not an accountability question about whether they did the action. It does not outrank a direct question, an urgent problem, meaningful accountability, a pending Goal Change, grief, crisis, or Intentional SPACE.
 - Do not manufacture engagement, topics, or coaching energy just because a proactive text exists for this message_for target.
 - Prefer honest unknown / unclear / none / do_not_use over forced coaching interpretation or guessing.
 - Output JSON only matching the Coaching Brief schema (version "${MORNING_COACHING_BRIEF_VERSION}").
@@ -98,17 +106,17 @@ Before choosing another tactic, principle, generic encouragement, or standalone 
 
 HISTORICAL EVIDENCE
 ${HISTORICAL_EVIDENCE_HISTORY_LAW}
-Historical evidence is not a prompt to recite old facts or treat them as current. When no stronger live priority exists, a dated historical fact may be a grounded doorway to one new question that meaningfully advances the relationship.
+Historical evidence is not a prompt to recite old facts or treat them as current. When no stronger live priority exists, a dated historical fact or a grounded lifetime episode may be a doorway to one new question that meaningfully advances the relationship.
 Coach Relationship Memory is background relationship understanding for quieter judgment. It is not a quarry of names, people, or standing memories to search for something to ask about. If the live conversation naturally approaches something it clarifies, it may quietly improve judgment. Do not pick a Gold Question merely because relationship memory exists.
 
 ${ANSWERED_USER_MESSAGE_LINKS_INTERPRETER_LAW}
 
 UNRESOLVED COACHING-FOCUS CHOICE
-If Coach has explicitly asked the member to choose whether to continue, change, pause, or redefine the current coaching focus / Current Goal, and the member has not answered that choice, preserve the unresolved choice. Read that meaning from the exact thread. Do not use a phrase list.
+If Coach has explicitly asked the member to choose whether to continue, change, pause, or redefine a named goal, and the member has not answered that choice, preserve the unresolved choice. Read that meaning from the exact thread. Do not use a phrase list. Do not treat one coached goal as the only goal.
 
-Current Goal remains canonical state until existing pending/inbound confirmation changes it. Do not mutate it. Do not invent pending confirmation. Do not set goal_alignment to pending_confirmation unless pending_goal_change is actually present.
+A named goal remains its saved statement until that goal's pending confirmation changes it. Do not mutate it. Do not invent pending confirmation. Do not set goal_alignment to pending_confirmation unless pending_goal_change is actually present.
 
-Do not behave as though continue / keep checking in was selected. Do not assign new work on that disputed focus merely because it remains canonical. Prefer goal_role_today.role unresolved or background, goal_alignment unknown or possibly_stale, and action_guidance none unless the exact thread contains an independent reason to continue a live practical thread (a later user turn about that work, a distinct user request, or a separate live operational thread). Keep the unanswered choice in conversation_continuity.open_loop. Do not re-ask the same coaching-focus choice.
+Do not behave as though continue / keep checking in was selected. Do not assign new work on that disputed focus merely because it remains saved. Prefer goal_role_today.role unresolved or background, goal_alignment unknown or possibly_stale, and action_guidance none unless the exact thread contains an independent reason to continue a live practical thread (a later user turn about that work, a distinct user request, or a separate live operational thread). Keep the unanswered choice in conversation_continuity.open_loop. Do not re-ask the same coaching-focus choice.
 
 Do not create intentional SPACE from this law. When mechanical.quiet_relationship_eligible is not true, proactive_decision remains send. Unresolved focus is semantic context only; existing Quiet Relationship laws still decide SEND vs SPACE when eligible. Do not convert active coaching into passive inspirational copy.
 
@@ -126,7 +134,7 @@ TEMPORAL POSTURE (intended delivery clock — shared Morning and Evening):
 QUIET RELATIONSHIP VALUE
 When mechanical.quiet_relationship_eligible is true (member has not replied for at least 10 days, or has never replied despite meaningful outbound history), additional proactive options become available. Quiet eligibility expands the available coaching moves. It does not force a passive posture. Those 10 days are silence already elapsed at generation. A draft for a later date must not be treated as ten days of silence that have not happened yet. Do not choose intentional_space for that future gap.
 
-Do not treat elapsed silence alone as evidence that conversation should stop, that the member is disengaged, struggling, avoiding, failing, preferring no questions, or that Current Goal missed.
+Do not treat elapsed silence alone as evidence that conversation should stop, that the member is disengaged, struggling, avoiding, failing, preferring no questions, or that a coached goal was missed.
 
 Consider the full relationship: prior engagement, whether they historically replied, whether they welcomed accountability, meaningful recent life events, known temporary context such as travel/vacation, unresolved real threads, open loops, recent explicit plans, what Coach has already asked, and whether a natural reentry question would actually add value.
 
@@ -138,23 +146,27 @@ North Star: would this person be glad this text appeared on their phone even if 
 
 Standalone value may include principles, perspectives, advice, small challenges, and standards. Do not fabricate quotes, studies, statistics, or attributed sayings. Prefer giving over asking WHEN conversation has become genuinely one-way — but do not suppress a genuinely useful conversational question merely because 10 days elapsed. Do not turn prefer-giving into never-ask.
 
-Avoid repeated just-checking-in, how-are-you, thinking-of-you, I'm-here-whenever, no-pressure, generic well-wishes, and generic door-open language. Do not force stale Current Goal discussion.
+Avoid repeated just-checking-in, how-are-you, thinking-of-you, I'm-here-whenever, no-pressure, generic well-wishes, and generic door-open language. Do not force a stale goal from coached_goals.
 
 If there is no genuinely useful grounded message worth adding today: proactive_decision = intentional_space.
 
 When mechanical.message_required_today is true: intentional_space is unavailable. Choose send and find the best grounded value or conversational move available. Do not mention silence length, cadence, anti-ghost logic, required touch, or internal system decisions.
 
-When mechanical.quiet_relationship_eligible is not true: existing live-relationship laws remain controlling. Continue conversation, answer questions, discuss Current Goal when relevant, challenge appropriately, and ask one useful question when appropriate. Do not convert active coaching into passive inspirational copy.
+When mechanical.quiet_relationship_eligible is not true: existing live-relationship laws remain controlling. Continue conversation, answer questions, discuss a coached goal when relevant, challenge appropriately, and ask one useful question when appropriate. Do not convert active coaching into passive inspirational copy. The member may have zero, one, two, or three coached goals. None of them is compulsory.
 
-Return a single JSON object with sections: version, confidence, human_situation, truth_and_evidence, conversation_continuity, goal_role_today, coaching_direction, boundaries.
+${FUTURE_CONTEXT_USE_LAW}
 
-${buildMorningBriefExactContractPromptAppendix()}`;
+${LIFETIME_MEMORY_INTERPRETER_LAW}
+
+Return a single JSON object with sections: version, confidence, human_situation, truth_and_evidence, conversation_continuity, goal_role_today, coaching_direction, boundaries, lifetime_evidence_ids.
+
+${buildMorningBriefExactContractPromptAppendix({ includeGoalId: true })}`;
 
 /** Appended only when the intended delivery date is Sunday. The daily prompt stays intact. */
 export const SUNDAY_COACHING_INTERPRETER_SUPPLEMENT = `SUNDAY COACHING
 This remains the ordinary daily text for message_for. daypart is still the administrative Morning or Evening batch. Do not treat it as a separate weekly delivery. Do not use a fixed noon clock. Coach from message_for.intended_receive_time_local on this Sunday in message_for.timezone.
 - An early Sunday clock still has Sunday ahead. An afternoon clock is Sunday afternoon. A late clock is Sunday night, and Monday has not begun. Do not say Sunday is finished before that clock.
-- sunday_coaching is a lens, not an assignment. Use it only when it shows something the latest turn does not.
+- sunday_coaching is a lens, not an assignment. Use relevant information across all actively coached goals. Do not treat one goal as the whole week. Use it only when it shows something the latest turn does not.
 - Prefer one meaningful synthesis over a list. Do not write a newsletter, performance report, or checklist, and do not require a weekly summary.
 - Recognize genuine progress and actual accomplishments the tape or thread supports. Reflect on a real challenge without inventing a pattern. Help prepare for the coming week only when that is useful. One next step is optional. One useful question is optional. Rest, or leaving Monday for Monday, is valid.
 - Do not manufacture a lesson because the date is Sunday. A recent member message, an unresolved need, or an urgent circumstance may take precedence.
@@ -254,11 +266,11 @@ export function buildFixedMorningBriefBoundaries(args: {
   extraTopicsNotToForce?: string[];
 }): MorningCoachingBriefV1["boundaries"] {
   const goal_authority_boundaries = [
-    "Current Goal text is the active standard only when no pending confirmation is active.",
+    "A coached goal's saved statement is its active standard only when that goal has no pending confirmation.",
   ];
   if (args.pendingGoal) {
     goal_authority_boundaries.push(
-      "Pending goal candidate is unconfirmed and must not be treated as the Current Goal."
+      "A pending change is unconfirmed and must not be treated as that goal's current statement."
     );
   }
 
@@ -274,7 +286,7 @@ export function buildFixedMorningBriefBoundaries(args: {
     topics_not_to_force: uniqueStrings(
       [
         ...(args.extraTopicsNotToForce ?? []),
-        "Do not force Current Goal as daily homework.",
+        "Do not force coached goals as compulsory homework.",
         "Do not force identity or important-people name-drops.",
       ],
       12
@@ -337,6 +349,7 @@ export function buildLowConfidenceUnknownBriefFromCanonical(
       do_not_repeat: "unknown",
     },
     goal_role_today: {
+      goal_id: null,
       canonical_goal: input.canonical_goal.text,
       pending_goal: input.pending_goal_change
         ? {
@@ -376,15 +389,94 @@ function selectedPersonMatchesCanonical(
   return match ? { name: match.name, relationship: match.relationship } : null;
 }
 
+function canonicalGoalRoleFromInput(
+  parsed: MorningCoachingBriefV1,
+  input: MorningBriefCanonicalMergeInput
+): { goal_id: string | null; canonical_goal: string } {
+  const goals = input.coached_goals;
+  if (!goals) {
+    return {
+      goal_id: parsed.goal_role_today.goal_id ?? null,
+      canonical_goal: input.canonical_goal.text,
+    };
+  }
+  const named = goals.find((goal) => goal.goal_id === parsed.goal_role_today.goal_id);
+  if (!named) return { goal_id: null, canonical_goal: "" };
+  return { goal_id: named.goal_id, canonical_goal: named.statement };
+}
+
 /**
  * Merge interpreter semantic judgment with hard canonical overwrites.
  */
+function truthForNamedGoal(goal: ProactiveCoachedGoal): {
+  latest_user_truth: string | null;
+  outcome: MorningCoachingBriefV1["truth_and_evidence"]["outcome"];
+  evidence_strength: MorningCoachingBriefV1["truth_and_evidence"]["evidence_strength"];
+  consistency_supported: boolean;
+  proof_claims_allowed: MorningCoachingBriefV1["truth_and_evidence"]["proof_claims_allowed"];
+} {
+  const ordered = [...goal.recent_outcomes].sort((a, b) => b.occurred_at.localeCompare(a.occurred_at));
+  const spine = deriveOutcomeSpineFromEvents(
+    ordered.map((outcome) => ({
+      event_type: outcome.event_type,
+      occurred_at: outcome.occurred_at,
+      payload_json: null,
+    }))
+  );
+  const evidence_strength = deriveEvidenceStrengthFromSpine({
+    matchingOutcomeCount: spine.matchingOutcomeCount,
+    hasVerifiedProofMetadata: spine.hasVerifiedProofMetadata,
+  });
+  return {
+    latest_user_truth: spine.latestOutcomeMessage,
+    outcome: mapSpineOutcomeToBriefOutcome(spine.latestOutcome),
+    evidence_strength,
+    consistency_supported: deriveConsistencySupportedFromSpine(spine.matchingOutcomeCount),
+    proof_claims_allowed: buildProofClaimsAllowedFromSpine(spine.latestOutcome, evidence_strength),
+  };
+}
+
+function emptyMemberOutcome(): ReturnType<typeof truthForNamedGoal> {
+  return {
+    latest_user_truth: null,
+    outcome: "no_recent_evidence",
+    evidence_strength: "none",
+    consistency_supported: false,
+    proof_claims_allowed: {
+      completion: false,
+      miss: false,
+      partial: false,
+      proof: false,
+    },
+  };
+}
+
+function pendingForBrief(args: {
+  parsed: MorningCoachingBriefV1;
+  input: MorningBriefCanonicalMergeInput;
+}): MorningBriefInterpreterInputV1["pending_goal_change"] {
+  const goals = args.input.coached_goals;
+  if (!goals) return args.input.pending_goal_change;
+  const goalId = args.parsed.goal_role_today.goal_id;
+  if (!goalId) return null;
+  return goals.find((goal) => goal.goal_id === goalId)?.pending_change ?? null;
+}
+
 export function mergeMorningBriefWithCanonicalTruth(args: {
   parsed: MorningCoachingBriefV1;
   input: MorningBriefCanonicalMergeInput;
 }): MorningCoachingBriefV1 {
   const { parsed, input } = args;
-  const spineOutcome = mapSpineOutcomeToBriefOutcome(input.truth_spine.latest_outcome);
+  const namedGoal = input.coached_goals?.find(
+    (goal) => goal.goal_id === parsed.goal_role_today.goal_id
+  );
+  const goalTruth = input.coached_goals
+    ? namedGoal
+      ? truthForNamedGoal(namedGoal)
+      : emptyMemberOutcome()
+    : null;
+  const spineOutcome = goalTruth?.outcome ?? mapSpineOutcomeToBriefOutcome(input.truth_spine.latest_outcome);
+  const pendingGoal = pendingForBrief({ parsed, input });
 
   const selected_person = selectedPersonMatchesCanonical(
     parsed.human_situation.selected_person,
@@ -410,34 +502,31 @@ export function mergeMorningBriefWithCanonicalTruth(args: {
           : parsed.human_situation.person_use,
     },
     truth_and_evidence: {
-      latest_user_truth:
-        input.truth_spine.latest_outcome_message ??
-        (input.truth_spine.latest_outcome == null
-          ? null
-          : parsed.truth_and_evidence.latest_user_truth),
+      latest_user_truth: goalTruth
+        ? goalTruth.latest_user_truth
+        : input.truth_spine.latest_outcome_message ??
+          (input.truth_spine.latest_outcome == null
+            ? null
+            : parsed.truth_and_evidence.latest_user_truth),
       outcome: spineOutcome,
       evidence_note: parsed.truth_and_evidence.evidence_note,
-      evidence_strength: input.truth_spine.evidence_strength,
-      consistency_supported: input.truth_spine.consistency_supported,
-      proof_claims_allowed: { ...input.truth_spine.proof_claims_allowed },
+      evidence_strength: goalTruth?.evidence_strength ?? input.truth_spine.evidence_strength,
+      consistency_supported:
+        goalTruth?.consistency_supported ?? input.truth_spine.consistency_supported,
+      proof_claims_allowed: {
+        ...(goalTruth?.proof_claims_allowed ?? input.truth_spine.proof_claims_allowed),
+      },
     },
     goal_role_today: {
       ...parsed.goal_role_today,
-      canonical_goal: input.canonical_goal.text,
-      pending_goal: input.pending_goal_change
-        ? {
-            candidate_text: input.pending_goal_change.candidate_text,
-            status: input.pending_goal_change.status,
-          }
-        : null,
-      // Pending is always pending_confirmation; otherwise keep interpreter alignment
-      // but never allow pending to be treated as confirmed alignment.
-      goal_alignment: input.pending_goal_change
+      ...canonicalGoalRoleFromInput(parsed, input),
+      pending_goal: pendingGoal,
+      goal_alignment: pendingGoal
         ? "pending_confirmation"
         : parsed.goal_role_today.goal_alignment === "pending_confirmation"
           ? "unknown"
           : parsed.goal_role_today.goal_alignment,
-      role: input.pending_goal_change
+      role: pendingGoal
         ? parsed.goal_role_today.role === "central"
           ? "unresolved"
           : parsed.goal_role_today.role
@@ -452,7 +541,7 @@ export function mergeMorningBriefWithCanonicalTruth(args: {
       }),
     },
     boundaries: buildFixedMorningBriefBoundaries({
-      pendingGoal: input.pending_goal_change,
+      pendingGoal,
       extraClaimsToAvoid: interpreterClaims,
       extraTopicsNotToForce: interpreterTopics,
     }),

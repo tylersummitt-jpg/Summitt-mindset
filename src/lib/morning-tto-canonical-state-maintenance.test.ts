@@ -18,9 +18,16 @@ vi.mock("@/lib/v2-refresh-session", () => ({
   shouldAbandonStaleIdentityStep: shouldAbandonMock,
 }));
 
-vi.mock("@/lib/v2-commitment", () => ({
-  getActiveCommitment: getActiveCommitmentMock,
-}));
+const reloadOwnedCommitmentMock = vi.hoisted(() => vi.fn());
+
+vi.mock("@/lib/v2-commitment", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/v2-commitment")>();
+  return {
+    ...actual,
+    getActiveCommitment: getActiveCommitmentMock,
+    reloadOwnedCommitment: reloadOwnedCommitmentMock,
+  };
+});
 
 import { runMorningTtoPreSendCanonicalStateMaintenance } from "@/lib/morning-tto-canonical-state-maintenance";
 import type { ActiveV2CommitmentRow } from "@/lib/v2-commitment";
@@ -42,6 +49,7 @@ describe("runMorningTtoPreSendCanonicalStateMaintenance", () => {
     clearPendingMock.mockResolvedValue(false);
     abandonRefreshMock.mockResolvedValue(undefined);
     getActiveCommitmentMock.mockResolvedValue(null);
+    reloadOwnedCommitmentMock.mockImplementation(async (row: ActiveV2CommitmentRow) => row);
     parseRefreshSessionMock.mockReturnValue(null);
     shouldAbandonMock.mockReturnValue(false);
   });
@@ -66,6 +74,7 @@ describe("runMorningTtoPreSendCanonicalStateMaintenance", () => {
     const after = commitment({ pending_resolution_kind: null });
     clearPendingMock.mockResolvedValue(true);
     getActiveCommitmentMock.mockResolvedValue(after);
+    reloadOwnedCommitmentMock.mockResolvedValue(after);
 
     const result = await runMorningTtoPreSendCanonicalStateMaintenance({
       clerkUserId: "u1",
@@ -115,6 +124,7 @@ describe("runMorningTtoPreSendCanonicalStateMaintenance", () => {
     parseRefreshSessionMock.mockReturnValue(session);
     shouldAbandonMock.mockReturnValue(true);
     getActiveCommitmentMock.mockResolvedValue(after);
+    reloadOwnedCommitmentMock.mockResolvedValue(after);
 
     const result = await runMorningTtoPreSendCanonicalStateMaintenance({
       clerkUserId: "u1",

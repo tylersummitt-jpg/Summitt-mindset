@@ -93,6 +93,24 @@ describe("GoalBuilderClient app_edit", () => {
     expect(html).toContain("Parenting");
   });
 
+  it("lets start-from-current continue without a new area while onboarding still requires one", () => {
+    const src = fs.readFileSync(
+      path.join(process.cwd(), "src/components/GoalBuilderClient.tsx"),
+      "utf8"
+    );
+    expect(src).toContain("setStartedFromCurrentGoal(true)");
+    expect(src).toContain("const currentGoalKeepsItsArea = isAppEdit && startedFromCurrentGoal");
+    expect(src).toContain("if (!selectedAreaId && !currentGoalKeepsItsArea)");
+    expect(src).toContain("Boolean(selectedAreaId) || currentGoalKeepsItsArea");
+    const refine = fs.readFileSync(
+      path.join(process.cwd(), "src/app/dashboard/victory-room/goals/[goalId]/edit/edit-goal-client.tsx"),
+      "utf8"
+    );
+    expect(refine).toContain('operation: "refine"');
+    expect(refine).toContain("commitmentId: props.goalId");
+    expect(refine).not.toContain("selected_area_id");
+  });
+
   it("syncs draft to parent before onGoalReady", () => {
     const src = fs.readFileSync(
       path.join(process.cwd(), "src/components/GoalBuilderClient.tsx"),

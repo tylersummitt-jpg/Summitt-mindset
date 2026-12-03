@@ -8,7 +8,7 @@
  * - frozen audience snapshot for one Generate All operation
  * - COMPLETE skip on resume (do not regenerate successful machine currents)
  * - per-user Regenerate is a separate path (not this module)
- * - concurrency 2, chunk cap 8, soft time budget under maxDuration=300
+ * - bounded concurrency, chunk cap sized to the 180s budget, under maxDuration=300
  */
 
 import { MACHINE_NO_SEND_REASON_INTENTIONAL_SPACE } from "@/lib/sms-proactive-relationship-touch";
@@ -33,12 +33,18 @@ export type TtoGenerateAllSlot =
   | typeof SMS_DAILY_PRODUCTION_SEND_SLOT
   | typeof SMS_DAILY_EVENING_PREVIEW_SEND_SLOT;
 
-/** Hard per-request processed-user cap. */
-export const TTO_GENERATE_ALL_CHUNK_USER_CAP = 8 as const;
+/**
+ * Members started in one invocation. The 180s budget stops new starts earlier.
+ * 48 is the calculated room for a 25s member at concurrency 6, which is what a
+ * 2,500-member window needs per 5-minute run. It is not a measured rate.
+ */
+export const TTO_GENERATE_ALL_CHUNK_USER_CAP = 48 as const;
 /** Max concurrent Sol generate calls per chunk. */
-export const TTO_GENERATE_ALL_CONCURRENCY = 2 as const;
+export const TTO_GENERATE_ALL_CONCURRENCY = 6 as const;
 /** Soft wall-clock budget; do not start new users after this. */
 export const TTO_GENERATE_ALL_TIME_BUDGET_MS = 180_000 as const;
+/** Do not start another member when less than this remains. An in-flight member can finish. */
+export const TTO_GENERATE_START_RESERVE_MS = 45_000 as const;
 
 export type TtoGenerateAllMemberClass =
   | "pending"
@@ -540,7 +546,7 @@ export async function processGenerateAllChunk(args: {
   const { results, started } = await runPoolWithBudget({
     items: workQueue,
     concurrency,
-    shouldStop: () => nowMs() - startedMs >= timeBudgetMs,
+    shouldStop: () => nowMs() - startedMs >= timeBudgetMs - TTO_GENERATE_START_RESERVE_MS,
     worker: async (clerkUserId) => {
       const member = liveById.get(clerkUserId) ?? null;
       const outcome = await generateOneUser({

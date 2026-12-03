@@ -20,7 +20,10 @@ import { NonmemberRecoveryPanel } from "@/app/admin/nonmember-recovery-panel";
 import { ExperimentRegistryPanel } from "@/app/admin/experiment-registry";
 import type { EmailRepresentativeReport } from "@/lib/acquisition/email-representative-metrics";
 import type { OperatingSnapshot } from "@/lib/admin-operating-snapshot";
-import { formatCompleteRetentionFacts } from "@/lib/retention-intelligence";
+import {
+  formatCompleteRetentionFacts,
+  type RetentionProductFacts,
+} from "@/lib/retention-intelligence";
 import { formatYoureInVideoEngagement, type YoureInVideoEngagement } from "@/lib/youre-in-video";
 import { formatChurnSurveyLines } from "@/lib/churn-survey-facts";
 import type { CancellationCommentView } from "@/lib/cancellation-comments.server";
@@ -1094,6 +1097,90 @@ function BehaviorRetentionBlock({ report }: { report: BehaviorRetention }) {
   );
 }
 
+function MemberSuccessBlock({
+  facts,
+}: {
+  facts: RetentionProductFacts | undefined;
+}) {
+  if (!facts || facts.status === "not_in_report") {
+    return (
+      <p>
+        Member-success counts are not in this saved report. That is not zero. Generate the
+        report to include current goals, accountability outcomes, and texting preferences.
+      </p>
+    );
+  }
+  if (facts.status === "unavailable" && facts.activeGoalMembers == null) {
+    return (
+      <div className="space-y-2">
+        <p>{facts.reason ?? "Member-success counts could not be read. They are not zero."}</p>
+        <p>Time to first accepted coaching text: {facts.medianDaysToFirstAcceptedText}</p>
+        <p>Time to first coaching reply: {facts.medianDaysToFirstCoachingReply}</p>
+        <p>Time to first Goal Win: {facts.medianDaysToFirstGoalWin}</p>
+        <p>Time to first Proud Moment: {facts.medianDaysToFirstProudMoment}</p>
+        <p>
+          Texting preferences for those open Stripe chains, not on the day someone canceled: paused{" "}
+          {facts.pausedPreferenceMembers ?? "Not available"}, saved weekday schedule{" "}
+          {facts.savedScheduleMembers ?? "Not available"}, no saved schedule{" "}
+          {facts.defaultScheduleMembers ?? "Not available"}.
+        </p>
+      </div>
+    );
+  }
+  const goals = facts.activeGoalMembers;
+  return (
+    <div className="space-y-2">
+      <h3 className="font-medium text-gray-900">Member success now</h3>
+      {facts.reason ? <p>{facts.reason}</p> : null}
+      <p>
+        Current goal and texting counts use open Stripe paid chains. Goal events and
+        lifetime-memory exposure keep members who later canceled. A zero event count is not proof
+        the action never happened before that event existed.
+      </p>
+      {goals ? (
+        <p>
+          Open Stripe paid chains now, not former members and not Apple: none {goals.zero}, one{" "}
+          {goals.one}, two {goals.two}, three {goals.three}
+          {goals.more ? `, more than three ${goals.more}` : ""}. This includes past-due and paused
+          chains. It is not product access. Paused or saved goals, excluding deleted goals:{" "}
+          {facts.pausedGoalMembers ?? "Not available"}. Completed goals:{" "}
+          {facts.completedGoalMembers ?? "Not available"}.
+        </p>
+      ) : null}
+      {facts.goalEvents.map((row) => (
+        <p key={row.label}>
+          {row.label}: {row.members} members, {row.events} events.
+        </p>
+      ))}
+      <p>
+        Yes outcomes: {facts.yesMembers ?? "Not available"} members, {facts.yesEvents ?? "Not available"}{" "}
+        events. No outcomes: {facts.noMembers ?? "Not available"} members, {facts.noEvents ?? "Not available"}{" "}
+        events. Partial outcomes: {facts.partialMembers ?? "Not available"} members,{" "}
+        {facts.partialEvents ?? "Not available"} events. Members with outcomes on more than one
+        goal: {facts.membersWithOutcomesOnSeveralGoals ?? "Not available"}. Silence is not a miss.
+        There is no daily success percentage.
+      </p>
+      <p>Time to first yes after paid start: {facts.medianDaysToFirstYes}</p>
+      <p>Time to first accepted coaching text: {facts.medianDaysToFirstAcceptedText}</p>
+      <p>Time to first coaching reply: {facts.medianDaysToFirstCoachingReply}</p>
+      <p>Time to first Goal Win: {facts.medianDaysToFirstGoalWin}</p>
+      <p>Time to first Proud Moment: {facts.medianDaysToFirstProudMoment}</p>
+      <p>
+        Texting preferences for those open Stripe chains, not on the day someone canceled: paused{" "}
+        {facts.pausedPreferenceMembers ?? "Not available"}, saved weekday schedule{" "}
+        {facts.savedScheduleMembers ?? "Not available"}, no saved schedule{" "}
+        {facts.defaultScheduleMembers ?? "Not available"}.
+      </p>
+      <p>
+        Historical provider-accepted texts with a recorded lifetime-memory reference:{" "}
+        {facts.acceptedSendsWithLifetimeEvidence ?? "Not available"}. Accepted texts whose evidence
+        association is unknown: {facts.acceptedSendsWithoutLifetimeRecord ?? "Not available"}.{" "}
+        {facts.lifetimeReplyNote}
+      </p>
+    </div>
+  );
+}
+
 function RetentionGroupList({
   title,
   rows,
@@ -1181,17 +1268,21 @@ function RetentionBody({
           Copies the retention facts already on this page. It does not calculate a second report.
         </p>
       </div>
-      <p className="text-sm text-gray-600">
+      <p className="text-sm text-gray-800">
+        The date buttons change only the ten counts in the first grid. Those counts were read at{" "}
+        {snapshot.asOfLabel} for {snapshot.rangeLabel}. The survival rates and member-success
+        sections are the saved report
         {snapshot.retentionCohortCalculatedAt
-          ? `Retention cohorts calculated at ${snapshot.retentionCohortCalculatedAt}. Current counts above follow the selected date range.`
-          : "Retention cohorts have not been calculated. Current counts above follow the selected date range."}
+          ? ` calculated at ${snapshot.retentionCohortCalculatedAt}`
+          : ", which has not been calculated"}
+        . They do not follow the date range.
         {snapshot.retentionGenerationNote ? ` ${snapshot.retentionGenerationNote}` : ""}
       </p>
       <section className="grid gap-3 sm:grid-cols-2">
         <Metric
           label="Current paying members"
           value={r.payingMembers}
-          note="Existing active paid count. Apple grants are included when that count is available."
+          note="Live count for the selected date range. Apple grants are included when that count is available. The survival rates below are Stripe monthly only."
         />
         <Metric label="Trials that converted to paid" value={r.trialsConverted} />
         <Metric label="Cancelled during trial" value={r.cancelledDuringTrial} />
@@ -1311,18 +1402,38 @@ function RetentionBody({
           <>
             <h3 className="font-medium text-gray-900">Monthly retention</h3>
             <p>
-              Past-due and paused Stripe subscriptions can count as surviving here even when
-              product access is already off. Annual subscribers are not in these denominators.
-              Members who are not old enough are left out. Unknown is not churn.
+              This is Stripe subscription survival. A past-due or paused subscription can count
+              as still surviving even when the member cannot use the product. It is not a
+              measure of product access. Annual subscribers are not in these denominators.
+              Someone who has not reached the day is left out. Unknown is not churn. Apple and
+              Google are not in these rates.
             </p>
-            {intel.milestones
-              .filter((milestone) => milestone.days === 30 || milestone.days === 60 || milestone.days === 90)
-              .map((milestone) => (
+            {[14, 30, 60, 90, 120, 180, 365].map((day) => {
+              const milestone = intel.milestones.find((item) => item.days === day);
+              if (!milestone) {
+                return (
+                  <p key={day}>
+                    <span className="font-medium text-gray-900">Monthly day {day}: </span>
+                    Not in this saved report. That is not zero. Generate the report to include it.
+                  </p>
+                );
+              }
+              return (
                 <p key={milestone.label}>
                   <span className="font-medium text-gray-900">Monthly {milestone.label}: </span>
                   {milestone.rate}. {milestone.coverage}
                 </p>
-              ))}
+              );
+            })}
+
+            <MemberSuccessBlock facts={intel.productFacts} />
+            {intel.historyRemovedMembers != null && intel.historyRemovedMembers > 0 ? (
+              <p>
+                {intel.historyRemovedMembers} paid members completed account deletion. Their
+                missing product history is left out of the behavior comparisons. It is not
+                inactivity. Their names are not listed here.
+              </p>
+            ) : null}
 
             <h3 className="font-medium text-gray-900">Annual subscribers</h3>
             <p>
@@ -1441,6 +1552,11 @@ function RetentionBody({
             <BehaviorRetentionBlock report={intel.monthlyBehavior} />
             <BehaviorRetentionBlock report={intel.annualBehavior} />
             <h3 className="font-medium text-gray-900">Recorded wins in the first 30 paid days</h3>
+            <p>
+              This section counts active Goal Wins and active Proud Moments. The activity
+              section above can include hidden or non-active rows. Those are different counts.
+              A Goal Win is not proof that a scheduled accountability question was answered.
+            </p>
             <AchievementRetentionBlock
               report={intel.monthlyAchievement ?? achievementNotInReport("Monthly")}
             />

@@ -25,6 +25,8 @@ export async function runMorningTtoPostSendBookkeeping(args: {
   sentBody: string;
   messageSid: string;
   sentAt?: Date;
+  /** False keeps last-outbound memory and does not bind or clear the goal question. */
+  recordOpenQuestion?: boolean;
 }): Promise<{ ok: boolean; error?: string }> {
   const commitmentId = args.commitmentId.trim();
   const clerkUserId = args.clerkUserId.trim();
@@ -68,6 +70,7 @@ export async function runMorningTtoPostSendBookkeeping(args: {
 
   const sentAt = args.sentAt ?? new Date();
   // Exact sent body only. Do not invent expected-answer types.
+  const recordOpenQuestion = args.recordOpenQuestion !== false;
   const threadPlan = await planCommitmentSmsThreadMemoryFromOutbound({
     commitmentId,
     clerkUserId,
@@ -75,7 +78,8 @@ export async function runMorningTtoPostSendBookkeeping(args: {
     sentAt,
     messageSid,
     source: "daily_sms",
-    clearBindingOpenQuestion: true,
+    clearBindingOpenQuestion: recordOpenQuestion,
+    recordOpenQuestion,
   });
   let recordCheckSent = true;
   try {

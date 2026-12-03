@@ -527,6 +527,16 @@ export type TylerTextOverviewAdminDraftRow = {
    * Never remapped to no_draft_yet.
    */
   generationLinkageError?: boolean;
+  /** Active goals from the audience read. Empty is a completed read with none. Null means this row was not in that read. */
+  activeGoals?: Array<{ id: string; behaviorStatement: string }> | null;
+  /** Current preference row. Not evidence of an earlier schedule. */
+  textingPreferenceNote?: string | null;
+  /** Writer-referenced evidence ids stored on the generation. Null means not recorded. */
+  lifetimeEvidenceIdsUsed?: string[] | null;
+  /** Accepted-send evidence read from the send event, not from generation metadata. */
+  acceptedSendEvidenceNote?: string | null;
+  /** Older generation field. Accepted-send evidence is acceptedSendEvidenceNote. */
+  deliveredLifetimeEvidenceIds?: string[] | null;
   /** Member-local occurrence identity. Absent on ordinary historical audience rows. */
   occurrenceKey?: string | null;
   rowRole?: "scheduled_occurrence" | "historical_legacy";
@@ -581,6 +591,12 @@ export type TylerTextOverviewMorningBriefInterpreterPanel = {
   retrySucceeded: boolean | null;
   fallbackBriefUsed: boolean | null;
   parsedBrief: Record<string, unknown> | null;
+  /** Stored retrieval diagnostic. Null means this generation did not record one. */
+  lifetimeMemoryRetrieval?: Record<string, unknown> | null;
+  /** Candidates stored for the interpreter. Null means not recorded. */
+  lifetimeMemoryForInterpreter?: unknown;
+  /** Evidence stored for the writer. Null means not recorded. */
+  lifetimeMemoryForWriter?: unknown;
 };
 
 /** Phase 2D — stored Morning Sol writer forensic capture (generation-time only). */

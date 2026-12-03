@@ -2,10 +2,9 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   vrAccentLink,
-  vrBody,
   vrBodyMuted,
   vrLabel,
   vrSectionCard,
@@ -16,7 +15,6 @@ import {
   MANUAL_WIN_TITLE_MAX,
   parseManualWinKind,
   type ManualWinKind,
-  type ManualWinSeasonOption,
 } from "@/lib/v2-win-manual-fields";
 import { uploadVictoryMediaTempObject } from "@/lib/victory-media/browser-put-temp-upload";
 import {
@@ -37,13 +35,8 @@ type Props = {
   timeZone: string;
   initialOccurredOn: string;
   maxOccurredOn: string;
-  /** When set, Season is fixed (no picker). */
-  lockedSeason: {
-    seasonId: string;
-    seasonName: string;
-    goalLabel: string | null;
-  } | null;
-  seasonOptions: ManualWinSeasonOption[];
+  goals: { id: string; behaviorStatement: string }[];
+  goalsUnavailable: boolean;
   /** Where user came from for cancel link. */
   cancelHref: string;
 };
@@ -63,7 +56,7 @@ type PhotoFailureKind =
   | "generic";
 
 const inputClass =
-  "mt-2 w-full rounded-xl border border-white/15 bg-[#0a0e16] px-4 py-3 text-base text-stone-100 placeholder:text-stone-500 outline-none focus:border-amber-500/40";
+  "mt-2 w-full rounded-xl border border-white/15 bg-[#0a0e16] px-4 py-3 text-base text-stone-100 placeholder:text-stone-500 outline-none focus:border-[#FF892E]/40";
 
 const FILE_ACCEPT =
   "image/jpeg,image/png,image/webp,image/heic,image/heif,.jpg,.jpeg,.png,.webp,.heic,.heif";
@@ -108,7 +101,7 @@ export default function AddWinClient(props: Props) {
   const [title, setTitle] = useState("");
   const [details, setDetails] = useState("");
   const [occurredOn, setOccurredOn] = useState(props.initialOccurredOn);
-  const [seasonChoice, setSeasonChoice] = useState<string>("");
+  const [goalId, setGoalId] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   const [selectedPhoto, setSelectedPhoto] = useState<File | null>(null);
@@ -124,8 +117,6 @@ export default function AddWinClient(props: Props) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const previewUrlRef = useRef<string | null>(null);
 
-  const locked = props.lockedSeason != null;
-  const seasonSelectOptions = useMemo(() => props.seasonOptions, [props.seasonOptions]);
   const winLocked = savedWinId != null;
   const busy =
     busyPhase === "creating_win" ||
@@ -195,11 +186,8 @@ export default function AddWinClient(props: Props) {
   }
 
   function resolveNavDest(apiRedirect: string | undefined): string {
-    if (
-      locked &&
-      typeof apiRedirect === "string" &&
-      apiRedirect.startsWith("/dashboard/")
-    ) {
+    if (props.cancelHref.startsWith("/dashboard/")) return props.cancelHref;
+    if (typeof apiRedirect === "string" && apiRedirect.startsWith("/dashboard/")) {
       return apiRedirect;
     }
     return props.cancelHref;
@@ -304,6 +292,14 @@ export default function AddWinClient(props: Props) {
       setError("Choose Goal Win or Proud Moment.");
       return;
     }
+    if (winKind === "goal_win" && props.goalsUnavailable) {
+      setError("Your goals could not be loaded.");
+      return;
+    }
+    if (winKind === "goal_win" && !goalId) {
+      setError("Choose the goal this win belongs to.");
+      return;
+    }
 
     setBusyPhase("creating_win");
 
@@ -315,10 +311,8 @@ export default function AddWinClient(props: Props) {
         occurred_on: occurredOn,
         win_kind: winKind,
       };
-      if (locked && props.lockedSeason) {
-        body.season_id = props.lockedSeason.seasonId;
-      } else if (seasonChoice.trim()) {
-        body.season_id = seasonChoice.trim();
+      if (winKind === "goal_win") {
+        body.goal_id = goalId;
       }
 
       const res = await fetch("/api/v2/wins/manual", {
@@ -414,18 +408,6 @@ export default function AddWinClient(props: Props) {
 
       <h1 className={vrSectionTitle}>Add a Victory</h1>
 
-      {props.lockedSeason ? (
-        <div className="mt-4 rounded-xl border border-amber-500/20 bg-amber-500/5 px-4 py-3">
-          <p className={vrLabel}>Saving to</p>
-          <p className={`${vrBody} mt-1 font-medium text-stone-100`}>
-            {props.lockedSeason.seasonName}
-          </p>
-          {props.lockedSeason.goalLabel ? (
-            <p className={`${vrBodyMuted} mt-1`}>{props.lockedSeason.goalLabel}</p>
-          ) : null}
-        </div>
-      ) : null}
-
       <form onSubmit={onSave} className="mt-8 space-y-6">
         <fieldset>
           <legend className={vrLabel}>What kind of victory is this?</legend>
@@ -434,7 +416,7 @@ export default function AddWinClient(props: Props) {
               htmlFor="win-kind-goal"
               className={`flex cursor-pointer items-start gap-3 rounded-xl border px-4 py-3 ${
                 winKind === "goal_win"
-                  ? "border-amber-500/40 bg-amber-500/5"
+                  ? "border-[#FF892E]/40 bg-[#FF892E]/5"
                   : "border-white/15 bg-[#0a0e16]"
               }`}
             >
@@ -447,7 +429,7 @@ export default function AddWinClient(props: Props) {
                 checked={winKind === "goal_win"}
                 disabled={winLocked || busy}
                 onChange={(e) => setWinKind(parseManualWinKind(e.target.value))}
-                className="mt-1 h-4 w-4 shrink-0 accent-amber-500"
+                className="mt-1 h-4 w-4 shrink-0 accent-[#FF892E]"
               />
               <span>
                 <span className="block text-base font-medium text-stone-100">Goal Win</span>
@@ -460,7 +442,7 @@ export default function AddWinClient(props: Props) {
               htmlFor="win-kind-proud"
               className={`flex cursor-pointer items-start gap-3 rounded-xl border px-4 py-3 ${
                 winKind === "proud_moment"
-                  ? "border-amber-500/40 bg-amber-500/5"
+                  ? "border-[#FF892E]/40 bg-[#FF892E]/5"
                   : "border-white/15 bg-[#0a0e16]"
               }`}
             >
@@ -472,7 +454,7 @@ export default function AddWinClient(props: Props) {
                 checked={winKind === "proud_moment"}
                 disabled={winLocked || busy}
                 onChange={(e) => setWinKind(parseManualWinKind(e.target.value))}
-                className="mt-1 h-4 w-4 shrink-0 accent-amber-500"
+                className="mt-1 h-4 w-4 shrink-0 accent-[#FF892E]"
               />
               <span>
                 <span className="block text-base font-medium text-stone-100">Proud Moment</span>
@@ -543,7 +525,7 @@ export default function AddWinClient(props: Props) {
             accept={FILE_ACCEPT}
             disabled={winLocked || busy}
             onChange={(e) => onPhotoSelected(e.target.files)}
-            className={`${inputClass} file:mr-3 file:rounded-lg file:border-0 file:bg-amber-500/20 file:px-3 file:py-1.5 file:text-sm file:font-medium file:text-amber-50`}
+            className={`${inputClass} file:mr-3 file:rounded-lg file:border-0 file:bg-[#FF892E]/20 file:px-3 file:py-1.5 file:text-sm file:font-medium file:text-white`}
           />
           {selectedPhoto ? (
             <div className="mt-3 space-y-3">
@@ -563,7 +545,7 @@ export default function AddWinClient(props: Props) {
                   type="button"
                   onClick={() => clearPhotoSelection()}
                   disabled={busy}
-                  className="text-sm font-medium text-amber-300 underline decoration-amber-500/50 underline-offset-4 hover:text-amber-200 disabled:opacity-60"
+                  className="text-sm font-medium text-[#FF892E] underline decoration-[#FF892E]/50 underline-offset-4 hover:text-white disabled:opacity-60"
                 >
                   Remove photo
                 </button>
@@ -595,26 +577,35 @@ export default function AddWinClient(props: Props) {
           />
         </div>
 
-        {!locked ? (
+        {winKind === "goal_win" ? (
           <div>
-            <label htmlFor="win-season" className={vrLabel}>
-              Season <span className="font-normal text-stone-500">(optional)</span>
+            <label htmlFor="win-goal" className={vrLabel}>
+              Which goal?
             </label>
-            <select
-              id="win-season"
-              name="season_id"
-              value={seasonChoice}
-              onChange={(e) => setSeasonChoice(e.target.value)}
-              className={inputClass}
-              disabled={winLocked || busy}
-            >
-              <option value="">Not tied to a season</option>
-              {seasonSelectOptions.map((opt) => (
-                <option key={opt.seasonId} value={opt.seasonId}>
-                  {opt.pickerLabel.replace(/\n/g, " · ")}
-                </option>
-              ))}
-            </select>
+            {props.goalsUnavailable ? (
+              <p className="mt-2 text-sm text-red-300">Your goals could not be loaded.</p>
+            ) : props.goals.length === 0 ? (
+              <p className={`${vrBodyMuted} mt-2 text-sm`}>
+                You do not have a goal yet. A Proud Moment does not need one.
+              </p>
+            ) : (
+              <select
+                id="win-goal"
+                name="goal_id"
+                required
+                value={goalId}
+                onChange={(e) => setGoalId(e.target.value)}
+                className={inputClass}
+                disabled={winLocked || busy}
+              >
+                <option value="">Choose a goal</option>
+                {props.goals.map((goal) => (
+                  <option key={goal.id} value={goal.id}>
+                    {goal.behaviorStatement}
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
         ) : null}
 
@@ -626,7 +617,7 @@ export default function AddWinClient(props: Props) {
 
         {busyPhase === "win_saved_photo_failed" ? (
           <div
-            className="rounded-xl border border-amber-500/25 bg-amber-500/5 px-4 py-4"
+            className="rounded-xl border border-[#FF892E]/25 bg-[#FF892E]/5 px-4 py-4"
             role="alert"
           >
             <p className="text-base font-medium text-stone-100">Your Victory was saved.</p>
@@ -641,7 +632,7 @@ export default function AddWinClient(props: Props) {
                 type="button"
                 onClick={onRetryPhoto}
                 disabled={busy}
-                className="inline-flex w-full items-center justify-center rounded-xl border border-amber-500/40 bg-amber-500/15 px-5 py-3 text-base font-semibold text-amber-50 transition hover:bg-amber-500/25 disabled:opacity-60 sm:w-auto"
+                className="inline-flex w-full items-center justify-center rounded-xl border border-[#FF892E]/40 bg-[#FF892E]/15 px-5 py-3 text-base font-semibold text-white transition hover:bg-[#FF892E]/25 disabled:opacity-60 sm:w-auto"
               >
                 Retry photo
               </button>
@@ -659,7 +650,7 @@ export default function AddWinClient(props: Props) {
           <button
             type="submit"
             disabled={saveDisabled}
-            className="inline-flex w-full items-center justify-center rounded-xl border border-amber-500/40 bg-amber-500/15 px-5 py-3 text-base font-semibold text-amber-50 transition hover:bg-amber-500/25 disabled:opacity-60 sm:w-auto"
+            className="inline-flex w-full items-center justify-center rounded-xl border border-[#FF892E]/40 bg-[#FF892E]/15 px-5 py-3 text-base font-semibold text-white transition hover:bg-[#FF892E]/25 disabled:opacity-60 sm:w-auto"
           >
             {submitLabel}
           </button>

@@ -90,10 +90,19 @@ export function buildWinIdempotencyKey(args: {
 export { buildAccountabilityWinIdempotencyKey };
 
 function fallbackWinDisplayBody(groundedAction: string): string {
+  return displayBodyFromGroundedAction(groundedAction) ?? "Confirmed today's commitment follow-through";
+}
+
+/**
+ * Archival body for a recognized win whose interpreter left display_body null.
+ * Uses the grounded action only. Returns null rather than inventing a sentence.
+ */
+export function displayBodyFromGroundedAction(groundedAction: string): string | null {
   const t = groundedAction.replace(/\s+/g, " ").trim();
-  if (!t) return "Confirmed today's commitment follow-through";
+  if (!t) return null;
   if (t.length <= WIN_FIELD_LIMITS.display_body) return t;
-  return t.slice(0, WIN_FIELD_LIMITS.display_body).trimEnd();
+  const sliced = t.slice(0, WIN_FIELD_LIMITS.display_body).trimEnd();
+  return sliced || null;
 }
 
 function persistDisplayBodyFromCandidate(

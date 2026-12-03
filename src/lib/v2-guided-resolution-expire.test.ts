@@ -226,10 +226,12 @@ describe("inbound / daily wiring — expire clear before actionable gate", () =>
     const body = end > start ? route.slice(start, end) : route.slice(start, start + 2500);
 
     const clearIdx = body.indexOf("clearPendingResolutionIfExpired");
-    const actionableIdx = body.indexOf("isSmsInboundPendingResolutionActionable");
+    const earlyReturnIdx = body.indexOf(
+      "if (!isSmsInboundPendingResolutionActionable(c))",
+      clearIdx
+    );
     expect(clearIdx).toBeGreaterThan(-1);
-    expect(actionableIdx).toBeGreaterThan(-1);
-    expect(clearIdx).toBeLessThan(actionableIdx);
+    expect(earlyReturnIdx).toBeGreaterThan(clearIdx);
   });
 
   it("daily-sms-build uses unexpired pending gate (not expired pending_resolution)", () => {

@@ -129,8 +129,10 @@ describe("Victory Room loader policy", () => {
     expect(PAGE_SRC).not.toContain("VictoryPatReadSection");
     expect(PAGE_SRC).not.toContain("VictoryPatPrinciplesPlaceholder");
     expect(PAGE_SRC).not.toContain("buildDeterministicPatRead");
-    expect(PAGE_SRC).toContain("loadVictorySeasonListForRoom");
-    expect(PAGE_SRC).toContain("VictorySeasonsSection");
+    expect(PAGE_SRC).toContain("readActiveGoals");
+    expect(PAGE_SRC).toContain("readCoachedGoalCap");
+    expect(PAGE_SRC).not.toContain("loadVictorySeasonListForRoom");
+    expect(PAGE_SRC).not.toContain("VictorySeasonsSection");
     expect(PAGE_SRC).not.toContain("VictorySeasonsPreviewSection");
     expect(PAGE_SRC).not.toContain("loadPriorChaptersView");
     expect(PAGE_SRC).not.toContain("VictoryArchiveSection");

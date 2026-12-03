@@ -181,7 +181,7 @@ describe("commit 3 — manual Pat answer email notify wire", () => {
     const get = src.slice(src.indexOf("export async function GET(req: Request)"));
     expect(get).toContain('.in("status", ["pending", "failed", "reply_ready"])');
     expect(get.match(/\.in\("status", \["pending", "failed", "reply_ready"\]\)/g)?.length).toBe(
-      2
+      1
     );
     expect(src).toContain("const MAX_ATTEMPTS = 25");
   });

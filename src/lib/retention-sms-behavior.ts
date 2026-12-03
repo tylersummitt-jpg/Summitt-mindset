@@ -7,6 +7,7 @@ import {
   resolveSendEventSentAtMs,
 } from "@/lib/tyler-text-overview-reply-report";
 import { SMS_DAILY_PRODUCTION_SEND_SLOT } from "@/lib/tyler-text-overview-types";
+import { isSmsComplianceOnlyInbound } from "@/lib/v2-commitment-sms-thread-memory";
 
 export const SMS_COACHING_GAP =
   "Coaching texts could not be fully read. They are not shown as zero.";
@@ -18,9 +19,9 @@ export const SMS_INBOUND_GAP =
 export const COACHING_REPLY_SIGNAL = "coaching_reply";
 export const COACHING_REPLY_LABEL = "Reply to a morning or evening coaching text";
 export const ANY_INBOUND_LABEL =
-  "Any inbound SMS, including messages that are not a reply to a coaching text";
+  "Inbound SMS that is not only a compliance message. This is not a confirmed reply to a coaching text.";
 
-const COACHING_LABEL = "Coaching text accepted by the provider";
+const COACHING_LABEL = "Coaching text accepted by the provider. Accepted is not confirmed delivery.";
 const MORNING_LABEL = "Morning coaching text accepted by the provider";
 
 /**
@@ -65,7 +66,9 @@ export function smsBehaviorFromRows(args: {
     for (const row of args.inbound) {
       const clerkUserId = text(row.clerk_user_id);
       const atMs = isoMs(row.received_at);
+      const body = text(row.raw_body) ?? "";
       if (!clerkUserId || atMs == null) continue;
+      if (isSmsComplianceOnlyInbound(body)) continue;
       hits.push({ clerkUserId, atMs, signal: "reply" });
     }
   }

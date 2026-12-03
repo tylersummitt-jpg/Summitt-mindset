@@ -84,7 +84,7 @@ describe("admin manual Pat answers wire", () => {
     expect(cron).toContain('.in("status", ["pending", "failed", "reply_ready"])');
     expect(
       cron.match(/\.in\("status", \["pending", "failed", "reply_ready"\]\)/g)?.length
-    ).toBe(2);
+    ).toBe(1);
   });
 
   it("25: manual Pat stays off the coaching writers and the retired weekly sender", () => {

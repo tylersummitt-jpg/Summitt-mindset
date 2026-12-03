@@ -19,13 +19,14 @@ describe("inbound Sol D1 schema extras", () => {
     expect(inbound.required).toEqual(
       expect.arrayContaining([
         "pending_photo_relation",
-        "meaningful_win",
+        "accomplishments",
         "durable_user_evidence",
       ])
     );
     expect(inbound.properties.pending_photo_relation.required).toEqual([
       "relation",
       "target_win_id",
+      "target_grounded_action",
     ]);
     expect(inbound.properties.pending_photo_relation.properties.relation.enum).toEqual([
       "none",
@@ -43,13 +44,7 @@ describe("inbound Sol D1 schema extras", () => {
       answer_priority: "normal",
       coaching_after_answer: "no",
       user_is_correcting_coach: false,
-      accountability_interpretation: {
-        relevance: "unrelated",
-        outcome: "not_applicable",
-        confidence: "high",
-        evidence: "hello",
-      },
-      meaningful_win: null,
+      accomplishments: [],
     });
     expect(extras?.pending_photo_relation).toEqual(
       EMPTY_INBOUND_SOL_PENDING_PHOTO_RELATION
@@ -61,13 +56,7 @@ describe("inbound Sol D1 schema extras", () => {
       answer_priority: "normal",
       coaching_after_answer: "no",
       user_is_correcting_coach: false,
-      accountability_interpretation: {
-        relevance: "unrelated",
-        outcome: "not_applicable",
-        confidence: "high",
-        evidence: "hiking",
-      },
-      meaningful_win: null,
+      accomplishments: [],
       pending_photo_relation: {
         relation: "current_turn_win",
         target_win_id: "cccccccc-3333-4333-8333-333333333333",
@@ -76,6 +65,7 @@ describe("inbound Sol D1 schema extras", () => {
     expect(extras?.pending_photo_relation).toEqual({
       relation: "current_turn_win",
       target_win_id: null,
+      target_grounded_action: null,
     });
   });
 
@@ -130,15 +120,18 @@ describe("inbound Sol win_presentation extras", () => {
       answer_priority: "normal",
       coaching_after_answer: "no",
       user_is_correcting_coach: false,
-      accountability_interpretation: {
-        relevance: "central",
-        outcome: "completed",
-        confidence: "high",
-        evidence: "yes",
-      },
-      meaningful_win: null,
+      accomplishments: [
+        {
+          kind: "goal_win",
+          goal_id: "c1",
+          attribution: "independent",
+          outcome: "completed",
+          confidence: "high",
+          evidence: "yes",
+        },
+      ],
     });
-    expect(missing?.accountability_interpretation.outcome).toBe("completed");
+    expect(missing?.accomplishments[0]?.outcome).toBe("completed");
     expect(missing?.win_presentation).toEqual({
       accountability_trophy_title: null,
       life_trophy_title: null,
@@ -152,16 +145,19 @@ describe("inbound Sol win_presentation extras", () => {
       answer_priority: "normal",
       coaching_after_answer: "no",
       user_is_correcting_coach: false,
-      accountability_interpretation: {
-        relevance: "central",
-        outcome: "completed",
-        confidence: "high",
-        evidence: "yes",
-      },
-      meaningful_win: null,
+      accomplishments: [
+        {
+          kind: "goal_win",
+          goal_id: "c1",
+          attribution: "independent",
+          outcome: "completed",
+          confidence: "high",
+          evidence: "yes",
+        },
+      ],
       win_presentation: "nope",
     });
-    expect(malformed?.accountability_interpretation.outcome).toBe("completed");
+    expect(malformed?.accomplishments[0]?.outcome).toBe("completed");
     expect(malformed?.win_presentation.accountability_trophy_title).toBeNull();
     expect(malformed?.win_presentation.accountability_supporting_quote).toBeNull();
     expect(malformed?.win_presentation.life_supporting_quote).toBeNull();
@@ -174,13 +170,16 @@ describe("inbound Sol win_presentation extras", () => {
       answer_priority: "normal",
       coaching_after_answer: "no",
       user_is_correcting_coach: false,
-      accountability_interpretation: {
-        relevance: "central",
-        outcome: "completed",
-        confidence: "high",
-        evidence: "yes",
-      },
-      meaningful_win: null,
+      accomplishments: [
+        {
+          kind: "goal_win",
+          goal_id: "c1",
+          attribution: "independent",
+          outcome: "completed",
+          confidence: "high",
+          evidence: "yes",
+        },
+      ],
       win_presentation: {
         accountability_trophy_title: "Lifted Weights",
         life_trophy_title: null,
@@ -188,7 +187,7 @@ describe("inbound Sol win_presentation extras", () => {
         life_supporting_quote: "Going to church with Brooke and the kids!",
       },
     });
-    expect(parsed?.accountability_interpretation.outcome).toBe("completed");
+    expect(parsed?.accomplishments[0]?.outcome).toBe("completed");
     expect(parsed?.win_presentation.accountability_trophy_title).toBe("Lifted Weights");
     expect(parsed?.win_presentation.accountability_supporting_quote).toBeNull();
     expect(parsed?.win_presentation.life_supporting_quote).toBe(
@@ -201,17 +200,25 @@ describe("inbound Sol win_presentation extras", () => {
       answer_priority: "normal",
       coaching_after_answer: "no",
       user_is_correcting_coach: false,
-      accountability_interpretation: {
-        relevance: "central",
-        outcome: "completed",
-        confidence: "high",
-        evidence: "yes",
-      },
-      meaningful_win: {
-        present: true,
-        grounded_action: "Rocky caught his first fish",
-        relationship: "life",
-      },
+      accomplishments: [
+        {
+          kind: "goal_win",
+          goal_id: "c1",
+          attribution: "independent",
+          outcome: "completed",
+          confidence: "high",
+          evidence: "yes",
+        },
+        {
+          kind: "proud_moment",
+          goal_id: null,
+          attribution: "independent",
+          outcome: "completed",
+          confidence: "high",
+          evidence: "Rocky caught his first fish",
+          grounded_action: "Rocky caught his first fish",
+        },
+      ],
       win_presentation: {
         accountability_trophy_title: "Lifted Weights",
         life_trophy_title: "Rocky Caught His First Fish",
@@ -221,8 +228,8 @@ describe("inbound Sol win_presentation extras", () => {
         life_detail: `too long ${"x".repeat(240)}`,
       },
     });
-    expect(parsed?.accountability_interpretation.outcome).toBe("completed");
-    expect(parsed?.meaningful_win?.relationship).toBe("life");
+    expect(parsed?.accomplishments[0]?.outcome).toBe("completed");
+    expect(parsed?.accomplishments[1]?.kind).toBe("proud_moment");
     expect(parsed?.win_presentation.accountability_detail).toBeNull();
     expect(parsed?.win_presentation.life_detail).toBeNull();
     expect(parsed?.win_presentation.accountability_trophy_title).toBe("Lifted Weights");
@@ -231,10 +238,10 @@ describe("inbound Sol win_presentation extras", () => {
   it("inbound extras appendix echoes Phase 2A meaningful_win capture law", () => {
     const appendix = buildInboundSolBriefExactContractPromptAppendix();
     expect(appendix).toContain(
-      "meaningful_win: null OR { present: true, grounded_action, relationship: goal | mixed | life | unclear }"
+      "proud_moment is a distinct positive or affirming life moment worth preserving on its own"
     );
     expect(appendix).toContain(
-      "For a normal Current Goal completion by itself, prefer meaningful_win = null; accountability already creates the Goal Win. relationship=life is only for a distinct positive or affirming life moment worth preserving independently of the Goal Win, including meaningful experiences or other-person milestones; it is not for a generic mood, plan, logistical fact, ordinary status update, polite response, distressing news, sensitive third-party disclosure, or merely added detail about a Proud Moment already captured or clearly discussed in the recent conversation. After applying those exclusions, if a grounded positive or affirming life moment plausibly seems worth preserving and the choice is genuinely close, lean toward relationship=life rather than discarding it merely because the moment is ordinary."
+      "Do not turn a plan, an attempt, silence, a question, a correction, or an ordinary update into a goal_win, proud_moment, missed, or partial."
     );
     expect(appendix).not.toContain("When unsure, prefer null.");
     expect(appendix).not.toContain(
@@ -246,7 +253,9 @@ describe("inbound Sol win_presentation extras", () => {
     const appendix = buildInboundSolBriefExactContractPromptAppendix();
     expect(appendix).toContain("win_presentation");
     expect(appendix).toContain("does NOT determine whether a Win exists");
-    expect(appendix).toContain("Do not rewrite grounded_action to trophy chrome");
+    expect(appendix).toContain(
+      "grounded_action stays evidence language, not trophy chrome"
+    );
     expect(appendix).toContain("short archival event headline");
     expect(appendix).toContain("Preserve grounded names, numbers, durations, and milestones");
     expect(appendix).toContain("Do not strip meaningful specificity just to make the title shorter");
@@ -273,7 +282,10 @@ describe("inbound Sol win_presentation extras", () => {
     expect(appendix).toContain("Quotes are presentation, not Win truth");
     expect(appendix).toContain("Do not paraphrase");
     expect(appendix).toContain("Do not infer text from an image");
-    expect(appendix).toContain("Do not copy one quote onto both Wins");
+    expect(appendix).toContain("accountability_supporting_quote must be null");
+    expect(appendix).toContain(
+      "A proud moment quote goes on that accomplishment's supporting_quote."
+    );
     expect(appendix).toContain('Bare "yes" / "Yep" → null');
     expect(appendix).toContain("He talked about it the entire boat ride home.");
     expect(appendix).toContain("FINALLY hit 300 on deadlift today!!!");
@@ -290,14 +302,27 @@ function extrasBase(overrides: Record<string, unknown> = {}) {
   return {
     answer_priority: "normal",
     coaching_after_answer: "no",
+    requires_pat_personal_knowledge: "unknown",
     user_is_correcting_coach: false,
-    accountability_interpretation: {
-      relevance: "unrelated",
-      outcome: "not_applicable",
-      confidence: "high",
-      evidence: "hello",
+    accomplishments: [],
+    pending_photo_relation: {
+      relation: "none",
+      target_win_id: null,
+      target_grounded_action: null,
     },
-    meaningful_win: null,
+    durable_user_evidence: null,
+    win_presentation: {
+      accountability_trophy_title: null,
+      life_trophy_title: null,
+      accountability_supporting_quote: null,
+      life_supporting_quote: null,
+      accountability_detail: null,
+      life_detail: null,
+    },
+    coach_relationship_memory_changes: null,
+    future_context_changes: null,
+    memory_boundary: null,
+    likely_all_proactive_sms_stop: "no",
     ...overrides,
   };
 }

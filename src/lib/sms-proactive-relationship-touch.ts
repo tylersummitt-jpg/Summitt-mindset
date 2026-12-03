@@ -140,6 +140,7 @@ async function fetchSendEventRows(args: {
     .from(args.table)
     .select(args.select)
     .eq("clerk_user_id", args.clerkUserId)
+    .or("status.eq.sent,status.eq.delivered,status.eq.success,message_sid.not.is.null")
     .order("created_at", { ascending: args.ascending })
     .limit(CLOCK_ROW_LIMIT);
 

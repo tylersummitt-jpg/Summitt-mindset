@@ -61,6 +61,8 @@ export type GoalBuilderAppEditDraft = {
   generatedGoals: { title: string; behaviorStatement: string }[];
   weakAccept: boolean;
   warnMessage: string | null;
+  /** App edit only. The current goal already has its area and id. */
+  startedFromCurrentGoal?: boolean;
 };
 
 export type GoalBuilderClientProps = {
@@ -160,6 +162,9 @@ export default function GoalBuilderClient({
   const [weakAccept, setWeakAccept] = useState(() =>
     isAppEdit && appEditDraft ? appEditDraft.weakAccept : initialWeakAccept
   );
+  const [startedFromCurrentGoal, setStartedFromCurrentGoal] = useState(
+    () => isAppEdit && appEditDraft?.startedFromCurrentGoal === true
+  );
   const [warnMessage, setWarnMessage] = useState<string | null>(() =>
     isAppEdit && appEditDraft ? appEditDraft.warnMessage : (initialWarnMessage ?? null)
   );
@@ -193,15 +198,18 @@ export default function GoalBuilderClient({
       generatedGoals,
       weakAccept,
       warnMessage,
+      startedFromCurrentGoal,
     };
   }
+
+  const currentGoalKeepsItsArea = isAppEdit && startedFromCurrentGoal;
 
   function runValidation(): { blocked: boolean; code: OnboardingDiagnosticErrorCode | null } {
     setError(null);
     setWarnMessage(null);
 
-    if (!selectedAreaId) {
-      setError(isAppEdit ? "Choose a focus area." : "Choose a focus area.");
+    if (!selectedAreaId && !currentGoalKeepsItsArea) {
+      setError("Choose a focus area.");
       return { blocked: true, code: "missing_focus" };
     }
 
@@ -305,6 +313,7 @@ export default function GoalBuilderClient({
     setGeneratedGoals([]);
     setWarnMessage(null);
     setWeakAccept(false);
+    setStartedFromCurrentGoal(true);
   }
 
   function selectFocusArea(id: GoalFocusAreaId) {
@@ -412,7 +421,7 @@ export default function GoalBuilderClient({
   }
 
   const canContinue =
-    Boolean(selectedAreaId) &&
+    (Boolean(selectedAreaId) || currentGoalKeepsItsArea) &&
     title.trim().length > 0 &&
     behaviorStatement.trim().length > 0 &&
     !(Boolean(warnMessage) && !weakAccept);

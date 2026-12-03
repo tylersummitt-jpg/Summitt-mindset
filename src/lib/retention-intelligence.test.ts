@@ -76,7 +76,7 @@ describe("paid retention cohorts", () => {
         spells: [spell({ id: "s1", clerkUserId: "user_new", paidStartMs: daysAgo(20) })],
       })
     );
-    const d30 = report.milestones[0];
+    const d30 = report.milestones.find((row) => row.label === "D30");
     expect(d30?.immature).toBe(1);
     expect(d30?.ended).toBe(0);
     expect(d30?.retained).toBe(0);
@@ -92,17 +92,26 @@ describe("paid retention cohorts", () => {
         ],
       })
     );
-    expect(report.milestones.map((row) => row.label)).toEqual(["D30", "D60", "D90", "D180", "D365"]);
-    const d30 = report.milestones[0];
+    expect(report.milestones.map((row) => row.label)).toEqual([
+      "D14",
+      "D30",
+      "D60",
+      "D90",
+      "D120",
+      "D180",
+      "D365",
+    ]);
+    const d30 = report.milestones.find((row) => row.label === "D30");
     expect(d30?.retained).toBe(1);
     expect(d30?.ended).toBe(1);
     expect(d30?.rate).toBe("50% (1 of 2)");
-    const d60 = report.milestones[1];
+    const d60 = report.milestones.find((row) => row.label === "D60");
     expect(d60?.retained).toBe(1);
     expect(d60?.immature).toBe(1);
     expect(d60?.rate).toBe("100% (1 of 1)");
-    expect(report.milestones[4]?.immature).toBe(2);
-    expect(report.milestones[4]?.rate).toBe("Not available");
+    const d365 = report.milestones.find((row) => row.label === "D365");
+    expect(d365?.immature).toBe(2);
+    expect(d365?.rate).toBe("Not available");
   });
 
   it("marks an ended subscription with no end time as unknown", () => {
@@ -256,9 +265,10 @@ describe("paid retention cohorts", () => {
         ],
       })
     );
-    expect(report.milestones[0]?.rejoined).toBe(1);
-    expect(report.milestones[0]?.retained).toBe(0);
-    expect(report.milestones[0]?.coverage).toContain("not continuously retained");
+    const d30 = report.milestones.find((row) => row.label === "D30");
+    expect(d30?.rejoined).toBe(1);
+    expect(d30?.retained).toBe(0);
+    expect(d30?.coverage).toContain("not continuously retained");
     expect(report.activeCount).toBe(1);
     expect(report.memberRequested).toBe(1);
   });
@@ -612,11 +622,14 @@ describe("monthly and annual separation", () => {
         spells: [spell({ id: "young", clerkUserId: "user_young", paidStartMs: daysAgo(45) })],
       })
     );
-    expect(report.milestones[0]?.immature).toBe(0);
-    expect(report.milestones[0]?.retained).toBe(1);
-    expect(report.milestones[1]?.immature).toBe(1);
-    expect(report.milestones[1]?.rate).toBe("Not available");
-    expect(report.milestones[2]?.immature).toBe(1);
+    const d30 = report.milestones.find((row) => row.label === "D30");
+    const d60 = report.milestones.find((row) => row.label === "D60");
+    const d90 = report.milestones.find((row) => row.label === "D90");
+    expect(d30?.immature).toBe(0);
+    expect(d30?.retained).toBe(1);
+    expect(d60?.immature).toBe(1);
+    expect(d60?.rate).toBe("Not available");
+    expect(d90?.immature).toBe(1);
   });
 
   it("counts continuing, ended, and unknown annual members without calling them churned monthly", () => {
@@ -699,7 +712,15 @@ describe("monthly and annual separation", () => {
     expect(report.engagementNote).toContain("left out of these percentages");
     expect(report.engagementNote).toContain("October 28, 2026");
     expect(report.engagementNote).toContain("not zero use");
-    expect(report.milestones.map((row) => row.label)).toEqual(["D30", "D60", "D90", "D180", "D365"]);
+    expect(report.milestones.map((row) => row.label)).toEqual([
+      "D14",
+      "D30",
+      "D60",
+      "D90",
+      "D120",
+      "D180",
+      "D365",
+    ]);
     expect(report.milestones[0]?.retained).toBe(1);
     const text = formatRetentionIntelligence(report).join("\n");
     expect(text).toContain("Coaching texts could not be fully read");
@@ -795,7 +816,7 @@ describe("retention page boundaries", () => {
     expect(server).not.toContain("Coaching text delivered");
     expect(server).toContain("smsBehaviorFromRows");
     const behavior = readFileSync(join(root, "src/lib/retention-sms-behavior.ts"), "utf8");
-    expect(behavior).toContain("Any inbound SMS");
+    expect(behavior).toContain("not only a compliance message");
     expect(behavior).toContain("acceptedSendSignalIds");
     expect(behavior).toContain("attributeMorningEveningReplies");
   });

@@ -53,14 +53,21 @@ export async function POST(req: Request) {
       });
     }
 
-    const { data: existingActive } = await supabaseServer
+    const { count: existingActiveCount, error: existingActiveError } = await supabaseServer
       .from("v2_commitment")
-      .select("id")
+      .select("id", { count: "exact", head: true })
       .eq("clerk_user_id", userId)
       .eq("status", "active")
-      .maybeSingle();
+      .is("member_deleted_at", null);
 
-    if (existingActive?.id) {
+    if (existingActiveError) {
+      await note("save_failed", "conflict");
+      return new Response(JSON.stringify({ error: "Could not check your commitment." }), {
+        status: 503,
+      });
+    }
+
+    if ((existingActiveCount ?? 0) > 0) {
       await note("save_failed", "conflict");
       return new Response(
         JSON.stringify({

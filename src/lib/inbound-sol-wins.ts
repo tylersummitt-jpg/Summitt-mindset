@@ -63,8 +63,10 @@ export function buildSolInboundWinPlanInput(args: {
   inbound: InboundSolBriefExtras;
   inboundText: string;
 }): SolInboundWinPlanInput {
-  const win = args.inbound.meaningful_win;
-  if (!win || win.relationship !== "life") {
+  const win = args.inbound.accomplishments.find(
+    (item) => item.kind === "proud_moment" && item.outcome === "completed" && item.grounded_action
+  );
+  if (!win || !win.grounded_action) {
     return {
       recognition: emptyRecognition(),
       equivalenceByOrdinal: {},
@@ -79,6 +81,10 @@ export function buildSolInboundWinPlanInput(args: {
     },
     equivalenceByOrdinal: { 0: "distinct" },
   };
+}
+
+function insertedEventId(result: InboundOutcomePersistResult): string | null {
+  return result.status === "inserted" ? result.eventId : null;
 }
 
 function persistedUserYes(
@@ -96,7 +102,9 @@ export function solWinDisplayTitleOverrides(inbound: InboundSolBriefExtras): {
   independent: string | null;
 } {
   const presentation = inbound.win_presentation;
-  const hasLife = inbound.meaningful_win?.relationship === "life";
+  const hasLife = inbound.accomplishments.some(
+    (item) => item.kind === "proud_moment" && item.outcome === "completed"
+  );
   return {
     accountability: normalizeSolTrophyTitle(presentation?.accountability_trophy_title),
     independent: hasLife ? normalizeSolTrophyTitle(presentation?.life_trophy_title) : null,
@@ -109,7 +117,9 @@ export function solWinSupportingQuoteOverrides(inbound: InboundSolBriefExtras): 
   independent: string | null;
 } {
   const presentation = inbound.win_presentation;
-  const hasLife = inbound.meaningful_win?.relationship === "life";
+  const hasLife = inbound.accomplishments.some(
+    (item) => item.kind === "proud_moment" && item.outcome === "completed"
+  );
   return {
     accountability: presentation?.accountability_supporting_quote ?? null,
     independent: hasLife ? presentation?.life_supporting_quote ?? null : null,
@@ -122,7 +132,9 @@ export function solWinDisplayBodyOverrides(inbound: InboundSolBriefExtras): {
   independent: string | null;
 } {
   const presentation = inbound.win_presentation;
-  const hasLife = inbound.meaningful_win?.relationship === "life";
+  const hasLife = inbound.accomplishments.some(
+    (item) => item.kind === "proud_moment" && item.outcome === "completed"
+  );
   return {
     accountability: presentation?.accountability_detail ?? null,
     independent: hasLife ? presentation?.life_detail ?? null : null,
@@ -182,8 +194,7 @@ export async function persistSolInboundWins(args: {
       clerkUserId: args.clerkUserId,
       messageSid: args.messageSid,
       sourceMessageId: null,
-      userYesEventId:
-        args.persistResult.status === "inserted" ? args.persistResult.eventId : null,
+      userYesEventId: insertedEventId(args.persistResult),
       commitmentId: args.commitmentId,
       occurredAtIso: args.occurredAtIso,
       effectiveAsk: args.effectiveAsk,
@@ -213,15 +224,13 @@ export async function persistSolInboundWins(args: {
     return result;
   }
 
-  if (args.inbound.meaningful_win?.relationship !== "life") {
-    return null;
-  }
-  if (!winPlan.recognition?.has_win) {
+  const lifeRecognition = winPlan.recognition;
+  if (!lifeRecognition || !lifeRecognition.has_win) {
     return null;
   }
 
   const recognition = recognitionWithLifePresentation({
-    recognition: winPlan.recognition,
+    recognition: lifeRecognition,
     lifeTitle: titles.independent,
     lifeQuote: quotes.independent,
     lifeDetail: bodies.independent,

@@ -17,6 +17,13 @@ vi.mock("@/lib/v2-commitment", () => ({
   getActiveCommitment: (...args: unknown[]) => getActiveCommitmentMock(...args),
 }));
 
+vi.mock("@/lib/v2-goal-operations", () => ({
+  readActiveGoals: async () => {
+    const row = await getActiveCommitmentMock();
+    return { ok: true, goals: row?.id ? [{ id: row.id }] : [] };
+  },
+}));
+
 vi.mock("@/lib/v2-coaching-memory", () => ({
   recomputeV2CoachingMemory: (...args: unknown[]) => recomputeMock(...args),
 }));

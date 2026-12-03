@@ -1,7 +1,51 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+const { recordAccomplishments, recordAccomplishmentsDefault } = vi.hoisted(() => {
+  const recordAccomplishmentsDefault = async (args: { items: Array<Record<string, unknown>> }) => ({
+    status: "completed" as "completed",
+    items: args.items.map((item, index) => ({
+      status: "recorded" as "recorded" | "replayed",
+      outcome: "recorded" as "recorded" | "replayed",
+      index,
+      winId: item.kind === "missed" || item.kind === "partial" ? null : `win-${index}`,
+      eventId: item.kind === "proud_moment" ? null : `event-${index}`,
+      commitmentId: typeof item.commitmentId === "string" ? item.commitmentId : null,
+      occurredAt: typeof item.occurredAt === "string" ? item.occurredAt : "2026-08-18T16:00:00.000Z",
+      winStatus: item.kind === "missed" || item.kind === "partial" ? null : ("active" as const),
+      winKind: item.kind === "goal_win" || item.kind === "proud_moment" ? item.kind : null,
+      idempotencyKey: typeof item.accomplishmentId === "string" ? item.accomplishmentId : `acc-${index}`,
+    })),
+  });
+  return {
+    recordAccomplishments: vi.fn(recordAccomplishmentsDefault),
+    recordAccomplishmentsDefault,
+  };
+});
+
+vi.mock("@/lib/v2-accomplishment-persist", () => ({
+  recordAccomplishments,
+}));
+
 vi.mock("@/lib/supabase-server", () => ({
-  supabaseServer: { from: vi.fn() },
+  supabaseServer: {
+    from: vi.fn(() => {
+      const builder = {
+        select: () => builder,
+        update: () => builder,
+        eq: () => builder,
+        is: () => builder,
+        or: () => builder,
+        maybeSingle: async () => ({
+          data: { message_sid: "SM_TEST", accepted_coaching_decision: null },
+          error: null,
+        }),
+        then: (resolve: (value: { data: null; error: null }) => void) =>
+          resolve({ data: null, error: null }),
+      };
+      return builder;
+    }),
+    rpc: vi.fn(async () => ({ data: 1, error: null })),
+  },
 }));
 
 import type { ActiveV2CommitmentRow } from "@/lib/v2-commitment";
@@ -172,11 +216,109 @@ const commitment = {
   title: "Lift",
 } as ActiveV2CommitmentRow;
 
+function recordedItems(): Array<Record<string, unknown>> {
+  return recordAccomplishments.mock.calls.flatMap(
+    (call) => (call[0] as { items: Array<Record<string, unknown>> }).items
+  );
+}
+
+function returnProudMomentWin(winId: string) {
+  recordAccomplishments.mockImplementation(async (args) => {
+    const result = await recordAccomplishmentsDefault(args);
+    return {
+      ...result,
+      items: result.items.map((item) =>
+        item.winKind === "proud_moment" ? { ...item, winId } : item
+      ),
+    };
+  });
+}
+
 function brief(
-  overrides: Partial<InboundCoachingBriefV1["inbound"]> = {},
+  overrides: Partial<InboundCoachingBriefV1["inbound"]> & {
+    accountability_interpretation?: {
+      relevance?: string;
+      outcome?: string;
+      confidence?: string;
+      evidence?: string;
+    };
+    meaningful_win?: unknown;
+  } = {},
   continuityOverrides: Partial<InboundCoachingBriefV1["conversation_continuity"]> = {}
 ): InboundCoachingBriefV1 {
-  const { likely_all_proactive_sms_stop, ...inboundRest } = overrides;
+  const {
+    likely_all_proactive_sms_stop,
+    accountability_interpretation: legacyAccountability,
+    meaningful_win: legacyWin,
+    pending_photo_relation: photoRelation,
+    accomplishments: suppliedAccomplishments,
+    ...inboundRest
+  } = overrides;
+  const legacy =
+    legacyAccountability ??
+    (suppliedAccomplishments
+      ? null
+      : {
+          relevance: "central",
+          outcome: "completed",
+          confidence: "high",
+          evidence: "Got the whole thing finished before lunch.",
+        });
+  const goalAccomplishment: InboundCoachingBriefV1["inbound"]["accomplishments"] = [];
+  if (
+    !suppliedAccomplishments &&
+    legacy &&
+    (legacy.relevance === "central" || legacy.relevance === "related") &&
+    (legacy.outcome === "completed" || legacy.outcome === "missed" || legacy.outcome === "partial")
+  ) {
+    const outcome = legacy.outcome;
+    goalAccomplishment.push({
+      kind: outcome === "completed" ? "goal_win" : outcome === "missed" ? "missed" : "partial",
+      goal_id: "c1",
+      attribution: "accountability_reply",
+      existing_win_id: null,
+      outcome,
+      confidence:
+        legacy.confidence === "high" || legacy.confidence === "medium" ? legacy.confidence : "low",
+      evidence: legacy.evidence ?? "",
+      grounded_action: legacy.evidence ?? null,
+      question_text: null,
+      question_source_message_sid: null,
+      question_asked_at: null,
+      recognition_mode: null,
+      display_title: overrides.win_presentation?.accountability_trophy_title ?? null,
+      display_body: overrides.win_presentation?.accountability_detail ?? null,
+      supporting_quote: null,
+      why_meaningful: null,
+    });
+  }
+  const lifeWin =
+    legacyWin &&
+    typeof legacyWin === "object" &&
+    (legacyWin as { relationship?: string }).relationship === "life" &&
+    typeof (legacyWin as { grounded_action?: string }).grounded_action === "string"
+      ? [
+          {
+            kind: "proud_moment" as const,
+            goal_id: null,
+            attribution: "independent" as const,
+            existing_win_id: null,
+            outcome: "completed" as const,
+            confidence: "high" as const,
+            evidence: (legacyWin as { grounded_action: string }).grounded_action,
+            grounded_action: (legacyWin as { grounded_action: string }).grounded_action,
+            question_text: null,
+            question_source_message_sid: null,
+            question_asked_at: null,
+            recognition_mode: "user_identified" as const,
+            display_title: null,
+            display_body: null,
+            supporting_quote: null,
+            why_meaningful: null,
+          },
+        ]
+      : [];
+  const accomplishments = suppliedAccomplishments ?? [...goalAccomplishment, ...lifeWin];
   return {
     version: MORNING_COACHING_BRIEF_VERSION,
     confidence: "high",
@@ -238,17 +380,17 @@ function brief(
       coaching_after_answer: "no",
       requires_pat_personal_knowledge: "unknown",
       user_is_correcting_coach: false,
-      accountability_interpretation: {
-        relevance: "central",
-        outcome: "completed",
-        confidence: "high",
-        evidence: "Got the whole thing finished before lunch.",
+      accomplishments,
+      pending_photo_relation: {
+        relation: photoRelation?.relation ?? "none",
+        target_win_id: photoRelation?.target_win_id ?? null,
+        target_grounded_action: photoRelation?.target_grounded_action ?? null,
       },
-      meaningful_win: null,
-      pending_photo_relation: { relation: "none", target_win_id: null },
       durable_user_evidence: null,
       win_presentation: EMPTY_INBOUND_SOL_WIN_PRESENTATION,
       coach_relationship_memory_changes: null,
+      future_context_changes: null,
+      memory_boundary: null,
       likely_all_proactive_sms_stop: likely_all_proactive_sms_stop ?? "no",
       ...inboundRest,
     },
@@ -276,6 +418,8 @@ describe("runInboundSolRelationshipTurn", () => {
       old_total_chars: 0,
       new_total_chars: null,
     });
+    recordAccomplishments.mockReset();
+    recordAccomplishments.mockImplementation(recordAccomplishmentsDefault);
     persistInboundAccountabilityOutcomeEvent.mockReset();
     scheduleC1IfWinsDurable.mockReset();
     scheduleInboundMmsD1SemanticClaim.mockReset();
@@ -330,6 +474,19 @@ describe("runInboundSolRelationshipTurn", () => {
         },
         preferred_name: "Tyler",
         current_goal: { text: "Lift 30 minutes" },
+        coached_goals: [
+          {
+            goal_id: "c1",
+            statement: "Lift 30 minutes",
+            effective_ask: "Lift 30 minutes",
+            temporary_adjustment: null,
+            pending_change: null,
+            outstanding_question: null,
+            recent_accomplishments: [],
+            recent_outcomes: [],
+          },
+        ],
+        saved_goals: { goals: [] },
         current_identity: { text: null },
         personal_context: [],
         hard_state: { pending_goal_change: null, open_coach_question: null },
@@ -405,11 +562,15 @@ describe("runInboundSolRelationshipTurn", () => {
 
     expect(result.shouldSend).toBe(true);
     expect(result.body).toBe("Proud you finished before lunch.");
-    expect(persistInboundAccountabilityOutcomeEvent).toHaveBeenCalledTimes(1);
-    expect(persistInboundAccountabilityOutcomeEvent.mock.calls[0]?.[0]?.eventType).toBe(
-      "user_yes"
-    );
-    expect(persistInboundWinsWithAccountability).toHaveBeenCalledTimes(1);
+    expect(recordedItems()).toEqual([
+      expect.objectContaining({
+        kind: "goal_win",
+        commitmentId: "c1",
+        attribution: "accountability_reply",
+        sourceType: "sms_inbound",
+      }),
+    ]);
+    expect(persistInboundWinsWithAccountability).not.toHaveBeenCalled();
     expect(persistRecognizedWins).not.toHaveBeenCalled();
     expect(recognizeWinsFromInboundV1).not.toHaveBeenCalled();
     expect(classifyWinCandidatesEquivalenceV1).not.toHaveBeenCalled();
@@ -417,12 +578,7 @@ describe("runInboundSolRelationshipTurn", () => {
       reasonCode: "inbound_user_outcome",
     });
     expect(setBlockerCapturePending).not.toHaveBeenCalled();
-    expect(scheduleC1IfWinsDurable).toHaveBeenCalledWith({
-      persisted: 1,
-      conflicts: 0,
-      clerkUserId: "user_1",
-      messageSid: "SMfin",
-    });
+    expect(scheduleC1IfWinsDurable).not.toHaveBeenCalled();
   });
 
   it("passes display-only trophy overlays after user_yes without a second persist path", async () => {
@@ -452,21 +608,23 @@ describe("runInboundSolRelationshipTurn", () => {
       pendingConfirmationConflict: false,
     });
 
-    expect(persistInboundWinsWithAccountability).toHaveBeenCalledTimes(1);
-    expect(persistInboundWinsWithAccountability.mock.calls[0]?.[0]?.displayTitleOverrides).toEqual({
-      accountability: "Lifted Weights",
-      independent: null,
-    });
-    expect(persistInboundWinsWithAccountability.mock.calls[0]?.[0]?.supportingQuoteOverrides).toEqual({
-      accountability: null,
-      independent: null,
-    });
+    expect(recordedItems()).toEqual([
+      expect.objectContaining({
+        kind: "goal_win",
+        commitmentId: "c1",
+        displayTitle: "Lifted Weights",
+        displayBody: "Got the whole thing finished before lunch.",
+        displayBodyIsArchivalDetail: false,
+      }),
+    ]);
+    expect(persistInboundWinsWithAccountability).not.toHaveBeenCalled();
+    expect(persistRecognizedWins).not.toHaveBeenCalled();
     expect(recognizeWinsFromInboundV1).not.toHaveBeenCalled();
   });
 
-  it("C1 persist hook throw cannot block Sol Coach send", async () => {
-    scheduleC1IfWinsDurable.mockImplementation(() => {
-      throw new Error("c1 boom");
+  it("photo-claim hook throw cannot block Sol Coach send", async () => {
+    scheduleInboundMmsD1SemanticClaim.mockImplementation(() => {
+      throw new Error("d1 boom");
     });
     runInboundSolBriefInterpreter.mockResolvedValue({
       ok: true,
@@ -490,7 +648,8 @@ describe("runInboundSolRelationshipTurn", () => {
 
     expect(result.shouldSend).toBe(true);
     expect(result.body).toBe("Proud you finished before lunch.");
-    expect(persistInboundWinsWithAccountability).toHaveBeenCalledTimes(1);
+    expect(recordedItems().map((item) => item.kind)).toEqual(["goal_win"]);
+    expect(persistInboundWinsWithAccountability).not.toHaveBeenCalled();
   });
 
   it("classifier user_yes + Sol plan → no proof row and still writes", async () => {
@@ -526,6 +685,7 @@ describe("runInboundSolRelationshipTurn", () => {
       pendingConfirmationConflict: false,
     });
 
+    expect(recordedItems().filter((item) => item.kind !== "proud_moment")).toEqual([]);
     expect(persistInboundAccountabilityOutcomeEvent).not.toHaveBeenCalled();
     expect(persistInboundWinsWithAccountability).not.toHaveBeenCalled();
     expect(recomputeV2CoachingMemory).not.toHaveBeenCalled();
@@ -579,15 +739,9 @@ describe("runInboundSolRelationshipTurn", () => {
 
   it("user_no: event persisted, recompute + blocker pending before writer", async () => {
     const order: string[] = [];
-    persistInboundAccountabilityOutcomeEvent.mockImplementation(async () => {
+    recordAccomplishments.mockImplementation(async (args) => {
       order.push("persist");
-      return {
-        status: "inserted",
-        eventType: "user_no",
-        eventId: "e-no",
-        idempotencyKey: "k",
-        overrideGatedNoWrite: false,
-      };
+      return recordAccomplishmentsDefault(args);
     });
     recomputeV2CoachingMemory.mockImplementation(async () => {
       order.push("recompute");
@@ -614,7 +768,9 @@ describe("runInboundSolRelationshipTurn", () => {
 
     const result = await runInboundSolRelationshipTurn(turnArgs("SMno", "I missed it."));
     expect(result.shouldSend).toBe(true);
-    expect(persistInboundAccountabilityOutcomeEvent.mock.calls[0]?.[0]?.eventType).toBe("user_no");
+    expect(recordedItems()).toEqual([
+      expect.objectContaining({ kind: "missed", commitmentId: "c1", sourceType: "sms_inbound" }),
+    ]);
     expect(recomputeV2CoachingMemory).toHaveBeenCalledTimes(1);
     expect(setBlockerCapturePending).toHaveBeenCalledWith("c1", "user_no");
     expect(order).toEqual(["persist", "recompute", "blocker", "writer"]);
@@ -622,15 +778,9 @@ describe("runInboundSolRelationshipTurn", () => {
 
   it("user_partial: event persisted, recompute + blocker pending before writer", async () => {
     const order: string[] = [];
-    persistInboundAccountabilityOutcomeEvent.mockImplementation(async () => {
+    recordAccomplishments.mockImplementation(async (args) => {
       order.push("persist");
-      return {
-        status: "inserted",
-        eventType: "user_partial",
-        eventId: "e-p",
-        idempotencyKey: "k",
-        overrideGatedNoWrite: false,
-      };
+      return recordAccomplishmentsDefault(args);
     });
     recomputeV2CoachingMemory.mockImplementation(async () => {
       order.push("recompute");
@@ -657,9 +807,9 @@ describe("runInboundSolRelationshipTurn", () => {
 
     const result = await runInboundSolRelationshipTurn(turnArgs("SMpart", "I got 15 minutes in."));
     expect(result.shouldSend).toBe(true);
-    expect(persistInboundAccountabilityOutcomeEvent.mock.calls[0]?.[0]?.eventType).toBe(
-      "user_partial"
-    );
+    expect(recordedItems()).toEqual([
+      expect.objectContaining({ kind: "partial", commitmentId: "c1", sourceType: "sms_inbound" }),
+    ]);
     expect(setBlockerCapturePending).toHaveBeenCalledWith("c1", "user_partial");
     expect(order.indexOf("recompute")).toBeLessThan(order.indexOf("writer"));
     expect(order.indexOf("blocker")).toBeLessThan(order.indexOf("writer"));
@@ -699,15 +849,13 @@ describe("runInboundSolRelationshipTurn", () => {
     await runInboundSolRelationshipTurn(
       turnArgs("SMnl", "Missed the lift. Helped my brother through a hard situation.")
     );
-    expect(persistInboundAccountabilityOutcomeEvent.mock.calls[0]?.[0]?.eventType).toBe("user_no");
+    expect(recordedItems().some((item) => item.kind === "missed" && item.commitmentId === "c1")).toBe(true);
+    expect(recordedItems().some((item) => item.kind === "proud_moment" && item.commitmentId == null)).toBe(true);
     expect(persistInboundWinsWithAccountability).not.toHaveBeenCalled();
-    expect(persistRecognizedWins).toHaveBeenCalledTimes(1);
-    expect(persistRecognizedWins.mock.calls[0]?.[0]?.recognition?.wins?.[0]?.relationship_type).toBe(
-      "whole_life"
-    );
-    expect(persistRecognizedWins.mock.calls[0]?.[0]?.occurredAtIso).toBe(
-      "2026-08-18T16:00:00.000Z"
-    );
+    expect(persistRecognizedWins).not.toHaveBeenCalled();
+    const life = recordedItems().find((item) => item.kind === "proud_moment");
+    expect(life?.actionFact).toBe("Helped my brother through a hard situation");
+    expect(life?.occurredAt).toBe("2026-08-18T16:00:00.000Z");
   });
 
   it("user_partial + life: user_partial row and distinct life win", async () => {
@@ -742,11 +890,10 @@ describe("runInboundSolRelationshipTurn", () => {
     });
 
     await runInboundSolRelationshipTurn(turnArgs("SMpl", "Got 10 minutes. Sat with my dad at the hospital."));
-    expect(persistInboundAccountabilityOutcomeEvent.mock.calls[0]?.[0]?.eventType).toBe(
-      "user_partial"
-    );
+    expect(recordedItems().some((item) => item.kind === "partial" && item.commitmentId === "c1")).toBe(true);
     expect(persistInboundWinsWithAccountability).not.toHaveBeenCalled();
-    expect(persistRecognizedWins).toHaveBeenCalledTimes(1);
+    expect(recordedItems().some((item) => item.kind === "proud_moment")).toBe(true);
+    expect(persistRecognizedWins).not.toHaveBeenCalled();
   });
 
   it("same-day yes skip + life: no second yes, life win still persists", async () => {
@@ -778,11 +925,15 @@ describe("runInboundSolRelationshipTurn", () => {
       ],
     });
 
+    expect(recordedItems().map((item) => item.kind).sort()).toEqual(["goal_win", "proud_moment"]);
     expect(persistInboundAccountabilityOutcomeEvent).not.toHaveBeenCalled();
-    expect(result.persistResult.status).toBe("skipped");
+    expect(result.shouldSend).toBe(true);
     expect(persistInboundWinsWithAccountability).not.toHaveBeenCalled();
-    expect(persistRecognizedWins).toHaveBeenCalledTimes(1);
-    expect(recomputeV2CoachingMemory).not.toHaveBeenCalled();
+    expect(recordedItems().some((item) => item.kind === "proud_moment")).toBe(true);
+    expect(persistRecognizedWins).not.toHaveBeenCalled();
+    expect(recomputeV2CoachingMemory).toHaveBeenCalledWith("c1", {
+      reasonCode: "inbound_user_outcome",
+    });
     expect(setBlockerCapturePending).not.toHaveBeenCalled();
   });
 
@@ -813,10 +964,12 @@ describe("runInboundSolRelationshipTurn", () => {
     const result = await runInboundSolRelationshipTurn(
       turnArgs("SMlife", "Helped my brother through a hard situation.")
     );
+    expect(recordedItems().filter((item) => item.kind !== "proud_moment")).toEqual([]);
     expect(persistInboundAccountabilityOutcomeEvent).not.toHaveBeenCalled();
     expect(result.persistResult.status).toBe("skipped");
     expect(persistInboundWinsWithAccountability).not.toHaveBeenCalled();
-    expect(persistRecognizedWins).toHaveBeenCalledTimes(1);
+    expect(recordedItems().some((item) => item.kind === "proud_moment")).toBe(true);
+    expect(persistRecognizedWins).not.toHaveBeenCalled();
     expect(recomputeV2CoachingMemory).not.toHaveBeenCalled();
     expect(setBlockerCapturePending).not.toHaveBeenCalled();
   });
@@ -839,7 +992,7 @@ describe("runInboundSolRelationshipTurn", () => {
       ...turnArgs("SMrecv", "Got the whole thing finished before lunch."),
       receivedAt: new Date("2026-08-19T04:59:00.000Z"),
     });
-    expect(persistInboundWinsWithAccountability.mock.calls[0]?.[0]?.occurredAtIso).toBe(
+    expect(recordedItems().find((item) => item.kind === "goal_win")?.occurredAt).toBe(
       "2026-08-19T04:59:00.000Z"
     );
   });
@@ -884,6 +1037,19 @@ describe("runInboundSolRelationshipTurn", () => {
         },
         preferred_name: "Tyler",
         current_goal: { text: "Lift 30 minutes" },
+        coached_goals: [
+          {
+            goal_id: "c1",
+            statement: "Lift 30 minutes",
+            effective_ask: "Lift 30 minutes",
+            temporary_adjustment: null,
+            pending_change: null,
+            outstanding_question: null,
+            recent_accomplishments: [],
+            recent_outcomes: [],
+          },
+        ],
+        saved_goals: { goals: [] },
         current_identity: { text: null },
         personal_context: [],
         hard_state: { pending_goal_change: null, open_coach_question: null },
@@ -905,6 +1071,7 @@ describe("runInboundSolRelationshipTurn", () => {
 
   it("D1 current_turn_win schedules claim after one durable Win", async () => {
     packetWithPending();
+    returnProudMomentWin("wlife");
     persistRecognizedWins.mockResolvedValue({
       attempted: 1,
       persisted: 1,
@@ -927,7 +1094,11 @@ describe("runInboundSolRelationshipTurn", () => {
           grounded_action: "Took the kids hiking",
           relationship: "life",
         },
-        pending_photo_relation: { relation: "current_turn_win", target_win_id: null },
+        pending_photo_relation: {
+          relation: "current_turn_win",
+          target_win_id: null,
+          target_grounded_action: "Took the kids hiking",
+        },
       }),
       capture: { retry_occurred: false },
     });
@@ -958,6 +1129,7 @@ describe("runInboundSolRelationshipTurn", () => {
     scheduleInboundMmsD1SemanticClaim.mockImplementation(() => {
       throw new Error("d1 boom");
     });
+    returnProudMomentWin("wlife");
     persistRecognizedWins.mockResolvedValue({
       attempted: 1,
       persisted: 1,
@@ -980,7 +1152,11 @@ describe("runInboundSolRelationshipTurn", () => {
           grounded_action: "Took the kids hiking",
           relationship: "life",
         },
-        pending_photo_relation: { relation: "current_turn_win", target_win_id: null },
+        pending_photo_relation: {
+          relation: "current_turn_win",
+          target_win_id: null,
+          target_grounded_action: "Took the kids hiking",
+        },
       }),
       capture: { retry_occurred: false },
     });
@@ -999,6 +1175,7 @@ describe("runInboundSolRelationshipTurn", () => {
 
   it("D1 blocks photo-saved Coach copy before canonical attach", async () => {
     packetWithPending();
+    returnProudMomentWin("wlife");
     persistRecognizedWins.mockResolvedValue({
       attempted: 1,
       persisted: 1,
@@ -1021,7 +1198,11 @@ describe("runInboundSolRelationshipTurn", () => {
           grounded_action: "Took the kids hiking",
           relationship: "life",
         },
-        pending_photo_relation: { relation: "current_turn_win", target_win_id: null },
+        pending_photo_relation: {
+          relation: "current_turn_win",
+          target_win_id: null,
+          target_grounded_action: "Took the kids hiking",
+        },
       }),
       capture: { retry_occurred: false },
     });
@@ -1041,6 +1222,7 @@ describe("runInboundSolRelationshipTurn", () => {
 
   it("D1 still allows Win-saved language when a photo claim is only queued", async () => {
     packetWithPending();
+    returnProudMomentWin("wlife");
     persistRecognizedWins.mockResolvedValue({
       attempted: 1,
       persisted: 1,
@@ -1063,7 +1245,11 @@ describe("runInboundSolRelationshipTurn", () => {
           grounded_action: "Took the kids hiking",
           relationship: "life",
         },
-        pending_photo_relation: { relation: "current_turn_win", target_win_id: null },
+        pending_photo_relation: {
+          relation: "current_turn_win",
+          target_win_id: null,
+          target_grounded_action: "Took the kids hiking",
+        },
       }),
       capture: { retry_occurred: false },
     });
@@ -1098,6 +1284,19 @@ describe("runInboundSolRelationshipTurn", () => {
         },
         preferred_name: "Tyler",
         current_goal: { text: "Lift 30 minutes" },
+        coached_goals: [
+          {
+            goal_id: "c1",
+            statement: "Lift 30 minutes",
+            effective_ask: "Lift 30 minutes",
+            temporary_adjustment: null,
+            pending_change: null,
+            outstanding_question: null,
+            recent_accomplishments: [],
+            recent_outcomes: [],
+          },
+        ],
+        saved_goals: { goals: [] },
         current_identity: { text: null },
         personal_context: [],
         hard_state: { pending_goal_change: null, open_coach_question: null },
@@ -1132,6 +1331,7 @@ describe("runInboundSolRelationshipTurn", () => {
       allDurable: true,
       wins: [{ ordinal: 0, id: familyWinId, status: "inserted", idempotency_key: "kfam" }],
     });
+    returnProudMomentWin(familyWinId);
     runInboundSolBriefInterpreter.mockResolvedValue({
       ok: true,
       brief: brief({
@@ -1146,7 +1346,11 @@ describe("runInboundSolRelationshipTurn", () => {
           grounded_action: "Spent an enjoyable family day with Brooke and the kids.",
           relationship: "life",
         },
-        pending_photo_relation: { relation: "current_turn_win", target_win_id: null },
+        pending_photo_relation: {
+          relation: "current_turn_win",
+          target_win_id: null,
+          target_grounded_action: "Spent an enjoyable family day with Brooke and the kids.",
+        },
       }),
       capture: { retry_occurred: false },
     });
@@ -1164,7 +1368,11 @@ describe("runInboundSolRelationshipTurn", () => {
     expect(arg.context.candidate_count).toBe(1);
     expect(arg.context.candidate.job_id).toBe(PHOTO_JOB);
     expect(arg.context.candidate.age_seconds).toBe(300);
-    expect(arg.relation).toEqual({ relation: "current_turn_win", target_win_id: null });
+    expect(arg.relation).toEqual({
+      relation: "current_turn_win",
+      target_win_id: null,
+      target_grounded_action: "Spent an enjoyable family day with Brooke and the kids.",
+    });
     expect(arg.winResult?.wins).toEqual([
       expect.objectContaining({ id: familyWinId, status: "inserted" }),
     ]);
@@ -1191,6 +1399,19 @@ describe("runInboundSolRelationshipTurn", () => {
         },
         preferred_name: "Tyler",
         current_goal: { text: "Lift 30 minutes" },
+        coached_goals: [
+          {
+            goal_id: "c1",
+            statement: "Lift 30 minutes",
+            effective_ask: "Lift 30 minutes",
+            temporary_adjustment: null,
+            pending_change: null,
+            outstanding_question: null,
+            recent_accomplishments: [],
+            recent_outcomes: [],
+          },
+        ],
+        saved_goals: { goals: [] },
         current_identity: { text: null },
         personal_context: [],
         hard_state: { pending_goal_change: null, open_coach_question: null },
@@ -1225,6 +1446,7 @@ describe("runInboundSolRelationshipTurn", () => {
       allDurable: true,
       wins: [{ ordinal: 0, id: vacationWinId, status: "inserted", idempotency_key: "kvac" }],
     });
+    returnProudMomentWin(vacationWinId);
     runInboundSolBriefInterpreter.mockResolvedValue({
       ok: true,
       brief: brief({
@@ -1240,7 +1462,12 @@ describe("runInboundSolRelationshipTurn", () => {
             "Tyler and Brooke took their kids on a family vacation that he describes as their best yet.",
           relationship: "life",
         },
-        pending_photo_relation: { relation: "current_turn_win", target_win_id: null },
+        pending_photo_relation: {
+          relation: "current_turn_win",
+          target_win_id: null,
+          target_grounded_action:
+            "Tyler and Brooke took their kids on a family vacation that he describes as their best yet.",
+        },
       }),
       capture: { retry_occurred: false },
     });
@@ -1262,7 +1489,12 @@ describe("runInboundSolRelationshipTurn", () => {
     expect(arg.context.candidate.job_id).not.toBe(oldJobId);
     expect(JSON.stringify(arg.context)).not.toContain(oldJobId);
     expect(arg.context.candidate.age_seconds).toBe(17 * 60);
-    expect(arg.relation).toEqual({ relation: "current_turn_win", target_win_id: null });
+    expect(arg.relation).toEqual({
+      relation: "current_turn_win",
+      target_win_id: null,
+      target_grounded_action:
+        "Tyler and Brooke took their kids on a family vacation that he describes as their best yet.",
+    });
     expect(arg.winResult?.wins).toEqual([
       expect.objectContaining({ id: vacationWinId, status: "inserted" }),
     ]);
@@ -1281,7 +1513,7 @@ describe("runInboundSolRelationshipTurn", () => {
           evidence: "What time is my check-in tomorrow?",
         },
         meaningful_win: null,
-        pending_photo_relation: { relation: "none", target_win_id: null },
+        pending_photo_relation: { relation: "none", target_win_id: null, target_grounded_action: null },
       }),
       capture: { retry_occurred: false },
     });
@@ -1313,7 +1545,7 @@ describe("runInboundSolRelationshipTurn", () => {
           evidence: "ok",
         },
         meaningful_win: null,
-        pending_photo_relation: { relation: "uncertain", target_win_id: null },
+        pending_photo_relation: { relation: "uncertain", target_win_id: null, target_grounded_action: null },
       }),
       capture: { retry_occurred: false },
     });
@@ -1347,6 +1579,19 @@ describe("runInboundSolRelationshipTurn", () => {
         },
         preferred_name: "Tyler",
         current_goal: { text: "Lift 30 minutes" },
+        coached_goals: [
+          {
+            goal_id: "c1",
+            statement: "Lift 30 minutes",
+            effective_ask: "Lift 30 minutes",
+            temporary_adjustment: null,
+            pending_change: null,
+            outstanding_question: null,
+            recent_accomplishments: [],
+            recent_outcomes: [],
+          },
+        ],
+        saved_goals: { goals: [] },
         current_identity: { text: null },
         personal_context: [],
         hard_state: { pending_goal_change: null, open_coach_question: null },
@@ -1383,6 +1628,7 @@ describe("runInboundSolRelationshipTurn", () => {
       allDurable: true,
       wins: [{ ordinal: 0, id: lakeWinId, status: "inserted", idempotency_key: "klake" }],
     });
+    returnProudMomentWin(lakeWinId);
     runInboundSolBriefInterpreter.mockResolvedValue({
       ok: true,
       brief: brief({
@@ -1397,7 +1643,11 @@ describe("runInboundSolRelationshipTurn", () => {
           grounded_action: "Took Lakelyn to her first dance class",
           relationship: "life",
         },
-        pending_photo_relation: { relation: "current_turn_win", target_win_id: null },
+        pending_photo_relation: {
+          relation: "current_turn_win",
+          target_win_id: null,
+          target_grounded_action: "Took Lakelyn to her first dance class",
+        },
       }),
       capture: { retry_occurred: false },
     });
@@ -1415,7 +1665,11 @@ describe("runInboundSolRelationshipTurn", () => {
     const arg = scheduleInboundMmsD2cSemanticClaim.mock.calls[0]?.[0];
     expect(arg.context.candidate.awaiting_user).toBe(true);
     expect(arg.context.candidate.clarification_body).toBe(question);
-    expect(arg.relation).toEqual({ relation: "current_turn_win", target_win_id: null });
+    expect(arg.relation).toEqual({
+      relation: "current_turn_win",
+      target_win_id: null,
+      target_grounded_action: "Took Lakelyn to her first dance class",
+    });
     expect(arg.winResult?.wins).toEqual([
       expect.objectContaining({ id: lakeWinId, status: "inserted" }),
     ]);
@@ -1476,14 +1730,36 @@ describe("runInboundSolRelationshipTurn", () => {
         },
         preferred_name: "Tyler",
         current_goal: { text: "Lift 30 minutes" },
+        coached_goals: [
+          {
+            goal_id: "c1",
+            statement: "Lift 30 minutes",
+            effective_ask: "Lift 30 minutes",
+            temporary_adjustment: null,
+            pending_change: null,
+            open_question:
+              overrides.openCoachQuestion == null
+                ? null
+                : {
+                    ...overrides.openCoachQuestion,
+                    source_message_sid: "SMquestion",
+                  },
+            recent_accomplishments: [],
+            recent_outcomes: [],
+          },
+        ],
+        saved_goals: { goals: [] },
         current_identity: { text: null },
         personal_context: [],
         hard_state: {
           pending_goal_change: null,
           open_coach_question:
-            overrides.openCoachQuestion === undefined
+            overrides.openCoachQuestion == null
               ? null
-              : overrides.openCoachQuestion,
+              : {
+                  ...overrides.openCoachQuestion,
+                  source_message_sid: "SMquestion",
+                },
         },
         latest_inbound_text: overrides.latestInboundText,
         latest_inbound_message_sid: overrides.latestInboundMessageSid ?? "SMlake",
@@ -1522,6 +1798,7 @@ describe("runInboundSolRelationshipTurn", () => {
       allDurable: true,
       wins: [{ ordinal: 0, id: lakeWinId, status: "inserted", idempotency_key: "klake" }],
     });
+    returnProudMomentWin(lakeWinId);
     runInboundSolBriefInterpreter.mockResolvedValue({
       ok: true,
       brief: brief({
@@ -1536,7 +1813,11 @@ describe("runInboundSolRelationshipTurn", () => {
           grounded_action: "Took Lakelyn to her first dance class",
           relationship: "life",
         },
-        pending_photo_relation: { relation: "current_turn_win", target_win_id: null },
+        pending_photo_relation: {
+          relation: "current_turn_win",
+          target_win_id: null,
+          target_grounded_action: "Took Lakelyn to her first dance class",
+        },
       }),
       capture: { retry_occurred: false },
     });
@@ -1550,21 +1831,15 @@ describe("runInboundSolRelationshipTurn", () => {
     expect(result.shouldSend).toBe(true);
     expect(scheduleInboundMmsD2cSemanticClaim).toHaveBeenCalledOnce();
     expect(scheduleInboundMmsD1SemanticClaim).not.toHaveBeenCalled();
-    expect(persistRecognizedWins).toHaveBeenCalledTimes(1);
+    expect(recordedItems().some((item) => item.kind === "proud_moment")).toBe(true);
+    expect(persistRecognizedWins).not.toHaveBeenCalled();
     expect(recomputeV2CoachingMemory).not.toHaveBeenCalled();
     expect(result.packet?.hard_state.open_coach_question?.text).toBe(MEETING_Q);
     expect(result.packet?.hard_state.open_coach_question?.pending).toBe(true);
     const writerPacket = writeInboundSolBody.mock.calls[0]?.[0]?.packet;
     expect(writerPacket?.hard_state.open_coach_question?.text).toBe(MEETING_Q);
     expect(writerPacket?.hard_state.open_coach_question?.pending).toBe(true);
-    expect(applySolAnsweredOpenCoachQuestion).toHaveBeenCalledWith(
-      expect.objectContaining({
-        messageSid: "SMlake",
-        expectedOpenQuestion: expect.objectContaining({ text: MEETING_Q, pending: true }),
-        answeredQuestion: null,
-        canonicalHumanTurnText: lakeText,
-      })
-    );
+    expect(applySolAnsweredOpenCoachQuestion).not.toHaveBeenCalled();
   });
 
   it("P: answering the other live question does not claim the pending photo", async () => {
@@ -1591,7 +1866,7 @@ describe("runInboundSolRelationshipTurn", () => {
             evidence: meetingText,
           },
           meaningful_win: null,
-          pending_photo_relation: { relation: "none", target_win_id: null },
+          pending_photo_relation: { relation: "none", target_win_id: null, target_grounded_action: null },
         },
         {
           answered_question: {
@@ -1657,7 +1932,7 @@ describe("runInboundSolRelationshipTurn", () => {
             evidence: meetingText,
           },
           meaningful_win: null,
-          pending_photo_relation: { relation: "none", target_win_id: null },
+          pending_photo_relation: { relation: "none", target_win_id: null, target_grounded_action: null },
         },
         { answered_question: { question: MEETING_Q, answer: meetingText } }
       ),
@@ -1713,7 +1988,7 @@ describe("runInboundSolRelationshipTurn", () => {
             evidence: humanText,
           },
           meaningful_win: null,
-          pending_photo_relation: { relation: "none", target_win_id: null },
+          pending_photo_relation: { relation: "none", target_win_id: null, target_grounded_action: null },
         },
         { answered_question: { question: otherQ, answer: humanText } }
       ),
@@ -1732,7 +2007,8 @@ describe("runInboundSolRelationshipTurn", () => {
       question: otherQ,
       answer: humanText,
     });
-    expect(applySolAnsweredOpenCoachQuestion).toHaveBeenCalledWith(
+    expect(applySolAnsweredOpenCoachQuestion).not.toHaveBeenCalled();
+    expect(applySolAnsweredOpenCoachQuestion).not.toHaveBeenCalledWith(
       expect.objectContaining({
         answeredQuestion: { question: otherQ, answer: humanText },
         expectedOpenQuestion: expect.objectContaining({ text: MEETING_Q, pending: true }),
@@ -1766,7 +2042,7 @@ describe("runInboundSolRelationshipTurn", () => {
             evidence: coalesced,
           },
           meaningful_win: null,
-          pending_photo_relation: { relation: "none", target_win_id: null },
+          pending_photo_relation: { relation: "none", target_win_id: null, target_grounded_action: null },
         },
         {
           answered_question: {
@@ -1824,6 +2100,7 @@ describe("runInboundSolRelationshipTurn", () => {
       allDurable: true,
       wins: [{ ordinal: 0, id: lakeWinId, status: "inserted", idempotency_key: "kboth" }],
     });
+    returnProudMomentWin(lakeWinId);
     runInboundSolBriefInterpreter.mockResolvedValue({
       ok: true,
       brief: brief(
@@ -1839,7 +2116,7 @@ describe("runInboundSolRelationshipTurn", () => {
             grounded_action: "Took Lakelyn to her first dance class",
             relationship: "life",
           },
-          pending_photo_relation: { relation: "current_turn_win", target_win_id: null },
+          pending_photo_relation: { relation: "current_turn_win", target_win_id: null, target_grounded_action: null },
         },
         { answered_question: { question: MEETING_Q, answer: "The meeting went great" } }
       ),
@@ -1861,7 +2138,8 @@ describe("runInboundSolRelationshipTurn", () => {
     expect(scheduleInboundMmsD2cSemanticClaim.mock.calls[0]?.[0]?.relation.relation).toBe(
       "current_turn_win"
     );
-    expect(persistRecognizedWins).toHaveBeenCalledTimes(1);
+    expect(recordedItems().some((item) => item.kind === "proud_moment")).toBe(true);
+    expect(persistRecognizedWins).not.toHaveBeenCalled();
   });
 
   it("F: direct question leaves the old open question for apply to skip", async () => {
@@ -1888,7 +2166,7 @@ describe("runInboundSolRelationshipTurn", () => {
             evidence: q,
           },
           meaningful_win: null,
-          pending_photo_relation: { relation: "none", target_win_id: null },
+          pending_photo_relation: { relation: "none", target_win_id: null, target_grounded_action: null },
         },
         { answered_question: null }
       ),
@@ -1903,12 +2181,7 @@ describe("runInboundSolRelationshipTurn", () => {
     const result = await runInboundSolRelationshipTurn(turnArgs("SMtennQ", q));
     expect(result.shouldSend).toBe(true);
     expect(result.packet?.hard_state.open_coach_question?.pending).toBe(true);
-    expect(applySolAnsweredOpenCoachQuestion).toHaveBeenCalledWith(
-      expect.objectContaining({
-        answeredQuestion: null,
-        expectedOpenQuestion: expect.objectContaining({ pending: true, text: MEETING_Q }),
-      })
-    );
+    expect(applySolAnsweredOpenCoachQuestion).not.toHaveBeenCalled();
     expect(scheduleInboundMmsD2cSemanticClaim.mock.calls[0]?.[0]?.relation.relation).toBe("none");
   });
 
@@ -1937,7 +2210,7 @@ describe("runInboundSolRelationshipTurn", () => {
             evidence: meetingText,
           },
           meaningful_win: null,
-          pending_photo_relation: { relation: "none", target_win_id: null },
+          pending_photo_relation: { relation: "none", target_win_id: null, target_grounded_action: null },
         },
         { answered_question: { question: MEETING_Q, answer: meetingText } }
       ),
@@ -1968,6 +2241,7 @@ describe("runInboundSolRelationshipTurn", () => {
       allDurable: true,
       wins: [{ ordinal: 0, id: lakeWinId, status: "inserted", idempotency_key: "klake" }],
     });
+    returnProudMomentWin(lakeWinId);
     runInboundSolBriefInterpreter.mockResolvedValue({
       ok: true,
       brief: brief({
@@ -1982,7 +2256,11 @@ describe("runInboundSolRelationshipTurn", () => {
           grounded_action: "Took Lakelyn to her first dance class",
           relationship: "life",
         },
-        pending_photo_relation: { relation: "current_turn_win", target_win_id: null },
+        pending_photo_relation: {
+          relation: "current_turn_win",
+          target_win_id: null,
+          target_grounded_action: "Took Lakelyn to her first dance class",
+        },
       }),
       capture: { retry_occurred: false },
     });
@@ -1997,7 +2275,8 @@ describe("runInboundSolRelationshipTurn", () => {
     expect(result.shouldSend).toBe(false);
     expect(result.noSendReason).toBe("writer_openai_request_failed");
     expect(result.body).toBeNull();
-    expect(persistRecognizedWins).toHaveBeenCalledTimes(1);
+    expect(recordedItems().some((item) => item.kind === "proud_moment")).toBe(true);
+    expect(persistRecognizedWins).not.toHaveBeenCalled();
     expect(scheduleInboundMmsD2cSemanticClaim).toHaveBeenCalledOnce();
     expect(scheduleInboundMmsD1SemanticClaim).not.toHaveBeenCalled();
     expect(writeInboundSolBody).toHaveBeenCalledTimes(1);
@@ -2018,7 +2297,7 @@ describe("runInboundSolRelationshipTurn", () => {
           evidence: q,
         },
         meaningful_win: null,
-        pending_photo_relation: { relation: "none", target_win_id: null },
+        pending_photo_relation: { relation: "none", target_win_id: null, target_grounded_action: null },
       }),
       capture: { retry_occurred: false },
     });
@@ -2064,7 +2343,7 @@ describe("runInboundSolRelationshipTurn", () => {
           grounded_action: "Crushed the presentation",
           relationship: "life",
         },
-        pending_photo_relation: { relation: "none", target_win_id: null },
+        pending_photo_relation: { relation: "none", target_win_id: null, target_grounded_action: null },
       }),
       capture: { retry_occurred: false },
     });
@@ -2076,7 +2355,8 @@ describe("runInboundSolRelationshipTurn", () => {
 
     const result = await runInboundSolRelationshipTurn(turnArgs("SMpres", text));
     expect(result.shouldSend).toBe(true);
-    expect(persistRecognizedWins).toHaveBeenCalledTimes(1);
+    expect(recordedItems().some((item) => item.kind === "proud_moment")).toBe(true);
+    expect(persistRecognizedWins).not.toHaveBeenCalled();
     expect(scheduleInboundMmsD2cSemanticClaim.mock.calls[0]?.[0]?.relation.relation).toBe(
       "none"
     );
@@ -2099,7 +2379,7 @@ describe("runInboundSolRelationshipTurn", () => {
           evidence: text,
         },
         meaningful_win: null,
-        pending_photo_relation: { relation: "none", target_win_id: null },
+        pending_photo_relation: { relation: "none", target_win_id: null, target_grounded_action: null },
       }),
       capture: { retry_occurred: false },
     });
@@ -2130,6 +2410,7 @@ describe("runInboundSolRelationshipTurn", () => {
       allDurable: true,
       wins: [{ ordinal: 0, id: lakeWinId, status: "inserted", idempotency_key: "klake" }],
     });
+    returnProudMomentWin(lakeWinId);
     runInboundSolBriefInterpreter.mockResolvedValue({
       ok: true,
       brief: brief({
@@ -2144,7 +2425,11 @@ describe("runInboundSolRelationshipTurn", () => {
           grounded_action: "Took Lakelyn to dance class",
           relationship: "life",
         },
-        pending_photo_relation: { relation: "current_turn_win", target_win_id: null },
+        pending_photo_relation: {
+          relation: "current_turn_win",
+          target_win_id: null,
+          target_grounded_action: "Took Lakelyn to dance class",
+        },
       }),
       capture: { retry_occurred: false },
     });
@@ -2160,8 +2445,9 @@ describe("runInboundSolRelationshipTurn", () => {
     });
     expect(result.shouldSend).toBe(true);
     expect(runInboundSolBriefInterpreter).toHaveBeenCalledTimes(1);
-    expect(applySolAnsweredOpenCoachQuestion).toHaveBeenCalledTimes(1);
-    expect(persistRecognizedWins).toHaveBeenCalledTimes(1);
+    expect(applySolAnsweredOpenCoachQuestion).not.toHaveBeenCalled();
+    expect(recordedItems().some((item) => item.kind === "proud_moment")).toBe(true);
+    expect(persistRecognizedWins).not.toHaveBeenCalled();
     expect(scheduleInboundMmsD2cSemanticClaim).toHaveBeenCalledTimes(1);
     expect(writeInboundSolBody).toHaveBeenCalledTimes(1);
     expect(loadInboundRelationshipPacket.mock.calls[0]?.[0]?.currentTurnMessageSids).toEqual([
@@ -2194,7 +2480,7 @@ describe("runInboundSolRelationshipTurn", () => {
           evidence: text,
         },
         meaningful_win: null,
-        pending_photo_relation: { relation: "none", target_win_id: null },
+        pending_photo_relation: { relation: "none", target_win_id: null, target_grounded_action: null },
       }),
       capture: { retry_occurred: false },
     });
@@ -2247,6 +2533,7 @@ describe("runInboundSolRelationshipTurn", () => {
       durableUserEvidence: {
         exact_user_evidence: "I like when you challenge me directly.",
       },
+      turn: null,
     });
     expect(order).toEqual(["evidence", "writer"]);
     expect(result.forensics.inbound_sol_durable_user_evidence_persist_status).toBe("inserted");
@@ -2334,6 +2621,19 @@ describe("runInboundSolRelationshipTurn", () => {
         },
         preferred_name: "Tyler",
         current_goal: { text: "Lift 30 minutes" },
+        coached_goals: [
+          {
+            goal_id: "c1",
+            statement: "Lift 30 minutes",
+            effective_ask: "Lift 30 minutes",
+            temporary_adjustment: null,
+            pending_change: null,
+            outstanding_question: null,
+            recent_accomplishments: [],
+            recent_outcomes: [],
+          },
+        ],
+        saved_goals: { goals: [] },
         current_identity: { text: null },
         personal_context: [],
         hard_state: { pending_goal_change: null, open_coach_question: null },
@@ -2389,6 +2689,7 @@ describe("runInboundSolRelationshipTurn", () => {
       clerkUserId: "user_1",
       changes,
       oldItems,
+      turn: null,
     });
     expect(order).toEqual(["memory", "writer"]);
     const writerPacket = writeInboundSolBody.mock.calls[0]?.[0]?.packet;
@@ -3061,6 +3362,7 @@ describe("runInboundSolRelationshipTurn", () => {
       status: "skipped",
       skipReason: "sol_not_applicable",
     });
+    returnProudMomentWin("wlife");
     persistRecognizedWins.mockResolvedValue({
       attempted: 1,
       persisted: 1,
@@ -3092,6 +3394,13 @@ describe("runInboundSolRelationshipTurn", () => {
   });
 
   it("does not treat same-SID existing rows as freshly inserted", async () => {
+    recordAccomplishments.mockImplementation(async (args) => {
+      const result = await recordAccomplishmentsDefault(args);
+      return {
+        ...result,
+        items: result.items.map((item) => ({ ...item, status: "replayed" as const, outcome: "replayed" as const })),
+      };
+    });
     persistInboundWinsWithAccountability.mockResolvedValue({
       attempted: 1,
       persisted: 0,
@@ -3115,6 +3424,7 @@ describe("runInboundSolRelationshipTurn", () => {
       status: "skipped",
       skipReason: "sol_not_applicable",
     });
+    returnProudMomentWin("wlife");
     persistRecognizedWins.mockResolvedValue({
       attempted: 1,
       persisted: 1,
@@ -3199,6 +3509,16 @@ describe("runInboundSolRelationshipTurn", () => {
   const PHOTO_WIN = "cccccccc-3333-4333-8333-333333333333";
 
   function freshUuidWin() {
+    returnProudMomentWin(PHOTO_WIN);
+    recordAccomplishments.mockImplementation(async (args) => {
+      const result = await recordAccomplishmentsDefault(args);
+      return {
+        ...result,
+        items: result.items.map((item) =>
+          item.winKind === "goal_win" || item.winKind === "proud_moment" ? { ...item, winId: PHOTO_WIN } : item
+        ),
+      };
+    });
     persistInboundWinsWithAccountability.mockResolvedValue({
       attempted: 1,
       persisted: 1,
@@ -3485,6 +3805,7 @@ describe("runInboundSolRelationshipTurn", () => {
     expect(result.shouldSend).toBe(false);
     expect(result.noSendReason).toBe("sms_opt_out_review");
     expect(writeInboundSolBody).not.toHaveBeenCalled();
+    expect(recordedItems().filter((item) => item.kind !== "proud_moment")).toEqual([]);
     expect(persistInboundAccountabilityOutcomeEvent).not.toHaveBeenCalled();
     expect(persistInboundWinsWithAccountability).not.toHaveBeenCalled();
     expect(persistRecognizedWins).not.toHaveBeenCalled();
@@ -3527,6 +3848,7 @@ describe("runInboundSolRelationshipTurn", () => {
       pendingConfirmationConflict: false,
     });
     expect(result.shouldSend).toBe(true);
+    expect(recordedItems().filter((item) => item.kind !== "proud_moment")).toEqual([]);
     expect(persistInboundAccountabilityOutcomeEvent).not.toHaveBeenCalled();
     expect(persistInboundWinsWithAccountability).not.toHaveBeenCalled();
     expect(persistRecognizedWins).not.toHaveBeenCalled();

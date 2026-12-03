@@ -1,7 +1,11 @@
 import { auth } from "@clerk/nextjs/server";
 import { NextResponse } from "next/server";
 import { applyCanonicalGoalChangeWithSeasonMutation } from "@/lib/v2-apply-canonical-goal-change";
-import { getActiveCommitment } from "@/lib/v2-commitment";
+import {
+  loadCommitmentById,
+  readActiveCommitments,
+  type ActiveV2CommitmentRow,
+} from "@/lib/v2-commitment";
 import {
   ensureCommitmentReplacePendingForCanonicalGoalChange,
 } from "@/lib/v2-guided-resolution";
@@ -62,7 +66,24 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: false, error: "unsafe_goal_content" }, { status: 400 });
     }
 
-    let commitment = await getActiveCommitment(userId);
+    const requestedId = typeof body.commitment_id === "string" ? body.commitment_id.trim() : "";
+    let commitment: ActiveV2CommitmentRow | null = null;
+    if (requestedId) {
+      const loaded = await loadCommitmentById({ clerkUserId: userId, commitmentId: requestedId });
+      if (!loaded.ok) {
+        return NextResponse.json({ ok: false, error: "Database error" }, { status: 503 });
+      }
+      commitment = loaded.commitment?.status === "active" ? loaded.commitment : null;
+    } else {
+      const goals = await readActiveCommitments(userId);
+      if (!goals.ok) {
+        return NextResponse.json({ ok: false, error: "Database error" }, { status: 503 });
+      }
+      if (goals.commitments.length > 1) {
+        return NextResponse.json({ ok: false, error: "Choose which goal to change" }, { status: 409 });
+      }
+      commitment = goals.commitments[0] ?? null;
+    }
     if (!commitment?.id) {
       return NextResponse.json({ ok: false, error: "No active commitment" }, { status: 404 });
     }

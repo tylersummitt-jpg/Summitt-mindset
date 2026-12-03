@@ -6,10 +6,19 @@ const assertOutboundMock = vi.fn();
 vi.mock("server-only", () => ({}));
 
 vi.mock("twilio", () => {
+  class RequestClient {
+    request() {
+      return Promise.resolve({ body: null });
+    }
+  }
   class TwilioMock {
     messages = { create: (...args: unknown[]) => createMock(...args) };
   }
-  return { default: (..._args: unknown[]) => new TwilioMock() as never };
+  function twilioFactory(..._args: unknown[]) {
+    return new TwilioMock() as never;
+  }
+  twilioFactory.RequestClient = RequestClient;
+  return { default: twilioFactory };
 });
 
 vi.mock("@/lib/supabase-server", () => ({

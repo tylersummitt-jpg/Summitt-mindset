@@ -1,7 +1,7 @@
 import { auth } from "@clerk/nextjs/server";
 import { NextResponse } from "next/server";
 import { validateIdentityAnchorTiered } from "@/lib/onboarding-intake-validation";
-import { getActiveCommitment } from "@/lib/v2-commitment";
+import { loadCommitmentById, readActiveCommitments } from "@/lib/v2-commitment";
 import { recomputeV2CoachingMemory } from "@/lib/v2-coaching-memory";
 import {
   clearPendingResolution,
@@ -39,16 +39,30 @@ export async function POST(req: Request) {
       });
     }
 
-    let commitment = await getActiveCommitment(userId);
-    if (!commitment?.id) {
-      return NextResponse.json({ ok: false, error: "No active commitment" }, { status: 404 });
+    const commitments = await readActiveCommitments(userId);
+    if (!commitments.ok) {
+      return NextResponse.json({ ok: false, error: "Goals could not be loaded" }, { status: 503 });
     }
+    const pendingIdentity = commitments.commitments.filter(
+      (row) => getPendingResolutionOrNull(row)?.kind === "identity_anchor_update"
+    );
+    if (pendingIdentity.length !== 1 || !pendingIdentity[0]) {
+      return NextResponse.json(
+        { ok: false, error: pendingIdentity.length === 0 ? "No pending identity update" : "More than one pending identity update" },
+        { status: pendingIdentity.length === 0 ? 404 : 409 }
+      );
+    }
+    let commitment = pendingIdentity[0];
 
     await clearPendingResolutionIfExpired(commitment.id, commitment);
-    commitment = await getActiveCommitment(userId);
-    if (!commitment?.id) {
-      return NextResponse.json({ ok: false, error: "No active commitment" }, { status: 404 });
+    const reloaded = await loadCommitmentById({ clerkUserId: userId, commitmentId: commitment.id });
+    if (!reloaded.ok) {
+      return NextResponse.json({ ok: false, error: "Goals could not be loaded" }, { status: 503 });
     }
+    if (!reloaded.commitment) {
+      return NextResponse.json({ ok: false, error: "No pending identity update" }, { status: 404 });
+    }
+    commitment = reloaded.commitment;
 
     const pending = getPendingResolutionOrNull(commitment);
     if (!pending || pending.kind !== "identity_anchor_update") {

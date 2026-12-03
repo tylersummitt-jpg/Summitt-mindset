@@ -149,6 +149,8 @@ export const MORNING_COACHING_BRIEF_OPENAI_JSON_SCHEMA_V1 = {
     "goal_role_today",
     "coaching_direction",
     "boundaries",
+    "lifetime_evidence_ids",
+    "objective_inquiry_goal_id",
   ],
   properties: {
     version: { type: "string", enum: [MORNING_COACHING_BRIEF_VERSION] },
@@ -275,6 +277,12 @@ export const MORNING_COACHING_BRIEF_OPENAI_JSON_SCHEMA_V1 = {
         coach_history_is_not_style: { type: "string" },
       },
     },
+    lifetime_evidence_ids: {
+      type: "array",
+      maxItems: 4,
+      items: { type: "string" },
+    },
+    objective_inquiry_goal_id: { anyOf: [{ type: "string" }, { type: "null" }] },
   },
 } as const;
 
@@ -302,6 +310,12 @@ export function proactiveMorningBriefResponseFormat(): {
     strict: true;
     schema: {
       properties: {
+        goal_role_today: {
+          required: string[];
+          properties: {
+            goal_id: { type: ["string", "null"] };
+          };
+        };
         coaching_direction: {
           required: string[];
           properties: {
@@ -313,6 +327,7 @@ export function proactiveMorningBriefResponseFormat(): {
   };
 } {
   const coaching = MORNING_COACHING_BRIEF_OPENAI_JSON_SCHEMA_V1.properties.coaching_direction;
+  const goalRole = MORNING_COACHING_BRIEF_OPENAI_JSON_SCHEMA_V1.properties.goal_role_today;
   return {
     type: "json_schema",
     json_schema: {
@@ -322,6 +337,14 @@ export function proactiveMorningBriefResponseFormat(): {
         ...MORNING_COACHING_BRIEF_OPENAI_JSON_SCHEMA_V1,
         properties: {
           ...MORNING_COACHING_BRIEF_OPENAI_JSON_SCHEMA_V1.properties,
+          goal_role_today: {
+            ...goalRole,
+            required: [...goalRole.required, "goal_id"],
+            properties: {
+              ...goalRole.properties,
+              goal_id: { type: ["string", "null"] },
+            },
+          },
           coaching_direction: {
             ...coaching,
             required: [...coaching.required, "existing_text_decision"],
@@ -340,7 +363,9 @@ export function proactiveMorningBriefResponseFormat(): {
 }
 
 /** Compact prompt appendix — tokens only; structured output is authoritative. */
-export function buildMorningBriefExactContractPromptAppendix(): string {
+export function buildMorningBriefExactContractPromptAppendix(args?: {
+  includeGoalId?: boolean;
+}): string {
   return [
     "EXACT SCHEMA CONTRACT (field names + enums only — do not invent synonyms):",
     `version must be "${MORNING_COACHING_BRIEF_VERSION}".`,
@@ -353,7 +378,9 @@ export function buildMorningBriefExactContractPromptAppendix(): string {
     `outcome: ${OUTCOMES.join(" | ")}`,
     `evidence_strength: ${EVIDENCE_STRENGTH.join(" | ")}`,
     "conversation_continuity: already_acknowledged, answered_question, open_loop, stale_or_exhausted_topics, do_not_repeat",
-    "goal_role_today: canonical_goal, pending_goal, goal_alignment, role, note",
+    args?.includeGoalId
+      ? "goal_role_today: goal_id, canonical_goal, pending_goal, goal_alignment, role, note. goal_id is a coached goal id or null."
+      : "goal_role_today: canonical_goal, pending_goal, goal_alignment, role, note",
     `goal_alignment: ${GOAL_ALIGNMENT.join(" | ")}`,
     `role: ${GOAL_ROLE.join(" | ")}`,
     "coaching_direction: primary_move, question_policy, action_guidance, pressure, proactive_decision",
@@ -363,6 +390,8 @@ export function buildMorningBriefExactContractPromptAppendix(): string {
     `pressure: ${PRESSURE.join(" | ")}`,
     `proactive_decision: ${PROACTIVE_DECISION.join(" | ")}`,
     "boundaries: claims_to_avoid, topics_not_to_force, unsupported_capabilities, goal_authority_boundaries, identity_people_boundaries, coach_history_is_not_style",
+    "lifetime_evidence_ids: string[] of supplied lifetime_memory evidence_id values, or []. Empty is ordinary.",
+    "objective_inquiry_goal_id: a coached goal id or null. Set it only when this message should ask what the member ultimately hopes that goal's action will accomplish. Otherwise null.",
     "Meaning → exact tokens (examples, not exhaustive):",
     "- low-pressure reconnection → primary_move=reconnect AND pressure=low (never low_pressure_reconnection)",
     "- supporting/background goal context → role=background (never background_context / supporting_context)",

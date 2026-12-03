@@ -25,6 +25,10 @@ function packet(latest: string): InboundRelationshipPacket {
     },
     preferred_name: "Brooke",
     current_goal: { text: "Lift 30 minutes" },
+    coached_goals: [],
+    goal_capacity: { cap: 3, active_count: 1, at_capacity: false },
+    saved_goals: { complete: true, omitted_count: 0, goals: [] },
+    recent_accomplishments: [],
     current_identity: { text: null },
     personal_context: [],
     hard_state: { pending_goal_change: null, open_coach_question: null },
@@ -108,14 +112,8 @@ function brief() {
       coaching_after_answer: "no",
       requires_pat_personal_knowledge: "yes",
       user_is_correcting_coach: false,
-      accountability_interpretation: {
-        relevance: "unrelated",
-        outcome: "not_applicable",
-        confidence: "high",
-        evidence: "newest",
-      },
-      meaningful_win: null,
-      pending_photo_relation: { relation: "none", target_win_id: null },
+      accomplishments: [],
+      pending_photo_relation: { relation: "none", target_win_id: null, target_grounded_action: null },
       durable_user_evidence: null,
       win_presentation: {
         mode: "none",
@@ -178,6 +176,7 @@ describe("parseInboundSolWriterJson", () => {
       body: "Yes. Early on I wondered whether I was ready.",
       needs_manual_pat_answer: false,
       photo_requested: false,
+      question_goal_id: null,
     });
   });
 
@@ -186,16 +185,17 @@ describe("parseInboundSolWriterJson", () => {
       body: "Yes ...",
       needs_manual_pat_answer: false,
       photo_requested: false,
+      question_goal_id: null,
     });
   });
 
   it("C: empty body with needs_manual_pat_answer true is valid manual", () => {
     expect(
       parseInboundSolWriterJson(JSON.stringify({ body: "", needs_manual_pat_answer: true }))
-    ).toEqual({ body: "", needs_manual_pat_answer: true, photo_requested: false });
+    ).toEqual({ body: "", needs_manual_pat_answer: true, photo_requested: false, question_goal_id: null });
     expect(
       parseInboundSolWriterJson(JSON.stringify({ body: "   ", needs_manual_pat_answer: true }))
-    ).toEqual({ body: "", needs_manual_pat_answer: true, photo_requested: false });
+    ).toEqual({ body: "", needs_manual_pat_answer: true, photo_requested: false, question_goal_id: null });
   });
 
   it("D: empty body without the flag is invalid", () => {
@@ -242,6 +242,7 @@ describe("parseInboundSolWriterJson", () => {
       body: "That's a keeper. Got a picture from tonight?",
       needs_manual_pat_answer: false,
       photo_requested: true,
+      question_goal_id: null,
     });
     expect(
       parseInboundSolWriterJson(

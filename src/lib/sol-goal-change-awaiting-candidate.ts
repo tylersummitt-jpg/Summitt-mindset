@@ -321,6 +321,7 @@ async function runSolTemporaryAwaitingCandidateForInbound(args: {
   nowMs: number;
   recentExactThread?: SolGoalChangeSemanticThreadMessage[] | null;
   client?: OpenAI | null;
+  semanticResult?: SolGoalChangeSemanticResult | null;
 }): Promise<SolGoalChangeAwaitingCandidateResult> {
   const inbound = args.inboundRaw.trim();
   const liveStart = args.liveStart;
@@ -453,14 +454,16 @@ async function runSolTemporaryAwaitingCandidateForInbound(args: {
     localDaypart: "inbound",
   });
 
-  let semantic: SolGoalChangeSemanticResult | null = null;
-  let interpreterOk = false;
+  let semantic: SolGoalChangeSemanticResult | null = args.semanticResult ?? null;
+  let interpreterOk = args.semanticResult != null;
   let interpreterError: string | null = null;
   try {
-    const interpreted = await runSolGoalChangeSemanticInterpreter({
-      input: semanticInput,
-      client: args.client,
-    });
+    const interpreted = args.semanticResult
+      ? { ok: true as const, result: args.semanticResult, error: null }
+      : await runSolGoalChangeSemanticInterpreter({
+          input: semanticInput,
+          client: args.client,
+        });
     interpreterOk = interpreted.ok;
     if (interpreted.ok) {
       semantic = interpreted.result;
@@ -589,6 +592,8 @@ export async function runSolGoalChangeAwaitingCandidateForInbound(args: {
   now?: Date;
   recentExactThread?: SolGoalChangeSemanticThreadMessage[] | null;
   client?: OpenAI | null;
+  /** Already accepted interpretation. Skips another interpreter call. */
+  semanticResult?: SolGoalChangeSemanticResult | null;
 }): Promise<SolGoalChangeAwaitingCandidateResult> {
   const inbound = args.inboundRaw.trim();
   const liveStart = (await getActiveCommitment(args.clerkUserId)) ?? args.commitment;
@@ -604,6 +609,7 @@ export async function runSolGoalChangeAwaitingCandidateForInbound(args: {
       nowMs,
       recentExactThread: args.recentExactThread,
       client: args.client,
+      semanticResult: args.semanticResult,
     });
   }
 
@@ -669,14 +675,16 @@ export async function runSolGoalChangeAwaitingCandidateForInbound(args: {
     localDaypart: "inbound",
   });
 
-  let semantic: SolGoalChangeSemanticResult | null = null;
-  let interpreterOk = false;
+  let semantic: SolGoalChangeSemanticResult | null = args.semanticResult ?? null;
+  let interpreterOk = args.semanticResult != null;
   let interpreterError: string | null = null;
   try {
-    const interpreted = await runSolGoalChangeSemanticInterpreter({
-      input: semanticInput,
-      client: args.client,
-    });
+    const interpreted = args.semanticResult
+      ? { ok: true as const, result: args.semanticResult, error: null }
+      : await runSolGoalChangeSemanticInterpreter({
+          input: semanticInput,
+          client: args.client,
+        });
     interpreterOk = interpreted.ok;
     if (interpreted.ok) {
       semantic = interpreted.result;

@@ -15,6 +15,7 @@ import {
 } from "@/lib/sms-proactive-relationship-touch";
 import { hasAwaitingSmsOptOutReview } from "@/lib/sms-opt-out-review-hold";
 import { getDateKeyInTimezone } from "@/lib/timezone";
+import { readSchedulingPreferencesByClerkIds } from "@/lib/v2-sms-comms-preferences";
 import {
   authoritativeSchedulingTimezone,
   cadenceDecisionForMemberDate,
@@ -27,13 +28,18 @@ import {
   scheduledDailyBodyAuthorization,
   type ScheduledOccurrence,
 } from "@/lib/tto-scheduled-generate";
-import { weekdayLongFromLocalDayKey } from "@/lib/morning-tto-relationship-packet";
-import { isTwilioReady, sendSMS } from "@/lib/twilio";
+import {
+  readProactiveCoachedGoals,
+  objectiveInquiryGoalIdForAcceptedBody,
+  readStoredProactiveQuestionGoal,
+  weekdayLongFromLocalDayKey,
+} from "@/lib/morning-tto-relationship-packet";
+import { classifyTwilioSendFailure, isTwilioReady, sendSMS } from "@/lib/twilio";
 import { recordedInstantsMatch, successfulConsiderationEvidence } from "@/lib/tyler-text-overview-generate";
+import { acceptedSendLifetimeEvidencePatch, readLifetimeBoundaryGate } from "@/lib/lifetime-memory";
 import { isAccountDeletionOutboundSmsError } from "@/lib/account-deletion/deletion-guards";
-import { getEffectiveCoachingAsk } from "@/lib/v2-adaptive-contract";
 import { runMorningTtoPostSendBookkeeping } from "@/lib/morning-tto-post-send-bookkeeping";
-import { getActiveCommitment } from "@/lib/v2-commitment";
+import { upsertCommitmentSmsThreadMemoryFromOutbound } from "@/lib/v2-commitment-sms-thread-memory";
 import { readV2UserSmsCommsPreferences } from "@/lib/v2-sms-comms-preferences";
 import {
   TWILIO_SMS_BODY_MAX_CHARS,
@@ -1615,6 +1621,12 @@ type ScheduledDailyReady = {
   } | null;
   /** Commitment that authorized this body. Not re-read after the provider accepts. */
   commitmentId: string | null;
+  coachedGoalIds?: string[];
+  questionGoalId?: string | null;
+  objectiveInquiryGoalId?: string | null;
+  editedByTyler?: boolean;
+  bodySource?: string | null;
+  lifetimeEvidenceIds?: string[] | null;
 };
 
 async function resolveLiveScheduledDelivery(clerkUserId: string): Promise<
@@ -1693,6 +1705,23 @@ async function resolveLiveScheduledDelivery(clerkUserId: string): Promise<
     batchDate: resolved.batchDate,
     effectiveLocalMinute: resolved.effectiveLocalMinute,
   };
+}
+
+async function hasUnfinalizedScheduledAcceptance(args: {
+  clerkUserId: string;
+  memberLocalDate: string;
+  sendSlot: string;
+}): Promise<boolean> {
+  const existing = await supabaseServer
+    .from("sms_send_events")
+    .select("id")
+    .eq("clerk_user_id", args.clerkUserId)
+    .eq("day_key", args.memberLocalDate)
+    .eq("send_slot", args.sendSlot)
+    .not("message_sid", "is", null)
+    .neq("status", "sent")
+    .limit(1);
+  return !existing.error && (existing.data?.length ?? 0) > 0;
 }
 
 async function prepareScheduledDailyDelivery(args: {
@@ -1900,9 +1929,28 @@ async function prepareScheduledDailyDelivery(args: {
   const metadata = generationRes.data.generation_metadata && typeof generationRes.data.generation_metadata === "object"
     ? generationRes.data.generation_metadata as Record<string, unknown>
     : null;
-  const commitment = await getActiveCommitment(clerkUserId);
-  const goal = commitment ? getEffectiveCoachingAsk(commitment, Date.now()).trim() : "";
-  if (!goal) return { outcome: "unresolved", reason: "goal_unresolved" };
+  const goalFacts = await readProactiveCoachedGoals({
+    clerkUserId,
+    nowMs: Date.now(),
+    timezone: resolved.timeZone,
+    memberLocalDate: resolved.memberLocalDate,
+  });
+  if (!goalFacts.ok) return { outcome: "unresolved", reason: "goal_unresolved" };
+  const goal = goalFacts.fingerprint;
+  const sentBody = typeof draftRes.data.current_body_to_send === "string" ? draftRes.data.current_body_to_send : "";
+  const storedQuestion = readStoredProactiveQuestionGoal(metadata);
+  const questionGoalId =
+    storedQuestion.goalId &&
+    storedQuestion.bodySha256 &&
+    storedQuestion.bodySha256 === hashSmsSnippet(sentBody) &&
+    goalFacts.goals.some((item) => item.goal_id === storedQuestion.goalId)
+      ? storedQuestion.goalId
+      : null;
+  const objectiveInquiryGoalId = objectiveInquiryGoalIdForAcceptedBody({
+    metadata,
+    acceptedBody: sentBody,
+    knownGoalIds: goalFacts.goals.map((item) => item.goal_id),
+  });
   const loaded = await loadOneScheduledConversation(clerkUserId, new Date());
   const retrievalOk = loaded.retrieval === "ok";
   const consideredEvidence = successfulConsiderationEvidence(metadata)
@@ -1942,11 +1990,16 @@ async function prepareScheduledDailyDelivery(args: {
           memberLocalDate: resolved.memberLocalDate,
           timeZone: resolved.timeZone,
           clerkUserId,
-          commitmentId: commitment?.id ?? "",
+          commitmentId: goalFacts.goals.length === 1 ? goalFacts.goals[0]?.goal_id ?? "" : "",
+          commitmentIds: goalFacts.goals.map((item) => item.goal_id),
           now: authorizationNow,
         })
       : "not_sunday";
+  const boundaryAtSend = await readLifetimeBoundaryGate(clerkUserId);
   const decision = scheduledDailyBodyAuthorization({
+    memoryBoundaryEpoch: boundaryAtSend.ok && !boundaryAtSend.missing ? boundaryAtSend.epoch : undefined,
+    memoryBoundaryReadFailed: !boundaryAtSend.ok && !boundaryAtSend.missing,
+    memoryBoundaryPending: boundaryAtSend.pending,
     now: authorizationNow,
     live: resolved,
     occurrenceState: occurrence?.state ?? null,
@@ -1972,6 +2025,7 @@ async function prepareScheduledDailyDelivery(args: {
     await note(decision.reason);
     return { outcome: "silence", reason: decision.reason };
   }
+  let bodyToSend = decision.action === "send" ? decision.body : "";
   if (decision.action === "hold") {
     if (
       decision.reason === "occurrence_sent"
@@ -1981,9 +2035,16 @@ async function prepareScheduledDailyDelivery(args: {
       await note(decision.reason);
       return { outcome: "missed", reason: decision.reason };
     }
-    return { outcome: "deferred", reason: decision.reason };
+    const recoverable = decision.reason === "reconsideration_unresolved"
+      && await hasUnfinalizedScheduledAcceptance({
+        clerkUserId,
+        memberLocalDate: resolved.memberLocalDate,
+        sendSlot: args.sendSlot,
+      });
+    if (!recoverable) return { outcome: "deferred", reason: decision.reason };
+    bodyToSend = typeof draftRes.data.current_body_to_send === "string" ? draftRes.data.current_body_to_send : "";
   }
-  if (smsBodyExceedsTwilioTransportMax(decision.body)) {
+  if (smsBodyExceedsTwilioTransportMax(bodyToSend)) {
     await note("body_too_long");
     return { outcome: "missed", reason: "body_too_long" };
   }
@@ -1992,7 +2053,7 @@ async function prepareScheduledDailyDelivery(args: {
     clerkUserId,
     sendSlot: args.sendSlot,
     phone,
-    body: decision.body,
+    body: bodyToSend,
     generationId,
     bodyHash: typeof draftRes.data.current_body_hash === "string" ? draftRes.data.current_body_hash : "",
     editedAt: typeof draftRes.data.edited_at === "string" ? draftRes.data.edited_at : null,
@@ -2004,10 +2065,39 @@ async function prepareScheduledDailyDelivery(args: {
       batchDate: resolved.batchDate,
       owner: resolved.owner,
     },
-    commitmentId: commitment?.id ?? null,
+    commitmentId: questionGoalId,
+    coachedGoalIds: goalFacts.goals.map((item) => item.goal_id),
+    questionGoalId,
+    objectiveInquiryGoalId,
+    editedByTyler: draftRes.data.edited_by_tyler === true,
+    bodySource: typeof draftRes.data.current_body_source === "string" ? draftRes.data.current_body_source : null,
+    lifetimeEvidenceIds: lifetimeEvidenceIdsFromMetadata(metadata),
     otherSlotFence,
     occurrence: deliverableScheduledOccurrence(occurrence),
   };
+}
+
+function acceptedObjectiveInquiryPatch(args: {
+  editedByTyler: boolean;
+  bodySource: string | null;
+  writerEvidenceIds: string[] | null;
+  objectiveInquiryGoalId: string | null;
+}): Record<string, unknown> | null {
+  const patch = acceptedSendLifetimeEvidencePatch({
+    editedByTyler: args.editedByTyler,
+    bodySource: args.bodySource,
+    writerEvidenceIds: args.writerEvidenceIds,
+  });
+  const goalId = args.objectiveInquiryGoalId?.trim() || "";
+  if (!goalId) return patch;
+  return { ...(patch ?? {}), objective_inquiry_goal_id: goalId };
+}
+
+function lifetimeEvidenceIdsFromMetadata(metadata: Record<string, unknown> | null): string[] | null {
+  if (!metadata || !Object.prototype.hasOwnProperty.call(metadata, "lifetime_evidence_ids_used")) return null;
+  const used = metadata.lifetime_evidence_ids_used;
+  if (!Array.isArray(used)) return null;
+  return used.filter((id): id is string => typeof id === "string" && id.includes(":"));
 }
 
 function deliverableScheduledOccurrence(
@@ -2035,6 +2125,152 @@ export class ScheduledPreCreateStop extends Error {
   }
 }
 
+function twilioFailureRecord(error: unknown): { status?: unknown; code?: unknown; sid?: unknown } {
+  if (!error || typeof error !== "object") return {};
+  const record = error as {
+    status?: unknown;
+    code?: unknown;
+    sid?: unknown;
+    response?: {
+      status?: unknown;
+      statusCode?: unknown;
+      data?: { code?: unknown; sid?: unknown; status?: unknown };
+    };
+  };
+  const nested = record.response?.data;
+  return {
+    status: record.status ?? record.response?.status ?? record.response?.statusCode ?? nested?.status,
+    code: record.code ?? nested?.code,
+    sid: record.sid ?? nested?.sid,
+  };
+}
+
+async function recordDefinitiveProviderRejection(args: {
+  eventId: string;
+  code: number;
+  status: number;
+}): Promise<void> {
+  const existing = await supabaseServer
+    .from("sms_send_events")
+    .select("metadata")
+    .eq("id", args.eventId)
+    .maybeSingle();
+  if (existing.error || !existing.data) return;
+  const metadata =
+    existing.data.metadata && typeof existing.data.metadata === "object"
+      ? (existing.data.metadata as Record<string, unknown>)
+      : {};
+  await supabaseServer
+    .from("sms_send_events")
+    .update({
+      status: "send_failed",
+      metadata: {
+        ...metadata,
+        twilio_send_attempted: true,
+        note: "provider_rejected",
+        provider_code: args.code,
+        provider_status: args.status,
+        classification: "rejected",
+      },
+    })
+    .eq("id", args.eventId)
+    .eq("status", "reserved");
+}
+
+async function persistProviderAcceptance(args: {
+  eventId: string;
+  ownerId: string;
+  messageSid: string;
+  body: string;
+}): Promise<boolean> {
+  const existing = await supabaseServer
+    .from("sms_send_events")
+    .select("metadata, message_sid")
+    .eq("id", args.eventId)
+    .maybeSingle();
+  if (existing.error || !existing.data) return false;
+  const metadata =
+    existing.data.metadata && typeof existing.data.metadata === "object"
+      ? (existing.data.metadata as Record<string, unknown>)
+      : {};
+  if (metadata.reservation_owner_id !== args.ownerId) return false;
+  const priorSid = typeof existing.data.message_sid === "string" ? existing.data.message_sid.trim() : "";
+  if (priorSid && priorSid !== args.messageSid) return false;
+  const saved = await supabaseServer
+    .from("sms_send_events")
+    .update({
+      message_sid: args.messageSid,
+      sms_body: args.body,
+      metadata: {
+        ...metadata,
+        twilio_send_attempted: true,
+        provider_message_sid: args.messageSid,
+        final_body_sent: args.body,
+        acceptance_recorded_at: new Date().toISOString(),
+        note: "provider_accepted_unfinalized",
+      },
+    })
+    .eq("id", args.eventId);
+  return !saved.error;
+}
+
+async function recoverUnfinalizedAcceptance(
+  ready: ScheduledDailyReady
+): Promise<ScheduledDailyDeliveryResult | null> {
+  const existing = await supabaseServer
+    .from("sms_send_events")
+    .select("id, message_sid, status, metadata, sms_body")
+    .eq("clerk_user_id", ready.clerkUserId)
+    .eq("day_key", ready.resolved.memberLocalDate)
+    .eq("send_slot", ready.sendSlot)
+    .not("message_sid", "is", null)
+    .neq("status", "sent")
+    .limit(1);
+  const row = existing.data?.[0] as
+    | { id?: string; message_sid?: string; metadata?: Record<string, unknown>; sms_body?: string }
+    | undefined;
+  const sid = typeof row?.message_sid === "string" ? row.message_sid.trim() : "";
+  const owner = typeof row?.metadata?.reservation_owner_id === "string" ? row.metadata.reservation_owner_id : "";
+  if (existing.error || !row?.id || !sid || !owner) return null;
+  const body = typeof row.sms_body === "string" && row.sms_body.trim() ? row.sms_body : ready.body;
+  const finalized = await supabaseServer.rpc("tto_finalize_scheduled_daily_acceptance", {
+    p_event_id: row.id,
+    p_reservation_owner_id: owner,
+    p_message_sid: sid,
+    p_body: body,
+    p_clerk_user_id: ready.clerkUserId,
+    p_lifetime_evidence: acceptedObjectiveInquiryPatch({
+      editedByTyler: ready.editedByTyler === true,
+      bodySource: ready.bodySource ?? null,
+      writerEvidenceIds: ready.lifetimeEvidenceIds ?? null,
+      objectiveInquiryGoalId: ready.objectiveInquiryGoalId ?? null,
+    }),
+  });
+  const finalizedRow = (Array.isArray(finalized.data) ? finalized.data[0] : finalized.data) as
+    | { outcome?: string }
+    | null;
+  if (finalized.error || finalizedRow?.outcome !== "sent") {
+    return { outcome: "sent", reason: "accepted_unfinalized" };
+  }
+  if (ready.occurrence) {
+    try {
+      await recordScheduledDeliveryOccurrence({
+        batchDate: ready.resolved.batchDate,
+        owner: ready.resolved.owner,
+        occurrence: ready.occurrence,
+        state: "sent",
+        detail: "sent",
+      });
+    } catch (error) {
+      console.error("[scheduled-daily] occurrence sent patch failed; send event remains authoritative", {
+        clerk_user_id: ready.clerkUserId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  return { outcome: "sent", reason: sid };
+}
+
 async function submitScheduledDailyDelivery(
   ready: ScheduledDailyReady,
   executionGate?: ScheduledExecutionGate
@@ -2057,6 +2293,8 @@ async function submitScheduledDailyDelivery(
     | { outcome?: string; event_id?: string; reason?: string }
     | null;
   if (reserved.error || reservedRow?.outcome !== "reserved" || !reservedRow.event_id) {
+    const recovered = await recoverUnfinalizedAcceptance(ready);
+    if (recovered) return recovered;
     return { outcome: "blocked", reason: reservedRow?.reason ?? reserved.error?.message ?? "reservation_failed" };
   }
   const eventId = reservedRow.event_id;
@@ -2197,6 +2435,18 @@ async function submitScheduledDailyDelivery(
       });
       return { outcome: "deferred", reason: proven };
     }
+    const failure = twilioFailureRecord(error);
+    const classification = classifyTwilioSendFailure(failure);
+    if (classification === "rejected") {
+      const code = Number(failure.code);
+      const status = Number(failure.status);
+      await recordDefinitiveProviderRejection({
+        eventId,
+        code: Number.isFinite(code) ? code : 0,
+        status: Number.isFinite(status) ? status : 0,
+      });
+      return { outcome: "blocked", reason: "provider_rejected" };
+    }
     console.error("[scheduled-daily] provider outcome uncertain", {
       clerk_user_id: ready.clerkUserId,
       event_id: eventId,
@@ -2204,12 +2454,27 @@ async function submitScheduledDailyDelivery(
     });
     return { outcome: "uncertain", reason: "provider_outcome_uncertain" };
   }
+  const acceptanceDurable = await persistProviderAcceptance({
+    eventId,
+    ownerId,
+    messageSid,
+    body: ready.body,
+  });
+  if (!acceptanceDurable) {
+    return { outcome: "uncertain", reason: "acceptance_not_durable" };
+  }
   const finalized = await supabaseServer.rpc("tto_finalize_scheduled_daily_acceptance", {
     p_event_id: eventId,
     p_reservation_owner_id: ownerId,
     p_message_sid: messageSid,
     p_body: ready.body,
     p_clerk_user_id: ready.clerkUserId,
+    p_lifetime_evidence: acceptedObjectiveInquiryPatch({
+      editedByTyler: ready.editedByTyler === true,
+      bodySource: ready.bodySource ?? null,
+      writerEvidenceIds: ready.lifetimeEvidenceIds ?? null,
+      objectiveInquiryGoalId: ready.objectiveInquiryGoalId ?? null,
+    }),
   });
   const finalizedRow = (Array.isArray(finalized.data) ? finalized.data[0] : finalized.data) as
     | { outcome?: string; reason?: string }
@@ -2222,6 +2487,7 @@ async function submitScheduledDailyDelivery(
       outcome: finalizedRow?.outcome ?? null,
       reason: finalizedRow?.reason ?? finalized.error?.message ?? null,
     });
+    return { outcome: "sent", reason: "accepted_unfinalized" };
   }
   if (ready.occurrence) {
     try {
@@ -2239,18 +2505,18 @@ async function submitScheduledDailyDelivery(
       });
     }
   }
-  if (finalized.error || finalizedRow?.outcome !== "sent") {
-    return { outcome: "sent", reason: "accepted_unfinalized" };
+  if (ready.questionGoalId) {
+    await recordScheduledPostSendBookkeeping({
+      owner: ready.resolved.owner,
+      clerkUserId: ready.clerkUserId,
+      commitmentId: ready.questionGoalId,
+      dayKey: ready.resolved.memberLocalDate,
+      sentBody: ready.body,
+      messageSid,
+      sentAt: acceptedAt,
+      recordOpenQuestion: true,
+    });
   }
-  await recordScheduledPostSendBookkeeping({
-    owner: ready.resolved.owner,
-    clerkUserId: ready.clerkUserId,
-    commitmentId: ready.commitmentId,
-    dayKey: ready.resolved.memberLocalDate,
-    sentBody: ready.body,
-    messageSid,
-    sentAt: acceptedAt,
-  });
   return { outcome: "sent", reason: messageSid };
 }
 
@@ -2262,6 +2528,7 @@ async function recordScheduledPostSendBookkeeping(args: {
   sentBody: string;
   messageSid: string;
   sentAt: Date;
+  recordOpenQuestion?: boolean;
 }): Promise<void> {
   try {
     const commitmentId = args.commitmentId?.trim() ?? "";
@@ -2287,12 +2554,30 @@ async function recordScheduledPostSendBookkeeping(args: {
           message: persisted.error.message,
         });
       }
+      try {
+        await upsertCommitmentSmsThreadMemoryFromOutbound({
+          commitmentId,
+          clerkUserId: args.clerkUserId,
+          sentBody: args.sentBody,
+          sentAt: args.sentAt,
+          messageSid: args.messageSid,
+          source: "daily_sms",
+          clearBindingOpenQuestion: args.recordOpenQuestion === true,
+          recordOpenQuestion: args.recordOpenQuestion === true,
+        });
+      } catch (err) {
+        console.warn("[scheduled-daily] evening thread memory failed", {
+          clerk_user_id: args.clerkUserId,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
       return;
     }
     await runMorningTtoPostSendBookkeeping({
       commitmentId,
       clerkUserId: args.clerkUserId,
       dayKey: args.dayKey,
+      recordOpenQuestion: args.recordOpenQuestion,
       sentBody: args.sentBody,
       messageSid: args.messageSid,
       sentAt: args.sentAt,
@@ -2342,10 +2627,12 @@ export type ScheduledDailyDeliveryResult = {
  * Fixed 07:00 and 19:00 windows are not consulted.
  * Reservation and the provider-attempt flag commit before Twilio, in their own transactions.
  */
-const SCHEDULED_SEND_TICK_BUDGET_MS = 45_000;
+const SCHEDULED_SEND_TICK_BUDGET_MS = 240_000;
 const SCHEDULED_SEND_MEMBER_BUDGET_MS = 12_000;
+/** Bounded concurrent provider submissions inside one tick. Not a measured Twilio rate. */
+const SCHEDULED_SEND_CONCURRENCY = 8 as const;
 
-export { SCHEDULED_SEND_TICK_BUDGET_MS, SCHEDULED_SEND_MEMBER_BUDGET_MS };
+export { SCHEDULED_SEND_TICK_BUDGET_MS, SCHEDULED_SEND_MEMBER_BUDGET_MS, SCHEDULED_SEND_CONCURRENCY };
 
 /**
  * One batched preference read, then a pure schedule check.
@@ -2360,16 +2647,10 @@ export async function orderPotentiallyDueMembers(args: {
   const now = args.now ?? new Date();
   const members = args.members.filter((member) => member.clerkUserId.trim().length > 0);
   if (members.length === 0) return [];
-  const prefs = await supabaseServer
-    .from("v2_user_sms_comms_preferences")
-    .select("clerk_user_id, weekly_schedule, schedule_timezone, pause_indefinite, pause_until, cadence_override, weekend_send_policy")
-    .in("clerk_user_id", members.map((member) => member.clerkUserId));
-  if (prefs.error || !Array.isArray(prefs.data)) return members.map((member) => member.clerkUserId);
-  const byUser = new Map<string, Record<string, unknown>>();
-  for (const row of prefs.data as Record<string, unknown>[]) {
-    if (typeof row.clerk_user_id === "string") byUser.set(row.clerk_user_id, row);
-  }
-  const due: { id: string; instant: number }[] = [];
+  const prefs = await readSchedulingPreferencesByClerkIds(members.map((member) => member.clerkUserId));
+  if (!prefs.ok) return members.map((member) => member.clerkUserId);
+  const byUser = prefs.rows;
+  const due: { id: string; instant: number; memberLocalDate: string; batchDate: string }[] = [];
   const unresolved: string[] = [];
   const needsClerk: typeof members = [];
   const classify = (
@@ -2418,7 +2699,12 @@ export async function orderPotentiallyDueMembers(args: {
     });
     if (!grace.due) return;
     const instant = Date.parse(resolved.utcInstant);
-    due.push({ id: member.clerkUserId, instant: Number.isFinite(instant) ? instant : Number.MAX_SAFE_INTEGER });
+    due.push({
+      id: member.clerkUserId,
+      instant: Number.isFinite(instant) ? instant : Number.MAX_SAFE_INTEGER,
+      memberLocalDate: resolved.memberLocalDate,
+      batchDate: resolved.batchDate,
+    });
   };
   for (const member of members) {
     const preference = byUser.get(member.clerkUserId);
@@ -2478,7 +2764,36 @@ export async function orderPotentiallyDueMembers(args: {
     classify(member, byUser.get(member.clerkUserId), zone.zone, clerkTimezoneByUser.get(member.clerkUserId) ?? null);
   }
   due.sort((left, right) => left.instant - right.instant);
-  return [...due.map((item) => item.id), ...unresolved];
+  const stillOpen = await excludeFinalizedScheduledOccurrences(due, args.sendSlot);
+  return [...stillOpen, ...unresolved];
+}
+
+/**
+ * A successfully finalized occurrence is already delivered.
+ * The identity is this member, local date, and send slot. Another day or the other owner stays eligible.
+ * An accepted send that is not yet finalized stays in the list so recovery can finish it.
+ * An unreadable batch is not treated as finalized.
+ */
+async function excludeFinalizedScheduledOccurrences(
+  due: { id: string; instant: number; memberLocalDate: string; batchDate: string }[],
+  sendSlot: typeof SMS_DAILY_PRODUCTION_SEND_SLOT | typeof SMS_DAILY_EVENING_PREVIEW_SEND_SLOT
+): Promise<string[]> {
+  const finalized = new Set<string>();
+  const batchDates = [...new Set(due.map((item) => item.batchDate))];
+  for (const batchDate of batchDates) {
+    const batch = await readScheduledGenerationBatch({
+      batchDate,
+      owner: proactiveOwnerForSendSlot(sendSlot),
+    });
+    if (!batch.ok || !batch.batch) continue;
+    for (const occurrence of batch.batch.occurrences) {
+      if (occurrence.state !== "sent") continue;
+      finalized.add(`${occurrence.clerkUserId}|${occurrence.memberLocalDate}`);
+    }
+  }
+  return due
+    .filter((item) => !finalized.has(`${item.id}|${item.memberLocalDate}`))
+    .map((item) => item.id);
 }
 
 export async function deliverScheduledDailyCoaching(args: {

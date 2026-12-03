@@ -178,7 +178,7 @@ describe("morning-tto-writer Phase 2D", () => {
     expect(MORNING_TTO_SYSTEM_PROMPT).toMatch(/not mechanically translate/i);
     expect(MORNING_TTO_SYSTEM_PROMPT).toMatch(/answered before coaching/i);
     expect(MORNING_TTO_SYSTEM_PROMPT).toMatch(/primary_move is "answer"/i);
-    expect(MORNING_TTO_SYSTEM_PROMPT).toMatch(/not compulsory daily homework/i);
+    expect(MORNING_TTO_SYSTEM_PROMPT).toMatch(/not compulsory homework/i);
     expect(MORNING_TTO_SYSTEM_PROMPT).toMatch(/Meaningful life moments may outrank/i);
     expect(MORNING_TTO_SYSTEM_PROMPT).toMatch(/AVAILABLE does not mean MENTION/i);
     expect(MORNING_TTO_SYSTEM_PROMPT).toMatch(/selected_person/i);

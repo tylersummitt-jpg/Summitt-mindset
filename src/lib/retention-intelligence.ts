@@ -50,9 +50,11 @@ const MIN_GROUP_MATURE = 5;
 const MAX_GROUPS = 8;
 
 export const RETENTION_MILESTONES = [
+  { label: "D14", days: 14 },
   { label: "D30", days: 30 },
   { label: "D60", days: 60 },
   { label: "D90", days: 90 },
+  { label: "D120", days: 120 },
   { label: "D180", days: 180 },
   { label: "D365", days: 365 },
 ] as const;
@@ -131,6 +133,11 @@ export type RetentionIntelligenceInput = {
   churnSurvey?: ChurnSurveyFacts;
   deletionReasons?: DeletionReasonReport;
   youreInVideo?: YoureInVideoEngagement;
+  /** Null when completed deletions could not be read. */
+  historyRemovedClerkIds?: string[] | null;
+  /** Members left out of behavior comparisons because a product read stopped. */
+  unreadableHistoryClerkIds?: string[];
+  productFacts?: RetentionProductFacts;
 };
 
 export type RetentionMilestone = {
@@ -239,7 +246,74 @@ export type RetentionIntelligence = {
   deletionReasons?: DeletionReasonReport;
   /** Undefined on an older saved report. That is not a measured zero. */
   youreInVideo?: YoureInVideoEngagement;
+  /** Count only. Deleted member ids are not stored in the report. */
+  historyRemovedMembers?: number | null;
+  productFacts?: RetentionProductFacts;
 };
+
+export type RetentionProductFacts = {
+  status: "ready" | "unavailable" | "not_in_report";
+  reason: string | null;
+  notes: string[];
+  activeGoalMembers: {
+    zero: number | null;
+    one: number | null;
+    two: number | null;
+    three: number | null;
+    more: number | null;
+  } | null;
+  pausedGoalMembers: number | null;
+  completedGoalMembers: number | null;
+  goalEvents: Array<{ label: string; members: number; events: number }>;
+  yesMembers: number | null;
+  yesEvents: number | null;
+  noMembers: number | null;
+  noEvents: number | null;
+  partialMembers: number | null;
+  partialEvents: number | null;
+  membersWithOutcomesOnSeveralGoals: number | null;
+  medianDaysToFirstYes: string;
+  medianDaysToFirstAcceptedText: string;
+  medianDaysToFirstCoachingReply: string;
+  medianDaysToFirstGoalWin: string;
+  medianDaysToFirstProudMoment: string;
+  pausedPreferenceMembers: number | null;
+  savedScheduleMembers: number | null;
+  defaultScheduleMembers: number | null;
+  acceptedSendsWithLifetimeEvidence: number | null;
+  acceptedSendsWithoutLifetimeRecord: number | null;
+  lifetimeReplyNote: string;
+};
+
+export function productFactsNotInReport(): RetentionProductFacts {
+  return {
+    status: "not_in_report",
+    reason: "This saved report was generated before these member-success counts. That is not zero.",
+    notes: [],
+    activeGoalMembers: null,
+    pausedGoalMembers: null,
+    completedGoalMembers: null,
+    goalEvents: [],
+    yesMembers: null,
+    yesEvents: null,
+    noMembers: null,
+    noEvents: null,
+    partialMembers: null,
+    partialEvents: null,
+    membersWithOutcomesOnSeveralGoals: null,
+    medianDaysToFirstYes: "Not in this saved report.",
+    medianDaysToFirstAcceptedText: "Not in this saved report.",
+    medianDaysToFirstCoachingReply: "Not in this saved report.",
+    medianDaysToFirstGoalWin: "Not in this saved report.",
+    medianDaysToFirstProudMoment: "Not in this saved report.",
+    pausedPreferenceMembers: null,
+    savedScheduleMembers: null,
+    defaultScheduleMembers: null,
+    acceptedSendsWithLifetimeEvidence: null,
+    acceptedSendsWithoutLifetimeRecord: null,
+    lifetimeReplyNote: "Not in this saved report. That is not zero.",
+  };
+}
 
 const UNMEASURED_HISTORY =
   "Victory Room visits and Film Room plays are recorded from October 28, 2026. They are not in these comparisons. Earlier time is unmeasured, not zero use. Account deletion removes stored SMS, Ask Pat, wins, and those events for that member. Missing history after deletion is not confirmed inactivity.";
@@ -389,7 +463,22 @@ export function buildRetentionIntelligence(
   const missingClerk = input.spells.filter((spell) => !spell.clerkUserId).length;
   const partition = partitionRetentionSpells(input.spells);
   const chainsByClerk = chainsByClerkFromSpells(partition.monthly);
+  const annualChains = chainsByClerkFromSpells(partition.annual);
   const annual = summarizeAnnualCohort(partition.annual);
+  const removalKnown = input.historyRemovedClerkIds != null;
+  const removed = new Set(input.historyRemovedClerkIds ?? []);
+  const unreadable = new Set(input.unreadableHistoryClerkIds ?? []);
+  const keepForBehavior = (clerkUserId: string) =>
+    !unreadable.has(clerkUserId) && (!removalKnown || !removed.has(clerkUserId));
+  const behaviorChains = new Map([...chainsByClerk].filter(([clerkUserId]) => keepForBehavior(clerkUserId)));
+  const annualBehaviorChains = new Map(
+    [...annualChains].filter(([clerkUserId]) => keepForBehavior(clerkUserId))
+  );
+  const historyRemovedMembers = removalKnown
+    ? new Set(
+        [...chainsByClerk.keys(), ...annualChains.keys()].filter((clerkUserId) => removed.has(clerkUserId))
+      ).size
+    : null;
   const measuredSignals = input.measuredSignals.filter((signal) => signal.id !== "evening");
   const engagementGaps = input.engagementGaps ?? [];
 
@@ -405,17 +494,22 @@ export function buildRetentionIntelligence(
     const first = chains[0];
     if (first) outcomes.set(clerkUserId, outcomeAt(first, chains.length > 1, input.nowMs, 30));
   }
+  const behaviorOutcomes = new Map<string, MilestoneOutcome>();
+  for (const [clerkUserId, chains] of behaviorChains) {
+    const first = chains[0];
+    if (first) behaviorOutcomes.set(clerkUserId, outcomeAt(first, chains.length > 1, input.nowMs, 30));
+  }
   const engagement = buildComparisons({
-    chainsByClerk,
-    outcomes,
+    chainsByClerk: behaviorChains,
+    outcomes: behaviorOutcomes,
     hits: input.hits,
     signals: measuredSignals,
     readable: input.engagementReadable,
     window: "paid",
   });
   const trialEngagement = buildComparisons({
-    chainsByClerk,
-    outcomes,
+    chainsByClerk: behaviorChains,
+    outcomes: behaviorOutcomes,
     hits: input.hits,
     signals: measuredSignals,
     readable: input.engagementReadable,
@@ -430,7 +524,7 @@ export function buildRetentionIntelligence(
     endTimeUnknown,
     activeWithoutPayment: input.activeWithoutPayment,
   });
-  const d30 = milestones[0];
+  const d30 = milestones.find((milestone) => milestone.days === 30);
   const mature = d30 ? d30.retained + d30.ended + d30.rejoined : 0;
   const recommendedStep = input.partial
     ? "Do not quote these retention rates as the whole business. The Stripe read was partial."
@@ -473,41 +567,41 @@ export function buildRetentionIntelligence(
     monthlyActivity: buildMemberActivity({
       population: "Monthly",
       nowMs: input.nowMs,
-      memberships: firstMemberships(chainsByClerk),
+      memberships: firstMemberships(behaviorChains),
       hits: input.hits,
       unavailableSignalIds: unavailableActivitySignals(engagementGaps, input.engagementReadable),
     }),
     annualActivity: buildMemberActivity({
       population: "Annual",
       nowMs: input.nowMs,
-      memberships: firstMemberships(chainsByClerkFromSpells(partition.annual)),
+      memberships: firstMemberships(annualBehaviorChains),
       hits: input.hits,
       unavailableSignalIds: unavailableActivitySignals(engagementGaps, input.engagementReadable),
     }),
     monthlyBehavior: buildBehaviorRetention({
       population: "Monthly",
       nowMs: input.nowMs,
-      memberships: behaviorMemberships(chainsByClerk),
+      memberships: behaviorMemberships(behaviorChains),
       hits: input.hits,
       unavailableSignalIds: unavailableActivitySignals(engagementGaps, input.engagementReadable),
     }),
     annualBehavior: buildBehaviorRetention({
       population: "Annual",
       nowMs: input.nowMs,
-      memberships: behaviorMemberships(chainsByClerkFromSpells(partition.annual)),
+      memberships: behaviorMemberships(annualBehaviorChains),
       hits: input.hits,
       unavailableSignalIds: unavailableActivitySignals(engagementGaps, input.engagementReadable),
     }),
     monthlyAchievement: buildAchievementRetention({
       population: "Monthly",
       nowMs: input.nowMs,
-      memberships: behaviorMemberships(chainsByClerk),
+      memberships: behaviorMemberships(behaviorChains),
       facts: input.achievementFacts ?? null,
     }),
     annualAchievement: buildAchievementRetention({
       population: "Annual",
       nowMs: input.nowMs,
-      memberships: behaviorMemberships(chainsByClerkFromSpells(partition.annual)),
+      memberships: behaviorMemberships(annualBehaviorChains),
       facts: input.achievementFacts ?? null,
     }),
     monthlyMobile: buildMobilePopulationFacts({
@@ -532,9 +626,7 @@ export function buildRetentionIntelligence(
     content: grouped.content.rows,
     landings: grouped.landings.rows,
     experiments: grouped.experiments.rows,
-    cohortBuckets: input.acquisitionReadable
-      ? cohortBuckets(chainsByClerkFromSpells(input.spells), input)
-      : [],
+    cohortBuckets: input.acquisitionReadable ? cohortBuckets(chainsByClerk, input) : [],
     sourceHiddenSmall: grouped.sources.hiddenSmall,
     appleNote: appleNote(input.appleRows),
     annual,
@@ -545,7 +637,45 @@ export function buildRetentionIntelligence(
     churnSurvey: input.churnSurvey,
     deletionReasons: input.deletionReasons,
     youreInVideo: input.youreInVideo ?? youreInVideoNotInReport(),
+    historyRemovedMembers,
+    productFacts: withFirstTimes(input.productFacts ?? productFactsNotInReport(), behaviorChains, input.hits),
   };
+}
+
+function withFirstTimes(
+  facts: RetentionProductFacts,
+  chainsByClerk: Map<string, Chain[]>,
+  hits: RetentionHit[]
+): RetentionProductFacts {
+  return {
+    ...facts,
+    medianDaysToFirstAcceptedText: medianDaysToFirst(chainsByClerk, hits, "coaching"),
+    medianDaysToFirstCoachingReply: medianDaysToFirst(chainsByClerk, hits, "coaching_reply"),
+    medianDaysToFirstGoalWin: medianDaysToFirst(chainsByClerk, hits, "goal_win"),
+    medianDaysToFirstProudMoment: medianDaysToFirst(chainsByClerk, hits, "proud_moment"),
+  };
+}
+
+function medianDaysToFirst(
+  chainsByClerk: Map<string, Chain[]>,
+  hits: RetentionHit[],
+  signal: string
+): string {
+  const firstHit = new Map<string, number>();
+  for (const hit of hits) {
+    if (hit.signal !== signal) continue;
+    const current = firstHit.get(hit.clerkUserId);
+    if (current == null || hit.atMs < current) firstHit.set(hit.clerkUserId, hit.atMs);
+  }
+  const days: number[] = [];
+  for (const [clerkUserId, chains] of chainsByClerk) {
+    const start = chains[0]?.startMs;
+    const at = firstHit.get(clerkUserId);
+    if (start == null || at == null || at < start) continue;
+    days.push(Math.floor((at - start) / RETENTION_DAY_MS));
+  }
+  if (days.length === 0) return "Not available. No recorded first event in this read. That is not zero.";
+  return `${medianText(days)} among ${days.length} members who have the event. Members without it are not counted as slow.`;
 }
 
 export type RetentionFactsContext = {
@@ -1165,6 +1295,20 @@ function buildLimitations(args: {
   if (args.missingClerk > 0) {
     lines.push(
       `${args.missingClerk} paid subscriptions have no Clerk user id. They are unknown and were not matched another way.`
+    );
+  }
+  if ((args.input.unreadableHistoryClerkIds?.length ?? 0) > 0) {
+    lines.push(
+      "Some members were left out of behavior comparisons because a product read stopped. They are not counted as inactive."
+    );
+  }
+  if (args.input.historyRemovedClerkIds == null) {
+    lines.push(
+      "Completed account deletions could not be listed. A member whose history was deleted is not counted as inactive, and is also not removed from the behavior comparison, because this read cannot tell those cases apart."
+    );
+  } else if (args.input.historyRemovedClerkIds.length > 0) {
+    lines.push(
+      "Members with a completed account deletion are left out of behavior comparisons. Their missing texts and wins are not inactivity. They stay in subscription survival when Stripe still has the membership. Their ids are not copied into this report."
     );
   }
   lines.push(

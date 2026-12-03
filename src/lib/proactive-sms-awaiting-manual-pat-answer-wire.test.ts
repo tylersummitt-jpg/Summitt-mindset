@@ -47,7 +47,7 @@ describe("proactive M/E/W awaiting-manual-pat-answer suppression wire", () => {
       daily.indexOf("async function shouldSkipDailyForActiveInboundThread"),
       daily.indexOf("async function shouldSkipDailyForAwaitingManualPatAnswer")
     );
-    expect(inboundHelper).toContain("hasRecentInboundAccountabilityExchange");
+    expect(inboundHelper).toContain("memberHasRecentInboundAccountabilityExchange");
     expect(inboundHelper).not.toContain("hasAwaitingManualPatAnswer");
 
     const production = daily.slice(daily.indexOf("export async function GET"));
@@ -109,7 +109,7 @@ describe("proactive M/E/W awaiting-manual-pat-answer suppression wire", () => {
     expect(solTurn).toBeGreaterThan(followupGate);
 
     expect(daily).toContain("shouldSkipDailyForActiveInboundThread");
-    expect(daily).toContain("hasRecentInboundAccountabilityExchange");
+    expect(daily).toContain("memberHasRecentInboundAccountabilityExchange");
   });
 
   it("8/9/10: STOP, inbound, and manual Pat send files are not in this slice", () => {

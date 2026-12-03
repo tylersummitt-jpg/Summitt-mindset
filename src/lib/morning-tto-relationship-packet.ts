@@ -12,10 +12,19 @@ import {
 } from "@/lib/sms-recent-exact-thread-72h";
 import { requireTylerTextOverviewDraftDayKey } from "@/lib/tyler-text-overview-draft-day-key";
 import { getDateKeyInTimezone, resolveUserTimezone } from "@/lib/timezone";
+import { hashSmsSnippet } from "@/lib/v2-human-visible-sms/validate-human-visible-sms";
 import { formatLaneWindowStartHhMm } from "@/lib/daily-sms-scheduling";
+import { buildAuthoritativeActiveOverlaySnapshot } from "@/lib/sol-goal-change-temporary-revert";
 import { getEffectiveCoachingAsk } from "@/lib/v2-adaptive-contract";
 import { wholeCalendarDaysBetweenDayKeys } from "@/lib/v2-cadence";
-import { getActiveCommitment, type ActiveV2CommitmentRow } from "@/lib/v2-commitment";
+import { loadCommitmentById, type ActiveV2CommitmentRow } from "@/lib/v2-commitment";
+import { readStoredObjective } from "@/lib/v2-goal-objective";
+import { readActiveGoals, readAllNonDeletedGoals } from "@/lib/v2-goal-operations";
+import {
+  appendFutureContextFingerprint,
+  loadActiveFutureContext,
+  type FutureContextView,
+} from "@/lib/future-context";
 import {
   getPendingResolutionOrNull,
   isPendingResolutionExpired,
@@ -35,9 +44,144 @@ import {
   projectHistoricalWinEvidenceCarriers,
 } from "@/lib/historical-win-evidence-load";
 import { fetchCoachRelationshipMemory } from "@/lib/coach-relationship-memory-load";
+import type { LifetimeMemoryBoundaryState, LifetimeMemoryInterpreterView } from "@/lib/lifetime-memory";
 
 /** Intended SMS daypart for shared Sol coaching (Morning wrappers always pass "morning"). */
 export type TtoMessageDaypart = "morning" | "evening";
+
+const PROACTIVE_SAVED_GOAL_BUDGET = 12;
+const PROACTIVE_ACCOMPLISHMENTS_PER_GOAL = 4;
+const PROACTIVE_OUTCOMES_PER_GOAL = 5;
+
+export const PROACTIVE_QUESTION_GOAL_ID_KEY = "proactive_question_goal_id";
+export const OBJECTIVE_INQUIRY_GOAL_ID_KEY = "objective_inquiry_goal_id";
+export const OBJECTIVE_INQUIRY_BODY_SHA256_KEY = "objective_inquiry_body_sha256";
+export const PROACTIVE_QUESTION_BODY_SHA256_KEY = "proactive_question_body_sha256";
+
+export type ProactiveGoalAccomplishment = {
+  win_id: string;
+  occurred_on: string;
+  grounded: string;
+};
+
+export type ProactiveGoalOutcome = {
+  id: string;
+  event_type: string;
+  occurred_at: string;
+};
+
+export type ProactiveCoachedGoal = {
+  goal_id: string;
+  statement: string;
+  effective_ask: string;
+  temporary_adjustment: {
+    ask: string;
+    expires_at: string | null;
+  } | null;
+  pending_change: {
+    candidate_text: string;
+    status: "awaiting_user_confirmation";
+  } | null;
+  outstanding_question: {
+    text: string;
+    source_message_sid: string;
+    asked_at: string;
+  } | null;
+  recent_accomplishments: ProactiveGoalAccomplishment[];
+  recent_outcomes: ProactiveGoalOutcome[];
+  overarching_objective?: string | null;
+  objective_posture?: string | null;
+};
+
+export type ProactiveSavedGoals = {
+  complete: boolean;
+  omitted_count: number;
+    goals: Array<{
+    goal_id: string;
+    statement: string;
+    status: string;
+    overarching_objective?: string | null;
+    objective_posture?: string | null;
+  }>;
+};
+
+function proactiveFact(value: string): string {
+  return value.trim().replace(/\s+/g, " ");
+}
+
+export function readStoredProactiveQuestionGoal(
+  metadata: Record<string, unknown> | null | undefined
+): { goalId: string | null; bodySha256: string | null } {
+  const goalId =
+    typeof metadata?.[PROACTIVE_QUESTION_GOAL_ID_KEY] === "string"
+      ? metadata[PROACTIVE_QUESTION_GOAL_ID_KEY].trim()
+      : "";
+  const bodySha256 =
+    typeof metadata?.[PROACTIVE_QUESTION_BODY_SHA256_KEY] === "string"
+      ? metadata[PROACTIVE_QUESTION_BODY_SHA256_KEY]
+      : "";
+  return { goalId: goalId || null, bodySha256: bodySha256 || null };
+}
+
+export function readStoredObjectiveInquiry(
+  metadata: Record<string, unknown> | null | undefined
+): { goalId: string | null; bodySha256: string | null } {
+  const goalId =
+    typeof metadata?.[OBJECTIVE_INQUIRY_GOAL_ID_KEY] === "string"
+      ? metadata[OBJECTIVE_INQUIRY_GOAL_ID_KEY].trim()
+      : "";
+  const bodySha256 =
+    typeof metadata?.[OBJECTIVE_INQUIRY_BODY_SHA256_KEY] === "string"
+      ? metadata[OBJECTIVE_INQUIRY_BODY_SHA256_KEY].trim()
+      : "";
+  return { goalId: goalId || null, bodySha256: bodySha256 || null };
+}
+
+/** The question counts only when the accepted body is the body that asked it. */
+export function objectiveInquiryGoalIdForAcceptedBody(args: {
+  metadata: Record<string, unknown> | null | undefined;
+  acceptedBody: string;
+  knownGoalIds: string[];
+}): string | null {
+  const stored = readStoredObjectiveInquiry(args.metadata);
+  if (!stored.goalId || !stored.bodySha256) return null;
+  if (stored.bodySha256 !== hashSmsSnippet(args.acceptedBody)) return null;
+  return args.knownGoalIds.includes(stored.goalId) ? stored.goalId : null;
+}
+
+/** Same string for generation, reconsideration, and send. Empty coaching is goals:v1. */
+export function proactiveGoalFactsFingerprint(goals: ProactiveCoachedGoal[]): string {
+  const ordered = [...goals].sort((a, b) => a.goal_id.localeCompare(b.goal_id));
+  if (ordered.length === 0) return "goals:v1";
+  const lines = ordered.map((goal) => {
+    const wins = [...goal.recent_accomplishments]
+      .sort((a, b) => a.win_id.localeCompare(b.win_id))
+      .map((win) => `${win.win_id}@${win.occurred_on}@${proactiveFact(win.grounded)}`)
+      .join(",");
+    const outcomes = [...goal.recent_outcomes]
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((outcome) => `${outcome.id}@${outcome.event_type}@${outcome.occurred_at}`)
+      .join(",");
+    const overlay = goal.temporary_adjustment
+      ? `${proactiveFact(goal.temporary_adjustment.ask)}@${goal.temporary_adjustment.expires_at ?? ""}`
+      : "";
+    const line = [
+      goal.goal_id,
+      proactiveFact(goal.statement),
+      proactiveFact(goal.effective_ask),
+      overlay,
+      proactiveFact(goal.pending_change?.candidate_text ?? ""),
+      wins,
+      outcomes,
+    ].join(";");
+    const objective =
+      goal.objective_posture || goal.overarching_objective
+        ? `${goal.objective_posture ?? ""}@${proactiveFact(goal.overarching_objective ?? "")}`
+        : "";
+    return objective ? `${line};${objective}` : line;
+  });
+  return `goals:v1 ${lines.join(" || ")}`;
+}
 
 export type MorningRelationshipPacket = {
   version: "morning_relationship_v1";
@@ -68,6 +212,23 @@ export type MorningRelationshipPacket = {
   current_goal: {
     text: string;
   };
+  /**
+   * Every actively coached goal. Empty is a deliberate member state.
+   * Absent only on older packets built before this field existed.
+   */
+  coached_goals?: ProactiveCoachedGoal[];
+  saved_goals?: ProactiveSavedGoals;
+  /** Stable comparison of the coached-goal facts and future context. Not a ranking. */
+  goal_facts_fingerprint?: string;
+  /**
+   * Active plans and circumstances. Omitted only on packets built before this field.
+   * A failed read fails the packet. It is never an empty list.
+   */
+  future_context?: FutureContextView;
+  /** Selected historical episodes for the writer. Absent when none were chosen. */
+  lifetime_memory?: LifetimeMemoryInterpreterView | null;
+  /** Present when this turn must not use a lifetime episode. Outranks the Brief. */
+  lifetime_boundary?: LifetimeMemoryBoundaryState | null;
   current_identity: {
     text: string | null;
   };
@@ -408,6 +569,214 @@ function pendingGoalChangeFromCommitment(
   };
 }
 
+async function recentAccomplishmentsForGoal(
+  clerkUserId: string,
+  goalId: string
+): Promise<{ ok: true; wins: ProactiveGoalAccomplishment[] } | { ok: false; error: string }> {
+  const { data, error } = await supabaseServer
+    .from("v2_win")
+    .select("id, occurred_at, action_fact, display_title")
+    .eq("clerk_user_id", clerkUserId)
+    .eq("commitment_id", goalId)
+    .eq("status", "active")
+    .order("occurred_at", { ascending: false })
+    .order("id", { ascending: true })
+    .limit(PROACTIVE_ACCOMPLISHMENTS_PER_GOAL);
+  if (error) return { ok: false, error: "database_failure" };
+  const wins: ProactiveGoalAccomplishment[] = [];
+  for (const row of data ?? []) {
+    const winId = typeof row.id === "string" ? row.id : "";
+    if (!winId) continue;
+    const grounded =
+      (typeof row.action_fact === "string" && row.action_fact.trim()) ||
+      (typeof row.display_title === "string" && row.display_title.trim()) ||
+      "";
+    const occurred = typeof row.occurred_at === "string" ? row.occurred_at.slice(0, 10) : "";
+    wins.push({ win_id: winId, occurred_on: occurred, grounded: grounded.slice(0, 180) });
+  }
+  return { ok: true, wins };
+}
+
+async function recentOutcomesForGoal(
+  goalId: string
+): Promise<{ ok: true; outcomes: ProactiveGoalOutcome[] } | { ok: false; error: string }> {
+  const { data, error } = await supabaseServer
+    .from("v2_commitment_event")
+    .select("id, event_type, occurred_at")
+    .eq("commitment_id", goalId)
+    .in("event_type", ["user_yes", "user_no", "user_partial"])
+    .order("occurred_at", { ascending: false })
+    .order("id", { ascending: true })
+    .limit(PROACTIVE_OUTCOMES_PER_GOAL);
+  if (error) return { ok: false, error: "database_failure" };
+  const outcomes: ProactiveGoalOutcome[] = [];
+  for (const row of data ?? []) {
+    const id = typeof row.id === "string" ? row.id : "";
+    const eventType = typeof row.event_type === "string" ? row.event_type : "";
+    const occurredAt = typeof row.occurred_at === "string" ? row.occurred_at : "";
+    if (!id || !eventType || !occurredAt) continue;
+    outcomes.push({ id, event_type: eventType, occurred_at: occurredAt });
+  }
+  return { ok: true, outcomes };
+}
+
+async function outstandingQuestionForGoal(
+  goalId: string
+): Promise<
+  | { ok: true; question: ProactiveCoachedGoal["outstanding_question"] }
+  | { ok: false; error: string }
+> {
+  const { data, error } = await supabaseServer
+    .from("v2_commitment_sms_thread_memory")
+    .select(
+      "open_question_pending, open_question_text, open_question_source_message_sid, open_question_asked_at"
+    )
+    .eq("commitment_id", goalId)
+    .maybeSingle();
+  if (error) return { ok: false, error: "database_failure" };
+  if (!data || data.open_question_pending !== true) return { ok: true, question: null };
+  const text = typeof data.open_question_text === "string" ? data.open_question_text.trim() : "";
+  const sid =
+    typeof data.open_question_source_message_sid === "string"
+      ? data.open_question_source_message_sid.trim()
+      : "";
+  const askedAt =
+    typeof data.open_question_asked_at === "string" ? data.open_question_asked_at.trim() : "";
+  if (!text || !sid || !askedAt) return { ok: true, question: null };
+  return { ok: true, question: { text, source_message_sid: sid, asked_at: askedAt } };
+}
+
+async function proactiveGoalFromCommitment(args: {
+  clerkUserId: string;
+  commitment: ActiveV2CommitmentRow;
+  nowMs: number;
+  timezone: string;
+}): Promise<{ ok: true; goal: ProactiveCoachedGoal } | { ok: false; error: string }> {
+  const [wins, outcomes, question] = await Promise.all([
+    recentAccomplishmentsForGoal(args.clerkUserId, args.commitment.id),
+    recentOutcomesForGoal(args.commitment.id),
+    outstandingQuestionForGoal(args.commitment.id),
+  ]);
+  if (!wins.ok) return wins;
+  if (!outcomes.ok) return outcomes;
+  if (!question.ok) return question;
+  const statement = args.commitment.behavior_statement.trim();
+  const effective = getEffectiveCoachingAsk(args.commitment, args.nowMs).trim() || statement;
+  const objective = readStoredObjective(args.commitment);
+  const overlay = buildAuthoritativeActiveOverlaySnapshot(
+    args.commitment,
+    args.nowMs,
+    args.timezone
+  );
+  return {
+    ok: true,
+    goal: {
+      goal_id: args.commitment.id,
+      statement,
+      effective_ask: effective,
+      temporary_adjustment:
+        overlay?.active && overlay.overlay_behavior_statement
+          ? {
+              ask: overlay.overlay_behavior_statement,
+              expires_at: overlay.overlay_expires_at,
+            }
+          : null,
+      pending_change: pendingGoalChangeFromCommitment(args.commitment, args.nowMs),
+      outstanding_question: question.question,
+      recent_accomplishments: wins.wins,
+      recent_outcomes: outcomes.outcomes,
+      overarching_objective: objective.overarchingObjective,
+      objective_posture: objective.objectivePosture,
+    },
+  };
+}
+
+/**
+ * Every actively coached goal for proactive Coach Pat.
+ * A successful empty list is goals:v1. A failed read is not an empty list.
+ */
+export async function readProactiveCoachedGoals(args: {
+  clerkUserId: string;
+  nowMs: number;
+  timezone?: string | null;
+  /** Delivery local date. Date relations use this clock, not the generation wall clock. */
+  memberLocalDate?: string | null;
+}): Promise<
+  | {
+      ok: true;
+      goals: ProactiveCoachedGoal[];
+      saved: ProactiveSavedGoals;
+      fingerprint: string;
+      future: FutureContextView;
+    }
+  | { ok: false; error: string }
+> {
+  const [active, allGoals] = await Promise.all([
+    readActiveGoals(args.clerkUserId),
+    readAllNonDeletedGoals(args.clerkUserId),
+  ]);
+  if (!active.ok) return { ok: false, error: active.error };
+  if (!allGoals.ok) return { ok: false, error: allGoals.error };
+
+  const goals: ProactiveCoachedGoal[] = [];
+  for (const listed of active.goals) {
+    const loaded = await loadCommitmentById({
+      clerkUserId: args.clerkUserId,
+      commitmentId: listed.id,
+    });
+    if (!loaded.ok) return { ok: false, error: loaded.error };
+    if (!loaded.commitment || loaded.commitment.status !== "active") {
+      return { ok: false, error: "database_failure" };
+    }
+    const built = await proactiveGoalFromCommitment({
+      clerkUserId: args.clerkUserId,
+      commitment: loaded.commitment,
+      nowMs: args.nowMs,
+      timezone: args.timezone ?? "America/New_York",
+    });
+    if (!built.ok) return built;
+    if (!built.goal.effective_ask) return { ok: false, error: "missing_current_goal" };
+    goals.push(built.goal);
+  }
+  goals.sort((a, b) => a.goal_id.localeCompare(b.goal_id));
+
+  const savedOnly = allGoals.goals.filter((goal) => goal.status !== "active");
+  const savedSlice = savedOnly.slice(0, PROACTIVE_SAVED_GOAL_BUDGET);
+  const saved: ProactiveSavedGoals = {
+    complete: savedOnly.length <= PROACTIVE_SAVED_GOAL_BUDGET,
+    omitted_count: savedOnly.length <= PROACTIVE_SAVED_GOAL_BUDGET ? 0 : savedOnly.length - savedSlice.length,
+    goals: savedSlice.map((goal) => ({
+      goal_id: goal.id,
+      statement: goal.behaviorStatement,
+      status: goal.status,
+      overarching_objective: goal.overarchingObjective ?? null,
+      objective_posture: goal.objectivePosture ?? null,
+    })),
+  };
+  const zone = args.timezone ?? "America/New_York";
+  const asOf =
+    args.memberLocalDate && /^\d{4}-\d{2}-\d{2}$/.test(args.memberLocalDate)
+      ? args.memberLocalDate
+      : getDateKeyInTimezone(new Date(args.nowMs), zone);
+  const future = await loadActiveFutureContext({
+    clerkUserId: args.clerkUserId,
+    asOfLocalDate: asOf,
+    timezone: zone,
+    presentation: "proactive",
+  });
+  if (!future.ok) return { ok: false, error: future.error };
+  return {
+    ok: true,
+    goals,
+    saved,
+    future: future.view,
+    fingerprint: appendFutureContextFingerprint(
+      proactiveGoalFactsFingerprint(goals),
+      future.fingerprint
+    ),
+  };
+}
+
 export async function loadMorningRelationshipPacket(args: {
   clerkUserId: string;
   timezone: string;
@@ -456,26 +825,55 @@ export async function loadMorningRelationshipPacket(args: {
     administrativeBatchDate: args.administrativeBatchDate,
   });
 
-  let commitment: ActiveV2CommitmentRow | null = null;
+  let coachedGoals: ProactiveCoachedGoal[];
+  let savedGoals: ProactiveSavedGoals;
+  let fingerprint: string;
+  let futureContext: FutureContextView;
   if (args.commitmentId) {
-    const { data } = await supabaseServer
+    const { data, error } = await supabaseServer
       .from("v2_commitment")
       .select("*")
       .eq("id", args.commitmentId)
       .maybeSingle();
-    if (data) commitment = data as ActiveV2CommitmentRow;
+    if (error) return { ok: false, error: "database_failure" };
+    if (!data) return { ok: false, error: "no_active_commitment" };
+    const built = await proactiveGoalFromCommitment({
+      clerkUserId: args.clerkUserId,
+      commitment: data as ActiveV2CommitmentRow,
+      nowMs,
+      timezone: tz,
+    });
+    if (!built.ok) return { ok: false, error: built.error };
+    if (!built.goal.effective_ask) return { ok: false, error: "missing_current_goal" };
+    coachedGoals = [built.goal];
+    savedGoals = { complete: true, omitted_count: 0, goals: [] };
+    const future = await loadActiveFutureContext({
+      clerkUserId: args.clerkUserId,
+      asOfLocalDate: draftForDayKey,
+      timezone: tz,
+      presentation: "proactive",
+    });
+    if (!future.ok) return { ok: false, error: future.error };
+    futureContext = future.view;
+    fingerprint = appendFutureContextFingerprint(
+      proactiveGoalFactsFingerprint(coachedGoals),
+      future.fingerprint
+    );
   } else {
-    commitment = await getActiveCommitment(args.clerkUserId);
+    const facts = await readProactiveCoachedGoals({
+      clerkUserId: args.clerkUserId,
+      nowMs,
+      timezone: tz,
+      memberLocalDate: draftForDayKey,
+    });
+    if (!facts.ok) return { ok: false, error: facts.error };
+    coachedGoals = facts.goals;
+    futureContext = facts.future;
+    savedGoals = facts.saved;
+    fingerprint = facts.fingerprint;
   }
-
-  if (!commitment?.id) {
-    return { ok: false, error: "no_active_commitment" };
-  }
-
-  const goalText = getEffectiveCoachingAsk(commitment, nowMs).trim();
-  if (!goalText) {
-    return { ok: false, error: "missing_current_goal" };
-  }
+  const soleGoal = coachedGoals.length === 1 ? coachedGoals[0] : null;
+  const pendingGoals = coachedGoals.filter((goal) => goal.pending_change);
 
   const conversationReadAt = new Date().toISOString();
   const [
@@ -501,7 +899,7 @@ export async function loadMorningRelationshipPacket(args: {
       fetchLastAnyUserReplyAt(args.clerkUserId),
       buildMorningExactThreadForPacket({
         clerkUserId: args.clerkUserId,
-        commitmentId: commitment.id,
+        commitmentId: soleGoal?.goal_id ?? null,
         timezone: tz,
         messageForLocalDate: message_for.local_date,
         now,
@@ -551,14 +949,18 @@ export async function loadMorningRelationshipPacket(args: {
       never_replied: lastReplyAt == null,
     },
     preferred_name: trimOrNull(profile?.preferred_name),
-    current_goal: { text: goalText },
+    current_goal: { text: soleGoal?.effective_ask ?? "" },
+    coached_goals: coachedGoals,
+    saved_goals: savedGoals,
+    goal_facts_fingerprint: fingerprint,
+    future_context: futureContext,
     current_identity: { text: identityText },
     personal_context: buildPersonalContext({
       profile: (profile as Record<string, unknown> | null) ?? null,
       importantPeople,
     }),
     hard_state: {
-      pending_goal_change: pendingGoalChangeFromCommitment(commitment, nowMs),
+      pending_goal_change: pendingGoals.length === 1 ? pendingGoals[0]?.pending_change ?? null : null,
     },
     coach_relationship_memory: coachRelationshipMemory,
     historical_evidence: mergeHistoricalEvidenceChronologically(
@@ -569,8 +971,8 @@ export async function loadMorningRelationshipPacket(args: {
       }),
       projectHistoricalWinEvidenceCarriers({
         currentChapter: {
-          id: commitment.id,
-          behavior_statement: commitment.behavior_statement,
+          id: soleGoal?.goal_id ?? "",
+          behavior_statement: soleGoal?.statement ?? "",
         },
         priorChapters: winSource.priors,
         wins: winSource.wins,
@@ -590,7 +992,7 @@ export async function loadMorningRelationshipPacket(args: {
   return {
     ok: true,
     packet,
-    commitmentId: commitment.id,
+    commitmentId: soleGoal?.goal_id ?? "",
     conversationReadAt,
     excludedSourceIds: exactThread.excluded_source_ids,
   };

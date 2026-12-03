@@ -358,6 +358,14 @@ function makeChain(handlers: {
     return self;
   });
   self.is = vi.fn(() => self);
+  self.or = vi.fn(() => self);
+  self.in = vi.fn(() => self);
+  self.gte = vi.fn(() => self);
+  self.lte = vi.fn(() => self);
+  self.lt = vi.fn(() => self);
+  self.gt = vi.fn(() => self);
+  self.range = vi.fn(() => self);
+  self.not = vi.fn(() => self);
   self.order = vi.fn(() => self);
   self.limit = vi.fn(() => self);
   self.maybeSingle = vi.fn(() => {
@@ -390,9 +398,13 @@ vi.mock("@/lib/daily-sms-build", () => ({
   buildDailySmsContent: buildDailySmsContentMock,
 }));
 
-vi.mock("@/lib/morning-tto-relationship-packet", () => ({
-  loadMorningRelationshipPacket: loadMorningPacketMock,
-}));
+vi.mock("@/lib/morning-tto-relationship-packet", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/morning-tto-relationship-packet")>();
+  return {
+    ...actual,
+    loadMorningRelationshipPacket: loadMorningPacketMock,
+  };
+});
 
 vi.mock("@/lib/morning-tto-writer", () => ({
   writeMorningTtoBody: writeMorningTtoBodyMock,
@@ -1101,9 +1113,12 @@ describe("generateTylerTextOverviewDailyDrafts", () => {
     expect(meta.morning_coaching_brief_v1).toEqual(
       expect.objectContaining({ version: "morning_coaching_brief_v1" })
     );
-    expect(
-      (meta.morning_brief_interpreter_v1 as Record<string, unknown>).parsed_brief
-    ).toEqual(meta.morning_coaching_brief_v1);
+    const parsedBrief = (meta.morning_brief_interpreter_v1 as Record<string, unknown>)
+      .parsed_brief as Record<string, unknown>;
+    expect(meta.morning_coaching_brief_v1).toEqual({
+      ...parsedBrief,
+      lifetime_evidence_ids: [],
+    });
   });
 
   it("Phase 2D: Brief passed to writer; packet unmutated; Brief JSON in writer messages", async () => {
@@ -1164,6 +1179,7 @@ describe("generateTylerTextOverviewDailyDrafts", () => {
         identity_people_boundaries: [],
         coach_history_is_not_style: "history",
       },
+      lifetime_evidence_ids: [],
     };
     runInterpreterMock.mockImplementation(async () => {
       callOrder.push("interpreter");
@@ -3505,7 +3521,7 @@ describe("optional Morning/Evening Pat source evidence", () => {
     });
     expect(writeMorningTtoBodyMock).toHaveBeenCalledWith({
       packet: packetObservedAtGeneration(MORNING_PACKET),
-      morningCoachingBrief: brief,
+      morningCoachingBrief: { ...brief, lifetime_evidence_ids: [] },
       optionalPatSourceEvidence: { excerpts: [excerpt] },
     });
   });

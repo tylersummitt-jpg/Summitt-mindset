@@ -4642,8 +4642,15 @@ describe("stage 7 reliability corrections", () => {
     expect(scheduler.indexOf("reserveActualWorkSlot(actualWork, workCap)")).toBeLessThan(
       scheduler.indexOf("tto_claim_scheduled_generation", scheduler.indexOf("reserveActualWorkSlot(actualWork, workCap)"))
     );
+    const schedulerFailure = scheduler.slice(scheduler.indexOf("if (!generated.ok)"));
+    expect(schedulerFailure.indexOf("finishReconsiderationDecision")).toBeGreaterThan(-1);
+    expect(schedulerFailure.indexOf("finishReconsiderationDecision")).toBeLessThan(
+      schedulerFailure.indexOf("persistenceRejection ? \"rejected\" : \"interpreter_failed\"") + 800
+    );
+    expect(schedulerFailure).toContain("if (!persistenceRejection)");
     const send = readFileSync(join(process.cwd(), "src/lib/tyler-text-overview-send.ts"), "utf8");
     const filter = send.slice(send.indexOf("export async function orderPotentiallyDueMembers"));
+    expect(filter).toContain("occurrence.state !== \"sent\"");
     expect(filter).toContain("listClerkUsersByIds");
     expect(filter).toContain("if (!scheduleZone)");
     expect(send).toContain("beforeCreate");
@@ -5378,6 +5385,12 @@ describe("stage 8 sunday coaching", () => {
       sundayNow: "not_sunday",
       consideredSunday: initialSunday,
     })).toBe(true);
+    expect(reconsiderationScheduleOnly({
+      ...stable,
+      sundayNow: "not_sunday",
+      consideredSunday: initialSunday,
+      boundaryEpochChanged: true,
+    })).toBe(false);
     const scheduler = readFileSync(join(process.cwd(), "src/lib/tto-scheduled-generate.ts"), "utf8");
     const generate = readFileSync(join(process.cwd(), "src/lib/tyler-text-overview-generate.ts"), "utf8");
     const send = readFileSync(join(process.cwd(), "src/lib/tyler-text-overview-send.ts"), "utf8");
@@ -5389,9 +5402,9 @@ describe("stage 8 sunday coaching", () => {
     expect(generate).toContain("preserveTylerEdit: args.reconsideration.preserveTylerEdit");
     const holds = scheduler.slice(scheduler.indexOf("const tylerHolds"), scheduler.indexOf("workable.push"));
     expect(holds).not.toContain("sunday");
-    const goalGate = send.indexOf('if (!goal) return { outcome: "unresolved", reason: "goal_unresolved" }');
+    const goalGate = send.indexOf('if (!goalFacts.ok) return { outcome: "unresolved", reason: "goal_unresolved" }');
     expect(goalGate).toBeGreaterThan(-1);
-    expect(send.indexOf("await loadSundayContextForDelivery")).toBeGreaterThan(goalGate);
+    expect(send.indexOf("await loadSundayContextForDelivery", goalGate)).toBeGreaterThan(goalGate);
     const empty = sundayContextEvidenceFromCoaching(sundayCoaching([]));
     expect(empty.accountability_status).toBe("loaded");
     expect(empty.accountability_event_ids).toEqual([]);
@@ -5922,7 +5935,7 @@ describe("relevant reconsideration drafts", () => {
     const scheduler = readFileSync(join(process.cwd(), "src/lib/tto-scheduled-generate.ts"), "utf8");
     const reader = scheduler.slice(
       scheduler.indexOf("async function readReconsiderationDraftChunk"),
-      scheduler.indexOf("async function runScheduledReconsideration")
+      scheduler.indexOf("async function readReconsiderationActiveGoalRows")
     );
     expect(reader).toContain(".or(reconsiderationDraftOrFilter(pairs))");
     expect(reader).toContain("RECONSIDERATION_DRAFT_SLOTS");

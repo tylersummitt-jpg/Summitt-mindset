@@ -10,7 +10,7 @@ import {
 } from "@/lib/sms-preferences-view";
 import type { SmsPreferencesView } from "@/lib/sms-preferences-types";
 import { supabaseServer } from "@/lib/supabase-server";
-import { getActiveCommitment } from "@/lib/v2-commitment";
+import { readActiveCommitments } from "@/lib/v2-commitment";
 import {
   readV2UserSmsCommsPreferences,
   upsertV2UserSmsCommsPreferences,
@@ -64,8 +64,11 @@ async function readCommitmentPhase(userId: string): Promise<
   | { known: false }
 > {
   try {
-    const commitment = await getActiveCommitment(userId);
-    return { known: true, phase: commitment?.accountability_phase ?? null };
+    const commitments = await readActiveCommitments(userId);
+    if (!commitments.ok) return { known: false };
+    const phases = new Set(commitments.commitments.map((row) => row.accountability_phase));
+    const phase = phases.size === 1 ? commitments.commitments[0]?.accountability_phase ?? null : null;
+    return { known: true, phase };
   } catch {
     return { known: false };
   }
@@ -96,8 +99,13 @@ async function buildPreferencesResponse(
     commitmentKnown = commitment.known;
     accountabilityPhase = commitment.known ? commitment.phase : null;
   } else {
-    const commitment = await getActiveCommitment(userId);
-    accountabilityPhase = commitment?.accountability_phase ?? null;
+    const commitments = await readActiveCommitments(userId);
+    if (!commitments.ok) {
+      commitmentKnown = false;
+    } else {
+      const phases = new Set(commitments.commitments.map((row) => row.accountability_phase));
+      accountabilityPhase = phases.size === 1 ? commitments.commitments[0]?.accountability_phase ?? null : null;
+    }
   }
   const view = buildSmsPreferencesViewModel({
     uiEnabled: true,

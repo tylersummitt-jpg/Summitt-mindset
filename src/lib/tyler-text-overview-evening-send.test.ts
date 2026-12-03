@@ -113,6 +113,10 @@ vi.mock("@/lib/supabase-server", () => {
       },
       then: (resolve: (v: { data: unknown; error: null }) => void) => {
         applyPendingUpdate();
+        if (table === "v2_commitment_event") {
+          resolve({ data: db.yesEvents, error: null });
+          return;
+        }
         resolve({ data: null, error: null });
       },
     };
@@ -165,6 +169,26 @@ vi.mock("@/lib/v2-cutover-gates", () => ({
 vi.mock("@/lib/v2-commitment", () => ({
   getActiveCommitment: vi.fn(async () => db.commitment),
 }));
+
+vi.mock("@/lib/v2-goal-operations", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/v2-goal-operations")>();
+  return {
+    ...actual,
+    readActiveGoals: vi.fn(async () => ({
+      ok: true as const,
+      goals: db.commitment
+        ? [
+            {
+              id: db.commitment.id,
+              behaviorStatement: "",
+              updatedAt: null,
+              status: "active" as const,
+            },
+          ]
+        : [],
+    })),
+  };
+});
 
 vi.mock("@/lib/v2-sms-comms-preferences", () => ({
   fetchV2UserSmsCommsPreferences: vi.fn(async () => null),

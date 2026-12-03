@@ -35,6 +35,8 @@ import {
   type MobileTimingRow,
 } from "@/lib/mobile-measurement";
 import { smsBehaviorFromRows } from "@/lib/retention-sms-behavior";
+import { productFactsNotInReport, type RetentionProductFacts } from "@/lib/retention-intelligence";
+import { loadRetentionProductFacts } from "@/lib/retention-product-facts.server";
 import { supabaseServer } from "@/lib/supabase-server";
 import {
   buildChurnSurveyFacts,
@@ -61,8 +63,8 @@ const MAX_PAGES = 100;
 const CHUNK = 80;
 const ENGAGEMENT_MEMBER_CEILING = 4000;
 const ENGAGEMENT_PAGE_ROWS = 500;
-const ENGAGEMENT_DEFAULT_MAX_PAGES = 4;
-const SMS_HISTORY_MAX_PAGES = 20;
+const ENGAGEMENT_DEFAULT_MAX_PAGES = 40;
+const SMS_HISTORY_MAX_PAGES = 40;
 
 const UNREADABLE = "Stripe subscriptions or paid invoices could not be read.";
 const WITHHELD =
@@ -174,6 +176,13 @@ export async function loadRetentionIntelligence(
     const clerkIds = [
       ...new Set(spells.map((spell) => spell.clerkUserId).filter((id): id is string => Boolean(id))),
     ];
+    const currentClerkIds = [
+      ...new Set(
+        spells
+          .filter((spell) => spell.open && spell.clerkUserId)
+          .map((spell) => spell.clerkUserId as string)
+      ),
+    ];
     let youreInVideo = youreInVideoUnavailable(
       "You're In! video events could not be read. They are not shown as zero."
     );
@@ -185,6 +194,32 @@ export async function loadRetentionIntelligence(
       });
     }
     const engagement = await loadEngagement(clerkIds, deadlineMs);
+    const deletedClerkIds = await loadCompletedDeletionClerkIds(deadlineMs);
+    const paidStartByClerk = new Map<string, number>();
+    for (const spell of spells) {
+      if (!spell.clerkUserId) continue;
+      const current = paidStartByClerk.get(spell.clerkUserId);
+      if (current == null || spell.paidStartMs < current) paidStartByClerk.set(spell.clerkUserId, spell.paidStartMs);
+    }
+    let productFacts: RetentionProductFacts | undefined;
+    try {
+      productFacts = await loadRetentionProductFacts({
+        currentClerkIds,
+        historicalClerkIds: clerkIds,
+        paidStartByClerk,
+        historyRemovedClerkIds: deletedClerkIds,
+        deadlineMs,
+      });
+    } catch (err) {
+      console.warn("[retention] product facts failed", {
+        message: err instanceof Error ? err.name : "product_facts_failed",
+      });
+      productFacts = {
+        ...productFactsNotInReport(),
+        status: "unavailable",
+        reason: "Member-success counts could not be read. They are not shown as zero.",
+      };
+    }
     const acquisition =
       deadlineMs != null && Date.now() >= deadlineMs
         ? { readable: false, landingReadable: false, experimentReadable: false, rows: [] as RetentionAcquisition[] }
@@ -215,6 +250,9 @@ export async function loadRetentionIntelligence(
       churnSurvey,
       deletionReasons,
       youreInVideo,
+      historyRemovedClerkIds: deletedClerkIds,
+      unreadableHistoryClerkIds: engagement.unreadableClerkIds,
+      productFacts,
     });
   } catch (err) {
     console.warn("[retention] billing read failed", {
@@ -439,17 +477,35 @@ async function loadAppleChurnCounts(): Promise<{
     expiredStatus: null,
     expiredNotifications: null,
   };
-  const { data, error } = await supabaseServer
-    .from("apple_subscriptions")
-    .select("product_id, status, expires_at, auto_renew_enabled");
-  if (error || (data ?? []).length >= 1000) {
-    console.warn("[retention] apple churn read failed", { code: error?.code ?? "apple_churn_truncated" });
-    return unavailable;
+  const data: Array<{
+    product_id?: unknown;
+    status?: unknown;
+    expires_at?: unknown;
+    auto_renew_enabled?: unknown;
+  }> = [];
+  for (let page = 0; page < 40; page += 1) {
+    const from = page * 500;
+    const { data: batch, error } = await supabaseServer
+      .from("apple_subscriptions")
+      .select("id, product_id, status, expires_at, auto_renew_enabled")
+      .order("id", { ascending: true })
+      .range(from, from + 499);
+    if (error) {
+      console.warn("[retention] apple churn read failed", { code: error.code });
+      return unavailable;
+    }
+    const rows = batch ?? [];
+    data.push(...rows);
+    if (rows.length < 500) break;
+    if (page === 39) {
+      console.warn("[retention] apple churn read stopped at the bound");
+      return unavailable;
+    }
   }
   const now = new Date();
   let renewalOffStillActive = 0;
   let expiredStatus = 0;
-  for (const row of data ?? []) {
+  for (const row of data) {
     const productId = typeof row.product_id === "string" ? row.product_id : "";
     const status = typeof row.status === "string" ? row.status : "";
     if (status === "expired") expiredStatus += 1;
@@ -481,20 +537,54 @@ async function loadDeletionStatusCounts(): Promise<{
   completed: number | null;
   open: number | null;
 }> {
-  const { data, error } = await supabaseServer
-    .from("account_deletion_requests")
-    .select("status");
-  if (error || (data ?? []).length >= 1000) {
-    console.warn("[retention] deletion count read failed", { code: error?.code ?? "deletion_count_truncated" });
-    return { completed: null, open: null };
+  const data: Array<{ status?: unknown }> = [];
+  for (let page = 0; page < 40; page += 1) {
+    const from = page * 500;
+    const { data: batch, error } = await supabaseServer
+      .from("account_deletion_requests")
+      .select("id, status")
+      .order("id", { ascending: true })
+      .range(from, from + 499);
+    if (error) {
+      console.warn("[retention] deletion count read failed", { code: error.code });
+      return { completed: null, open: null };
+    }
+    const rows = batch ?? [];
+    data.push(...rows);
+    if (rows.length < 500) break;
+    if (page === 39) {
+      console.warn("[retention] deletion count read stopped at the bound");
+      return { completed: null, open: null };
+    }
   }
   let completed = 0;
   let open = 0;
-  for (const row of data ?? []) {
+  for (const row of data) {
     if (row.status === "completed") completed += 1;
     else open += 1;
   }
   return { completed, open };
+}
+
+async function loadCompletedDeletionClerkIds(deadlineMs?: number): Promise<string[] | null> {
+  const ids: string[] = [];
+  for (let page = 0; page < 40; page += 1) {
+    if (deadlineMs != null && Date.now() >= deadlineMs) return null;
+    const from = page * 500;
+    const { data, error } = await supabaseServer
+      .from("account_deletion_requests")
+      .select("id, clerk_user_id")
+      .eq("status", "completed")
+      .order("id", { ascending: true })
+      .range(from, from + 499);
+    if (error) return null;
+    const rows = data ?? [];
+    for (const row of rows) {
+      if (typeof row.clerk_user_id === "string" && row.clerk_user_id.trim()) ids.push(row.clerk_user_id.trim());
+    }
+    if (rows.length < 500) return [...new Set(ids)];
+  }
+  return null;
 }
 
 async function loadEngagement(clerkIds: string[], deadlineMs?: number): Promise<{
@@ -505,6 +595,7 @@ async function loadEngagement(clerkIds: string[], deadlineMs?: number): Promise<
   achievementFacts: AchievementFact[] | null;
   signals: Array<{ id: string; label: string }>;
   gaps: string[];
+  unreadableClerkIds: string[];
 }> {
   if (clerkIds.length === 0) {
     return {
@@ -515,6 +606,7 @@ async function loadEngagement(clerkIds: string[], deadlineMs?: number): Promise<
       achievementFacts: [],
       signals: [],
       gaps: [],
+      unreadableClerkIds: [],
     };
   }
   if (clerkIds.length > ENGAGEMENT_MEMBER_CEILING) {
@@ -526,11 +618,13 @@ async function loadEngagement(clerkIds: string[], deadlineMs?: number): Promise<
       achievementFacts: null,
       signals: [],
       gaps: ["Member product history was too large to read. It is not shown as zero."],
+      unreadableClerkIds: [],
     };
   }
   const hits: RetentionHit[] = [];
   const signals: Array<{ id: string; label: string }> = [];
   const gaps: string[] = [];
+  const unreadableClerkIds: string[] = [];
 
   const sends = await readChunked(
     "sms_send_events",
@@ -558,6 +652,7 @@ async function loadEngagement(clerkIds: string[], deadlineMs?: number): Promise<
   hits.push(...sms.hits);
   signals.push(...sms.signals);
   gaps.push(...sms.gaps);
+  unreadableClerkIds.push(...sends.uncoveredClerkIds, ...inbound.uncoveredClerkIds, ...weekly.uncoveredClerkIds);
 
   const experienceEvents = await readChunked(
     "v2_event",
@@ -623,7 +718,11 @@ async function loadEngagement(clerkIds: string[], deadlineMs?: number): Promise<
     }
   }
 
-  const askPat = await readChunked("ask_pat_questions", "clerk_user_id, day_key", clerkIds, { deadlineMs });
+  const askPat = await readChunked("ask_pat_questions", "clerk_user_id, day_key", clerkIds, {
+    orderColumn: "clerk_user_id",
+    orderTieBreak: "day_key",
+    deadlineMs,
+  });
   if (!askPat.ok) {
     gaps.push("Ask Pat could not be fully read. It is not shown as zero.");
   } else {
@@ -638,9 +737,9 @@ async function loadEngagement(clerkIds: string[], deadlineMs?: number): Promise<
 
   const wins = await readChunked(
     "v2_win",
-    "clerk_user_id, occurred_at, win_kind, status, idempotency_key",
+    "id, clerk_user_id, occurred_at, win_kind, status, idempotency_key",
     clerkIds,
-    { deadlineMs }
+    { orderColumn: "id", deadlineMs }
   );
   let achievementFacts: AchievementFact[] | null = null;
   if (!wins.ok) {
@@ -672,9 +771,9 @@ async function loadEngagement(clerkIds: string[], deadlineMs?: number): Promise<
 
   const programs = await readChunked(
     "learning_mini_program_progress",
-    "clerk_user_id, started_at, completed_at",
+    "clerk_user_id, mini_program_id, started_at, completed_at",
     clerkIds,
-    { deadlineMs }
+    { orderColumn: "clerk_user_id", orderTieBreak: "mini_program_id", deadlineMs }
   );
   if (!programs.ok) {
     gaps.push("Programs could not be fully read. They are not shown as zero.");
@@ -697,7 +796,7 @@ async function loadEngagement(clerkIds: string[], deadlineMs?: number): Promise<
     "user_profiles",
     "clerk_user_id, identity_intake_completed_at",
     clerkIds,
-    { deadlineMs }
+    { orderColumn: "clerk_user_id", deadlineMs }
   );
   if (!profiles.ok) {
     gaps.push("Onboarding completion could not be fully read. It is not shown as zero.");
@@ -711,7 +810,29 @@ async function loadEngagement(clerkIds: string[], deadlineMs?: number): Promise<
     }
   }
 
-  return { readable: signals.length > 0, hits, mobileActivity, mobileTiming, achievementFacts, signals, gaps };
+  unreadableClerkIds.push(
+    ...experienceEvents.uncoveredClerkIds,
+    ...timingEvents.uncoveredClerkIds,
+    ...askPat.uncoveredClerkIds,
+    ...wins.uncoveredClerkIds,
+    ...programs.uncoveredClerkIds,
+    ...profiles.uncoveredClerkIds
+  );
+  if (unreadableClerkIds.length > 0) {
+    gaps.push(
+      "Some members' product history did not fit the read. They are left out of behavior comparisons and are not counted as inactive."
+    );
+  }
+  return {
+    readable: signals.length > 0,
+    hits,
+    mobileActivity,
+    mobileTiming,
+    achievementFacts,
+    signals,
+    gaps,
+    unreadableClerkIds: [...new Set(unreadableClerkIds)],
+  };
 }
 
 async function loadAcquisition(
@@ -918,13 +1039,18 @@ async function readChunked(
     eventTypes?: string[];
     deadlineMs?: number;
   }
-): Promise<{ ok: boolean; rows: Array<Record<string, unknown>> }> {
+): Promise<{ ok: boolean; rows: Array<Record<string, unknown>>; uncoveredClerkIds: string[] }> {
   const maxPages = options?.maxPages ?? ENGAGEMENT_DEFAULT_MAX_PAGES;
   const rows: Array<Record<string, unknown>> = [];
+  const uncoveredClerkIds: string[] = [];
   for (const group of chunks(ids, CHUNK)) {
     let from = 0;
+    const groupRows: Array<Record<string, unknown>> = [];
+    let uncovered = false;
     for (let page = 0; page < maxPages; page += 1) {
-      if (options?.deadlineMs != null && Date.now() >= options.deadlineMs) return { ok: false, rows: [] };
+      if (options?.deadlineMs != null && Date.now() >= options.deadlineMs) {
+        return { ok: false, rows: [], uncoveredClerkIds: [] };
+      }
       let query = supabaseServer.from(table).select(columns).in("clerk_user_id", group);
       if (options?.eventTypes && options.eventTypes.length > 0) {
         query = query.in("event_type", options.eventTypes);
@@ -938,16 +1064,21 @@ async function readChunked(
       const { data, error } = await query.range(from, from + ENGAGEMENT_PAGE_ROWS - 1);
       if (error) {
         console.warn("[retention] product read failed", { table, reason: error.message });
-        return { ok: false, rows: [] };
+        return { ok: false, rows: [], uncoveredClerkIds: [] };
       }
       const batch = (data ?? []) as unknown as Array<Record<string, unknown>>;
-      rows.push(...batch);
+      groupRows.push(...batch);
       if (batch.length < ENGAGEMENT_PAGE_ROWS) break;
-      if (page === maxPages - 1) return { ok: false, rows: [] };
+      if (page === maxPages - 1) {
+        uncovered = true;
+        break;
+      }
       from += ENGAGEMENT_PAGE_ROWS;
     }
+    if (uncovered) uncoveredClerkIds.push(...group);
+    else rows.push(...groupRows);
   }
-  return { ok: true, rows };
+  return { ok: true, rows, uncoveredClerkIds };
 }
 
 function chunks<T>(values: T[], size: number): T[][] {

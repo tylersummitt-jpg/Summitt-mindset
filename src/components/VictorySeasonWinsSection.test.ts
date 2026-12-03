@@ -67,7 +67,7 @@ describe("VictorySeasonWinsSection", () => {
     expect(html).not.toContain(">Delete<");
     expect(html).not.toContain("···");
     expect(html).not.toContain("<details");
-    expect(html).toContain("/dashboard/victory-room/add-win?seasonId=");
+    expect(html).toContain("/dashboard/victory-room/add-win");
     expect(html).not.toContain("/dashboard/victory-room/wins/win-manual-1/edit?from=season%3A");
     expect(html).not.toContain("permanently delete");
     expect(html).not.toMatch(/\bstreak\b|\bscore\b|\bbadge\b|\btrophy\b/i);

@@ -4,12 +4,14 @@ const deliverMock = vi.hoisted(() => vi.fn());
 const getClerkUserMock = vi.hoisted(() => vi.fn());
 const audienceRows = vi.hoisted(() => ({ current: [] as Array<Record<string, unknown>> }));
 
-vi.mock("@/lib/tyler-text-overview-send", () => ({
-  deliverScheduledDailyCoaching: deliverMock,
-  orderPotentiallyDueMembers: async () => ["user_a", "user_b"],
-  SCHEDULED_SEND_MEMBER_BUDGET_MS: 60_000,
-  SCHEDULED_SEND_TICK_BUDGET_MS: 60_000,
-}));
+vi.mock("@/lib/tyler-text-overview-send", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/tyler-text-overview-send")>();
+  return {
+    ...actual,
+    deliverScheduledDailyCoaching: deliverMock,
+    orderPotentiallyDueMembers: async () => ["user_a", "user_b"],
+  };
+});
 
 vi.mock("@/lib/clerk-rest", () => ({
   getClerkUser: getClerkUserMock,
@@ -33,6 +35,11 @@ vi.mock("@/lib/supabase-server", () => {
   builder.select = () => builder;
   builder.eq = () => builder;
   builder.is = () => builder;
+  builder.or = () => builder;
+  builder.in = () => builder;
+  builder.order = () => builder;
+  builder.limit = () => builder;
+  builder.gte = () => builder;
   builder.then = (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) =>
     Promise.resolve({ data: audienceRows.current, error: null }).then(resolve, reject);
   return { supabaseServer: { from: () => builder } };

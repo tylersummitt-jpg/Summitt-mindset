@@ -531,6 +531,8 @@ export async function planCommitmentSmsThreadMemoryFromOutbound(args: {
   source: V2CommitmentSmsThreadMemoryOutboundSource;
   expectedAnswerType?: string | null;
   clearBindingOpenQuestion?: boolean;
+  /** False remembers the outbound without binding it as this goal's open question. */
+  recordOpenQuestion?: boolean;
 }): Promise<{ ok: true; ops: ScheduledThreadMemoryOp[] } | { ok: false; error: string }> {
   const commitmentId = args.commitmentId.trim();
   const clerkUserId = args.clerkUserId.trim();
@@ -546,6 +548,7 @@ export async function planCommitmentSmsThreadMemoryFromOutbound(args: {
     sentBody,
     expectedAnswerType: args.expectedAnswerType ?? null,
   });
+  const bindQuestion = args.recordOpenQuestion === false ? null : extractedQuestion;
 
   let last5 = existing?.last_5_coach_questions ?? [];
   if (extractedQuestion) {
@@ -582,7 +585,7 @@ export async function planCommitmentSmsThreadMemoryFromOutbound(args: {
   };
 
   if (existing) {
-    if (extractedQuestion) {
+    if (bindQuestion) {
       return {
         ok: true,
         ops: [
@@ -592,7 +595,7 @@ export async function planCommitmentSmsThreadMemoryFromOutbound(args: {
               ...statementPatch,
               last_5_coach_questions: last5,
               do_not_repeat_phrases: dnr,
-              open_question_text: extractedQuestion,
+              open_question_text: bindQuestion,
               open_question_pending: true,
               open_question_asked_at: sentAtIso,
               open_question_source_message_sid: messageSid,
@@ -641,9 +644,9 @@ export async function planCommitmentSmsThreadMemoryFromOutbound(args: {
           current_live_thread_summary: null,
           last_recomputed_from_spine_at: null,
           created_at: sentAtIso,
-          ...(extractedQuestion
+          ...(bindQuestion
             ? {
-                open_question_text: extractedQuestion,
+                open_question_text: bindQuestion,
                 open_question_pending: true,
                 open_question_asked_at: sentAtIso,
                 open_question_source_message_sid: messageSid,
@@ -694,6 +697,7 @@ export async function upsertCommitmentSmsThreadMemoryFromOutbound(args: {
   expectedAnswerType?: string | null;
   /** Slice 2A — clear stale proposal_yes_no / contract_yes_no open question before applying new extraction. */
   clearBindingOpenQuestion?: boolean;
+  recordOpenQuestion?: boolean;
 }): Promise<{ ok: true } | { ok: false; error: string }> {
   const plan = await planCommitmentSmsThreadMemoryFromOutbound(args);
   if (!plan.ok) return plan;

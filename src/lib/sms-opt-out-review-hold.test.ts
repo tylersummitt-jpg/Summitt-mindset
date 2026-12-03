@@ -25,13 +25,7 @@ function extras(overrides: Record<string, unknown> = {}) {
     answer_priority: "normal",
     coaching_after_answer: "no",
     user_is_correcting_coach: false,
-    accountability_interpretation: {
-      relevance: "unrelated",
-      outcome: "not_applicable",
-      confidence: "high",
-      evidence: "hello",
-    },
-    meaningful_win: null,
+    accomplishments: [],
     ...overrides,
   };
 }
@@ -132,10 +126,11 @@ describe("opt-out review hold wiring", () => {
   const twilioInbound = read("src/app/api/twilio/inbound/route.ts");
 
   it("yes returns before wins and the coaching writer, and the turn does not open Goal Change", () => {
-    const yesIdx = turn.indexOf('likely_all_proactive_sms_stop === "yes"');
+    const yesIdx = turn.indexOf('if (brief.inbound.likely_all_proactive_sms_stop === "yes")');
     expect(yesIdx).toBeGreaterThan(0);
-    expect(turn).not.toContain("runSolGoalChangePendingOpenForInbound");
-    expect(turn.indexOf("writeInboundSolBody", yesIdx)).toBeGreaterThan(yesIdx);
+    const goalIdx = turn.indexOf("await runSolGoalChangePendingOpenForInbound");
+    expect(goalIdx).toBeGreaterThan(yesIdx);
+    expect(turn.indexOf("await writeInboundSolBody", yesIdx)).toBeGreaterThan(yesIdx);
     expect(turn).toContain('noSend("sms_opt_out_review"');
     expect(turn).toContain('noSend("sms_opt_out_review_already_open"');
     expect(turn).toContain("relationshipBoundaryTurn");
@@ -163,7 +158,8 @@ describe("opt-out review hold wiring", () => {
   it("repair will not rewrite a review row that has an outbound id", () => {
     const repair = route.indexOf("async function repairOutboundSidWithoutSentAt");
     const block = route.slice(repair, repair + 700);
-    expect(block).toContain('.neq("status", AWAITING_SMS_OPT_OUT_REVIEW_STATUS)');
+    expect(block).toContain('.in("status", ["provider_uncertain", "sending"])');
+    expect(block).not.toContain("awaiting_sms_opt_out_review");
   });
 
   it("review status is not claimable and not in-flight", () => {

@@ -165,16 +165,17 @@ describe("inbound turn understanding route invariants", () => {
   });
 
   it("P: refresh/pending/contract/memory ordering unchanged after blocker branch", () => {
-    const refreshIdx = src.indexOf("if (await processV2CoachingRefreshInbound");
-    const pendingIdx = src.indexOf("if (await processV2SmsInboundPendingResolution");
-    const contractIdx = src.indexOf("if (await processV2ContractProposalConsent");
-    const memoryIdx = src.indexOf("if (await processV2MemoryConfirmationInbound");
     const blockerBranchEnd = src.indexOf("await clearStaleAdaptiveContractColumns");
+    const contractIdx = src.indexOf("if (await processV2ContractProposalConsent", blockerBranchEnd);
+    const normalIdx = src.indexOf("await processV2NormalInboundOutcome", contractIdx);
+    const normalStart = src.indexOf("async function processV2NormalInboundOutcome");
+    const pendingIdx = src.indexOf("await processV2SmsInboundPendingResolution", normalStart);
+    const solIdx = src.indexOf("await runInboundSolRelationshipTurn", pendingIdx);
     expect(blockerBranchEnd).toBeGreaterThan(0);
-    expect(refreshIdx).toBeGreaterThan(blockerBranchEnd);
-    expect(pendingIdx).toBeGreaterThan(refreshIdx);
-    expect(contractIdx).toBeGreaterThan(pendingIdx);
-    expect(memoryIdx).toBeGreaterThan(contractIdx);
+    expect(contractIdx).toBeGreaterThan(blockerBranchEnd);
+    expect(normalIdx).toBeGreaterThan(contractIdx);
+    expect(pendingIdx).toBeGreaterThan(normalStart);
+    expect(solIdx).toBeGreaterThan(pendingIdx);
   });
 
   it("Q: Phase 2.2.1 defers non-blocker gate to transactional dispatch before normal", () => {

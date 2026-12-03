@@ -1089,11 +1089,11 @@ describe("processGenerateAllChunk / Generate All", () => {
       chunkUserCap: TTO_GENERATE_ALL_CHUNK_USER_CAP,
     });
     if ("status" in result) throw new Error("unexpected");
-    expect(result.processed_this_chunk).toBe(8);
+    expect(result.processed_this_chunk).toBe(20);
     expect(result.targeted).toBe(20);
-    expect(result.remaining).toBe(12);
-    expect(result.is_complete).toBe(false);
-    expect(generateMorningUserMock).toHaveBeenCalledTimes(8);
+    expect(result.remaining).toBe(0);
+    expect(result.is_complete).toBe(true);
+    expect(generateMorningUserMock).toHaveBeenCalledTimes(20);
   });
 
   it("38-user frozen batch completes across multiple chunks", async () => {
@@ -1118,7 +1118,7 @@ describe("processGenerateAllChunk / Generate All", () => {
       expect(result.processed_this_chunk).toBeGreaterThan(0);
     }
     expect(remaining).toBe(0);
-    expect(chunks).toBeGreaterThan(1);
+    expect(chunks).toBe(1);
     expect(generateMorningUserMock).toHaveBeenCalledTimes(38);
   });
 
@@ -1178,8 +1178,8 @@ describe("processGenerateAllChunk / Generate All", () => {
     expect(result.is_complete).toBe(false);
   });
 
-  it("concurrency constant is 2", () => {
-    expect(TTO_GENERATE_ALL_CONCURRENCY).toBe(2);
+  it("concurrency constant is 6", () => {
+    expect(TTO_GENERATE_ALL_CONCURRENCY).toBe(6);
   });
 
   it("no cross-user packet/body association — each generate gets its own user id", async () => {

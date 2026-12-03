@@ -5,6 +5,11 @@
  */
 
 import type OpenAI from "openai";
+import {
+  SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_MODEL,
+  SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_PROMPT_PATH,
+  SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_REASONING_EFFORT,
+} from "@/lib/sol-goal-change-semantic-interpreter";
 import type { ActiveV2CommitmentRow } from "@/lib/v2-commitment";
 import { getActiveCommitment } from "@/lib/v2-commitment";
 import { getEffectiveCoachingAsk } from "@/lib/v2-adaptive-contract";
@@ -316,6 +321,8 @@ export async function runSolGoalChangePendingOpenForInbound(args: {
   mutationClock?: () => number;
   recentExactThread?: SolGoalChangeSemanticThreadMessage[] | null;
   client?: OpenAI | null;
+  /** When set, do not call the interpreter again. */
+  semanticResult?: SolGoalChangeSemanticResult | null;
 }): Promise<SolGoalChangePendingOpenResult> {
   const now = args.now ?? new Date();
   const mutationClock = args.mutationClock ?? Date.now;
@@ -389,10 +396,27 @@ export async function runSolGoalChangePendingOpenForInbound(args: {
 
   let interpreted: Awaited<ReturnType<typeof runSolGoalChangeSemanticInterpreter>>;
   try {
-    interpreted = await runSolGoalChangeSemanticInterpreter({
-      input: semanticInput,
-      client: args.client,
-    });
+    interpreted = args.semanticResult
+      ? {
+          ok: true,
+          result: args.semanticResult,
+          capture: {
+            model: SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_MODEL,
+            temperature: null,
+            reasoning_effort: SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_REASONING_EFFORT,
+            prompt_path: SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_PROMPT_PATH,
+            raw_response: null,
+            raw_retry_response: null,
+            error: null,
+            openai_error: null,
+            retry_occurred: false,
+            retry_succeeded: null,
+          },
+        }
+      : await runSolGoalChangeSemanticInterpreter({
+          input: semanticInput,
+          client: args.client,
+        });
   } catch (err) {
     return unauthorized(liveStart, {
       interpreter_ok: false,

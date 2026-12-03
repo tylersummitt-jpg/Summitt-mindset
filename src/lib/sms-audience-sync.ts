@@ -175,3 +175,41 @@ export async function syncSmsAudience(params: SyncParams): Promise<void> {
     console.error("[syncSmsAudience]", error);
   }
 }
+
+const SMS_AUDIENCE_PAGE_SIZE = 500;
+
+export type SmsAudienceDeliveryRow = {
+  clerk_user_id: string;
+  phone_number: string | null;
+  sms_enabled: boolean | null;
+  stopped_at: string | null;
+  timezone: string | null;
+  summitt_subscribed: boolean | null;
+};
+
+/** Walk every subscribed, SMS-enabled member. A failed page is not a complete audience. */
+export async function loadEnabledSubscribedSmsAudience(args: {
+  requireNotStopped: boolean;
+}): Promise<{ ok: true; rows: SmsAudienceDeliveryRow[] } | { ok: false; error: string }> {
+  const rows: SmsAudienceDeliveryRow[] = [];
+  let after: string | null = null;
+  for (;;) {
+    let query = supabaseServer
+      .from("sms_audience")
+      .select("clerk_user_id, phone_number, sms_enabled, stopped_at, timezone, summitt_subscribed")
+      .eq("summitt_subscribed", true)
+      .eq("sms_enabled", true)
+      .order("clerk_user_id", { ascending: true })
+      .limit(SMS_AUDIENCE_PAGE_SIZE);
+    if (args.requireNotStopped) query = query.is("stopped_at", null);
+    if (after) query = query.gt("clerk_user_id", after);
+    const { data, error } = await query;
+    if (error) return { ok: false, error: error.message };
+    const page = (data ?? []) as SmsAudienceDeliveryRow[];
+    rows.push(...page);
+    if (page.length < SMS_AUDIENCE_PAGE_SIZE) return { ok: true, rows };
+    const last = page[page.length - 1]?.clerk_user_id;
+    if (!last || last === after) return { ok: false, error: "sms_audience_page_did_not_advance" };
+    after = last;
+  }
+}

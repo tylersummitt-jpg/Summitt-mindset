@@ -25,22 +25,14 @@ export default function EditIdentityClient({ draft }: Props) {
         <div className="rounded-2xl border border-[var(--border)] bg-white p-6 shadow-md shadow-gray-900/[0.05] ring-1 ring-black/[0.04] sm:p-8 space-y-6">
           <div className="space-y-2">
             <h1 className="text-2xl font-semibold text-gray-900">Identity saved</h1>
-            <p className="text-sm leading-relaxed text-gray-700">
-              Does your current goal still fit who you&apos;re becoming?
-            </p>
+            <p className="text-sm leading-relaxed text-gray-700">Your goals are unchanged.</p>
           </div>
           <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap">
-            <Link
-              href={MEMBER_APP_HOME_PATH}
-              className="inline-flex items-center justify-center rounded-md bg-[var(--brand)] px-5 py-3 text-sm font-semibold text-white"
-            >
-              Keep current goal
-            </Link>
             <Link
               href="/dashboard/update-goal"
               className="inline-flex items-center justify-center rounded-md border border-gray-300 bg-white px-5 py-3 text-sm font-semibold text-gray-900"
             >
-              Update my goal
+              Edit a goal
             </Link>
             <Link
               href={MEMBER_APP_HOME_PATH}
@@ -61,8 +53,8 @@ export default function EditIdentityClient({ draft }: Props) {
           Edit identity
         </h1>
         <p className="mt-2 text-sm leading-relaxed text-gray-700">
-          Update who Coach Pat is helping you become. Your current goal stays the same unless you
-          choose to change it after saving.
+          Update who Coach Pat is helping you become. Your goals stay as they are unless you edit one
+          afterward.
         </p>
       </header>
 

@@ -70,14 +70,10 @@ describe("Delete Win architecture regressions", () => {
   });
 
   it("manual persist returns existing on unique conflict without update/reactivate", () => {
-    expect(manualPersist).toContain("isUniqueViolation");
-    expect(manualPersist).toContain('status: "existing"');
-    expect(manualPersist).toContain("buildManualWinIdempotencyKey");
-    const conflictStart = manualPersist.indexOf("if (isUniqueViolation(error))");
-    expect(conflictStart).toBeGreaterThan(0);
-    const conflictBlock = manualPersist.slice(conflictStart, conflictStart + 500);
-    expect(conflictBlock).toContain('status: "existing"');
-    expect(conflictBlock).not.toContain(".update(");
+    expect(manualPersist).toContain("recordAccomplishments");
+    expect(manualPersist).toContain('"existing"');
+    expect(manualPersist).not.toContain(".update(");
+    expect(manualPersist).not.toContain(".from(\"v2_win\")");
   });
 
   it("public + season readers filter status=active and expose updatedAt for delete concurrency", () => {

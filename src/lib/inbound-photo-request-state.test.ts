@@ -619,9 +619,9 @@ describe("Slice 2 photo-request read/write", () => {
       join(process.cwd(), "src/app/api/cron/sms-inbound-coach/route.ts"),
       "utf8"
     );
-    const sidIdx = src.indexOf("outbound_message_sid persist failed");
+    const sidIdx = src.indexOf("if (sidErr)");
     const photoIdx = src.indexOf("await tryWritePhotoRequestStateAfterTwilioSuccess({");
-    const sentIdx = src.indexOf("sent_at finalization failed");
+    const sentIdx = src.indexOf('status: "sent"', photoIdx);
     expect(sidIdx).toBeGreaterThan(0);
     expect(photoIdx).toBeGreaterThan(sidIdx);
     expect(sentIdx).toBeGreaterThan(photoIdx);

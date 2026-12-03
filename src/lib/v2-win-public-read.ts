@@ -8,6 +8,7 @@ import "server-only";
 
 import { supabaseServer } from "@/lib/supabase-server";
 import { getDateKeyInTimezone, localDayUtcRange, localMonthUtcRange } from "@/lib/timezone";
+import { coachedGoalIdsCompletedOnDay } from "@/lib/v2-victory-room-progress";
 import { enrichPublicWinsWithMedia } from "@/lib/victory-media/enrich-public-wins-with-media";
 
 /** Home "Your Wins" recent card cap. */
@@ -18,7 +19,7 @@ export const PUBLIC_WINS_PAGE_LIMIT = 50;
 
 /** Columns selected from v2_win for public mapping (never returned raw to clients). */
 export const PUBLIC_WIN_SELECT_COLUMNS =
-  "id, occurred_at, display_title, display_body, supporting_quote, sensitivity_caution, celebration_appropriate, commitment_id, status, updated_at, source_type, user_edited_at, win_kind, display_body_is_archival_detail" as const;
+  "id, occurred_at, display_title, display_body, supporting_quote, sensitivity_caution, celebration_appropriate, commitment_id, status, updated_at, source_type, user_edited_at, win_kind, display_body_is_archival_detail, occurred_local_date, occurred_time_known" as const;
 
 /** Canonical public Victory type. Unexpected values map to null. */
 export type PublicWinKind = "goal_win" | "proud_moment";
@@ -99,6 +100,8 @@ type WinRow = {
   user_edited_at?: string | null;
   win_kind?: string | null;
   display_body_is_archival_detail?: boolean | null;
+  occurred_local_date?: string | null;
+  occurred_time_known?: boolean | null;
 };
 
 function requireClerkUserId(clerkUserId: string): string {
@@ -175,9 +178,14 @@ export function publicWinCardDisplayBody(args: {
 export function mapV2WinRowToPublicDto(row: WinRow): PublicWinDto {
   const sourceType = normalizeWinSourceType(row.source_type);
   const userEditedAt = normalizeWinUserEditedAt(row.user_edited_at);
+  const occurrenceKnown = row.occurred_time_known !== false;
+  const occurredOn =
+    typeof row.occurred_local_date === "string" && row.occurred_local_date.trim()
+      ? row.occurred_local_date.trim()
+      : null;
   return {
     id: row.id,
-    occurredAt: row.occurred_at,
+    occurredAt: !occurrenceKnown && !occurredOn ? "" : row.occurred_at,
     displayTitle: row.display_title.trim(),
     displayBody: publicWinCardDisplayBody({
       displayBody: row.display_body,
@@ -512,4 +520,108 @@ export async function loadPublicVictoryWinsForUserLocalDay(args: {
     clerkUserId,
     wins: dtos,
   });
+}
+
+/**
+ * Distinct coached goals with an active Goal Win on the member's local day.
+ * Null when the day cannot be resolved or the read fails. Partials and Proud Moments are excluded.
+ */
+export async function loadGoalWinCommitmentIdsOnLocalDay(args: {
+  clerkUserId: string;
+  commitmentIds: string[];
+  timeZone: string;
+  dayKey: string;
+}): Promise<Set<string> | null> {
+  const clerkUserId = requireClerkUserId(args.clerkUserId);
+  const ids = [...new Set(args.commitmentIds.map((id) => id.trim()).filter(Boolean))];
+  if (ids.length === 0) return new Set();
+  const range = localDayUtcRange(args.dayKey, args.timeZone);
+  if (!range) return null;
+
+  const scoped = () =>
+    supabaseServer
+      .from("v2_win")
+      .select("commitment_id")
+      .eq("clerk_user_id", clerkUserId)
+      .eq("status", "active")
+      .eq("win_kind", "goal_win")
+      .in("commitment_id", ids);
+
+  const [byTime, byDate] = await Promise.all([
+    scoped().gte("occurred_at", range.startUtcIso).lt("occurred_at", range.endUtcIso),
+    scoped().eq("occurred_local_date", args.dayKey),
+  ]);
+  if (byTime.error || byDate.error) {
+    console.error("[v2-win-public-read] local-day goal wins failed", {
+      clerk_user_id: clerkUserId,
+    });
+    return null;
+  }
+
+  const rows = [...(byTime.data ?? []), ...(byDate.data ?? [])].map((row) => {
+    const commitmentId =
+      row && typeof row === "object" && typeof (row as { commitment_id?: unknown }).commitment_id === "string"
+        ? (row as { commitment_id: string }).commitment_id
+        : null;
+    return { commitmentId, winKind: "goal_win" };
+  });
+  return new Set(coachedGoalIdsCompletedOnDay(ids, rows));
+}
+
+/** Exact active Goal Win counts. A null value means that goal's count could not be read. */
+export async function countActiveGoalWinsForCommitments(args: {
+  clerkUserId: string;
+  commitmentIds: string[];
+}): Promise<Map<string, number | null>> {
+  const clerkUserId = requireClerkUserId(args.clerkUserId);
+  const ids = [...new Set(args.commitmentIds.map((id) => id.trim()).filter(Boolean))];
+  const counts = new Map<string, number | null>();
+  await Promise.all(
+    ids.map(async (commitmentId) => {
+      const { count, error } = await supabaseServer
+        .from("v2_win")
+        .select("id", { count: "exact", head: true })
+        .eq("clerk_user_id", clerkUserId)
+        .eq("commitment_id", commitmentId)
+        .eq("status", "active")
+        .eq("win_kind", "goal_win");
+      if (error || typeof count !== "number") {
+        console.error("[v2-win-public-read] goal win count failed", {
+          clerk_user_id: clerkUserId,
+        });
+        counts.set(commitmentId, null);
+        return;
+      }
+      counts.set(commitmentId, count);
+    })
+  );
+  return counts;
+}
+
+/** Active Goal Wins for one owned goal. Null when the read fails. */
+export async function loadPublicGoalWinsForCommitment(args: {
+  clerkUserId: string;
+  commitmentId: string;
+  limit?: number;
+}): Promise<PublicWinDto[] | null> {
+  const clerkUserId = requireClerkUserId(args.clerkUserId);
+  const commitmentId = args.commitmentId.trim();
+  if (!commitmentId) return null;
+  const limit = Math.max(1, Math.min(args.limit ?? PUBLIC_WINS_PAGE_LIMIT, PUBLIC_WINS_PAGE_LIMIT));
+  const { data, error } = await supabaseServer
+    .from("v2_win")
+    .select(PUBLIC_WIN_SELECT_COLUMNS)
+    .eq("clerk_user_id", clerkUserId)
+    .eq("commitment_id", commitmentId)
+    .eq("status", "active")
+    .eq("win_kind", "goal_win")
+    .order("occurred_at", { ascending: false })
+    .order("id", { ascending: false })
+    .limit(limit);
+  if (error) {
+    console.error("[v2-win-public-read] goal wins failed", { clerk_user_id: clerkUserId });
+    return null;
+  }
+  const dtos = (data ?? []).filter(isWinRow).map(mapV2WinRowToPublicDto);
+  return enrichPublicWinsWithMedia({ clerkUserId, wins: dtos });
 }

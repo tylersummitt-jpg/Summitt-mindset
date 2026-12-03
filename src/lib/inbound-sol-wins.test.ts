@@ -22,11 +22,11 @@ vi.mock("@/lib/v2-win-persist", async (importOriginal) => {
 
 import { mergeInboundWinsForPersistence } from "@/lib/v2-win-accountability-merge";
 import {
-  buildSolInboundWinPlanInput,
-  persistSolInboundWins,
-  solWinDisplayTitleOverrides,
-  solWinSupportingQuoteOverrides,
-  solWinDisplayBodyOverrides,
+  buildSolInboundWinPlanInput as buildSolInboundWinPlanInputRaw,
+  persistSolInboundWins as persistSolInboundWinsRaw,
+  solWinDisplayTitleOverrides as solWinDisplayTitleOverridesRaw,
+  solWinSupportingQuoteOverrides as solWinSupportingQuoteOverridesRaw,
+  solWinDisplayBodyOverrides as solWinDisplayBodyOverridesRaw,
 } from "@/lib/inbound-sol-wins";
 import {
   EMPTY_INBOUND_SOL_WIN_PRESENTATION,
@@ -34,7 +34,89 @@ import {
   type InboundSolWinPresentation,
 } from "@/lib/inbound-sol-coaching-brief";
 
-const completed: InboundSolBriefExtras = {
+type LegacyBrief = Partial<InboundSolBriefExtras> & {
+  accountability_interpretation?: unknown;
+  meaningful_win?: {
+    present?: boolean;
+    grounded_action?: string;
+    relationship?: string;
+  } | null;
+};
+
+function normalizeBrief(input: LegacyBrief): InboundSolBriefExtras {
+  const win = input.meaningful_win;
+  const life =
+    win && win.relationship === "life" && win.present !== false && win.grounded_action
+      ? [
+          {
+            kind: "proud_moment" as const,
+            goal_id: null,
+            attribution: "independent" as const,
+            existing_win_id: null,
+            outcome: "completed" as const,
+            confidence: "high" as const,
+            evidence: win.grounded_action,
+            grounded_action: win.grounded_action,
+            question_text: null,
+            question_source_message_sid: null,
+            question_asked_at: null,
+            recognition_mode: "user_identified" as const,
+            display_title: null,
+            display_body: null,
+            supporting_quote: null,
+            why_meaningful: null,
+          },
+        ]
+      : [];
+  const {
+    accountability_interpretation: _interpretation,
+    meaningful_win: _win,
+    accomplishments,
+    ...rest
+  } = input;
+  return {
+    answer_priority: "normal",
+    coaching_after_answer: "no",
+    requires_pat_personal_knowledge: "unknown",
+    user_is_correcting_coach: false,
+    likely_all_proactive_sms_stop: "no",
+    pending_photo_relation: { relation: "none", target_win_id: null, target_grounded_action: null },
+    durable_user_evidence: null,
+    win_presentation: EMPTY_INBOUND_SOL_WIN_PRESENTATION,
+    coach_relationship_memory_changes: null,
+    future_context_changes: null,
+    memory_boundary: null,
+    ...rest,
+    accomplishments: accomplishments ?? life,
+  };
+}
+
+function buildSolInboundWinPlanInput(args: {
+  inbound: LegacyBrief;
+  inboundText: string;
+}) {
+  return buildSolInboundWinPlanInputRaw({
+    inbound: normalizeBrief(args.inbound),
+    inboundText: args.inboundText,
+  });
+}
+
+function solWinDisplayTitleOverrides(inbound: LegacyBrief) {
+  return solWinDisplayTitleOverridesRaw(normalizeBrief(inbound));
+}
+function solWinSupportingQuoteOverrides(inbound: LegacyBrief) {
+  return solWinSupportingQuoteOverridesRaw(normalizeBrief(inbound));
+}
+function solWinDisplayBodyOverrides(inbound: LegacyBrief) {
+  return solWinDisplayBodyOverridesRaw(normalizeBrief(inbound));
+}
+function persistSolInboundWins(
+  args: Omit<Parameters<typeof persistSolInboundWinsRaw>[0], "inbound"> & { inbound: LegacyBrief }
+) {
+  return persistSolInboundWinsRaw({ ...args, inbound: normalizeBrief(args.inbound) });
+}
+
+const completed: LegacyBrief = {
   answer_priority: "normal",
   coaching_after_answer: "no",
   requires_pat_personal_knowledge: "unknown",
@@ -47,7 +129,7 @@ const completed: InboundSolBriefExtras = {
     evidence: "I completed my lift.",
   },
   meaningful_win: null,
-  pending_photo_relation: { relation: "none", target_win_id: null },
+  pending_photo_relation: { relation: "none", target_win_id: null, target_grounded_action: null },
   durable_user_evidence: null,
   win_presentation: EMPTY_INBOUND_SOL_WIN_PRESENTATION,
   coach_relationship_memory_changes: null,
@@ -195,7 +277,7 @@ const skippedEvent = {
 
 describe("solWinDisplayTitleOverrides targeting", () => {
   it("A. accountability trophy is selected for user_yes; life title ignored without life Win", () => {
-    const inbound: InboundSolBriefExtras = {
+    const inbound: LegacyBrief = {
       ...completed,
       win_presentation: pres({
         accountability_trophy_title: "Lifted Weights",
@@ -209,7 +291,7 @@ describe("solWinDisplayTitleOverrides targeting", () => {
   });
 
   it("E/F. life trophy is selected only when meaningful_win.relationship is life", () => {
-    const inbound: InboundSolBriefExtras = {
+    const inbound: LegacyBrief = {
       ...completed,
       meaningful_win: {
         present: true,
@@ -228,7 +310,7 @@ describe("solWinDisplayTitleOverrides targeting", () => {
   });
 
   it("G. acc + life named fields do not swap", () => {
-    const inbound: InboundSolBriefExtras = {
+    const inbound: LegacyBrief = {
       ...completed,
       meaningful_win: {
         present: true,
@@ -248,7 +330,7 @@ describe("solWinDisplayTitleOverrides targeting", () => {
   it("rejects >80 trophy titles without mid-word slicing", () => {
     const tooLong = `${"Family experience ".repeat(8)}end`;
     expect(tooLong.length).toBeGreaterThan(80);
-    const inbound: InboundSolBriefExtras = {
+    const inbound: LegacyBrief = {
       ...completed,
       win_presentation: pres({
         accountability_trophy_title: tooLong,
@@ -264,7 +346,7 @@ describe("solWinDisplayTitleOverrides targeting", () => {
 
 describe("solWinSupportingQuoteOverrides targeting", () => {
   it("life quote is ignored without a life Win", () => {
-    const inbound: InboundSolBriefExtras = {
+    const inbound: LegacyBrief = {
       ...completed,
       win_presentation: pres({
         accountability_supporting_quote: null,
@@ -278,7 +360,7 @@ describe("solWinSupportingQuoteOverrides targeting", () => {
   });
 
   it("named quote fields do not swap", () => {
-    const inbound: InboundSolBriefExtras = {
+    const inbound: LegacyBrief = {
       ...completed,
       meaningful_win: {
         present: true,
@@ -299,7 +381,7 @@ describe("solWinSupportingQuoteOverrides targeting", () => {
 
 describe("solWinDisplayBodyOverrides targeting", () => {
   it("life detail is ignored without a life Win", () => {
-    const inbound: InboundSolBriefExtras = {
+    const inbound: LegacyBrief = {
       ...completed,
       win_presentation: pres({
         accountability_detail: "Finished the last set after almost skipping.",
@@ -313,7 +395,7 @@ describe("solWinDisplayBodyOverrides targeting", () => {
   });
 
   it("named detail fields do not swap", () => {
-    const inbound: InboundSolBriefExtras = {
+    const inbound: LegacyBrief = {
       ...completed,
       meaningful_win: {
         present: true,
@@ -356,7 +438,7 @@ describe("persistSolInboundWins trophy overlay routing", () => {
 
   async function persist(args: {
     persistResult: Parameters<typeof persistSolInboundWins>[0]["persistResult"];
-    inbound: InboundSolBriefExtras;
+    inbound: LegacyBrief;
     inboundText?: string;
   }) {
     return persistSolInboundWins({

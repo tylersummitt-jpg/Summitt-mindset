@@ -51,9 +51,9 @@ export function VictorySeasonHeader({
   });
 
   return (
-    <header className={`${vrSectionCard} mb-10 ${active ? "border-amber-500/40" : "border-white/12"}`}>
+    <header className={`${vrSectionCard} mb-10 ${active ? "border-[#FF892E]/40" : "border-white/12"}`}>
       <div
-        className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-amber-400/25 to-transparent"
+        className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-[#FF892E]/25 to-transparent"
         aria-hidden
       />
       <p className={vrLabel}>{statusLabel(status)}</p>

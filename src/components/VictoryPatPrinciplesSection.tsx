@@ -33,7 +33,7 @@ export function VictoryPatPrinciplesSection({ principles }: VictoryPatPrinciples
       </div>
 
       {principles.updatedFromProof ? (
-        <p className={`${vrBodyMuted} mt-5 text-sm text-amber-200/70`}>
+        <p className={`${vrBodyMuted} mt-5 text-sm text-[#FF892E]/70`}>
           Updated from your recent proof
         </p>
       ) : null}

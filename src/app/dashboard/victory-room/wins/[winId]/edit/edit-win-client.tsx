@@ -44,7 +44,7 @@ type Props = {
 type ReplacePhase = "idle" | "ready" | "uploading" | "replacing" | "failed";
 
 const inputClass =
-  "mt-2 w-full rounded-xl border border-white/15 bg-[#0a0e16] px-4 py-3 text-base text-stone-100 placeholder:text-stone-500 outline-none focus:border-amber-500/40";
+  "mt-2 w-full rounded-xl border border-white/15 bg-[#0a0e16] px-4 py-3 text-base text-stone-100 placeholder:text-stone-500 outline-none focus:border-[#FF892E]/40";
 
 const FILE_ACCEPT =
   "image/jpeg,image/png,image/webp,image/heic,image/heif,.jpg,.jpeg,.png,.webp,.heic,.heif";
@@ -695,7 +695,7 @@ export default function EditWinClient(props: Props) {
         <button
           type="submit"
           disabled={saveBusy || replaceBusy || removeBusy}
-          className="inline-flex w-full items-center justify-center rounded-xl border border-amber-500/40 bg-amber-500/15 px-5 py-3 text-base font-semibold text-amber-50 transition hover:bg-amber-500/25 disabled:opacity-60 sm:w-auto"
+          className="inline-flex w-full items-center justify-center rounded-xl border border-[#FF892E]/40 bg-[#FF892E]/15 px-5 py-3 text-base font-semibold text-white transition hover:bg-[#FF892E]/25 disabled:opacity-60 sm:w-auto"
         >
           {saveBusy ? "Saving…" : "Save Changes"}
         </button>

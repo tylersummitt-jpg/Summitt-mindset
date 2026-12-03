@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import GoalBuilderClient, {
   type GoalBuilderAppEditDraft,
 } from "@/components/GoalBuilderClient";
@@ -10,12 +10,18 @@ import { MEMBER_APP_HOME_PATH } from "@/lib/member-app-home-path";
 import type { GoalPersonalizationInput } from "@/lib/onboarding-goal-personalization";
 import { normalizeIntakeWhitespace } from "@/lib/v2-commitment-intake-validation";
 
-type Step = "builder" | "confirm" | "success";
+type Step = "choose" | "builder" | "confirm" | "success";
+
+type EditableGoal = {
+  id: string;
+  behaviorStatement: string;
+  updatedAt: string;
+};
 
 type Props = {
   identityAnchor: string;
   personalizationContext: GoalPersonalizationInput;
-  currentBehaviorStatement: string;
+  goals: EditableGoal[];
   effectiveCoachingAsk: string | null;
 };
 
@@ -28,12 +34,16 @@ function newClientRequestId(): string {
 
 export default function UpdateGoalClient(props: Props) {
   const router = useRouter();
-  const [step, setStep] = useState<Step>("builder");
+  const onlyGoal = props.goals.length === 1 ? props.goals[0] : null;
+  const [step, setStep] = useState<Step>(onlyGoal ? "builder" : "choose");
+  const [selectedId, setSelectedId] = useState(onlyGoal?.id ?? "");
   const [newBar, setNewBar] = useState("");
   const [builderDraft, setBuilderDraft] = useState<GoalBuilderAppEditDraft | null>(null);
-  const [clientRequestId] = useState(() => newClientRequestId());
+  const requestId = useRef(newClientRequestId());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const selected = props.goals.find((goal) => goal.id === selectedId) ?? null;
 
   const pageShellClass = "mx-auto max-w-2xl min-w-0 px-6 py-8 pb-10 md:py-10";
   const cardClass =
@@ -46,35 +56,41 @@ export default function UpdateGoalClient(props: Props) {
   function onGoalReady(payload: { title: string; behaviorStatement: string }) {
     setError(null);
     setNewBar(payload.behaviorStatement);
+    requestId.current = newClientRequestId();
     setStep("confirm");
   }
 
   async function onConfirm() {
+    if (busy || !selected) return;
     setBusy(true);
     setError(null);
     try {
-      const res = await fetch("/api/v2/commitment/goal-change", {
+      const res = await fetch("/api/v2/goals/operate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
         body: JSON.stringify({
-          behavior_statement: normalizeIntakeWhitespace(newBar),
-          // Legacy field ignored server-side; always new_chapter for saved goal change.
-          season_mode: "new_chapter",
-          client_request_id: clientRequestId,
+          operation: "refine",
+          requestId: requestId.current,
+          commitmentId: selected.id,
+          expectedUpdatedAt: selected.updatedAt,
+          behaviorStatement: normalizeIntakeWhitespace(newBar),
         }),
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         error?: string;
+        code?: string;
       };
       if (!res.ok || !data.ok) {
-        throw new Error(data.error || `Request failed (${res.status})`);
+        if (data.code === "stale" || data.code === "not_saved") requestId.current = newClientRequestId();
+        setError(data.error || "That goal could not be saved.");
+        return;
       }
       setStep("success");
       router.refresh();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not save");
+    } catch {
+      setError("That goal could not be saved.");
     } finally {
       setBusy(false);
     }
@@ -84,9 +100,9 @@ export default function UpdateGoalClient(props: Props) {
     return (
       <div className={pageShellClass}>
         <div className={cardClass}>
-          <h1 className="text-xl font-semibold text-gray-900">You&apos;re set</h1>
+          <h1 className="text-xl font-semibold text-gray-900">Goal updated</h1>
           <p className="mt-3 text-sm leading-relaxed text-gray-600">
-            Pat will coach this bar going forward. Your past proof stays in Victory Room.
+            This is the same goal. Its Goal Wins stay with it.
           </p>
           <div className="mt-8">
             <Link href={MEMBER_APP_HOME_PATH} className="member-attention-cta text-center">
@@ -101,25 +117,62 @@ export default function UpdateGoalClient(props: Props) {
   return (
     <div className={pageShellClass}>
       <div className={cardClass}>
-        <p className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
-          Update my goal
-        </p>
-        <h1 className="mt-2 text-xl font-semibold text-gray-900">My Current Goal</h1>
+        <p className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">Edit a goal</p>
+        <h1 className="mt-2 text-xl font-semibold text-gray-900">Same goal, clearer wording</h1>
 
-        {step === "builder" ? (
+        {step === "choose" ? (
+          <form
+            className="mt-6 space-y-4"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (!selected) {
+                setError("Choose which goal to edit.");
+                return;
+              }
+              setError(null);
+              setBuilderDraft(null);
+              setStep("builder");
+            }}
+          >
+            <fieldset className="space-y-2">
+              <legend className="text-sm font-medium text-gray-900">Choose which goal to edit</legend>
+              {props.goals.map((goal) => (
+                <label key={goal.id} className="flex items-start gap-2 text-sm text-gray-800">
+                  <input
+                    type="radio"
+                    name="edit-goal"
+                    value={goal.id}
+                    checked={selectedId === goal.id}
+                    onChange={() => setSelectedId(goal.id)}
+                  />
+                  <span>{goal.behaviorStatement}</span>
+                </label>
+              ))}
+            </fieldset>
+            <button type="submit" className="member-attention-cta">
+              Continue
+            </button>
+          </form>
+        ) : null}
+
+        {step === "builder" && selected ? (
           <>
-            <section className="mb-8 mt-6 rounded-lg border bg-gray-50 p-4">
-              <h2 className="mb-2 text-lg font-bold text-gray-900">My Identity</h2>
-              <p className="text-sm text-gray-700">{props.identityAnchor}</p>
-            </section>
-
+            {props.identityAnchor ? (
+              <section className="mb-8 mt-6 rounded-lg border bg-gray-50 p-4">
+                <h2 className="mb-2 text-lg font-bold text-gray-900">My Identity</h2>
+                <p className="text-sm text-gray-700">{props.identityAnchor}</p>
+              </section>
+            ) : null}
+            {props.goals.length > 1 ? (
+              <p className="mb-4 text-sm text-gray-700">{selected.behaviorStatement}</p>
+            ) : null}
             <GoalBuilderClient
               mode="app_edit"
               identityAnchor={props.identityAnchor}
               personalizationContext={props.personalizationContext}
               generateEndpoint="/api/v2/commitment/generate-goal-options"
-              initialLiveBehaviorStatement={props.currentBehaviorStatement}
-              effectiveCoachingAsk={props.effectiveCoachingAsk}
+              initialLiveBehaviorStatement={selected.behaviorStatement}
+              effectiveCoachingAsk={onlyGoal ? props.effectiveCoachingAsk : null}
               appEditDraft={builderDraft}
               onAppEditDraftChange={handleBuilderDraftChange}
               backHref={MEMBER_APP_HOME_PATH}
@@ -132,33 +185,29 @@ export default function UpdateGoalClient(props: Props) {
           </>
         ) : null}
 
-        {step === "confirm" ? (
+        {step === "confirm" && selected ? (
           <>
             <div className="mt-6 space-y-4 rounded-lg border border-gray-100 bg-gray-50/80 p-4 text-sm">
               <div>
-                <p className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
-                  Current bar
-                </p>
-                <p className="mt-1 text-gray-900">{props.currentBehaviorStatement}</p>
+                <p className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">Current wording</p>
+                <p className="mt-1 text-gray-900">{selected.behaviorStatement}</p>
               </div>
               <div>
-                <p className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
-                  New bar
-                </p>
+                <p className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">Updated wording</p>
                 <p className="mt-1 font-medium text-gray-900">{newBar.trim()}</p>
               </div>
             </div>
             <p className="mt-4 text-sm leading-relaxed text-gray-600">
-              Your past proof stays in Victory Room. Pat&apos;s next texts will use this updated bar.
+              Saving keeps this goal and the Goal Wins already attached to it.
             </p>
             <div className="mt-8 flex flex-wrap gap-3">
               <button
                 type="button"
                 className="member-attention-cta disabled:cursor-not-allowed disabled:opacity-50"
                 disabled={busy}
-                onClick={onConfirm}
+                onClick={() => void onConfirm()}
               >
-                Confirm change
+                Save wording
               </button>
               <button
                 type="button"

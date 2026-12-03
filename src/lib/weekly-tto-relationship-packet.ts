@@ -19,6 +19,7 @@ import {
 } from "@/lib/sms-planned-interruption";
 import {
   loadSundayAccountabilityTape,
+  selectAccountabilityEventsBeforeCap,
   loadWeeklyAccountabilityEventsReadOnly,
   loadWeeklyCoachingMemoryProjectionReadOnly,
   mondayThroughSundayEnding,
@@ -128,6 +129,7 @@ export async function loadWeeklyRelationshipPacket(
   });
 
   if (!loaded.ok) return loaded;
+  if (!loaded.commitmentId.trim()) return { ok: false, error: "no_active_commitment" };
 
   const [events, interruptionRow, coachingMemory] = await Promise.all([
     loadWeeklyAccountabilityEventsReadOnly({
@@ -201,7 +203,12 @@ export async function attachSundayCoachingContext(args: {
 }): Promise<MorningRelationshipPacket> {
   if (args.packet.message_for.local_weekday !== "Sunday") return args.packet;
   const period = mondayThroughSundayEnding(args.packet.message_for.local_date);
-  if (!period || !args.commitmentId.trim()) {
+  const goalIds = args.packet.coached_goals
+    ? args.packet.coached_goals.map((goal) => goal.goal_id)
+    : args.commitmentId.trim()
+      ? [args.commitmentId]
+      : null;
+  if (!period || !goalIds) {
     return {
       ...args.packet,
       sunday_coaching: unavailableSundayCoaching({
@@ -211,30 +218,68 @@ export async function attachSundayCoachingContext(args: {
       }),
     };
   }
-  const [tape, interruption] = await Promise.all([
-    loadSundayAccountabilityTape({
-      commitmentId: args.commitmentId,
-      clerkUserId: args.clerkUserId,
-      timezone: args.packet.message_for.timezone,
-      weekStartLocalDate: period.weekStartLocalDate,
-      weekEndLocalDate: period.weekEndLocalDate,
-      availableThrough: args.now,
-    }),
-    loadSundayPlannedInterruption({
-      commitmentId: args.commitmentId,
-      clerkUserId: args.clerkUserId,
-      now: args.now,
-    }),
-  ]);
+  if (goalIds.length === 0) {
+    return {
+      ...args.packet,
+      sunday_coaching: {
+        week_start_local_date: period.weekStartLocalDate,
+        week_end_local_date: period.weekEndLocalDate,
+        information_available_through_utc: args.now.toISOString(),
+        accountability_events: { status: "loaded", events: [] },
+        planned_interruption: {
+          status: "none",
+          occurred_at: null,
+          reason_category: null,
+          resume_hint: null,
+        },
+      },
+    };
+  }
+  const tapes = await Promise.all(
+    goalIds.map((commitmentId) =>
+      loadSundayAccountabilityTape({
+        commitmentId,
+        clerkUserId: args.clerkUserId,
+        timezone: args.packet.message_for.timezone,
+        weekStartLocalDate: period.weekStartLocalDate,
+        weekEndLocalDate: period.weekEndLocalDate,
+        availableThrough: args.now,
+      })
+    )
+  );
+  const interruptions = await Promise.all(
+    goalIds.map((commitmentId) =>
+      loadSundayPlannedInterruption({
+        commitmentId,
+        clerkUserId: args.clerkUserId,
+        now: args.now,
+      })
+    )
+  );
+  const tapeUnavailable = tapes.some((tape) => tape.status !== "loaded");
+  const interruptionUnavailable = interruptions.some((item) => item.status === "unavailable");
+  const activeInterruption = interruptions
+    .filter((item) => item.status === "active")
+    .sort((a, b) => (b.occurred_at ?? "").localeCompare(a.occurred_at ?? ""))[0];
+  const events = tapes.flatMap((tape) => (tape.status === "loaded" ? tape.events : []));
   const sunday_coaching: SundayCoachingContext = {
     week_start_local_date: period.weekStartLocalDate,
     week_end_local_date: period.weekEndLocalDate,
     information_available_through_utc: args.now.toISOString(),
-    accountability_events:
-      tape.status === "loaded"
-        ? { status: "loaded", events: tape.events }
-        : { status: "unavailable", events: [] },
-    planned_interruption: interruption,
+    accountability_events: tapeUnavailable
+      ? { status: "unavailable", events: [] }
+      : {
+          status: "loaded",
+          events: selectAccountabilityEventsBeforeCap(events, args.now.getTime()),
+        },
+    planned_interruption: interruptionUnavailable
+      ? { status: "unavailable", occurred_at: null, reason_category: null, resume_hint: null }
+      : activeInterruption ?? {
+          status: "none",
+          occurred_at: null,
+          reason_category: null,
+          resume_hint: null,
+        },
   };
   return { ...args.packet, sunday_coaching };
 }

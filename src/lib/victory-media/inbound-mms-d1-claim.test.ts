@@ -166,7 +166,7 @@ describe("resolveInboundMmsD1ClaimTarget", () => {
     expect(
       resolveInboundMmsD1ClaimTarget({
         context: onePhoto(),
-        relation: { relation: "current_turn_win", target_win_id: null },
+        relation: { relation: "current_turn_win", target_win_id: null, target_grounded_action: null },
         winResult: persist([{ id: WIN_A, status: "inserted" }]),
       })
     ).toEqual({ jobId: JOB_ID, targetWinId: WIN_A });
@@ -176,14 +176,14 @@ describe("resolveInboundMmsD1ClaimTarget", () => {
     expect(
       resolveInboundMmsD1ClaimTarget({
         context: onePhoto(),
-        relation: { relation: "current_turn_win", target_win_id: null },
+        relation: { relation: "current_turn_win", target_win_id: null, target_grounded_action: null },
         winResult: null,
       })
     ).toBeNull();
     expect(
       resolveInboundMmsD1ClaimTarget({
         context: onePhoto(),
-        relation: { relation: "current_turn_win", target_win_id: null },
+        relation: { relation: "current_turn_win", target_win_id: null, target_grounded_action: null },
         winResult: persist([
           { id: WIN_A, status: "inserted" },
           { id: WIN_B, status: "inserted" },
@@ -196,7 +196,7 @@ describe("resolveInboundMmsD1ClaimTarget", () => {
     expect(
       resolveInboundMmsD1ClaimTarget({
         context: onePhoto(),
-        relation: { relation: "current_turn_win", target_win_id: WIN_A },
+        relation: { relation: "current_turn_win", target_win_id: WIN_A, target_grounded_action: null },
         winResult: persist([{ id: WIN_A, status: "inserted" }]),
       })
     ).toBeNull();
@@ -214,7 +214,7 @@ describe("resolveInboundMmsD1ClaimTarget", () => {
     expect(
       resolveInboundMmsD1ClaimTarget({
         context: onePhoto(),
-        relation: { relation: "uncertain", target_win_id: null },
+        relation: { relation: "uncertain", target_win_id: null, target_grounded_action: null },
         winResult,
       })
     ).toBeNull();
@@ -224,14 +224,14 @@ describe("resolveInboundMmsD1ClaimTarget", () => {
     expect(
       resolveInboundMmsD1ClaimTarget({
         context: onePhoto([WIN_A]),
-        relation: { relation: "existing_win", target_win_id: WIN_A },
+        relation: { relation: "existing_win", target_win_id: WIN_A, target_grounded_action: null },
         winResult: null,
       })
     ).toEqual({ jobId: JOB_ID, targetWinId: WIN_A });
     expect(
       resolveInboundMmsD1ClaimTarget({
         context: onePhoto([WIN_A]),
-        relation: { relation: "existing_win", target_win_id: UNKNOWN },
+        relation: { relation: "existing_win", target_win_id: UNKNOWN, target_grounded_action: null },
         winResult: null,
       })
     ).toBeNull();
@@ -241,6 +241,7 @@ describe("resolveInboundMmsD1ClaimTarget", () => {
     const relation = {
       relation: "current_turn_win" as const,
       target_win_id: null,
+      target_grounded_action: null,
     };
     const winResult = persist([{ id: WIN_A, status: "inserted" }]);
     expect(
@@ -265,7 +266,7 @@ describe("scheduleInboundMmsD1SemanticClaim", () => {
     clerkUserId: USER,
     currentMessageSid: BODY_SID,
     context: onePhoto(),
-    relation: { relation: "current_turn_win" as const, target_win_id: null },
+    relation: { relation: "current_turn_win" as const, target_win_id: null, target_grounded_action: null },
     winResult: persist([{ id: WIN_A, status: "inserted" }]),
   };
 

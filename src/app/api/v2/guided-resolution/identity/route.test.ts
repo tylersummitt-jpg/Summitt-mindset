@@ -24,6 +24,14 @@ vi.mock("@clerk/nextjs/server", () => ({
 
 vi.mock("@/lib/v2-commitment", () => ({
   getActiveCommitment: (...args: unknown[]) => getActiveCommitmentMock(...args),
+  readActiveCommitments: async () => {
+    const row = await getActiveCommitmentMock();
+    return { ok: true, commitments: row ? [row] : [] };
+  },
+  loadCommitmentById: async () => ({
+    ok: true,
+    commitment: await getActiveCommitmentMock(),
+  }),
 }));
 
 vi.mock("@/lib/v2-guided-resolution", () => ({
@@ -86,7 +94,7 @@ describe("POST /api/v2/guided-resolution/identity", () => {
     expect(persistGuidedMock).not.toHaveBeenCalled();
   });
 
-  it("returns 409 when no pending identity update", async () => {
+  it("returns 404 when no pending identity update", async () => {
     getPendingMock.mockReturnValue(null);
     const { POST } = await import("./route");
     const res = await POST(
@@ -96,7 +104,7 @@ describe("POST /api/v2/guided-resolution/identity", () => {
         body: JSON.stringify({ identity_anchor_text: validAnchor }),
       })
     );
-    expect(res.status).toBe(409);
+    expect(res.status).toBe(404);
     expect(persistGuidedMock).not.toHaveBeenCalled();
   });
 

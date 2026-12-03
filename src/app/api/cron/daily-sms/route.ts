@@ -5,7 +5,7 @@
 import crypto from "crypto";
 import { NextResponse } from "next/server";
 import { getClerkUser } from "@/lib/clerk-rest";
-import { syncSmsAudience } from "@/lib/sms-audience-sync";
+import { loadEnabledSubscribedSmsAudience, syncSmsAudience } from "@/lib/sms-audience-sync";
 import { supabaseServer } from "@/lib/supabase-server";
 import { getDateKeyInTimezone } from "@/lib/timezone";
 import { sendSMS, isTwilioReady } from "@/lib/twilio";
@@ -15,8 +15,7 @@ import {
   reservedSendEventPatchForDeletionError,
 } from "@/lib/account-deletion/deletion-guards";
 import {
-  getActiveCommitment,
-  hasRecentInboundAccountabilityExchange,
+  memberHasRecentInboundAccountabilityExchange,
 } from "@/lib/v2-commitment";
 import {
   buildTylerTextOverviewSendMetadata,
@@ -26,6 +25,7 @@ import {
   resolveMorningTtoExactBodyImmediatelyBeforeTwilio,
   deliverScheduledDailyCoaching,
   orderPotentiallyDueMembers,
+  SCHEDULED_SEND_CONCURRENCY,
   SCHEDULED_SEND_MEMBER_BUDGET_MS,
   SCHEDULED_SEND_TICK_BUDGET_MS,
   withTylerTextOverviewFinalBodyOnContext,
@@ -40,6 +40,7 @@ import { hasAwaitingManualPatAnswer } from "@/lib/has-awaiting-manual-pat-answer
 import { hasAwaitingSmsOptOutReview } from "@/lib/sms-opt-out-review-hold";
 
 export const runtime = "nodejs";
+export const maxDuration = 300;
 export const dynamic = "force-dynamic";
 
 const CRON_SECRET = process.env.CRON_SECRET;
@@ -47,9 +48,8 @@ const ENV_SMS_DRY_RUN = process.env.SMS_DRY_RUN === "true";
 
 
 async function shouldSkipDailyForActiveInboundThread(clerkUserId: string): Promise<boolean> {
-  const ac = await getActiveCommitment(clerkUserId);
-  if (!ac?.id) return false;
-  return hasRecentInboundAccountabilityExchange(ac.id);
+  const recent = await memberHasRecentInboundAccountabilityExchange(clerkUserId);
+  return recent !== "none";
 }
 
 async function shouldSkipDailyForAwaitingManualPatAnswer(clerkUserId: string): Promise<boolean> {
@@ -890,13 +890,16 @@ export async function GET(req: Request) {
     skippedDeletionLookupFailed: 0,
   };
 
-  const { data: audienceQueryRows } = await supabaseServer
-    .from("sms_audience")
-    .select("clerk_user_id, phone_number, sms_enabled, stopped_at, timezone, summitt_subscribed")
-    .eq("summitt_subscribed", true)
-    .eq("sms_enabled", true);
+  const audiencePage = await loadEnabledSubscribedSmsAudience({ requireNotStopped: false });
+  if (!audiencePage.ok) {
+    console.error("[daily-sms] sms_audience load failed", audiencePage.error);
+    return NextResponse.json(
+      { ok: false, error: `sms_audience_load_failed:${audiencePage.error}` },
+      { status: 500 }
+    );
+  }
 
-  let audienceUsers = (audienceQueryRows ?? []) as SmsAudienceCronRow[];
+  let audienceUsers = audiencePage.rows as SmsAudienceCronRow[];
 
   if (audienceUsers.length === 0) {
     const healedEmpty = await mergeEligibleAudienceFromIdentities([]);
@@ -920,8 +923,12 @@ export async function GET(req: Request) {
   });
   const tickDeadline = Date.now() + SCHEDULED_SEND_TICK_BUDGET_MS;
   const audienceById = new Map(audienceUsers.map((audienceUser) => [audienceUser.clerk_user_id, audienceUser]));
-  for (const clerkUserId of dueIds) {
-      if (Date.now() >= tickDeadline) break;
+  let dueCursor = 0;
+  async function sendNextDueMember(): Promise<void> {
+    while (dueCursor < dueIds.length && Date.now() < tickDeadline) {
+      const clerkUserId = dueIds[dueCursor];
+      dueCursor += 1;
+      if (!clerkUserId) continue;
       const audienceUser = audienceById.get(clerkUserId);
       if (!audienceUser) continue;
       stats.scanned += 1;
@@ -957,9 +964,13 @@ export async function GET(req: Request) {
       else if (scheduledDelivery.outcome === "unscheduled" && (scheduledDelivery.reason === "pause_indefinite" || scheduledDelivery.reason === "pause_until")) stats.skippedUserPause += 1;
       else if (scheduledDelivery.outcome === "silence") stats.skippedIntentional += 1;
       else stats.skippedUnexpected += 1;
-      continue;
-
+    }
   }
+  await Promise.all(
+    Array.from({ length: Math.min(SCHEDULED_SEND_CONCURRENCY, Math.max(dueIds.length, 1)) }, () =>
+      sendNextDueMember()
+    )
+  );
 
   // Persist daily summary for observability (do not block cron success)
   const dayKey = getDateKeyInTimezone(new Date(), "UTC");

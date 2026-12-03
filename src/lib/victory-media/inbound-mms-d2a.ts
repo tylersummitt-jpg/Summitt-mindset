@@ -8,7 +8,8 @@ import "server-only";
 import { hasUnresolvedAccountDeletionRequest } from "@/lib/account-deletion/deletion-guards";
 import { supabaseServer } from "@/lib/supabase-server";
 import { getEffectiveCoachingAsk } from "@/lib/v2-adaptive-contract";
-import { getActiveCommitment } from "@/lib/v2-commitment";
+import { loadCommitmentById } from "@/lib/v2-commitment";
+import { readActiveGoals } from "@/lib/v2-goal-operations";
 import { loadV2CommitmentSmsThreadMemory } from "@/lib/v2-commitment-sms-thread-memory";
 import { isQuotableIdentitySource } from "@/lib/v2-identity-anchor-validation";
 import { resolveUserTimezone } from "@/lib/timezone";
@@ -311,7 +312,16 @@ export async function loadInboundMmsD2aSemanticFacts(args: {
       ident && typeof ident.timezone === "string" ? ident.timezone : null
     );
 
-    const commitment = await getActiveCommitment(args.job.clerk_user_id);
+    const activeGoals = await readActiveGoals(args.job.clerk_user_id);
+    const soleGoal =
+      activeGoals.ok && activeGoals.goals.length === 1 ? activeGoals.goals[0] : null;
+    const loadedSole = soleGoal
+      ? await loadCommitmentById({
+          clerkUserId: args.job.clerk_user_id,
+          commitmentId: soleGoal.id,
+        })
+      : null;
+    const commitment = loadedSole?.ok ? loadedSole.commitment : null;
     const current_goal = commitment
       ? getEffectiveCoachingAsk(commitment, args.now.getTime()).trim() ||
         commitment.behavior_statement.trim() ||

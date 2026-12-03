@@ -58,6 +58,7 @@ import {
   publicWinCardDisplayBody,
 } from "@/lib/v2-win-public-read";
 import { localDayUtcRange, localMonthUtcRange } from "@/lib/timezone";
+import { formatVictoryRoomDate } from "@/lib/v2-victory-room-view";
 
 function winRow(overrides: Record<string, unknown> = {}) {
   return {
@@ -208,6 +209,30 @@ describe("mapV2WinRowToPublicDto", () => {
     expect(PUBLIC_WIN_SELECT_COLUMNS).not.toContain("source_message");
     expect(PUBLIC_WIN_SELECT_COLUMNS).not.toContain("hidden_reason");
     expect(PUBLIC_WIN_SELECT_COLUMNS).not.toContain("action_fact");
+  });
+
+  it("does not present a date-only local noon as a known occurrence time", () => {
+    const unknownDay = mapV2WinRowToPublicDto(
+      winRow({
+        occurred_time_known: false,
+        occurred_local_date: null,
+        occurred_at: "2026-11-30T16:00:00.000Z",
+      }) as never
+    );
+    expect(unknownDay.occurredAt).toBe("");
+    expect(formatVictoryRoomDate(unknownDay.occurredAt, "America/New_York")).toBe("");
+
+    const noon = "2026-11-27T16:00:00.000Z";
+    const dated = mapV2WinRowToPublicDto(
+      winRow({
+        occurred_time_known: false,
+        occurred_local_date: "2026-11-27",
+        occurred_at: noon,
+      }) as never
+    );
+    const label = formatVictoryRoomDate(dated.occurredAt, "America/New_York");
+    expect(label).toBe("Nov 27, 2026");
+    expect(label).not.toMatch(/\d:\d|AM|PM/);
   });
 
   it("maps exact win_kind values and fail-closes unexpected or missing values", () => {

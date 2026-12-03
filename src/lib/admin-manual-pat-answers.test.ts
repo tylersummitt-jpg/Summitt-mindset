@@ -123,8 +123,13 @@ vi.mock("@/lib/v2-commitment-sms-thread-memory", () => ({
     threadMemMock(...args),
 }));
 
+vi.mock("@/lib/v2-goal-operations", () => ({
+  readActiveGoals: async () => ({ ok: true, goals: [{ id: "cmt_1" }] }),
+}));
+
 vi.mock("@/lib/v2-commitment", () => ({
   getActiveCommitment: (...args: unknown[]) => getActiveCommitmentMock(...args),
+  loadCommitmentById: async () => ({ ok: true, commitment: { id: "cmt_1" } }),
 }));
 
 vi.mock("@/lib/sms-recent-exact-thread-72h", async () => {

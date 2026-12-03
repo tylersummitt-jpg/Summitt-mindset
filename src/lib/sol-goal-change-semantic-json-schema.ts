@@ -41,6 +41,11 @@ export const SOL_GOAL_CHANGE_SEMANTIC_OPENAI_JSON_SCHEMA_V1 = {
         "temporary_duration_days",
         "temporary_weekday",
         "temporary_end_local_date",
+        "goal_id",
+        "pause_goal_id",
+        "objective_posture",
+        "objective_text",
+        "objective_goal_id",
       ],
       properties: {
         intent: { type: "string", enum: [...SOL_GOAL_CHANGE_INTENTS] },
@@ -79,6 +84,19 @@ export const SOL_GOAL_CHANGE_SEMANTIC_OPENAI_JSON_SCHEMA_V1 = {
         temporary_end_local_date: {
           anyOf: [{ type: "string" }, { type: "null" }],
         },
+        goal_id: { anyOf: [{ type: "string" }, { type: "null" }] },
+        pause_goal_id: { anyOf: [{ type: "string" }, { type: "null" }] },
+        objective_posture: {
+          anyOf: [
+            {
+              type: "string",
+              enum: ["established", "none", "declined", "deferred", "achieved"],
+            },
+            { type: "null" },
+          ],
+        },
+        objective_text: { anyOf: [{ type: "string" }, { type: "null" }] },
+        objective_goal_id: { anyOf: [{ type: "string" }, { type: "null" }] },
       },
     },
     concurrent_meaning: {
@@ -120,6 +138,11 @@ export function buildSolGoalChangeSemanticExactContractPromptAppendix(): string 
     "goal_change.temporary_duration_days: integer 1–14 | null — only when kind is days.",
     `goal_change.temporary_weekday: ${SOL_GOAL_CHANGE_TEMPORARY_WEEKDAYS.join(" | ")} | null — only when kind is through_weekday or until_weekday.`,
     "goal_change.temporary_end_local_date: YYYY-MM-DD string | null — only when kind is through_local_date or until_local_date. Never UTC. Never a timestamp.",
+    "goal_change.goal_id: string | null — copy a supplied goal id this intent applies to. Null when creating a new goal or when no supplied goal applies. Never invent an id.",
+    "goal_change.pause_goal_id: string | null — copy the supplied active goal id that must pause before another goal is activated at capacity, or the outgoing goal of a genuine replacement. Else null.",
+    "goal_change.objective_posture: established | none | declined | deferred | achieved | null. Null when this turn does not change the larger aim.",
+    "goal_change.objective_text: string | null. Required for established and achieved. Null for none, declined, and deferred.",
+    "goal_change.objective_goal_id: string | null — copy the supplied goal id whose larger aim changed. Null when none did, or when which goal is ambiguous.",
     "Temporary duration fields are meaningful ONLY when intent is temporary_adjustment. For every other intent: temporary_duration_kind=unspecified and the three detail fields null.",
     "Never output UTC timestamps. Never output adaptive_ask_expires_at. Server owns expiry calendar math.",
     "concurrent_meaning.planned_interruption: boolean",

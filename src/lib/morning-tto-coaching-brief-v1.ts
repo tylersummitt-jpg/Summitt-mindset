@@ -125,6 +125,8 @@ export type MorningCoachingBriefV1 = {
   };
 
   goal_role_today: {
+    /** Present on proactive briefs. Absent on older and reactive briefs. */
+    goal_id?: string | null;
     canonical_goal: string;
     pending_goal: MorningBriefPendingGoal | null;
     goal_alignment: MorningBriefGoalAlignment;
@@ -157,9 +159,78 @@ export type MorningCoachingBriefV1 = {
     identity_people_boundaries: string[];
     coach_history_is_not_style: string;
   };
+  /**
+   * Supplied historical evidence the move uses. Empty when none.
+   * Missing on older briefs parses as empty.
+   */
+  lifetime_evidence_ids?: string[];
+  /**
+   * Goal whose larger aim this message may ask about. Null or absent means do not ask.
+   * Older briefs omit it.
+   */
+  objective_inquiry_goal_id?: string | null;
 };
 
 /** Keys that must never appear on a Brief (user-visible SMS copy). */
+/**
+ * The writer did not receive the historical evidence this Brief named.
+ * Free-text carriers that can smuggle that history are cleared.
+ * The member's direct question stays. The structured live outcome stays.
+ * Send-or-space stays. This does not invent a move from the member's words.
+ */
+export function withholdCoachingMoveWithoutLifetimeEvidence<T extends MorningCoachingBriefV1>(
+  brief: T
+): T {
+  return {
+    ...brief,
+    confidence: "low",
+    human_situation: {
+      ...brief.human_situation,
+      most_alive: "unknown",
+      relevant_life_event: null,
+      direct_question_or_need: brief.human_situation.direct_question_or_need,
+      identity_use: "do_not_use",
+      person_use: "do_not_use",
+      selected_person: null,
+      selected_person_reason: "unknown",
+    },
+    truth_and_evidence: {
+      ...brief.truth_and_evidence,
+      latest_user_truth: null,
+      evidence_note: "unknown",
+    },
+    conversation_continuity: {
+      already_acknowledged: "unknown",
+      answered_question: "unknown",
+      open_loop: "unknown",
+      stale_or_exhausted_topics: "unknown",
+      do_not_repeat: "unknown",
+    },
+    goal_role_today: {
+      ...brief.goal_role_today,
+      note: "unknown",
+    },
+    coaching_direction: {
+      ...brief.coaching_direction,
+      primary_move: "continue_conversation",
+      question_policy:
+        brief.coaching_direction.proactive_decision === "intentional_space"
+          ? "none"
+          : "one_useful_question",
+      action_guidance: "none",
+      pressure: "normal",
+    },
+    boundaries: {
+      ...brief.boundaries,
+      claims_to_avoid: [],
+      topics_not_to_force: [],
+      identity_people_boundaries: [],
+      coach_history_is_not_style: "Do not invent the member's history.",
+    },
+    lifetime_evidence_ids: [],
+  };
+}
+
 export const MORNING_BRIEF_FORBIDDEN_COPY_KEYS = [
   "body",
   "sms_body",
@@ -547,7 +618,13 @@ export function parseMorningCoachingBriefV1(
 
   if (typeof goal.canonical_goal !== "string") return null;
   const canonical_goal = trimCollapse(goal.canonical_goal, MAX_MEDIUM);
-  if (!canonical_goal) return null;
+  let goal_id: string | null = null;
+  if (Object.prototype.hasOwnProperty.call(goal, "goal_id")) {
+    const rawGoalId = goal.goal_id;
+    if (rawGoalId === null) goal_id = null;
+    else if (typeof rawGoalId === "string") goal_id = trimCollapse(rawGoalId, 80) || null;
+    else return null;
+  }
 
   const pending_goal = parsePendingGoal(goal.pending_goal);
   if (pending_goal === undefined) return null;
@@ -666,6 +743,7 @@ export function parseMorningCoachingBriefV1(
       do_not_repeat,
     },
     goal_role_today: {
+      goal_id,
       canonical_goal,
       pending_goal,
       goal_alignment,
@@ -688,7 +766,29 @@ export function parseMorningCoachingBriefV1(
       identity_people_boundaries,
       coach_history_is_not_style,
     },
+    lifetime_evidence_ids: parseBriefLifetimeEvidenceIds(root.lifetime_evidence_ids),
+    objective_inquiry_goal_id: parseObjectiveInquiryGoalId(root.objective_inquiry_goal_id),
   };
+}
+
+function parseObjectiveInquiryGoalId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const id = value.trim();
+  return id.length > 0 && id.length <= 80 ? id : null;
+}
+
+function parseBriefLifetimeEvidenceIds(value: unknown): string[] {
+  if (value == null) return [];
+  if (!Array.isArray(value)) return [];
+  const ids: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const id = item.trim();
+    if (!id.includes(":")) continue;
+    ids.push(id);
+    if (ids.length >= 4) break;
+  }
+  return ids;
 }
 
 function formatUnknownish(value: string | null | "unknown"): string {
@@ -764,6 +864,7 @@ export function renderMorningCoachingBriefPlainLanguage(
     `Do not repeat:\n${formatStringList(cc.do_not_repeat)}`,
     "",
     "GOAL ROLE TODAY",
+    `Goal id: ${gr.goal_id ?? "none"}`,
     `Canonical goal: ${gr.canonical_goal}`,
     `Pending goal: ${pending}`,
     `Goal alignment: ${gr.goal_alignment}`,

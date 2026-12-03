@@ -23,8 +23,10 @@ import {
   resolveQuietRelationshipMechanicalFacts,
 } from "@/lib/sms-proactive-relationship-touch";
 import { supabaseServer } from "@/lib/supabase-server";
+import { processMemberMemoryIndexQueue, readMemoryBoundaryEpoch } from "@/lib/lifetime-memory";
 import {
   sundayContextChanged,
+  readProactiveCoachedGoals,
   sundayContextEvidenceFromCoaching,
   weekdayLongFromLocalDayKey,
   type SundayContextEvidence,
@@ -34,8 +36,14 @@ import { loadSundayPlannedInterruption } from "@/lib/sms-planned-interruption";
 import {
   loadSundayAccountabilityTape,
   mondayThroughSundayEnding,
+  selectAccountabilityEventsBeforeCap,
 } from "@/lib/weekly-tto-accountability-events";
 import { formatLocalHourMinute, getDateKeyInTimezone } from "@/lib/timezone";
+import { loadEnabledSubscribedSmsAudience } from "@/lib/sms-audience-sync";
+import {
+  readSchedulingPreferencesByClerkIds,
+  type V2UserSmsCommsPreferencesRow,
+} from "@/lib/v2-sms-comms-preferences";
 import {
   loadSendableTylerTextOverviewAudienceMembers,
   readMemberSmsSendability,
@@ -44,6 +52,7 @@ import {
   TTO_GENERATE_ALL_CHUNK_USER_CAP,
   TTO_GENERATE_ALL_CONCURRENCY,
   TTO_GENERATE_ALL_TIME_BUDGET_MS,
+  TTO_GENERATE_START_RESERVE_MS,
   runPoolWithBudget,
   type TtoGenerateAllChunkResult,
 } from "@/lib/tyler-text-overview-generate-all";
@@ -99,6 +108,8 @@ import {
   readLastV2CheckSentForCadence,
   type ActiveV2CommitmentRow,
 } from "@/lib/v2-commitment";
+import { readActiveGoals } from "@/lib/v2-goal-operations";
+import { loadSuccessfulProactiveRelationshipTouchClock } from "@/lib/sms-proactive-relationship-touch";
 import { shouldSendV2CadenceToday } from "@/lib/v2-cadence";
 import {
   readV2UserSmsCommsPreferences,
@@ -352,8 +363,8 @@ export function legacyCadenceEligibilityForDate(args: {
   if (args.cadenceOverride !== "every_other_day" && args.cadenceOverride !== "every_3_days") {
     return "not_applicable";
   }
-  if (!args.behaviorStatement?.trim()) return "eligible";
   if (!args.history.ok) return "unresolved";
+  void args.behaviorStatement;
   const level =
     args.appliedCadence === "every_other_day" || args.appliedCadence === "every_3_days"
       ? args.appliedCadence
@@ -396,7 +407,7 @@ export function scheduledMemberEligibility(args: {
 }): "eligible" | "ineligible" | "unresolved" {
   if (!args.sms.ok || !args.commitment.ok) return "unresolved";
   if (!args.sms.sendable) return "ineligible";
-  if (!args.commitment.behaviorStatement?.trim()) return "ineligible";
+  if (!args.commitment.behaviorStatement?.trim()) return "eligible";
   return "eligible";
 }
 
@@ -972,7 +983,7 @@ export async function executeScheduledBatch(args: {
   }> = [];
   let processed = 0;
 
-  while (nowMs() - startedMs < budget) {
+  while (nowMs() - startedMs < budget - TTO_GENERATE_START_RESERVE_MS) {
     batch = await args.deps.readBatch() ?? batch;
     const pool = selectRecoverableOccurrences({
       occurrences: batch.occurrences.filter((occurrence) => {
@@ -992,7 +1003,7 @@ export async function executeScheduledBatch(args: {
     const { results, started } = await runPoolWithBudget({
       items: pool,
       concurrency,
-      shouldStop: () => nowMs() - startedMs >= budget,
+      shouldStop: () => nowMs() - startedMs >= budget - TTO_GENERATE_START_RESERVE_MS,
       worker: async (occurrence) => {
         touched.add(occurrenceKey(occurrence.clerkUserId, occurrence.memberLocalDate));
         const retrying = occurrence.state === "failed";
@@ -1191,38 +1202,60 @@ export async function cadenceDecisionForMemberDate(args: {
   }
   let cached = args.historyByUser.get(args.clerkUserId);
   if (!cached) {
-    const commitment = args.commitmentRead ?? (await readActiveCommitmentForCadence(args.clerkUserId));
-    if (!commitment.ok) {
-      cached = "commitment_unread";
-    } else if (!commitment.commitment?.behavior_statement?.trim()) {
-      cached = "no_statement";
-    } else {
-      const readHistory = await readLastV2CheckSentForCadence(commitment.commitment.id);
-      cached = readHistory.ok ? { ok: true, dayKey: readHistory.dayKey } : { ok: false };
-    }
+    const zone =
+      typeof row?.schedule_timezone === "string" && row.schedule_timezone.trim()
+        ? row.schedule_timezone.trim()
+        : "America/New_York";
+    const clock = await loadSuccessfulProactiveRelationshipTouchClock({
+      clerkUserId: args.clerkUserId,
+      timezone: zone,
+      localDate: args.memberLocalDate,
+    });
+    cached = clock.ok ? { ok: true, dayKey: clock.last?.localDayKey ?? null } : { ok: false };
     args.historyByUser.set(args.clerkUserId, cached);
   }
-  if (cached === "commitment_unread") {
-    return legacyCadenceDecisionFromCommitment({
-      explicitSchedule: false,
-      cadenceOverride: override,
-      commitment: { ok: false },
-      appliedCadence,
-      history: { ok: false },
-      memberLocalDate: args.memberLocalDate,
-    });
+  if (cached === "commitment_unread" || cached === "no_statement" || !cached.ok) {
+    return "unresolved";
   }
-  return legacyCadenceDecisionFromCommitment({
+  return legacyCadenceEligibilityForDate({
     explicitSchedule: false,
     cadenceOverride: override,
-    commitment: {
-      ok: true,
-      behaviorStatement: cached === "no_statement" ? null : "present",
-    },
+    behaviorStatement: "member_delivery_history",
     appliedCadence,
-    history: cached === "no_statement" ? { ok: true, dayKey: null } : cached,
+    history: cached,
     memberLocalDate: args.memberLocalDate,
   });
+}
+
+function bulkPreferenceRead(
+  raw: Record<string, unknown> | undefined
+): Awaited<ReturnType<typeof readV2UserSmsCommsPreferences>> {
+  if (!raw) return { ok: true, row: null };
+  const parsed = parseWeeklySchedule(
+    Object.prototype.hasOwnProperty.call(raw, "weekly_schedule") ? raw.weekly_schedule : null
+  );
+  const cadence = raw.cadence_override;
+  const weekend = raw.weekend_send_policy;
+  const zone = typeof raw.schedule_timezone === "string" ? raw.schedule_timezone.trim() : "";
+  const row: V2UserSmsCommsPreferencesRow = {
+    clerk_user_id: typeof raw.clerk_user_id === "string" ? raw.clerk_user_id : "",
+    pause_until: typeof raw.pause_until === "string" ? raw.pause_until : null,
+    pause_reason_category: null,
+    cadence_override:
+      cadence === "daily" || cadence === "every_other_day" || cadence === "every_3_days" ? cadence : null,
+    weekend_send_policy: weekend === "all" || weekend === "weekdays_only" ? weekend : null,
+    preferred_send_window: null,
+    preferred_local_hour: null,
+    source_message_sid: null,
+    resume_prompt_sent_at: null,
+    weekly_schedule: parsed.ok ? parsed.schedule : null,
+    weekly_schedule_invalid: !parsed.ok,
+    schedule_timezone: zone || null,
+    pause_indefinite: raw.pause_indefinite === true,
+    created_at: "",
+    updated_at: "",
+  };
+  return { ok: true, row };
 }
 
 async function resolveAudience(args: {
@@ -1247,6 +1280,10 @@ async function resolveAudience(args: {
   const nonScheduled: NonScheduledMember[] = [];
   const audienceRows = new Map<string, TylerTextOverviewAudienceRow>();
   const historyByUser = new Map<string, CachedCadence>();
+  const prefs = await readSchedulingPreferencesByClerkIds(members.map((member) => member.clerkUserId));
+  if (!prefs.ok) {
+    throw new Error(`scheduling_preference_read_failed:${prefs.error}`);
+  }
 
   for (const member of members) {
     audienceRows.set(member.clerkUserId, {
@@ -1257,15 +1294,18 @@ async function resolveAudience(args: {
       timezone: member.timezone,
       summitt_subscribed: true,
     });
-    const preferenceSource = await readV2UserSmsCommsPreferences(member.clerkUserId);
+    const preferenceSource = bulkPreferenceRead(prefs.rows.get(member.clerkUserId));
     const preferenceRead = preferenceReadFromRow(preferenceSource);
+    const explicitZone = (preferenceSource.ok ? preferenceSource.row?.schedule_timezone?.trim() : "") ?? "";
     let clerkTimezone: unknown = null;
-    try {
-      const user = await getClerkUser(member.clerkUserId);
-      const metadata = (user.public_metadata ?? {}) as Record<string, unknown>;
-      clerkTimezone = metadata.timezone;
-    } catch {
-      clerkTimezone = null;
+    if (!explicitZone) {
+      try {
+        const user = await getClerkUser(member.clerkUserId);
+        const metadata = (user.public_metadata ?? {}) as Record<string, unknown>;
+        clerkTimezone = metadata.timezone;
+      } catch {
+        clerkTimezone = null;
+      }
     }
 
     const results: ProactiveScheduleResult[] = [];
@@ -1372,19 +1412,19 @@ async function revalidatePendingOccurrence(args: {
   const sms = args.loaded?.sms ?? (await readMemberSmsSendability(args.occurrence.clerkUserId));
   if (!sms.ok) return { action: "unresolved" };
   if (!sms.sendable) return { action: "ineligible", reason: sms.reason };
-  const commitment = args.loaded
-    ? args.loaded.commitmentRead
-    : await readActiveCommitmentForCadence(args.occurrence.clerkUserId);
-  if (!commitment.ok) return { action: "unresolved" };
-  const behaviorStatement = commitment.commitment?.behavior_statement ?? null;
-  if (
-    scheduledMemberEligibility({
-      sms: { ok: true, sendable: true },
-      commitment: { ok: true, behaviorStatement },
-    }) !== "eligible"
-  ) {
-    return { action: "ineligible", reason: "no_active_commitment" };
+  // Zero, one, two, or three coached goals can be generated. A failed goal read
+  // stays unresolved. A singular maybeSingle read is not eligibility.
+  if (args.loaded) {
+    if (!args.loaded.commitmentRead.ok && args.loaded.commitmentRead.error !== "ambiguous_commitment") {
+      return { action: "unresolved" };
+    }
+  } else {
+    const goals = await readActiveGoals(args.occurrence.clerkUserId);
+    if (!goals.ok) return { action: "unresolved" };
   }
+  const commitment = args.loaded?.commitmentRead.ok
+    ? args.loaded.commitmentRead
+    : { ok: true as const, commitment: null };
   const read = args.loaded
     ? args.loaded.preferenceRead
     : await readV2UserSmsCommsPreferences(args.occurrence.clerkUserId);
@@ -1394,14 +1434,13 @@ async function revalidatePendingOccurrence(args: {
   if (args.loaded) {
     if (!explicitZone && !args.loaded.clerkReadOk) return { action: "unresolved" };
     clerkTimezone = explicitZone ? null : args.loaded.clerkTimezone;
-  } else {
+  } else if (!explicitZone) {
     try {
       const user = await getClerkUser(args.occurrence.clerkUserId);
       const metadata = (user.public_metadata ?? {}) as Record<string, unknown>;
       clerkTimezone = metadata.timezone;
     } catch {
-      if (!explicitZone) return { action: "unresolved" };
-      clerkTimezone = null;
+      return { action: "unresolved" };
     }
   }
   const decision = await cadenceDecisionForMemberDate({
@@ -2604,37 +2643,75 @@ export async function loadSundayContextForDelivery(args: {
   timeZone: string;
   clerkUserId: string;
   commitmentId: string;
+  commitmentIds?: string[];
   now: Date;
 }): Promise<SundayContextEvidence | "not_sunday"> {
   if (weekdayLongFromLocalDayKey(args.memberLocalDate) !== "Sunday") return "not_sunday";
   const period = mondayThroughSundayEnding(args.memberLocalDate);
-  if (!period || !args.commitmentId.trim() || !args.timeZone.trim()) {
+  const goalIds = args.commitmentIds ?? (args.commitmentId.trim() ? [args.commitmentId] : []);
+  if (!period || !args.timeZone.trim()) {
     return unavailableSundayEvidence();
   }
-  const [tape, interruption] = await Promise.all([
-    loadSundayAccountabilityTape({
-      commitmentId: args.commitmentId,
-      clerkUserId: args.clerkUserId,
-      timezone: args.timeZone,
-      weekStartLocalDate: period.weekStartLocalDate,
-      weekEndLocalDate: period.weekEndLocalDate,
-      availableThrough: args.now,
-    }),
-    loadSundayPlannedInterruption({
-      commitmentId: args.commitmentId,
-      clerkUserId: args.clerkUserId,
-      now: args.now,
-    }),
-  ]);
+  if (args.commitmentIds && goalIds.length === 0) {
+    return sundayContextEvidenceFromCoaching({
+      week_start_local_date: period.weekStartLocalDate,
+      week_end_local_date: period.weekEndLocalDate,
+      information_available_through_utc: args.now.toISOString(),
+      accountability_events: { status: "loaded", events: [] },
+      planned_interruption: {
+        status: "none",
+        occurred_at: null,
+        reason_category: null,
+        resume_hint: null,
+      },
+    });
+  }
+  if (goalIds.length === 0) return unavailableSundayEvidence();
+  const tapes = await Promise.all(
+    goalIds.map((commitmentId) =>
+      loadSundayAccountabilityTape({
+        commitmentId,
+        clerkUserId: args.clerkUserId,
+        timezone: args.timeZone,
+        weekStartLocalDate: period.weekStartLocalDate,
+        weekEndLocalDate: period.weekEndLocalDate,
+        availableThrough: args.now,
+      })
+    )
+  );
+  const interruptions = await Promise.all(
+    goalIds.map((commitmentId) =>
+      loadSundayPlannedInterruption({
+        commitmentId,
+        clerkUserId: args.clerkUserId,
+        now: args.now,
+      })
+    )
+  );
+  const activeInterruption = interruptions
+    .filter((item) => item.status === "active")
+    .sort((a, b) => (b.occurred_at ?? "").localeCompare(a.occurred_at ?? ""))[0];
   const coaching: SundayCoachingContext = {
     week_start_local_date: period.weekStartLocalDate,
     week_end_local_date: period.weekEndLocalDate,
     information_available_through_utc: args.now.toISOString(),
-    accountability_events:
-      tape.status === "loaded"
-        ? { status: "loaded", events: tape.events }
-        : { status: "unavailable", events: [] },
-    planned_interruption: interruption,
+    accountability_events: tapes.some((tape) => tape.status !== "loaded")
+      ? { status: "unavailable", events: [] }
+      : {
+          status: "loaded",
+          events: selectAccountabilityEventsBeforeCap(
+            tapes.flatMap((tape) => (tape.status === "loaded" ? tape.events : [])),
+            args.now.getTime()
+          ),
+        },
+    planned_interruption: interruptions.some((item) => item.status === "unavailable")
+      ? { status: "unavailable", occurred_at: null, reason_category: null, resume_hint: null }
+      : activeInterruption ?? {
+          status: "none",
+          occurred_at: null,
+          reason_category: null,
+          resume_hint: null,
+        },
   };
   return sundayContextEvidenceFromCoaching(coaching);
 }
@@ -2660,6 +2737,8 @@ export function reconsiderationInputsChanged(args: {
   editContextRequiresReconsideration?: boolean;
   /** Machine intentional space is no longer valid because a touch is now required. */
   requiredTouchChanged?: boolean;
+  /** Current explicit memory-boundary epoch. Omitted when unread. Not candidate ordering. */
+  memoryBoundaryEpoch?: number;
   /**
    * Current Sunday tape. "not_sunday" and omitted mean Monday–Saturday: no Sunday read.
    */
@@ -2709,11 +2788,16 @@ export function reconsiderationInputsChanged(args: {
       failedDelivery &&
       !args.scheduleChangedSinceFailure &&
       sundayVsFailure !== "changed" &&
-      sundayVsFailure !== "unresolved"
+      sundayVsFailure !== "unresolved" &&
+      (typeof args.memoryBoundaryEpoch !== "number" ||
+        args.memoryBoundaryEpoch === (args.failedAttempt.memory_boundary_epoch ?? 0))
     ) {
       return "backoff";
     }
   }
+  const boundaryEpochChanged =
+    typeof args.memoryBoundaryEpoch === "number" &&
+    args.memoryBoundaryEpoch !== (args.considered.memory_boundary_epoch ?? 0);
   if (
     conversation === "new" ||
     goalChanged ||
@@ -2721,7 +2805,8 @@ export function reconsiderationInputsChanged(args: {
     sundayVsSuccess === "changed" ||
     args.scheduleChangedSinceSuccess ||
     args.editContextRequiresReconsideration === true ||
-    args.requiredTouchChanged === true
+    args.requiredTouchChanged === true ||
+    boundaryEpochChanged
   ) {
     return "changed";
   }
@@ -2743,7 +2828,10 @@ export function reconsiderationScheduleOnly(args: {
   zoneDrift: boolean;
   sundayNow: SundayContextEvidence | "not_sunday";
   consideredSunday?: SundayContextEvidence | null;
+  /** A newer memory-boundary epoch requires regeneration. It is not a schedule keep. */
+  boundaryEpochChanged?: boolean;
 }): boolean {
+  if (args.boundaryEpochChanged === true) return false;
   if (args.sundayNow !== "not_sunday") {
     const sunday = sundayContextChanged({
       considered: args.consideredSunday,
@@ -2960,6 +3048,27 @@ export function scheduledOccurrenceGraceOpen(args: {
  * Initial generation evidence is sufficient when it records this delivery and nothing newer is unconsidered.
  * A KEEP, REPLACE, current-context Tyler edit, or policy retention must still satisfy delivery and freshness.
  */
+function recordedBoundaryEpoch(metadata: Record<string, unknown> | null): number {
+  const input = metadata?.input_evidence;
+  if (!input || typeof input !== "object" || Array.isArray(input)) return 0;
+  const epoch = (input as { memory_boundary_epoch?: unknown }).memory_boundary_epoch;
+  return typeof epoch === "number" ? epoch : 0;
+}
+
+function recordedLifetimeEvidenceIds(metadata: Record<string, unknown> | null): string[] {
+  const view = metadata?.lifetime_memory_for_writer;
+  if (!view || typeof view !== "object" || Array.isArray(view)) return [];
+  const episodes = (view as { episodes?: unknown }).episodes;
+  if (!Array.isArray(episodes)) return [];
+  const ids: string[] = [];
+  for (const episode of episodes) {
+    if (!episode || typeof episode !== "object" || Array.isArray(episode)) continue;
+    const id = (episode as { evidence_id?: unknown }).evidence_id;
+    if (typeof id === "string" && id.trim()) ids.push(id.trim());
+  }
+  return ids;
+}
+
 export function scheduledDailyBodyAuthorization(args: {
   now: Date;
   live: {
@@ -2988,6 +3097,11 @@ export function scheduledDailyBodyAuthorization(args: {
   retrievalOk: boolean;
   /** Omitted or not_sunday on Monday–Saturday. */
   sundayNow?: SundayContextEvidence | "not_sunday";
+  /** Explicit boundary epoch. Omitted when the read was skipped. */
+  memoryBoundaryEpoch?: number;
+  memoryBoundaryReadFailed?: boolean;
+  /** A recognized boundary is not stored yet. Hold the draft. Do not rewrite a Tyler body. */
+  memoryBoundaryPending?: boolean;
 }): { action: "send"; body: string } | { action: "silence"; reason: "intentional_space" | "tyler_blank" } | { action: "hold"; reason: string } {
   const grace = evaluateScheduledDeliveryGrace({
     now: args.now,
@@ -3030,6 +3144,23 @@ export function scheduledDailyBodyAuthorization(args: {
   if (!draft?.generationId) return { action: "hold", reason: "missing_draft" };
   const body = (draft.body ?? "").trim();
   const tyler = draft.editedByTyler === true || draft.bodySource === "tyler_edit";
+  const recordedEpoch = recordedBoundaryEpoch(args.metadata);
+  const selectedEvidence = recordedLifetimeEvidenceIds(args.metadata);
+  if (args.memoryBoundaryReadFailed === true && (selectedEvidence.length > 0 || recordedEpoch > 0)) {
+    return { action: "hold", reason: "memory_boundary_unresolved" };
+  }
+  if (typeof args.memoryBoundaryEpoch === "number" && args.memoryBoundaryEpoch !== recordedEpoch) {
+    return {
+      action: "hold",
+      reason: tyler ? "tyler_memory_boundary_conflict" : "memory_boundary_changed",
+    };
+  }
+  if (args.memoryBoundaryPending === true) {
+    return {
+      action: "hold",
+      reason: tyler ? "tyler_memory_boundary_conflict" : "memory_boundary_pending",
+    };
+  }
   if (tyler && !body) return { action: "silence", reason: "tyler_blank" };
   if (args.machineNoSendReason === MACHINE_NO_SEND_REASON_INTENTIONAL_SPACE && !tyler) {
     if (args.messageRequiredToday == null) return { action: "hold", reason: "required_touch_unresolved" };
@@ -3081,6 +3212,10 @@ export function scheduledDailyBodyAuthorization(args: {
     })
   ) {
     return { action: "hold", reason: "edit_context_mismatch" };
+  }
+  const failedReconsideration = reconsiderationFailureEvidence(metadata);
+  if (!tyler && failureAppliesToCurrentBody(failedReconsideration, version)) {
+    return { action: "hold", reason: "reconsideration_unresolved" };
   }
   if (
     evidenceApprovesCurrentBody(considered, version)
@@ -3405,11 +3540,6 @@ async function earlierEligibleDeliveryBlocks(args: {
   const sms = args.loaded?.sms ?? (await readMemberSmsSendability(args.clerkUserId));
   if (!sms.ok) return "unresolved";
   if (!sms.sendable) return "no";
-  const commitment = args.loaded
-    ? args.loaded.commitmentRead
-    : await readActiveCommitmentForCadence(args.clerkUserId);
-  if (!commitment.ok) return "unresolved";
-  if (!commitment.commitment?.behavior_statement) return "no";
   const read = args.loaded
     ? args.loaded.preferenceRead
     : await readV2UserSmsCommsPreferences(args.clerkUserId);
@@ -3419,13 +3549,13 @@ async function earlierEligibleDeliveryBlocks(args: {
   if (args.loaded) {
     if (!explicitZone && !args.loaded.clerkReadOk) return "unresolved";
     clerkTimezone = explicitZone ? null : args.loaded.clerkTimezone;
-  } else {
+  } else if (!explicitZone) {
     try {
       const user = await getClerkUser(args.clerkUserId);
       const metadata = (user.public_metadata ?? {}) as Record<string, unknown>;
       clerkTimezone = metadata.timezone;
     } catch {
-      if (!explicitZone) return "unresolved";
+      return "unresolved";
     }
   }
   const history = args.loaded?.historyByUser ?? new Map<string, CachedCadence>();
@@ -3441,7 +3571,6 @@ async function earlierEligibleDeliveryBlocks(args: {
       memberLocalDate,
       now: args.now,
       historyByUser: history,
-      commitmentRead: commitment,
     });
     if (decision === "unresolved") return "unresolved";
     const result = resolveProactiveSchedule({
@@ -3916,6 +4045,91 @@ async function readReconsiderationDraftChunk(
   return { data: (data ?? []) as ReconsiderationDraftRow[], error: null };
 }
 
+async function readReconsiderationActiveGoalRows(clerkIds: string[]): Promise<{
+  data: Record<string, unknown>[] | null;
+  error: { message: string } | null;
+}> {
+  if (clerkIds.length === 0) return { data: [], error: null };
+  const rows: Record<string, unknown>[] = [];
+  const pageSize = 500;
+  for (let index = 0; index < clerkIds.length; index += 80) {
+    const group = clerkIds.slice(index, index + 80);
+    for (let from = 0; from < 5000; from += pageSize) {
+      const { data, error } = await supabaseServer
+        .from("v2_commitment")
+        .select(
+          "id, clerk_user_id, behavior_statement, adaptive_ask_text, adaptive_ask_expires_at, status"
+        )
+        .in("clerk_user_id", group)
+        .eq("status", "active")
+        .order("id", { ascending: true })
+        .range(from, from + pageSize - 1);
+      if (error) return { data: null, error: { message: error.message } };
+      const batch = (data ?? []) as Record<string, unknown>[];
+      rows.push(...batch);
+      if (batch.length < pageSize) break;
+      if (from + pageSize >= 5000) {
+        return { data: null, error: { message: "reconsideration_goal_read_bound" } };
+      }
+    }
+  }
+  return { data: rows, error: null };
+}
+
+const RECONSIDERATION_LOOKUP_CHUNK = 250;
+
+/**
+ * One audience page per chunk. A failed or short page discards every row.
+ * Callers must not treat a partial timezone map as complete.
+ */
+async function readReconsiderationAudienceRows(clerkIds: string[]): Promise<{
+  data: Record<string, unknown>[] | null;
+  error: { message: string } | null;
+}> {
+  if (clerkIds.length === 0) return { data: [], error: null };
+  const rows: Record<string, unknown>[] = [];
+  const seen = new Set<string>();
+  for (let index = 0; index < clerkIds.length; index += RECONSIDERATION_LOOKUP_CHUNK) {
+    const group = clerkIds.slice(index, index + RECONSIDERATION_LOOKUP_CHUNK);
+    let from = 0;
+    let expected: number | null = null;
+    let received = 0;
+    for (;;) {
+      const { data, error, count } = await supabaseServer
+        .from("sms_audience")
+        .select("clerk_user_id, timezone", { count: from === 0 ? "exact" : undefined })
+        .in("clerk_user_id", group)
+        .order("clerk_user_id", { ascending: true })
+        .range(from, from + RECONSIDERATION_LOOKUP_CHUNK - 1);
+      if (error) return { data: null, error: { message: error.message || "reconsideration_audience_read" } };
+      if (from === 0) {
+        if (typeof count !== "number") return { data: null, error: { message: "audience_count_unavailable" } };
+        expected = count;
+      }
+      const page = (data ?? []) as Record<string, unknown>[];
+      for (const row of page) {
+        const id = typeof row.clerk_user_id === "string" ? row.clerk_user_id : "";
+        if (!id || seen.has(id)) return { data: null, error: { message: "audience_read_unstable" } };
+        seen.add(id);
+        rows.push(row);
+      }
+      received += page.length;
+      if (page.length < RECONSIDERATION_LOOKUP_CHUNK) break;
+      from += RECONSIDERATION_LOOKUP_CHUNK;
+      if (expected != null && from > expected) {
+        return { data: null, error: { message: "audience_page_overrun" } };
+      }
+    }
+    if (expected == null || received !== expected) {
+      return {
+        data: null,
+        error: { message: `audience_truncated:returned=${received}:exact=${expected ?? "null"}` },
+      };
+    }
+  }
+  return { data: rows, error: null };
+}
+
 async function runScheduledReconsideration(args: {
   now: Date;
   deadlineMs: number;
@@ -4004,26 +4218,15 @@ async function runScheduledReconsideration(args: {
     diagnostic.skipped.missing_authoritative_draft = authoritativeGaps.length;
   }
   const clerkIds = [...new Set(upcoming.map((item) => item.occurrence.clerkUserId))];
-  const [goalRes, preferenceRes, audienceRes, discovery] = await Promise.all([
-    supabaseServer
-      .from("v2_commitment")
-      .select(
-        "id, clerk_user_id, behavior_statement, adaptive_ask_text, adaptive_ask_expires_at, status"
-      )
-      .in("clerk_user_id", clerkIds)
-      .eq("status", "active"),
-    supabaseServer
-      .from("v2_user_sms_comms_preferences")
-      .select(
-        "clerk_user_id, updated_at, created_at, pause_until, pause_indefinite, schedule_timezone, weekly_schedule, cadence_override, weekend_send_policy"
-      )
-      .in("clerk_user_id", clerkIds),
-    supabaseServer
-      .from("sms_audience")
-      .select("clerk_user_id, timezone")
-      .in("clerk_user_id", clerkIds),
+  const [goalRes, preferenceRead, audienceRes, discovery] = await Promise.all([
+    readReconsiderationActiveGoalRows(clerkIds),
+    readSchedulingPreferencesByClerkIds(clerkIds),
+    readReconsiderationAudienceRows(clerkIds),
     loadCandidateConversations(clerkIds, args.now),
   ]);
+  const preferenceRes = preferenceRead.ok
+    ? { data: [...preferenceRead.rows.values()], error: null }
+    : { data: null, error: { message: preferenceRead.error } };
   const conversations = discovery.conversations;
   diagnostic.conversation_discovery = discovery.ok ? "ok" : "failed";
   if (discovery.failure) {
@@ -4075,30 +4278,30 @@ async function runScheduledReconsideration(args: {
   }
   diagnostic.linked_generations = generationNoSend.size;
   const goals = new Map<string, string>();
+  const goalIdsByClerk = new Map<string, string[]>();
   const ambiguousGoals = new Set<string>();
   const commitmentReads = new Map<string, Awaited<ReturnType<typeof readActiveCommitmentForCadence>>>();
+  const rowsByClerk = new Map<string, Record<string, unknown>[]>();
   for (const row of (goalRes.data ?? []) as Record<string, unknown>[]) {
     const clerk = typeof row.clerk_user_id === "string" ? row.clerk_user_id : "";
     if (!clerk) continue;
-    if (goals.has(clerk)) {
-      ambiguousGoals.add(clerk);
-      continue;
-    }
-    goals.set(clerk, effectiveCoachingAskForDiscovery({
-      behavior_statement: typeof row.behavior_statement === "string" ? row.behavior_statement : "",
-      adaptive_ask_text: typeof row.adaptive_ask_text === "string" ? row.adaptive_ask_text : null,
-      adaptive_ask_expires_at:
-        typeof row.adaptive_ask_expires_at === "string" ? row.adaptive_ask_expires_at : null,
-    }, args.now.getTime()));
+    const list = rowsByClerk.get(clerk) ?? [];
+    list.push(row);
+    rowsByClerk.set(clerk, list);
+  }
+  for (const [clerk, rows] of rowsByClerk) {
+    const row = rows.length === 1 ? rows[0] : null;
     commitmentReads.set(clerk, {
       ok: true,
-      commitment: {
-        id: typeof row.id === "string" ? row.id : "",
-        behavior_statement: typeof row.behavior_statement === "string" ? row.behavior_statement : "",
-        adaptive_ask_text: typeof row.adaptive_ask_text === "string" ? row.adaptive_ask_text : null,
-        adaptive_ask_expires_at:
-          typeof row.adaptive_ask_expires_at === "string" ? row.adaptive_ask_expires_at : null,
-      } as ActiveV2CommitmentRow,
+      commitment: row
+        ? ({
+            id: typeof row.id === "string" ? row.id : "",
+            behavior_statement: typeof row.behavior_statement === "string" ? row.behavior_statement : "",
+            adaptive_ask_text: typeof row.adaptive_ask_text === "string" ? row.adaptive_ask_text : null,
+            adaptive_ask_expires_at:
+              typeof row.adaptive_ask_expires_at === "string" ? row.adaptive_ask_expires_at : null,
+          } as ActiveV2CommitmentRow)
+        : null,
     });
   }
   const preferences = new Map<string, {
@@ -4211,9 +4414,8 @@ async function runScheduledReconsideration(args: {
   for (const [clerkUserId, occurrences] of upcomingByMember) {
     const preference = preferences.get(clerkUserId);
     const preferenceRead = preference?.read ?? { ok: true as const, row: null };
-    const commitmentRead = ambiguousGoals.has(clerkUserId)
-      ? { ok: false as const, error: "ambiguous_commitment" }
-      : commitmentReads.get(clerkUserId) ?? { ok: true as const, commitment: null };
+    const commitmentRead =
+      commitmentReads.get(clerkUserId) ?? { ok: true as const, commitment: null };
     const savedZone = preference?.scheduleTimezone?.trim() ?? "";
     const needsClerk = savedZone.length === 0;
     if (needsClerk && (audienceRes.error || clerkUnread.has(clerkUserId))) {
@@ -4422,20 +4624,24 @@ async function runScheduledReconsideration(args: {
     if (missingAuthoritative.length > 0) {
       continue;
     }
-    if (
-      ambiguousGoals.has(candidate.occurrence.clerkUserId) ||
-      !goals.has(candidate.occurrence.clerkUserId)
-    ) {
-      noteCandidate(
-        candidate,
-        "goal",
-        ambiguousGoals.has(candidate.occurrence.clerkUserId) ? "ambiguous" : "missing"
+    const goalKey = `${candidate.occurrence.clerkUserId}|${candidate.occurrence.memberLocalDate}`;
+    if (!goals.has(goalKey)) {
+      const facts = await readProactiveCoachedGoals({
+        clerkUserId: candidate.occurrence.clerkUserId,
+        nowMs: args.now.getTime(),
+        timezone: candidate.occurrence.timeZone,
+        memberLocalDate: candidate.occurrence.memberLocalDate,
+      });
+      if (!facts.ok) {
+        noteCandidate(candidate, "goal", "unreadable");
+        recordReconsiderationSkip(diagnostic, "goal_missing");
+        continue;
+      }
+      goals.set(goalKey, facts.fingerprint);
+      goalIdsByClerk.set(
+        candidate.occurrence.clerkUserId,
+        facts.goals.map((goal) => goal.goal_id)
       );
-      recordReconsiderationSkip(
-        diagnostic,
-        ambiguousGoals.has(candidate.occurrence.clerkUserId) ? "goal_ambiguous" : "goal_missing"
-      );
-      continue;
     }
     const conversation = conversations.get(candidate.occurrence.clerkUserId);
     const retrieval = conversation?.retrieval ?? "failed";
@@ -4542,16 +4748,26 @@ async function runScheduledReconsideration(args: {
         timeZone: liveFacts.timeZone,
         clerkUserId: candidate.occurrence.clerkUserId,
         commitmentId: commitmentRead?.ok ? commitmentRead.commitment?.id ?? "" : "",
+        commitmentIds: goalIdsByClerk.get(candidate.occurrence.clerkUserId) ?? [],
         now: args.now,
       });
     }
+    const boundaryEpoch = await readMemoryBoundaryEpoch(candidate.occurrence.clerkUserId);
+    if (!boundaryEpoch.ok && !boundaryEpoch.missing) {
+      noteCandidate(candidate, "memory_boundary", "unreadable");
+      recordReconsiderationSkip(diagnostic, "memory_boundary_unreadable");
+      continue;
+    }
     const decision = reconsiderationInputsChanged({
+      memoryBoundaryEpoch: boundaryEpoch.ok && !boundaryEpoch.missing ? boundaryEpoch.epoch : undefined,
       considered,
       failedAttempt,
       discovered,
       unidentifiedReplies,
       retrieval: retrieval === "failed" ? "failed" : retrieval,
-      goalText: goalReadOk ? goals.get(candidate.occurrence.clerkUserId) ?? "" : null,
+      goalText: goalReadOk
+        ? goals.get(`${candidate.occurrence.clerkUserId}|${candidate.occurrence.memberLocalDate}`) ?? ""
+        : null,
       goalReadOk,
       sundayNow,
       delivery: {
@@ -4697,6 +4913,15 @@ async function runScheduledReconsideration(args: {
         (draft?.edited_by_tyler === true || draft?.current_body_source === "tyler_edit") &&
         !conversationIsNew &&
         !materialScheduleChange;
+      const boundaryEpochChanged =
+        boundaryEpoch.ok &&
+        !boundaryEpoch.missing &&
+        boundaryEpoch.epoch !== (considered?.memory_boundary_epoch ?? 0);
+      if (boundaryEpochChanged && tylerHolds) {
+        noteCandidate(candidate, "memory_boundary", "tyler_held");
+        recordReconsiderationSkip(diagnostic, "tyler_memory_boundary_held");
+        continue;
+      }
       workable.push({
         ...candidate,
         scheduleOnly: reconsiderationScheduleOnly({
@@ -4705,10 +4930,11 @@ async function runScheduledReconsideration(args: {
           factsDifferFromEvidence,
           materialScheduleChange,
           goalUnchanged:
-            (goals.get(candidate.occurrence.clerkUserId) ?? "").trim() === (considered?.goal_text ?? "").trim(),
+            (goals.get(`${candidate.occurrence.clerkUserId}|${candidate.occurrence.memberLocalDate}`) ?? "").trim() === (considered?.goal_text ?? "").trim(),
           zoneDrift: zoneKnown && accountZone.zone !== successZone,
           sundayNow,
           consideredSunday: considered?.sunday_context,
+          boundaryEpochChanged,
         }),
         failureCount: reconsiderationFailureCount(metadata),
         preserveTylerEdit: crossOwner.moveBack ? false : tylerHolds,
@@ -4773,9 +4999,8 @@ async function runScheduledReconsideration(args: {
       const sms = await readMemberSmsSendability(candidate.occurrence.clerkUserId);
       const loaded: LoadedScheduleSnapshot = {
         preferenceRead: preference?.read ?? { ok: true, row: null },
-        commitmentRead: ambiguousGoals.has(candidate.occurrence.clerkUserId)
-          ? { ok: false, error: "ambiguous_commitment" }
-          : commitmentReads.get(candidate.occurrence.clerkUserId) ?? { ok: true, commitment: null },
+        commitmentRead:
+          commitmentReads.get(candidate.occurrence.clerkUserId) ?? { ok: true, commitment: null },
         clerkTimezone: needsClerk ? clerkTimezones.get(candidate.occurrence.clerkUserId) ?? null : null,
         clerkReadOk: !needsClerk || !clerkUnread.has(candidate.occurrence.clerkUserId),
         audienceTimezone: audienceTimezones.get(candidate.occurrence.clerkUserId) ?? null,
@@ -5265,6 +5490,32 @@ async function runScheduledReconsideration(args: {
           persistenceRejection ? "persistence" : "decision",
           persistenceRejection ? "rejected" : "interpreter_failed"
         );
+        if (!persistenceRejection) {
+          await finishReconsiderationDecision({
+            clerkUserId: candidate.occurrence.clerkUserId,
+            draftForDayKey: candidate.occurrence.memberLocalDate,
+            sendSlot: candidate.sendSlot,
+            fence,
+            result: "release",
+            evidence: {
+              succeeded: false,
+              retrieval_failed: false,
+              considered_source_ids: discoveryIdsByUser.get(candidate.occurrence.clerkUserId) ?? [],
+              thread_tail: null,
+              goal_text: goals.get(`${candidate.occurrence.clerkUserId}|${candidate.occurrence.memberLocalDate}`)
+                ?? successfulConsiderationEvidence(claimedMeta)?.goal_text
+                ?? "",
+              existing_body_sha256: null,
+              existing_body_source: fence.expectedBodySource,
+              edited_by_tyler: fence.expectedEditedByTyler,
+              edited_at: fence.expectedEditedAt,
+              delivery,
+              attempt_id: claimOwnerId,
+              evaluated_cross_owner_source: undefined,
+              ...attemptedSundayFailureFields(candidate.attemptedSunday),
+            },
+          });
+        }
         return;
       }
       const replacementDisposition = reconsiderationReplacementDisposition({
@@ -5521,25 +5772,15 @@ async function recoverMembersWithoutOccurrences(args: {
   batches: ScheduledBatchRecord[];
 }): Promise<number> {
   if (args.cap <= 0 || Date.now() >= args.deadlineMs) return 0;
-  const audience = await supabaseServer
-    .from("sms_audience")
-    .select("clerk_user_id, timezone")
-    .eq("sms_enabled", true)
-    .eq("summitt_subscribed", true);
-  if (audience.error || !Array.isArray(audience.data)) return 0;
-  const ids = audience.data
+  const audience = await loadEnabledSubscribedSmsAudience({ requireNotStopped: false });
+  if (!audience.ok) return 0;
+  const ids = audience.rows
     .map((row) => (typeof row.clerk_user_id === "string" ? row.clerk_user_id : ""))
     .filter(Boolean);
   if (ids.length === 0) return 0;
-  const prefs = await supabaseServer
-    .from("v2_user_sms_comms_preferences")
-    .select("clerk_user_id, weekly_schedule, schedule_timezone, pause_indefinite, pause_until, cadence_override, weekend_send_policy")
-    .in("clerk_user_id", ids);
-  if (prefs.error || !Array.isArray(prefs.data)) return 0;
-  const preferenceByUser = new Map<string, Record<string, unknown>>();
-  for (const row of prefs.data as Record<string, unknown>[]) {
-    if (typeof row.clerk_user_id === "string") preferenceByUser.set(row.clerk_user_id, row);
-  }
+  const prefs = await readSchedulingPreferencesByClerkIds(ids);
+  if (!prefs.ok) return 0;
+  const preferenceByUser = prefs.rows;
   const clerkTimezoneByUser = new Map<string, unknown>();
   const clerkReadFailed = new Set<string>();
   const clerkNeeded = ids.filter((clerkUserId) => {
@@ -5563,7 +5804,7 @@ async function recoverMembersWithoutOccurrences(args: {
     }
   }
   let recovered = 0;
-  for (const row of audience.data) {
+  for (const row of audience.rows) {
     if (recovered >= args.cap || Date.now() >= args.deadlineMs) break;
     const clerkUserId = typeof row.clerk_user_id === "string" ? row.clerk_user_id : "";
     if (!clerkUserId) continue;
@@ -5708,6 +5949,13 @@ export async function runAutomaticScheduledGeneration(args: {
     timeBudgetMs: Math.max(0, deadlineMs - Date.now()),
     chunkUserCap: Math.max(0, remainingCap - recovered),
   });
+  try {
+    if (Date.now() + 5_000 < deadlineMs) {
+      await processMemberMemoryIndexQueue(1);
+    }
+  } catch {
+    // Indexing is optional and must not change generation.
+  }
   if (!ran.ok) {
     return {
       status: ran.status,

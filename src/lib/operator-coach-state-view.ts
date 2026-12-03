@@ -7,7 +7,13 @@ import {
   type V2AdaptiveContractKind,
 } from "@/lib/v2-adaptive-contract";
 import { loadV2CoachingMemoryForPrompt } from "@/lib/v2-coaching-memory";
-import { getActiveCommitment, type ActiveV2CommitmentRow } from "@/lib/v2-commitment";
+import { loadCommitmentById, type ActiveV2CommitmentRow } from "@/lib/v2-commitment";
+import {
+  readActiveGoals,
+  readGoalForMember,
+  readSavedAndHistoricalGoals,
+  type MemberGoalRecord,
+} from "@/lib/v2-goal-operations";
 import { supabaseServer } from "@/lib/supabase-server";
 import { fetchV2UserSendTimeProfile, type V2UserSendTimeProfileRow } from "@/lib/v2-send-time-profile";
 import type { V2CoachingMemoryForPrompt } from "@/lib/v2-coaching-memory-prompt";
@@ -59,6 +65,12 @@ export type OperatorCoachStateLoaded = {
   messagingForensics: OperatorMessagingForensics;
 };
 
+export type OperatorGoalSummary = {
+  id: string;
+  status: string;
+  behaviorStatement: string;
+};
+
 export type OperatorCoachStateView =
   | { kind: "needs_target" }
   | OperatorCoachStateLoaded
@@ -66,13 +78,40 @@ export type OperatorCoachStateView =
       kind: "no_profile_or_commitment";
       target_clerk_user_id: string;
       messagingForensics: OperatorMessagingForensics;
+      otherGoals: OperatorGoalSummary[];
+      otherGoalsNote: string | null;
     }
   | {
       kind: "profile_no_active_commitment";
       target_clerk_user_id: string;
       identity: OperatorIdentitySoT;
       messagingForensics: OperatorMessagingForensics;
+      otherGoals: OperatorGoalSummary[];
+      otherGoalsNote: string | null;
+    }
+  | {
+      kind: "goals_unreadable";
+      target_clerk_user_id: string;
+      messagingForensics: OperatorMessagingForensics;
+    }
+  | {
+      kind: "several_active_goals";
+      target_clerk_user_id: string;
+      identity: OperatorIdentitySoT | null;
+      goals: OperatorGoalSummary[];
+      otherGoals: OperatorGoalSummary[];
+      otherGoalsNote: string | null;
+      selectedGoalNote: string | null;
+      messagingForensics: OperatorMessagingForensics;
     };
+
+function goalSummary(goal: MemberGoalRecord): OperatorGoalSummary {
+  return {
+    id: goal.id,
+    status: goal.status,
+    behaviorStatement: goal.behaviorStatement,
+  };
+}
 
 function truncate(s: string, max: number): string {
   const t = s.trim().replace(/\s+/g, " ");
@@ -190,34 +229,97 @@ async function fetchRecentEventsForConsole(commitmentId: string): Promise<Operat
 }
 
 export async function loadOperatorCoachStateView(
-  targetClerkUserId: string | null | undefined
+  targetClerkUserId: string | null | undefined,
+  selectedGoalId?: string | null
 ): Promise<OperatorCoachStateView> {
   const target = typeof targetClerkUserId === "string" ? targetClerkUserId.trim() : "";
   if (!target) return { kind: "needs_target" };
 
-  const [identity, commitment] = await Promise.all([
+  const [identity, activeGoals, savedGoals] = await Promise.all([
     fetchIdentitySoT(target),
-    getActiveCommitment(target),
+    readActiveGoals(target),
+    readSavedAndHistoricalGoals({ clerkUserId: target, pageSize: 50 }),
   ]);
+  const messagingForensics = await fetchOperatorMessagingForensics(target);
+  if (!activeGoals.ok) {
+    return { kind: "goals_unreadable", target_clerk_user_id: target, messagingForensics };
+  }
+  const otherGoals = savedGoals.ok ? savedGoals.goals.map(goalSummary) : [];
+  const otherGoalsNote = savedGoals.ok
+    ? savedGoals.hasMore
+      ? "More saved or historical goals exist than this page shows."
+      : null
+    : "Saved, paused, and completed goals could not be read. That is not an empty list.";
+  const requestedGoalId = selectedGoalId?.trim() ?? "";
+  let requestedCommitment: ActiveV2CommitmentRow | null = null;
+  let selectedGoalNote: string | null = null;
+  if (requestedGoalId) {
+    const owned = await readGoalForMember(target, requestedGoalId);
+    if (!owned.ok) {
+      return { kind: "goals_unreadable", target_clerk_user_id: target, messagingForensics };
+    }
+    if (!owned.goal) {
+      selectedGoalNote = "That goal id is not on this member. No other goal was substituted.";
+    } else {
+      const requested = await loadCommitmentById({ clerkUserId: target, commitmentId: owned.goal.id });
+      if (!requested.ok || !requested.commitment) {
+        return { kind: "goals_unreadable", target_clerk_user_id: target, messagingForensics };
+      }
+      requestedCommitment = requested.commitment;
+    }
+  }
+  if (!requestedCommitment && (activeGoals.goals.length > 1 || selectedGoalNote)) {
+    return {
+      kind: "several_active_goals",
+      target_clerk_user_id: target,
+      identity,
+      goals: activeGoals.goals.map(goalSummary),
+      otherGoals,
+      otherGoalsNote,
+      selectedGoalNote,
+      messagingForensics,
+    };
+  }
+  const onlyGoal = activeGoals.goals[0] ?? null;
+  const loaded = requestedCommitment
+    ? { ok: true as const, commitment: requestedCommitment }
+    : onlyGoal
+      ? await loadCommitmentById({ clerkUserId: target, commitmentId: onlyGoal.id })
+      : { ok: true as const, commitment: null };
+  if (!loaded.ok) {
+    return { kind: "goals_unreadable", target_clerk_user_id: target, messagingForensics };
+  }
+  const commitment = loaded.commitment;
 
   if (!identity && !commitment) {
-    const messagingForensics = await fetchOperatorMessagingForensics(target);
-    return { kind: "no_profile_or_commitment", target_clerk_user_id: target, messagingForensics };
+    return {
+      kind: "no_profile_or_commitment",
+      target_clerk_user_id: target,
+      messagingForensics,
+      otherGoals,
+      otherGoalsNote,
+    };
   }
 
   if (!commitment && identity) {
-    const messagingForensics = await fetchOperatorMessagingForensics(target);
     return {
       kind: "profile_no_active_commitment",
       target_clerk_user_id: target,
       identity,
       messagingForensics,
+      otherGoals,
+      otherGoalsNote,
     };
   }
 
   if (!commitment) {
-    const messagingForensics = await fetchOperatorMessagingForensics(target);
-    return { kind: "no_profile_or_commitment", target_clerk_user_id: target, messagingForensics };
+    return {
+      kind: "no_profile_or_commitment",
+      target_clerk_user_id: target,
+      messagingForensics,
+      otherGoals,
+      otherGoalsNote,
+    };
   }
 
   const nowMs = Date.now();
@@ -229,7 +331,6 @@ export async function loadOperatorCoachStateView(
     events,
     overlayKindWhenActive,
     pendingProposalKind,
-    messagingForensics,
   ] = await Promise.all([
     loadV2CoachingMemoryForPrompt(cid),
     fetchV2UserSendTimeProfile(target),
@@ -243,7 +344,6 @@ export async function loadOperatorCoachStateView(
           proposalText: commitment.adaptive_proposal_text,
         })
       : Promise.resolve(null as V2AdaptiveContractKind | null),
-    fetchOperatorMessagingForensics(target),
   ]);
 
   const overlay_active = isV2AdaptiveOverlayActive(commitment, nowMs);

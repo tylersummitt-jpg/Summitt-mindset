@@ -24,14 +24,8 @@ function extras(overrides: Record<string, unknown> = {}) {
     answer_priority: "normal",
     coaching_after_answer: "no",
     user_is_correcting_coach: false,
-    accountability_interpretation: {
-      relevance: "unrelated",
-      outcome: "not_applicable",
-      confidence: "high",
-      evidence: "hello",
-    },
-    meaningful_win: null,
-    pending_photo_relation: { relation: "none", target_win_id: null },
+    accomplishments: [],
+    pending_photo_relation: { relation: "none", target_win_id: null, target_grounded_action: null },
     durable_user_evidence: null,
     ...overrides,
   });

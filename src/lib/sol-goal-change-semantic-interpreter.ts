@@ -41,9 +41,10 @@ export const SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SCHEMA_RETRY_USER =
 export const SOL_GOAL_CHANGE_SEMANTIC_AUTHORITY_LAW = `AUTHORITY LAW
 Conversation context can explain what the member means. It cannot manufacture server state.
 A previous Coach message such as "Do you want 10:30 to replace 9:30 every night going forward?" is conversational history only. It does NOT create actionable Goal Change pending.
-Only authoritative_pending on the input is binding Goal Change pending.
-confirms_existing_pending = true REQUIRES authoritative_pending.actionable = true with a confirmable candidate (typically sms_state awaiting_confirmation).
-If authoritative_pending is null or not actionable: confirms_existing_pending, rejects_existing_pending, and modifies_existing_pending_candidate MUST all be false.
+A pending_operation on a coached or saved goal is binding for that goal. authoritative_pending is that operation only when exactly one goal has one.
+confirms_existing_pending = true REQUIRES that supplied pending operation, or authoritative_pending.actionable = true with a confirmable candidate.
+If no goal has a pending_operation and authoritative_pending is null or not actionable: confirms_existing_pending, rejects_existing_pending, and modifies_existing_pending_candidate MUST all be false.
+When several goals have a pending_operation, a named acceptance sets confirms_existing_pending for that goal_id. A named refusal sets rejects_existing_pending for that goal_id. A bare yes or no sets needs_clarification, with both flags false and goal_id null. Do not choose a goal.
 reverts_active_temporary_overlay = true REQUIRES authoritative_active_overlay.active = true AND no actionable Goal Change pending.
 If authoritative_active_overlay is null or active is not true: reverts_active_temporary_overlay MUST be false.
 If authoritative_pending is actionable: reverts_active_temporary_overlay MUST be false. Pending confirm/reject/modify owns that turn.
@@ -60,7 +61,8 @@ ${SOL_GOAL_CHANGE_SEMANTIC_AUTHORITY_LAW}
 Hard rules:
 - CODE DOES NOT UNDERSTAND GENERAL ENGLISH. You are the semantic brain for Goal Change on this turn.
 - newest inbound (latest_inbound_text) is the center of gravity. recent_exact_thread explains short answers; it does not create server pending.
-- canonical_saved_behavior_statement is the saved Current Goal. effective_coaching_ask is today's check-in bar when different; it is not a second saved goal.
+- coached_goals is the complete active list, up to the cap. saved_goals is the other list and says whether it is complete. canonical_saved_behavior_statement is only a focus hint when one goal is already pending. effective_coaching_ask is a temporary bar on one goal when different from that goal's saved statement. It is not another saved goal.
+- pending_operation on a coached or saved goal is that goal's waiting operation. It stays binding when other goals are active, including when authoritative_pending is null because more than one goal is pending. Confirm or reject that goal by its goal_id. A bare yes or no confirms or rejects only when exactly one pending_operation is present. Several pending operations require the goal to be named, or needs_clarification with goal_id null. Do not choose a goal. When the member accepts or declines the operation already pending on that goal, set confirms_existing_pending or rejects_existing_pending. Do not send that same operation again as a new request.
 - authoritative_active_overlay is the live applied temporary overlay when present. It is not pending. It is not a proposal. It is not a second saved goal.
 - planned_interruption_known is a deterministic server signal already detected for this turn. You may also set concurrent_meaning.planned_interruption from the newest text. Interruption and saved replace are NOT mutually exclusive.
 - Do not automatically treat every temporary disruption (travel, illness, one night out) as saved Goal Change.
@@ -69,11 +71,28 @@ Hard rules:
 - Never output UTC timestamps. Never compute expiry. Duration meaning is structured fields only.
 - Never mutate state.
 
+OVERARCHING OBJECTIVE
+- overarching_objective and objective_posture belong to that same goal. They are not a second goal and not a replacement of the supporting action.
+- objective_posture null means the larger aim is unknown. Do not invent one.
+- When the member states a larger aim for one supplied goal, set objective_goal_id to that goal, objective_posture established, and objective_text to the aim they stated. Leave intent none unless they also change the supporting action. Do not use add_coached, refine, or saved_replace for the aim itself.
+- Changing the supporting action does not clear or replace the objective. Leave the three objective fields null unless the aim itself changes.
+- When they no longer want that aim, set objective_posture none and objective_text null. Do not pause or complete the supporting action.
+- When they say that aim itself is finished, set objective_posture achieved and objective_text to that aim. Do not set intent complete unless they also finished the supporting action. A future plan is not achieved.
+- There is no larger aim: none. They do not want to discuss it: declined. Not now: deferred. Those three keep objective_text null.
+- A tentative idea is not established.
+- If more than one goal could fit and they did not say which, set objective_goal_id null, objective_posture null, objective_text null, and needs_clarification true.
+- A short reply is the objective of one deferred goal only when the recent exact thread shows that goal's objective question and this reply answers it. Deferred posture alone is not enough. If that question is not in the recent thread, or the reply does not answer it, leave the three objective fields null. An unrelated reply, including one days or months later, is not an objective answer. If none are deferred, or more than one is, do not guess.
+- "Not now" for one named goal sets that goal's objective_posture to deferred and objective_text null. That is a refusal to discuss it now, not an objective answer, and it does not require the question to be in the recent thread.
+
 INTENTS
 - none: no Goal Change meaning (ordinary chat, miss, travel-only, life update).
 - possible_saved_replace: they want a durable saved-goal change but the new bar is missing or too vague ("make it harder", "I need a change"). needs_clarification true. candidate_behavior_statement null unless a partial bar is clearly stated.
-- saved_replace: they want the saved Current Goal replaced going forward, with a concrete proposed bar (clock, days/week, named behavior). requires_confirmation true unless they are confirming existing pending.
-- temporary_adjustment: a non-durable overlay bar (tonight / this week / N days / through or until a weekday or local date / "for now"), while keeping the normal saved goal. Not saved_replace.
+- saved_replace: they want one named saved goal genuinely replaced by a different goal. Set goal_id or pause_goal_id to that goal. requires_confirmation true unless they are confirming existing pending. This is not an ordinary edit of the same goal.
+- add_coached: a clear additional goal to coach. goal_id null. candidate_behavior_statement is the new goal. Below goal_capacity, a clear one does not need confirmation. At capacity, set pause_goal_id only when they named which active goal pauses. Otherwise needs_clarification true and pause_goal_id null.
+- save_without_coaching: they want the goal saved but not coached. No goal pauses. goal_id null.
+- refine: the same existing goal, new wording. Set goal_id. This keeps that id. requires_confirmation true unless they are confirming existing pending.
+- pause, complete, reactivate, delete: that operation on goal_id. requires_confirmation true unless they are confirming existing pending. delete does not erase wins.
+- temporary_adjustment: a non-durable overlay on goal_id (tonight / this week / N days / through or until a weekday or local date / "for now"), while keeping that saved goal. Not a new saved goal. Not saved_replace.
 
 TEMPORARY DURATION (intent === temporary_adjustment only):
 You own English duration meaning. Output structured fields only. Do not output UTC. Do not output adaptive_ask_expires_at.
@@ -138,7 +157,12 @@ DUAL MEANING (required capability):
 → candidate for 10:30
 These meanings MUST be allowed together. Do not drop saved replace because travel is present. Do not drop travel because a durable revise is present.
 
-EXISTING PENDING (authoritative_pending only):
+EXISTING PENDING:
+If exactly one goal has a pending_operation, authoritative_pending names it.
+If several goals have a pending_operation, authoritative_pending is null and every roster pending_operation is still pending.
+- "Yes, pause speaking" confirms the speaking goal's stored pause. goal_id is that goal. Do not emit a new pause.
+- "No, don't change the walk" rejects only the walk goal's pending operation.
+- "Yes" or "No" alone, with several pending operations, is needs_clarification. goal_id null. confirms false. rejects false. Do not choose.
 If server pending has candidate 10:30 awaiting confirmation:
 - "Yes" / "Absolutely" / "Sounds good" → confirms_existing_pending true. Not a new replace. intent may remain saved_replace as the pending kind.
 - "Yes, but make it 10:15" → modifies_existing_pending_candidate true, candidate 10:15, confirms_existing_pending false.
@@ -153,7 +177,7 @@ If server pending is commitment_replace awaiting_candidate with no candidate:
 - Do not treat a clock inside a hedging sentence ("Maybe 10:30 would be better, but I'm not sure") as a committed candidate.
 
 NO PENDING:
-If authoritative_pending is null:
+If no goal has a pending_operation and authoritative_pending is null:
 - "Yes" after Coach asked a confirmation question in exact_thread is conversational agreement only.
 - confirms_existing_pending MUST be false.
 - That Yes is NOT authorization to change saved Current Goal.
@@ -205,6 +229,9 @@ export function buildSolGoalChangeSemanticInterpreterUserPayload(
     effective_coaching_ask: input.effective_coaching_ask,
     authoritative_pending: input.authoritative_pending,
     authoritative_active_overlay: input.authoritative_active_overlay,
+    coached_goals: input.goal_roster ?? [],
+    saved_goals: input.saved_goal_roster ?? [],
+    goal_capacity: input.goal_capacity ?? null,
     planned_interruption_known: input.planned_interruption_known,
     latest_inbound_text: input.latest_inbound_text,
     recent_exact_thread: input.recent_exact_thread,
@@ -212,7 +239,10 @@ export function buildSolGoalChangeSemanticInterpreterUserPayload(
     local_daypart: input.local_daypart,
     authority: {
       conversation_cannot_manufacture_server_state: true,
-      confirms_existing_pending_requires_authoritative_pending: true,
+      confirms_existing_pending_requires_authoritative_pending: ![
+        ...(input.goal_roster ?? []),
+        ...(input.saved_goal_roster ?? []),
+      ].some((goal) => Boolean(goal.pending_operation?.trim() || goal.pending_candidate?.trim())),
       reverts_active_temporary_overlay_requires_active_overlay: true,
       prior_coach_confirmation_question_is_not_pending: true,
     },

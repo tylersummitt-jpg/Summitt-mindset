@@ -60,6 +60,7 @@ export async function persistSolInboundUserEvidence(args: {
   latestInboundText: string;
   occurredAtIso: string;
   durableUserEvidence: InboundSolDurableUserEvidence | null | undefined;
+  turn?: { messageSid: string; token: string } | null;
 }): Promise<PersistSolInboundUserEvidenceResult> {
   if (args.durableUserEvidence == null) {
     return { status: "none", reason: "null_capture" };
@@ -80,6 +81,21 @@ export async function persistSolInboundUserEvidence(args: {
   );
   if (!grounded.ok) {
     return { status: "validation_rejected", reason: grounded.reason };
+  }
+
+  if (args.turn?.token) {
+    const held = await supabaseServer.rpc("v2_insert_durable_user_evidence_for_turn", {
+      p_clerk_user_id: clerkUserId,
+      p_occurred_at: args.occurredAtIso,
+      p_source_message_sid: messageSid,
+      p_exact_user_evidence: grounded.exact_user_evidence,
+      p_turn_message_sid: args.turn.messageSid,
+      p_turn_token: args.turn.token,
+    });
+    if (held.data === "turn_lost") throw new Error("inbound_turn_lost");
+    if (held.data === "inserted") return { status: "inserted", reason: null };
+    if (held.data === "existing") return { status: "existing", reason: "source_message_sid" };
+    return { status: "failed", reason: held.error?.message.slice(0, 120) ?? "evidence_insert_failed" };
   }
 
   const { error } = await supabaseServer.from("v2_durable_user_evidence").insert({

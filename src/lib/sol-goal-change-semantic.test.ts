@@ -8,6 +8,7 @@ vi.mock("@/lib/supabase-server", () => ({
 import {
   applySolGoalChangeSemanticAuthorityLaws,
   buildSolGoalChangeSemanticInput,
+  buildSolGoalChangeSemanticInputFromPacket,
   emptySolGoalChangeSemanticResult,
   hasCanonicalGoalChangeMutationAuthority,
   inboundHasMaterialGoalChangeConfirmationQualification,
@@ -135,7 +136,7 @@ describe("sol goal change semantic prompt laws", () => {
       "Do you want 10:30 to replace 9:30 every night going forward?"
     );
     expect(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT).toContain(
-      "confirms_existing_pending = true REQUIRES authoritative_pending"
+      "confirms_existing_pending = true REQUIRES that supplied pending operation"
     );
     expect(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT).toContain(
       "Exact thread alone may never create that authority"
@@ -723,6 +724,200 @@ describe("qualified / modified confirmation safety veto", () => {
     expect(parsed.result.goal_change.confirms_existing_pending).toBe(false);
     expect(hasCanonicalGoalChangeMutationAuthority(parsed.result)).toBe(false);
     expect(parsed.result.goal_change.intent).toBe("saved_replace");
+  });
+});
+
+describe("several pending operations", () => {
+  const roster = [
+    {
+      goal_id: "walk",
+      statement: "Walk 30 minutes every day",
+      status: "active",
+      effective_ask: null,
+      pending_candidate: "Walk 30 minutes every day",
+      pending_operation: "complete",
+    },
+    {
+      goal_id: "speak",
+      statement: "Speak up once at work",
+      status: "active",
+      effective_ask: null,
+      pending_candidate: "Speak up once at work",
+      pending_operation: "pause",
+    },
+  ];
+
+  it("leaves authoritative pending empty and keeps both operations", () => {
+    const built = buildSolGoalChangeSemanticInputFromPacket({
+      packet: {
+        latest_inbound_text: "Yes",
+        exact_thread: {
+          window_days: 21,
+          max_messages: 30,
+          messages: [],
+          omitted_older_turn_count: 0,
+        },
+        current_goal: { text: "" },
+        hard_state: { pending_goal_change: null, open_coach_question: null },
+        message_for: {
+          timezone: "America/New_York",
+          local_date: "2026-11-30",
+          local_weekday: "Monday",
+          daypart: "inbound",
+          current_local_time: "09:00",
+        },
+        coached_goals: [
+          {
+            goal_id: "walk",
+            statement: "Walk 30 minutes every day",
+            effective_ask: null,
+            pending_goal_change: {
+              candidate_text: "Walk 30 minutes every day",
+              status: "awaiting_user_confirmation",
+              operation: "complete",
+            },
+            open_question: null,
+            recent_wins: [],
+          },
+          {
+            goal_id: "speak",
+            statement: "Speak up once at work",
+            effective_ask: null,
+            pending_goal_change: {
+              candidate_text: "Speak up once at work",
+              status: "awaiting_user_confirmation",
+              operation: "pause",
+            },
+            open_question: null,
+            recent_wins: [],
+          },
+        ],
+        saved_goals: { complete: true, omitted_count: 0, goals: [] },
+        goal_capacity: { cap: 3, active_count: 2, at_capacity: false },
+      },
+      canonicalBehaviorStatement: "Walk 30 minutes every day",
+    });
+    expect(built.authoritative_pending).toBeNull();
+    expect(built.goal_roster?.map((goal) => goal.pending_operation)).toEqual([
+      "complete",
+      "pause",
+    ]);
+  });
+
+  it("lets an ordinary yes confirm the only pending operation", () => {
+    const parsed = parseSolGoalChangeSemanticResult(
+      modelJson({
+        intent: "none",
+        confirms_existing_pending: false,
+      }),
+      input({
+        canonicalSavedBehaviorStatement: "Walk 30 minutes every day",
+        latestInboundText: "Yes",
+        goalRoster: [roster[0]!],
+      })
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.result.goal_change.confirms_existing_pending).toBe(true);
+    expect(parsed.result.goal_change.intent).toBe("complete");
+    expect(parsed.result.goal_change.goal_id).toBe("walk");
+    expect(parsed.result.goal_change.requires_confirmation).toBe(false);
+  });
+
+  it("does not let a bare yes choose between two pending operations", () => {
+    const parsed = parseSolGoalChangeSemanticResult(
+      modelJson({
+        intent: "complete",
+        goal_id: "walk",
+        confirms_existing_pending: true,
+        candidate_behavior_statement: "Walk 30 minutes every day",
+      }),
+      input({
+        canonicalSavedBehaviorStatement: "Walk 30 minutes every day",
+        latestInboundText: "Yes",
+        goalRoster: roster,
+      })
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.result.goal_change.needs_clarification).toBe(true);
+    expect(parsed.result.goal_change.goal_id).toBeNull();
+    expect(parsed.result.goal_change.confirms_existing_pending).toBe(false);
+    expect(parsed.result.goal_change.intent).toBe("none");
+  });
+
+  it("treats a repeated stored operation as confirmation of that pending", () => {
+    const parsed = parseSolGoalChangeSemanticResult(
+      modelJson({
+        intent: "pause",
+        goal_id: "speak",
+        confirms_existing_pending: false,
+        requires_confirmation: true,
+        candidate_behavior_statement: "Speak up once at work",
+      }),
+      input({
+        canonicalSavedBehaviorStatement: "Walk 30 minutes every day",
+        latestInboundText: "Yes, pause speaking",
+        goalRoster: roster,
+      })
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.result.goal_change.confirms_existing_pending).toBe(true);
+    expect(parsed.result.goal_change.requires_confirmation).toBe(false);
+    expect(parsed.result.goal_change.goal_id).toBe("speak");
+    expect(parsed.result.goal_change.candidate_behavior_statement).toBe(
+      "Speak up once at work"
+    );
+  });
+
+  it("does not confirm a different operation on the same goal", () => {
+    const parsed = parseSolGoalChangeSemanticResult(
+      modelJson({
+        intent: "complete",
+        goal_id: "speak",
+        confirms_existing_pending: false,
+        requires_confirmation: true,
+      }),
+      input({
+        canonicalSavedBehaviorStatement: "Walk 30 minutes every day",
+        latestInboundText: "Complete speaking instead",
+        goalRoster: roster,
+      })
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.result.goal_change.confirms_existing_pending).toBe(false);
+    expect(parsed.result.goal_change.requires_confirmation).toBe(true);
+    expect(parsed.result.goal_change.intent).toBe("complete");
+  });
+
+  it("confirms a stored operation on a saved goal", () => {
+    const parsed = parseSolGoalChangeSemanticResult(
+      modelJson({
+        intent: "reactivate",
+        goal_id: "walk",
+        confirms_existing_pending: false,
+        requires_confirmation: true,
+      }),
+      input({
+        canonicalSavedBehaviorStatement: "Walk 30 minutes every day",
+        latestInboundText: "Yes, coach the walk again",
+        savedGoalRoster: [
+          {
+            goal_id: "walk",
+            statement: "Walk 30 minutes every day",
+            status: "completed",
+            pending_operation: "reactivate",
+            pending_candidate: "Walk 30 minutes every day",
+          },
+        ],
+      })
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.result.goal_change.confirms_existing_pending).toBe(true);
+    expect(parsed.result.goal_change.goal_id).toBe("walk");
   });
 });
 

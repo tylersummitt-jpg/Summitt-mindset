@@ -23,7 +23,12 @@ const loadInboundMmsD2cPendingContext = vi.hoisted(() =>
 );
 
 vi.mock("@/lib/supabase-server", () => ({
-  supabaseServer: { from: supabaseFrom },
+  supabaseServer: {
+    from: supabaseFrom,
+    rpc: vi.fn(async (name: string) =>
+      name === "v2_coached_goal_cap" ? { data: 3, error: null } : { data: null, error: { message: "unexpected_rpc" } }
+    ),
+  },
 }));
 
 vi.mock("@/lib/sms-recent-exact-thread-72h", async (importOriginal) => {
@@ -62,11 +67,24 @@ const commitment = {
 } as ActiveV2CommitmentRow;
 
 function thenable(data: unknown, error: { message: string } | null = null) {
-  const result = { data, error };
+  const rows = Array.isArray(data) ? data : data == null ? [] : [data];
+  const result = {
+    data,
+    error,
+    count: error ? null : rows.length,
+  };
   const builder = {
     select: () => builder,
     eq: () => builder,
     in: () => builder,
+    is: () => builder,
+    or: () => builder,
+    gte: () => builder,
+    lte: () => builder,
+    lt: () => builder,
+    gt: () => builder,
+    range: () => builder,
+    not: () => builder,
     order: () => builder,
     limit: () => builder,
     maybeSingle: async () => ({
@@ -676,7 +694,23 @@ describe("inbound relationship packet", () => {
         };
         return builder;
       }
-      if (table === "v2_commitment" || table === "v2_win") return thenable([]);
+      if (table === "v2_commitment") {
+        return thenable([
+          {
+            id: "c1",
+            clerk_user_id: "user_1",
+            status: "active",
+            title: "Lift",
+            behavior_statement: "Lift 30 minutes",
+            cadence_kind: "daily",
+            created_at: "2026-01-01T00:00:00.000Z",
+            updated_at: "2026-06-01T00:00:00.000Z",
+            started_at: "2026-01-01T00:00:00.000Z",
+            ended_at: null,
+          },
+        ]);
+      }
+      if (table === "v2_win") return thenable([]);
       return thenable([]);
     });
 
@@ -696,6 +730,7 @@ describe("inbound relationship packet", () => {
       expected_answer_type: "open_reflection",
       pending: true,
       asked_at: "2026-08-17T12:00:00.000Z",
+      source_message_sid: null,
     });
     expect(loaded.packet.latest_inbound_text).toBe("My brother is in town this week");
   });
@@ -1134,16 +1169,7 @@ describe("inbound relationship packet", () => {
       latestInboundMessageSid: "SMangel",
       receivedAt: new Date("2026-08-18T16:30:00.000Z"),
     });
-    expect(loaded.ok).toBe(true);
-    if (!loaded.ok) return;
-    expect(loaded.packet.historical_evidence).toEqual([
-      {
-        source: "user_message",
-        occurred_at: "2026-08-01",
-        evidence: "Don't sugarcoat it.",
-        user_quote: "Don't sugarcoat it.",
-      },
-    ]);
+    expect(loaded).toEqual({ ok: false, error: "recent_accomplishments_unreadable" });
   });
 
   it("empty Wins preserves Commit 2 user-evidence output", async () => {

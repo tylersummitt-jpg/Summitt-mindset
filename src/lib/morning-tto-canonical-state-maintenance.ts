@@ -3,7 +3,7 @@
  * Clears expired pending resolution and abandons timed-out refresh identity sessions.
  */
 
-import { getActiveCommitment, type ActiveV2CommitmentRow } from "@/lib/v2-commitment";
+import { reloadOwnedCommitment, type ActiveV2CommitmentRow } from "@/lib/v2-commitment";
 import { clearPendingResolutionIfExpired } from "@/lib/v2-guided-resolution";
 import {
   abandonRefreshSessionTimeout,
@@ -43,10 +43,7 @@ export async function runMorningTtoPreSendCanonicalStateMaintenance(args: {
       session: refreshSession,
     });
     refresh_timeout_abandoned = true;
-    const reloaded = await getActiveCommitment(args.clerkUserId);
-    if (reloaded?.behavior_statement?.trim()) {
-      commitment = reloaded;
-    }
+    commitment = await reloadOwnedCommitment(commitment);
   }
 
   if (commitment?.id) {
@@ -55,11 +52,8 @@ export async function runMorningTtoPreSendCanonicalStateMaintenance(args: {
       commitment,
       nowMs
     );
-    if (pending_expired_cleared) {
-      const reloaded = await getActiveCommitment(args.clerkUserId);
-      if (reloaded?.behavior_statement?.trim()) {
-        commitment = reloaded;
-      }
+    if (pending_expired_cleared && commitment) {
+      commitment = await reloadOwnedCommitment(commitment);
     }
   }
 

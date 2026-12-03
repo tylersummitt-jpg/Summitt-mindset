@@ -3,7 +3,7 @@ import "server-only";
 import { buildPeopleSummaryMirror } from "@/lib/onboarding-people-summary";
 import type { ImportantPersonInput } from "@/lib/onboarding-persist-identity";
 import { loadIdentityEditDraft } from "@/lib/load-identity-edit-draft";
-import { getActiveCommitment } from "@/lib/v2-commitment";
+import { readActiveGoals } from "@/lib/v2-goal-operations";
 import { recomputeV2CoachingMemory } from "@/lib/v2-coaching-memory";
 import { computeIdentityRefreshDueAtIsoFromNow } from "@/lib/v2-identity-anchor";
 import { supabaseServer } from "@/lib/supabase-server";
@@ -372,17 +372,24 @@ export async function persistAppIdentityEdit(
   }
 
   if (!input.skipCoachingMemoryRecompute) {
-    const commitment = await getActiveCommitment(input.clerkUserId);
-    if (commitment?.id) {
+    const active = await readActiveGoals(input.clerkUserId);
+    if (!active.ok) {
+      console.warn("[v2-persist-identity-edit] coaching memory recompute skipped", {
+        clerk_user_id: input.clerkUserId,
+        error: active.error,
+      });
+    } else {
       const reasonCode = input.coachingMemoryReasonCode ?? "app_identity_edit";
-      try {
-        await recomputeV2CoachingMemory(commitment.id, { reasonCode });
-      } catch (err) {
-        console.warn("[v2-persist-identity-edit] coaching memory recompute failed", {
-          commitment_id: commitment.id,
-          clerk_user_id: input.clerkUserId,
-          err,
-        });
+      for (const goal of active.goals) {
+        try {
+          await recomputeV2CoachingMemory(goal.id, { reasonCode });
+        } catch (err) {
+          console.warn("[v2-persist-identity-edit] coaching memory recompute failed", {
+            commitment_id: goal.id,
+            clerk_user_id: input.clerkUserId,
+            err,
+          });
+        }
       }
     }
   }

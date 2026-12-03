@@ -5,6 +5,7 @@
 
 import { supabaseServer } from "@/lib/supabase-server";
 import { getActiveCommitment } from "@/lib/v2-commitment";
+import { readActiveGoals } from "@/lib/v2-goal-operations";
 import { resolveUserFullyOnV2ForCutoverMessaging } from "@/lib/v2-cutover-gates";
 
 const MIN_BEHAVIOR_CHARS = 10;
@@ -320,10 +321,10 @@ async function activateProposedCommitment(
 ): Promise<{ ok: boolean; error?: string }> {
   if (dryRun) return { ok: true };
 
-  const already = await getActiveCommitment(clerkUserId);
-  if (already?.behavior_statement?.trim()) {
-    return { ok: true };
-  }
+  const existing = await readActiveGoals(clerkUserId);
+  if (!existing.ok) return { ok: false, error: "goal_read_failed" };
+  if (existing.goals.length > 1) return { ok: false, error: "multiple_active_goals" };
+  if (existing.goals.length === 1) return { ok: true };
 
   const nowIso = new Date().toISOString();
   const { data: activatedRow, error: actErr } = await supabaseServer
@@ -415,15 +416,11 @@ async function insertActiveFromTexts(args: {
     return { ok: true, commitmentId: undefined };
   }
 
-  const still = await getActiveCommitment(args.clerkUserId);
-  if (still) {
-    if (still.behavior_statement?.trim()) {
-      return { ok: true, commitmentId: still.id };
-    }
-    return {
-      ok: false,
-      error: "active_row_exists_with_empty_behavior_use_repair_path",
-    };
+  const still = await readActiveGoals(args.clerkUserId);
+  if (!still.ok) return { ok: false, error: "goal_read_failed" };
+  if (still.goals.length > 1) return { ok: false, error: "multiple_active_goals" };
+  if (still.goals.length === 1) {
+    return { ok: true, commitmentId: still.goals[0]!.id };
   }
 
   const nowIso = new Date().toISOString();
@@ -485,6 +482,18 @@ export async function runCutoverBackfillPass(args: {
   const rows: CutoverBackfillResultRow[] = [];
 
   for (const u of audience) {
+    const activeGoals = await readActiveGoals(u.clerk_user_id);
+    if (!activeGoals.ok || activeGoals.goals.length > 1) {
+      const readiness = await classifyCutoverReadinessForUser(u.clerk_user_id, u.phone_number);
+      rows.push({
+        ...readiness,
+        action: "manual_no_action",
+        commitment_id_touched: null,
+        dry_run: args.dryRun,
+        error_message: activeGoals.ok ? "multiple_active_goals" : "goal_read_failed",
+      });
+      continue;
+    }
     const readiness = await classifyCutoverReadinessForUser(u.clerk_user_id, u.phone_number);
     let action: CutoverBackfillAction = "manual_no_action";
     let commitment_id_touched: string | null = null;

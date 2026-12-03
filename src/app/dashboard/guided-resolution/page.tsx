@@ -1,7 +1,7 @@
 import { currentUser } from "@clerk/nextjs/server";
 import { redirect } from "next/navigation";
 import { computeShrinkProposalText, getEffectiveCoachingAsk } from "@/lib/v2-adaptive-contract";
-import { getActiveCommitment } from "@/lib/v2-commitment";
+import { readActiveCommitments, reloadOwnedCommitment } from "@/lib/v2-commitment";
 import { recomputeV2CoachingMemory } from "@/lib/v2-coaching-memory";
 import {
   clearPendingResolution,
@@ -20,7 +20,17 @@ export default async function GuidedResolutionPage() {
   }
 
   const clerkId = user.id;
-  let commitment = await getActiveCommitment(clerkId);
+  const commitments = await readActiveCommitments(clerkId);
+  if (!commitments.ok) {
+    throw new Error("guided_resolution_goals_unreadable");
+  }
+  let commitment =
+    commitments.commitments.length === 1
+      ? commitments.commitments[0] ?? null
+      : null;
+  const pendingOwners = commitments.commitments.filter((row) => getPendingResolutionOrNull(row));
+  if (pendingOwners.length === 1) commitment = pendingOwners[0] ?? null;
+  if (pendingOwners.length > 1) commitment = null;
 
   let clearedExpiredPending = false;
   if (commitment) {
@@ -31,7 +41,7 @@ export default async function GuidedResolutionPage() {
         reasonCode: "guided_resolution_page_expired_cleanup",
       });
       clearedExpiredPending = true;
-      commitment = await getActiveCommitment(clerkId);
+      commitment = await reloadOwnedCommitment(commitment);
     }
   }
 
@@ -42,7 +52,7 @@ export default async function GuidedResolutionPage() {
       await recomputeV2CoachingMemory(commitment.id, {
         reasonCode: "guided_resolution_page_pause_cleanup",
       });
-      commitment = await getActiveCommitment(clerkId);
+      commitment = await reloadOwnedCommitment(commitment);
     }
   }
 

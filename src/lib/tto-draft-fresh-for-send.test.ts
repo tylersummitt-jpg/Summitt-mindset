@@ -2,6 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ActiveV2CommitmentRow } from "@/lib/v2-commitment";
+import { getEffectiveCoachingAsk } from "@/lib/v2-adaptive-contract";
+import { proactiveGoalFactsFingerprint } from "@/lib/morning-tto-relationship-packet";
+import type { ProactiveCoachedGoal } from "@/lib/morning-tto-relationship-packet";
 import {
   SMS_DAILY_EVENING_PREVIEW_SEND_SLOT,
   SMS_DAILY_PRODUCTION_SEND_SLOT,
@@ -13,6 +16,7 @@ const generateTylerTextOverviewEveningPreviewForUser = vi.hoisted(() => vi.fn())
 const loadTylerTextOverviewAudienceRow = vi.hoisted(() => vi.fn());
 const generateTylerTextOverviewWeeklyDraftForUser = vi.hoisted(() => vi.fn());
 const getActiveCommitment = vi.hoisted(() => vi.fn());
+const readProactiveCoachedGoals = vi.hoisted(() => vi.fn());
 const markCurrentTtoDraftUnusable = vi.hoisted(() => vi.fn());
 const supabaseFrom = vi.hoisted(() => vi.fn());
 const readLatestRealConversationAt = vi.hoisted(() => vi.fn());
@@ -30,6 +34,11 @@ vi.mock("@/lib/tyler-text-overview-generate", () => ({
 vi.mock("@/lib/tyler-text-overview-weekly-generate", () => ({
   generateTylerTextOverviewWeeklyDraftForUser,
 }));
+
+vi.mock("@/lib/morning-tto-relationship-packet", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/morning-tto-relationship-packet")>();
+  return { ...actual, readProactiveCoachedGoals };
+});
 
 vi.mock("@/lib/v2-commitment", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/v2-commitment")>();
@@ -89,6 +98,31 @@ const db = {
   draftLookupError: null as string | null,
   generationLookupError: null as string | null,
 };
+
+function goalFacts(id: string, statement: string, effective: string): ProactiveCoachedGoal {
+  return {
+    goal_id: id,
+    statement,
+    effective_ask: effective,
+    temporary_adjustment: null,
+    pending_change: null,
+    outstanding_question: null,
+    recent_accomplishments: [],
+    recent_outcomes: [],
+  };
+}
+
+function fingerprintFor(id: string, statement: string, effective: string): string {
+  return proactiveGoalFactsFingerprint([goalFacts(id, statement, effective)]);
+}
+
+async function liveFingerprint(): Promise<string | null> {
+  const row = await getActiveCommitment();
+  if (!row?.behavior_statement?.trim() || !row.id) return null;
+  const statement = row.behavior_statement.trim();
+  const effective = getEffectiveCoachingAsk(row, NOW.getTime()).trim() || statement;
+  return fingerprintFor(row.id, statement, effective);
+}
 
 function commitment(overrides: Partial<ActiveV2CommitmentRow> = {}): ActiveV2CommitmentRow {
   return {
@@ -157,7 +191,7 @@ function seedMachineDraft(args: {
   ];
   const metadata: Record<string, unknown> = {};
   if (args.generationAsk != null) {
-    metadata.generation_effective_ask = args.generationAsk;
+    metadata.generation_effective_ask = fingerprintFor("cmt_angela", args.generationAsk, args.generationAsk);
   }
   if (args.scheduledConvention) {
     metadata.scheduled_generation_convention = "member_local_delivery_v1";
@@ -186,7 +220,7 @@ function replacementExtra(callArgs: {
   };
 }
 
-function persistFreshBody(
+async function persistFreshBody(
   sendSlot: string,
   body: string,
   ask: string | null,
@@ -202,7 +236,7 @@ function persistFreshBody(
   draft.edited_at = null;
   const metadata: Record<string, unknown> = { ...(extra ?? {}) };
   if (ask != null) {
-    metadata.generation_effective_ask = ask;
+    metadata.generation_effective_ask = (await liveFingerprint()) ?? fingerprintFor("cmt_angela", ask, ask);
   }
   db.generations.push({
     id: generationId,
@@ -268,20 +302,31 @@ describe("ensureCurrentTtoDraftFreshForSend", () => {
     db.draftLookupError = null;
     db.generationLookupError = null;
     installSupabase();
+    readProactiveCoachedGoals.mockImplementation(async () => {
+      const fingerprint = await liveFingerprint();
+      if (!fingerprint) return { ok: false, error: "database_failure" };
+      return {
+        ok: true,
+        goals: [],
+        saved: { complete: true, omitted_count: 0, goals: [] },
+        future: { items: [] },
+        fingerprint,
+      };
+    });
     readLatestRealConversationAt.mockResolvedValue({ ok: true, at: null });
     getActiveCommitment.mockResolvedValue(commitment());
     loadTylerTextOverviewAudienceRow.mockResolvedValue(AUDIENCE);
     markCurrentTtoDraftUnusable.mockResolvedValue(true);
     generateTylerTextOverviewDraftForUser.mockImplementation(async (callArgs) => {
-      persistFreshBody("morning", "FRESH MORNING", ASK_A, replacementExtra(callArgs));
+      await persistFreshBody("morning", "FRESH MORNING", ASK_A, replacementExtra(callArgs));
       return { ok: true };
     });
     generateTylerTextOverviewEveningPreviewForUser.mockImplementation(async (callArgs) => {
-      persistFreshBody("evening_checkin", "FRESH EVENING", ASK_A, replacementExtra(callArgs));
+      await persistFreshBody("evening_checkin", "FRESH EVENING", ASK_A, replacementExtra(callArgs));
       return { ok: true };
     });
     generateTylerTextOverviewWeeklyDraftForUser.mockImplementation(async (callArgs) => {
-      persistFreshBody("weekly_review", "FRESH WEEKLY", ASK_A, replacementExtra(callArgs));
+      await persistFreshBody("weekly_review", "FRESH WEEKLY", ASK_A, replacementExtra(callArgs));
       return { ok: true };
     });
   });
@@ -383,7 +428,7 @@ describe("ensureCurrentTtoDraftFreshForSend", () => {
       commitment({ id: "cmt_new_chapter", behavior_statement: ASK_C })
     );
     generateTylerTextOverviewDraftForUser.mockImplementation(async () => {
-      persistFreshBody("morning", "NEW CHAPTER", ASK_C);
+      await persistFreshBody("morning", "NEW CHAPTER", ASK_C);
       return { ok: true };
     });
     const result = await freshFor("morning");
@@ -403,7 +448,7 @@ describe("ensureCurrentTtoDraftFreshForSend", () => {
       })
     );
     generateTylerTextOverviewDraftForUser.mockImplementation(async () => {
-      persistFreshBody("morning", "FRESH TEMP REPLACE", ASK_B2);
+      await persistFreshBody("morning", "FRESH TEMP REPLACE", ASK_B2);
       return { ok: true };
     });
     const result = await freshFor("morning");
@@ -524,7 +569,7 @@ describe("ensureCurrentTtoDraftFreshForSend", () => {
   it("regenerated machine draft still missing generation_effective_ask fails closed with no second regeneration", async () => {
     seedMachineDraft({ sendSlot: "morning", body: "STALE MACHINE", generationAsk: ASK_B });
     generateTylerTextOverviewDraftForUser.mockImplementation(async () => {
-      persistFreshBody("morning", "STILL UNPROVEN", null);
+      await persistFreshBody("morning", "STILL UNPROVEN", null);
       return { ok: true };
     });
     const result = await freshFor("morning");

@@ -262,7 +262,9 @@ function makeSupabaseFrom(options: SupabaseSmsMockOptions = {}) {
                 };
               }
               if (status === "active") {
+                const count = active ? 1 : 0;
                 return {
+                  is: () => Promise.resolve({ count, error: null }),
                   maybeSingle: vi.fn(async () => ({ data: active, error: null })),
                 };
               }

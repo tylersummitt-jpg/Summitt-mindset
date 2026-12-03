@@ -67,19 +67,18 @@ describe("member app home routing (Package 5)", () => {
   it("Victory Room surfaces Update my goal with dashboard-aligned guards", () => {
     const page = readSrc("src/app/dashboard/victory-room/page.tsx");
     const topCard = readSrc("src/components/VictoryRoomTopCard.tsx");
-    expect(page).toContain("getActiveCommitment");
-    expect(page).toContain("getPendingResolutionOrNull");
-    expect(page).toContain("isSmsInboundPendingResolutionActionable");
-    expect(page).toContain('accountability_phase !== "low_pressure_reactivation"');
-    expect(page).toContain("showUpdateGoalLink");
+    const goals = readSrc("src/components/VictoryRoomActiveGoals.tsx");
+    expect(page).toContain("readActiveGoals");
     expect(page).toContain("showEditIdentityLink");
-    expect(topCard).toContain('href="/dashboard/update-goal"');
-    expect(topCard).toContain("Update goal");
-    expect(topCard).toContain("vrAccentLink");
-    expect(topCard).toContain("min-h-11");
+    expect(page).toContain("showAddGoal");
+    expect(page).toContain("goalsUnavailable");
+    expect(goals).toContain('href="/dashboard/victory-room/goals/new"');
+    expect(goals).toContain("+ Add Goal");
+    expect(goals).not.toContain('href="/dashboard/update-goal"');
+    expect(goals).toContain("min-h-11");
     expect(topCard).not.toContain("vrFoundationBtn");
     expect(topCard).toContain('href="/dashboard/edit-identity"');
-    expect(topCard).toContain("Edit identity");
+    expect(topCard).toContain("Edit Identity");
   });
 
   it("edit-identity page uses app edit API and Victory Room home path", () => {
@@ -89,9 +88,7 @@ describe("member app home routing (Package 5)", () => {
     expect(page).not.toContain("/onboarding/identity");
     expect(client).toContain("/api/v2/identity/edit");
     expect(client).toContain("MEMBER_APP_HOME_PATH");
-    expect(client).toContain("Does your current goal still fit");
-    expect(client).toContain("Keep current goal");
-    expect(client).toContain("Update my goal");
+    expect(client).not.toContain("Does your current goal still fit");
   });
 
   it("update-goal and guided-resolution clients point back to Victory Room", () => {
@@ -170,8 +167,8 @@ describe("member app home routing (Package 5)", () => {
 
   it("victory-room empty state links to commitment setup, not plain dashboard", () => {
     const page = readSrc("src/app/dashboard/victory-room/page.tsx");
-    expect(page).toContain('href="/dashboard/commitment-setup"');
-    expect(page).toContain("Set up your commitment");
+    expect(page).toContain("showAddGoal");
+    expect(page).not.toContain("Set up your commitment");
     expect(page).not.toContain("Return to the dashboard");
     expect(page).not.toMatch(/href="\/dashboard"\s+class/);
   });
@@ -186,8 +183,8 @@ describe("member app home routing (Package 5)", () => {
     expect(page).not.toContain("smsEnabled");
     expect(page).toContain("VictoryRoomTopCard");
     expect(page).toContain("Victory Room");
-    expect(topCard).toContain("My identity");
-    expect(topCard).toContain("My current goal");
+    expect(topCard).toContain("Who I");
+    expect(topCard).toContain("My Future Goals");
   });
 
   it("Victory Room does not surface Coach Leadership Kit shipping card", () => {
@@ -217,8 +214,8 @@ describe("member app home routing (Package 5)", () => {
     expect(topCard).not.toContain("Your Foundation");
     expect(topCard).not.toContain("Current season");
     expect(topCard).not.toContain("vrFoundationBtn");
-    expect(topCard).toContain("My identity");
-    expect(topCard).toContain("My current goal");
+    expect(topCard).toContain("Who I");
+    expect(topCard).toContain("My Future Goals");
   });
 
   it("Account surfaces static Text Messages compliance, not preferences block", () => {
@@ -263,7 +260,7 @@ describe("member app home routing (Package 5)", () => {
     const commitmentClient = readSrc("src/app/dashboard/commitment-setup/commitment-setup-client.tsx");
     const cancelPage = readSrc("src/app/cancel/page.tsx");
     const cancelClient = readSrc("src/app/cancel/cancel-flow-client.tsx");
-    expect(updateGoal).toContain("MEMBER_APP_HOME_PATH");
+    expect(updateGoal).toContain("/dashboard/victory-room");
     expect(updateGoal).not.toMatch(/redirect\("\/dashboard"\)/);
     expect(commitmentSetup).toContain("MEMBER_APP_HOME_PATH");
     expect(commitmentClient).toContain("MEMBER_APP_HOME_PATH");

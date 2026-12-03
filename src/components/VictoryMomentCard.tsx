@@ -87,7 +87,7 @@ export function VictoryMomentCard({
               type="button"
               onClick={() => onShareProof(momentId)}
               aria-label="Share this Victory Card"
-              className="text-xs font-medium text-amber-300/75 underline decoration-amber-500/35 underline-offset-2 transition hover:text-amber-200 hover:decoration-amber-400/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/50 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0c1018]"
+              className="text-xs font-medium text-[#FF892E]/75 underline decoration-[#FF892E]/35 underline-offset-2 transition hover:text-white hover:decoration-[#FF892E]/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF892E]/50 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0c1018]"
             >
               Share
             </button>

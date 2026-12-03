@@ -378,6 +378,8 @@ export async function runSolGoalChangePendingConfirmForInbound(args: {
   timezone?: string | null;
   recentExactThread?: SolGoalChangeSemanticThreadMessage[] | null;
   client?: OpenAI | null;
+  /** Already accepted interpretation. Skips another interpreter call. */
+  semanticResult?: SolGoalChangeSemanticResult | null;
 }): Promise<SolGoalChangePendingConfirmResult> {
   const inbound = args.inboundRaw.trim();
   const liveStart = (await getActiveCommitment(args.clerkUserId)) ?? args.commitment;
@@ -402,14 +404,16 @@ export async function runSolGoalChangePendingConfirmForInbound(args: {
     plannedInterruptionKnown: false,
   });
 
-  let semantic: SolGoalChangeSemanticResult | null = null;
-  let interpreterOk = false;
+  let semantic: SolGoalChangeSemanticResult | null = args.semanticResult ?? null;
+  let interpreterOk = args.semanticResult != null;
   let interpreterError: string | null = null;
   try {
-    const interpreted = await runSolGoalChangeSemanticInterpreter({
-      input: semanticInput,
-      client: args.client,
-    });
+    const interpreted = args.semanticResult
+      ? { ok: true as const, result: args.semanticResult, error: null }
+      : await runSolGoalChangeSemanticInterpreter({
+          input: semanticInput,
+          client: args.client,
+        });
     interpreterOk = interpreted.ok;
     if (interpreted.ok) {
       semantic = interpreted.result;

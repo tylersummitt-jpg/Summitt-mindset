@@ -81,7 +81,7 @@ describe("inbound MMS D1 wire", () => {
   });
 
   it("schedules D0 claim after persist and does not await C2/Storage", () => {
-    const persistCall = turn.lastIndexOf("await persistSolInboundWins");
+    const persistCall = turn.lastIndexOf("await recordAccomplishments");
     const d1Call = turn.lastIndexOf("scheduleInboundMmsD1SemanticClaim(");
     const writerIdx = turn.lastIndexOf("await writeInboundSolBody");
     expect(persistCall).toBeGreaterThan(0);

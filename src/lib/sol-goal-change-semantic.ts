@@ -23,6 +23,13 @@ export const SOL_GOAL_CHANGE_INTENTS = [
   "possible_saved_replace",
   "saved_replace",
   "temporary_adjustment",
+  "add_coached",
+  "save_without_coaching",
+  "refine",
+  "pause",
+  "complete",
+  "reactivate",
+  "delete",
 ] as const;
 
 export type SolGoalChangeIntent = (typeof SOL_GOAL_CHANGE_INTENTS)[number];
@@ -95,6 +102,8 @@ export type SolGoalChangeAuthoritativePending = {
   candidate_behavior_statement: string | null;
   /** Server pending source. Exact thread never substitutes. Optional for older callers. */
   source?: "sms_inbound" | null;
+  /** Goal this pending belongs to when several goals are active. */
+  goal_id?: string | null;
 };
 
 /**
@@ -122,6 +131,28 @@ export type SolGoalChangeSemanticInput = {
   planned_interruption_known: boolean;
   timezone: string | null;
   local_daypart: string | null;
+  /** Ids the server actually supplied. Unknown model ids are cleared. */
+  known_goal_ids?: string[];
+  goal_roster?: Array<{
+    goal_id: string;
+    statement: string;
+    status: string;
+    effective_ask: string | null;
+    pending_candidate?: string | null;
+    pending_operation?: string | null;
+    objective_posture?: string | null;
+    overarching_objective?: string | null;
+  }>;
+  saved_goal_roster?: Array<{
+    goal_id: string;
+    statement: string;
+    status: string;
+    pending_candidate?: string | null;
+    pending_operation?: string | null;
+    objective_posture?: string | null;
+    overarching_objective?: string | null;
+  }>;
+  goal_capacity?: { cap: number; active_count: number; at_capacity: boolean } | null;
 };
 
 export type SolGoalChangeSemanticGoalChange = {
@@ -147,6 +178,17 @@ export type SolGoalChangeSemanticGoalChange = {
   temporary_duration_days: number | null;
   temporary_weekday: SolGoalChangeTemporaryWeekday | null;
   temporary_end_local_date: string | null;
+  /** Existing goal this intent applies to. Null when the intent creates a new goal or there is none. */
+  goal_id: string | null;
+  /** Active goal that pauses when another goal is activated at capacity, or the outgoing goal of a replacement. */
+  pause_goal_id: string | null;
+  /**
+   * Larger aim of an existing goal. Null means this turn does not change it.
+   * Absent on interpretations stored before the field existed.
+   */
+  objective_posture?: "established" | "none" | "declined" | "deferred" | "achieved" | null;
+  objective_text?: string | null;
+  objective_goal_id?: string | null;
 };
 
 export type SolGoalChangeSemanticConcurrentMeaning = {
@@ -194,6 +236,22 @@ const PENDING_CONFIRM_QUALIFICATION_RES: RegExp[] = [
   /\bmake\s+it\b/i,
   /\brather\b/i,
 ];
+
+function objectivePostureOrNull(value: unknown): SolGoalChangeSemanticGoalChange["objective_posture"] {
+  if (value == null) return null;
+  if (typeof value !== "string") return null;
+  const posture = value.trim();
+  if (
+    posture === "established" ||
+    posture === "none" ||
+    posture === "declined" ||
+    posture === "deferred" ||
+    posture === "achieved"
+  ) {
+    return posture;
+  }
+  return null;
+}
 
 function trimOrNull(value: unknown, maxChars: number): string | null {
   if (typeof value !== "string") return null;
@@ -459,6 +517,9 @@ export function buildSolGoalChangeSemanticInput(args: {
   plannedInterruptionKnown?: boolean;
   timezone?: string | null;
   localDaypart?: string | null;
+  goalRoster?: SolGoalChangeSemanticInput["goal_roster"];
+  savedGoalRoster?: SolGoalChangeSemanticInput["saved_goal_roster"];
+  goalCapacity?: SolGoalChangeSemanticInput["goal_capacity"];
 }): SolGoalChangeSemanticInput {
   const canonical = args.canonicalSavedBehaviorStatement.trim();
   const effective = (args.effectiveCoachingAsk ?? "").trim();
@@ -483,6 +544,13 @@ export function buildSolGoalChangeSemanticInput(args: {
     planned_interruption_known: args.plannedInterruptionKnown === true,
     timezone: args.timezone?.trim() || null,
     local_daypart: args.localDaypart?.trim() || null,
+    goal_roster: args.goalRoster,
+    saved_goal_roster: args.savedGoalRoster,
+    goal_capacity: args.goalCapacity,
+    known_goal_ids: [
+      ...(args.goalRoster ?? []).map((goal) => goal.goal_id),
+      ...(args.savedGoalRoster ?? []).map((goal) => goal.goal_id),
+    ],
   };
 }
 
@@ -493,19 +561,69 @@ export function buildSolGoalChangeSemanticInput(args: {
 export function buildSolGoalChangeSemanticInputFromPacket(args: {
   packet: Pick<
     InboundRelationshipPacket,
-    "latest_inbound_text" | "exact_thread" | "current_goal" | "hard_state" | "message_for"
+    | "latest_inbound_text"
+    | "exact_thread"
+    | "current_goal"
+    | "hard_state"
+    | "message_for"
+    | "coached_goals"
+    | "saved_goals"
+    | "goal_capacity"
   >;
   canonicalBehaviorStatement: string;
   authoritativePending?: SolGoalChangeAuthoritativePending | null;
+  authoritativeActiveOverlay?: SolGoalChangeAuthoritativeActiveOverlay | null;
   plannedInterruptionKnown?: boolean;
 }): SolGoalChangeSemanticInput {
-  const packetPending = args.packet.hard_state.pending_goal_change;
-  const fromPacket: SolGoalChangeAuthoritativePending | null = packetPending
+  const suppliedPending = [
+    ...args.packet.coached_goals.flatMap((goal) =>
+      goal.pending_goal_change
+        ? [
+            {
+              goal_id: goal.goal_id,
+              candidate: goal.pending_goal_change.candidate_text,
+            },
+          ]
+        : []
+    ),
+    ...args.packet.saved_goals.goals.flatMap((goal) =>
+      goal.pending_operation || goal.pending_candidate
+        ? [
+            {
+              goal_id: goal.goal_id,
+              candidate: goal.pending_candidate ?? goal.statement,
+            },
+          ]
+        : []
+    ),
+  ];
+  const onlyPending = suppliedPending.length === 1 ? suppliedPending[0] : null;
+  const hardPending =
+    suppliedPending.length === 0 ? args.packet.hard_state.pending_goal_change : null;
+  const fromPacket: SolGoalChangeAuthoritativePending | null = onlyPending
     ? {
         actionable: true,
         kind: "commitment_replace",
         sms_state: "awaiting_confirmation",
-        candidate_behavior_statement: packetPending.candidate_text,
+        candidate_behavior_statement: onlyPending.candidate,
+        goal_id: onlyPending.goal_id,
+      }
+    : hardPending
+      ? {
+          actionable: true,
+          kind: "commitment_replace",
+          sms_state: "awaiting_confirmation",
+          candidate_behavior_statement: hardPending.candidate_text,
+          goal_id: null,
+        }
+      : null;
+  const overlayGoal = args.packet.coached_goals.find((goal) => goal.active_overlay);
+  const overlayFromPacket: SolGoalChangeAuthoritativeActiveOverlay | null = overlayGoal?.active_overlay
+    ? {
+        active: true,
+        overlay_behavior_statement: overlayGoal.active_overlay.overlay_behavior_statement,
+        overlay_expires_at: overlayGoal.active_overlay.overlay_expires_at,
+        overlay_last_included_local_date: overlayGoal.active_overlay.overlay_last_included_local_date,
       }
     : null;
 
@@ -518,11 +636,32 @@ export function buildSolGoalChangeSemanticInputFromPacket(args: {
     canonicalSavedBehaviorStatement: args.canonicalBehaviorStatement,
     effectiveCoachingAsk: args.packet.current_goal.text,
     authoritativePending: args.authoritativePending ?? fromPacket,
+    authoritativeActiveOverlay: args.authoritativeActiveOverlay ?? overlayFromPacket,
     latestInboundText: args.packet.latest_inbound_text,
     recentExactThread: thread,
     plannedInterruptionKnown: args.plannedInterruptionKnown,
     timezone: args.packet.message_for.timezone,
     localDaypart: args.packet.message_for.daypart,
+    goalRoster: args.packet.coached_goals.map((goal) => ({
+      goal_id: goal.goal_id,
+      statement: goal.statement,
+      status: "active",
+      effective_ask: goal.effective_ask,
+      pending_candidate: goal.pending_goal_change?.candidate_text ?? null,
+      pending_operation: goal.pending_goal_change?.operation ?? null,
+      objective_posture: goal.objective_posture ?? null,
+      overarching_objective: goal.overarching_objective ?? null,
+    })),
+    savedGoalRoster: args.packet.saved_goals.goals.map((goal) => ({
+      goal_id: goal.goal_id,
+      statement: goal.statement,
+      status: goal.status,
+      pending_candidate: goal.pending_candidate ?? null,
+      pending_operation: goal.pending_operation ?? null,
+      objective_posture: goal.objective_posture ?? null,
+      overarching_objective: goal.overarching_objective ?? null,
+    })),
+    goalCapacity: args.packet.goal_capacity,
   });
 }
 
@@ -539,6 +678,11 @@ function emptyResult(): SolGoalChangeSemanticResult {
       modifies_existing_pending_candidate: false,
       reverts_active_temporary_overlay: false,
       member_meaning_summary: null,
+      goal_id: null,
+      pause_goal_id: null,
+      objective_posture: null,
+      objective_text: null,
+      objective_goal_id: null,
       ...clearedTemporaryDurationFields(),
     },
     concurrent_meaning: {
@@ -661,6 +805,11 @@ function parseRawShape(raw: unknown): SolGoalChangeSemanticResult | null {
         g.member_meaning_summary,
         SOL_GOAL_CHANGE_MEANING_SUMMARY_MAX_CHARS
       ),
+      goal_id: trimOrNull(g.goal_id, 80),
+      pause_goal_id: trimOrNull(g.pause_goal_id, 80),
+      objective_posture: objectivePostureOrNull(g.objective_posture),
+      objective_text: trimOrNull(g.objective_text, 500),
+      objective_goal_id: trimOrNull(g.objective_goal_id, 80),
       ...duration,
     },
     concurrent_meaning: {
@@ -668,6 +817,66 @@ function parseRawShape(raw: unknown): SolGoalChangeSemanticResult | null {
       accountability_update: accountability,
     },
   });
+}
+
+function suppliedGoalPendings(input: SolGoalChangeSemanticInput): Array<{
+  goal_id: string;
+  operation: SolGoalChangeIntent | null;
+  candidate: string | null;
+}> {
+  const rows = [
+    ...(input.goal_roster ?? []).map((goal) => ({
+      goal_id: goal.goal_id,
+      operation: goal.pending_operation?.trim() || null,
+      candidate: goal.pending_candidate?.trim() || null,
+    })),
+    ...(input.saved_goal_roster ?? []).map((goal) => ({
+      goal_id: goal.goal_id,
+      operation: goal.pending_operation?.trim() || null,
+      candidate: goal.pending_candidate?.trim() || null,
+    })),
+  ];
+  return rows.flatMap((row) => {
+    if (!row.operation && !row.candidate) return [];
+    const operation = (SOL_GOAL_CHANGE_INTENTS as readonly string[]).includes(row.operation ?? "")
+      ? (row.operation as SolGoalChangeIntent)
+      : null;
+    return [{ goal_id: row.goal_id, operation, candidate: row.candidate }];
+  });
+}
+
+function clampGoalObjective(
+  result: SolGoalChangeSemanticResult,
+  input: SolGoalChangeSemanticInput
+): SolGoalChangeSemanticResult {
+  const gc = result.goal_change;
+  const known = new Set((input.known_goal_ids ?? []).map((id) => id.trim()).filter(Boolean));
+  const goalId = gc.objective_goal_id?.trim() || null;
+  const posture = objectivePostureOrNull(gc.objective_posture);
+  const text = (gc.objective_text ?? "").trim().replace(/\s+/g, " ");
+  const clear = () => {
+    gc.objective_posture = null;
+    gc.objective_text = null;
+    gc.objective_goal_id = null;
+  };
+  if (!posture || !goalId || !known.has(goalId)) {
+    clear();
+    return result;
+  }
+  if (posture === "established" || posture === "achieved") {
+    if (text.length < 2) {
+      clear();
+      return result;
+    }
+    gc.objective_posture = posture;
+    gc.objective_text = text.slice(0, 500);
+    gc.objective_goal_id = goalId;
+    return result;
+  }
+  gc.objective_posture = posture;
+  gc.objective_text = null;
+  gc.objective_goal_id = goalId;
+  return result;
 }
 
 /**
@@ -681,8 +890,6 @@ export function applySolGoalChangeSemanticAuthorityLaws(
   input: SolGoalChangeSemanticInput
 ): SolGoalChangeSemanticResult {
   const pending = input.authoritative_pending;
-  const hasPending = hasAuthoritativeGoalChangePending(pending);
-  const confirmable = pendingHasConfirmableCandidate(pending);
   const inbound = input.latest_inbound_text.trim();
   const bareYes = isBareGoalChangeConfirmationTurn(inbound);
 
@@ -696,6 +903,23 @@ export function applySolGoalChangeSemanticAuthorityLaws(
       accountability_update: parsed.concurrent_meaning.accountability_update,
     },
   };
+
+  const known = new Set((input.known_goal_ids ?? []).map((id) => id.trim()).filter(Boolean));
+  if (next.goal_change.goal_id && !known.has(next.goal_change.goal_id)) {
+    next.goal_change.goal_id = null;
+    next.goal_change.needs_clarification = true;
+  }
+  if (next.goal_change.pause_goal_id && !known.has(next.goal_change.pause_goal_id)) {
+    next.goal_change.pause_goal_id = null;
+    next.goal_change.needs_clarification = true;
+  }
+
+  const supplied = suppliedGoalPendings(input);
+  const namedPending =
+    supplied.find((goal) => goal.goal_id === next.goal_change.goal_id) ?? null;
+  const namedRosterPending = namedPending?.candidate ?? null;
+  const hasPending = hasAuthoritativeGoalChangePending(pending) || supplied.length > 0;
+  const confirmable = pendingHasConfirmableCandidate(pending) || Boolean(namedRosterPending);
 
   next.goal_change.reverts_active_temporary_overlay =
     next.goal_change.reverts_active_temporary_overlay === true &&
@@ -717,7 +941,7 @@ export function applySolGoalChangeSemanticAuthorityLaws(
       next.goal_change.requires_confirmation = false;
       next.goal_change.needs_clarification = false;
     }
-    return normalizeSolGoalChangeTemporaryDuration(next);
+    return normalizeSolGoalChangeTemporaryDuration(clampGoalObjective(next, input));
   }
 
   if (!confirmable) {
@@ -739,16 +963,62 @@ export function applySolGoalChangeSemanticAuthorityLaws(
     next.goal_change.candidate_behavior_statement = null;
   }
 
+  if (bareYes && supplied.length > 1) {
+    next.goal_change.intent = "none";
+    next.goal_change.goal_id = null;
+    next.goal_change.pause_goal_id = null;
+    next.goal_change.confirms_existing_pending = false;
+    next.goal_change.rejects_existing_pending = false;
+    next.goal_change.modifies_existing_pending_candidate = false;
+    next.goal_change.candidate_behavior_statement = null;
+    next.goal_change.requires_confirmation = false;
+    next.goal_change.needs_clarification = true;
+    return normalizeSolGoalChangeTemporaryDuration(clampGoalObjective(next, input));
+  }
+
+  const onlyPending = supplied.length === 1 ? supplied[0] : null;
+  const onlyOperation = onlyPending?.operation ?? null;
+  const bareYesConfirmsOnlyPending =
+    bareYes &&
+    onlyOperation != null &&
+    Boolean(onlyPending?.candidate) &&
+    !next.goal_change.rejects_existing_pending &&
+    !next.goal_change.modifies_existing_pending_candidate &&
+    !inboundHasMaterialGoalChangeConfirmationQualification(inbound);
+  if (bareYesConfirmsOnlyPending && onlyPending && onlyOperation) {
+    next.goal_change.intent = onlyOperation;
+    next.goal_change.goal_id = onlyPending.goal_id;
+    next.goal_change.confirms_existing_pending = true;
+    next.goal_change.requires_confirmation = false;
+    next.goal_change.needs_clarification = false;
+    next.goal_change.candidate_behavior_statement = onlyPending.candidate;
+  }
+
+  const sameStoredOperation =
+    !bareYesConfirmsOnlyPending &&
+    namedPending?.operation != null &&
+    next.goal_change.intent === namedPending.operation &&
+    !next.goal_change.modifies_existing_pending_candidate &&
+    !next.goal_change.rejects_existing_pending &&
+    !inboundHasMaterialGoalChangeConfirmationQualification(inbound);
+  if (sameStoredOperation && namedPending) {
+    next.goal_change.confirms_existing_pending = true;
+    next.goal_change.requires_confirmation = false;
+    next.goal_change.needs_clarification = false;
+    next.goal_change.candidate_behavior_statement = namedPending.candidate;
+  }
+
   if (
     next.goal_change.confirms_existing_pending &&
     !next.goal_change.candidate_behavior_statement &&
-    pending?.candidate_behavior_statement
+    (pending?.candidate_behavior_statement || namedRosterPending)
   ) {
-    next.goal_change.candidate_behavior_statement =
-      pending.candidate_behavior_statement.trim();
+    next.goal_change.candidate_behavior_statement = (
+      pending?.candidate_behavior_statement || namedRosterPending || ""
+    ).trim();
   }
 
-  return normalizeSolGoalChangeTemporaryDuration(next);
+  return normalizeSolGoalChangeTemporaryDuration(clampGoalObjective(next, input));
 }
 
 export function parseSolGoalChangeSemanticResult(

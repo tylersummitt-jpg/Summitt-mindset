@@ -9,8 +9,8 @@ import {
 import { evolutionV1SurfaceCopy } from "@/lib/v2-evolution-surface-copy";
 import { getEffectiveCoachingAsk } from "@/lib/v2-adaptive-contract";
 import { getPendingResolutionOrNull } from "@/lib/v2-guided-resolution";
-import { getActiveCommitment } from "@/lib/v2-commitment";
-import { isUserFullyOnV2AccountabilityPath } from "@/lib/v2-cutover-gates";
+import { loadCommitmentById, readActiveCommitments } from "@/lib/v2-commitment";
+import { readActiveGoals } from "@/lib/v2-goal-operations";
 import { MemberSurfaceVisit } from "@/components/member-surface-visit";
 
 export default async function DashboardPage() {
@@ -21,23 +21,21 @@ export default async function DashboardPage() {
 
   const metadata = user.publicMetadata as Record<string, unknown>;
 
-  const fullyOnV2 = await isUserFullyOnV2AccountabilityPath(userId);
-  if (!fullyOnV2) {
-    return (
-      <main className="mx-auto max-w-lg px-6 py-16 text-center sm:py-24">
-        <MemberSurfaceVisit surface="dashboard" />
-        <h1 className="text-2xl font-semibold text-gray-900">Set your commitment</h1>
-        <p className="mt-4 text-sm leading-relaxed text-gray-600">
-          To start your updated accountability system, Pat needs one clear commitment to coach you around.
-        </p>
-        <Link href="/dashboard/commitment-setup" className="member-primary-cta-lg mt-8">
-          Set my commitment
-        </Link>
-      </main>
-    );
+  const activeResult = await readActiveGoals(userId);
+  const commitmentRead =
+    activeResult.ok && activeResult.goals.length === 1 && activeResult.goals[0]
+      ? await loadCommitmentById({ clerkUserId: userId, commitmentId: activeResult.goals[0].id })
+      : null;
+  if (commitmentRead && !commitmentRead.ok) {
+    throw new Error("dashboard_goal_unreadable");
   }
-
-  const commitment = await getActiveCommitment(userId);
+  const commitment = commitmentRead?.ok ? commitmentRead.commitment : null;
+  const pendingCommitments = activeResult.ok && activeResult.goals.length !== 1
+    ? await readActiveCommitments(userId)
+    : null;
+  if (pendingCommitments && !pendingCommitments.ok) {
+    throw new Error("dashboard_goal_unreadable");
+  }
   const nowMs = Date.now();
   const effectiveAsk = commitment ? getEffectiveCoachingAsk(commitment, nowMs) : null;
   const normalizedBaseAsk = commitment
@@ -45,7 +43,14 @@ export default async function DashboardPage() {
     : "";
   const normalizedEffectiveAsk = effectiveAsk ? effectiveAsk.trim().replace(/\s+/g, " ") : "";
   const showSplitAsk = Boolean(effectiveAsk) && normalizedEffectiveAsk !== normalizedBaseAsk;
-  const pending = commitment ? getPendingResolutionOrNull(commitment) : null;
+  const pendingRows = pendingCommitments?.ok
+    ? pendingCommitments.commitments.filter((row) => getPendingResolutionOrNull(row))
+    : [];
+  const pending = commitment
+    ? getPendingResolutionOrNull(commitment)
+    : pendingRows.length === 1
+      ? getPendingResolutionOrNull(pendingRows[0]!)
+      : null;
 
   let evolutionRec: EvolutionRecommendationRow | null = null;
   if (commitment) {
@@ -95,7 +100,37 @@ export default async function DashboardPage() {
           </section>
         ) : null}
 
-        {commitment ? (
+        {activeResult.ok && activeResult.goals.length === 0 ? (
+          <section className="rounded-2xl border border-[var(--border)] bg-white p-6 shadow-sm ring-1 ring-black/[0.03]">
+            <h2 className="text-base font-semibold text-gray-900">No coached goal yet</h2>
+            <p className="mt-2 text-sm leading-relaxed text-[var(--muted)]">
+              Add a goal when you want Coach Pat to hold one.
+            </p>
+            <Link
+              href="/dashboard/victory-room/goals/new"
+              className="member-text-link-amber mt-5 inline-flex text-sm font-medium"
+            >
+              Add a Goal
+            </Link>
+          </section>
+        ) : activeResult.ok && activeResult.goals.length > 1 ? (
+          <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-6 shadow-md shadow-gray-900/[0.05] ring-1 ring-black/[0.04]">
+            <h2 className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">Coached goals</h2>
+            <ul className="mt-3 space-y-2">
+              {activeResult.goals.map((goal) => (
+                <li key={goal.id} className="text-base font-semibold text-gray-900">
+                  {goal.behaviorStatement}
+                </li>
+              ))}
+            </ul>
+            <Link
+              href="/dashboard/update-goal"
+              className="member-text-link-amber mt-5 inline-flex text-sm font-medium"
+            >
+              Edit a goal
+            </Link>
+          </section>
+        ) : commitment ? (
           <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-6 shadow-md shadow-gray-900/[0.05] ring-1 ring-black/[0.04]">
             <h2 className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
               Current goal
@@ -127,12 +162,22 @@ export default async function DashboardPage() {
           </section>
         ) : (
           <section className="rounded-2xl border border-[var(--border)] bg-white p-6 shadow-sm ring-1 ring-black/[0.03]">
-            <h2 className="text-base font-semibold text-gray-900">No active commitment on file</h2>
+            <h2 className="text-base font-semibold text-gray-900">
+              {activeResult.ok ? "Edit a goal" : "Goals could not be loaded"}
+            </h2>
             <p className="mt-2 text-sm leading-relaxed text-[var(--muted)]">
-              Daily text accountability needs an active commitment with a clear behavior statement. If you
-              expected checks already, finish saving your commitment in onboarding—or ask for help if you
-              believe this is wrong.
+              {activeResult.ok
+                ? "Choose the goal before changing its wording."
+                : "Your goals could not be loaded."}
             </p>
+            {activeResult.ok ? (
+              <Link
+                href="/dashboard/update-goal"
+                className="member-text-link-amber mt-5 inline-flex text-sm font-medium"
+              >
+                Edit a goal
+              </Link>
+            ) : null}
           </section>
         )}
 

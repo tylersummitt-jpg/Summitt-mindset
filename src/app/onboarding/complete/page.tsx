@@ -52,16 +52,15 @@ export default async function CompletePage(): Promise<ReactElement> {
   let commitmentForSummary = proposedCommitment;
 
   if (!commitmentForSummary?.id) {
-    const { data: activeCommitment } = await supabaseServer
+    const { data: activeCommitments, count: activeCount, error: activeError } = await supabaseServer
       .from("v2_commitment")
-      .select("id, title, behavior_statement")
+      .select("id, title, behavior_statement", { count: "exact" })
       .eq("clerk_user_id", user.id)
       .eq("status", "active")
-      .order("created_at", { ascending: false })
-      .limit(1)
-      .maybeSingle();
+      .is("member_deleted_at", null);
 
-    commitmentForSummary = activeCommitment ?? null;
+    commitmentForSummary =
+      !activeError && activeCount === 1 ? (activeCommitments?.[0] ?? null) : null;
   }
 
   const idSrc =

@@ -33,7 +33,7 @@ export function VictoryPrincipleCard({
         </div>
         <div className="min-w-0 flex-1">
           <h3 className={vrLabel}>{label}</h3>
-          <p className="mt-3 font-serif text-xl font-semibold leading-snug text-stone-50 sm:text-2xl">
+          <p className="mt-3 font-sans text-xl font-semibold leading-snug text-stone-50 sm:text-2xl">
             {card.title}
           </p>
           <p className={`${vrBodyLarge} mt-3 text-stone-300`}>{card.text}</p>

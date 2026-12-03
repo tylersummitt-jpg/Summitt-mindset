@@ -16,8 +16,22 @@ import {
   buildMorningBriefInterpreterMetadataV1,
   runMorningBriefInterpreterV1,
 } from "@/lib/morning-tto-brief-interpreter-v1";
-import type { MorningCoachingBriefV1 } from "@/lib/morning-tto-coaching-brief-v1";
 import {
+  withholdCoachingMoveWithoutLifetimeEvidence,
+  type MorningCoachingBriefV1,
+} from "@/lib/morning-tto-coaching-brief-v1";
+import {
+  readMemoryBoundaryEpoch,
+  retrieveLifetimeMemory,
+  selectLifetimeMemoryForWriter,
+  writerLifetimeEvidenceUnavailable,
+  type LifetimeMemoryInterpreterView,
+} from "@/lib/lifetime-memory";
+import {
+  OBJECTIVE_INQUIRY_BODY_SHA256_KEY,
+  OBJECTIVE_INQUIRY_GOAL_ID_KEY,
+  PROACTIVE_QUESTION_BODY_SHA256_KEY,
+  PROACTIVE_QUESTION_GOAL_ID_KEY,
   sundayContextEvidenceFromCoaching,
   type MorningRelationshipPacket,
   type SundayContextEvidence,
@@ -365,7 +379,7 @@ export function mapBuiltToTylerTextOverviewGenerationRow(args: {
     send_slot: sendSlot,
     generation_number: args.generationNumber,
     generation_reason: args.generationReason ?? "noon_batch",
-    commitment_id: args.commitmentId,
+    commitment_id: args.commitmentId?.trim() || null,
     machine_draft_body: machineBody,
     machine_should_send: args.built.ok === true,
     machine_no_send_reason: resolveTylerTextOverviewMachineNoSendReason(args.built),
@@ -464,7 +478,7 @@ export function mapMorningWriterToGenerationRow(args: {
     send_slot: sendSlot,
     generation_number: args.generationNumber,
     generation_reason: args.generationReason ?? "noon_batch",
-    commitment_id: args.commitmentId,
+    commitment_id: args.commitmentId?.trim() || null,
     machine_draft_body: machineBody,
     machine_should_send: Boolean(args.success),
     machine_no_send_reason: args.success ? null : failureError,
@@ -521,10 +535,36 @@ export function mapMorningWriterToGenerationRow(args: {
   };
 }
 
-function persistEffectiveAskFromPacket(packet: { current_goal: { text: string } }): {
+function persistEffectiveAskFromPacket(packet: MorningRelationshipPacket): {
   generationEffectiveAsk: string;
 } {
-  return { generationEffectiveAsk: packet.current_goal.text };
+  return {
+    generationEffectiveAsk: packet.goal_facts_fingerprint?.trim() || packet.current_goal.text,
+  };
+}
+
+function proactiveQuestionMetadata(args: {
+  writerBody: string;
+  smsBody: string;
+  questionGoalId: string | null;
+  objectiveInquiryGoalId?: string | null;
+  goals?: MorningRelationshipPacket["coached_goals"];
+}): Record<string, unknown> {
+  const sameBody = args.writerBody.trim() === args.smsBody.trim();
+  const objectiveId = sameBody ? args.objectiveInquiryGoalId?.trim() || null : null;
+  const goalId = sameBody && !objectiveId ? args.questionGoalId : null;
+  const hash = objectiveId || goalId ? hashSmsSnippet(args.smsBody) : null;
+  return {
+    [PROACTIVE_QUESTION_GOAL_ID_KEY]: goalId,
+    [PROACTIVE_QUESTION_BODY_SHA256_KEY]: goalId ? hash : null,
+    [OBJECTIVE_INQUIRY_GOAL_ID_KEY]: objectiveId,
+    [OBJECTIVE_INQUIRY_BODY_SHA256_KEY]: objectiveId ? hash : null,
+    goal_objectives: (args.goals ?? []).map((goal) => ({
+      goal_id: goal.goal_id,
+      objective_posture: goal.objective_posture ?? null,
+      overarching_objective: goal.overarching_objective ?? null,
+    })),
+  };
 }
 
 /** Morning/Evening only. Writer output stays natural; sent/persisted body may drop a recently repeated Coach emoji. */
@@ -818,6 +858,11 @@ export type TtoInputEvidence = {
    * before the interpreter received the packet. Absent when the packet supplied it.
    */
   sunday_context_supplied_to_model?: boolean;
+  /**
+   * Explicit memory-boundary epoch supplied to this attempt.
+   * Absent on older evidence and treated as 0. Not a retrieval-order hash.
+   */
+  memory_boundary_epoch?: number;
 };
 
 export type TtoBodyVersion = {
@@ -1482,6 +1527,7 @@ export function buildTtoInputEvidence(args: {
   delivery?: TtoInputEvidence["delivery"] | null;
   conversationReadAt?: string | null;
   excludedSourceIds?: ExactThreadExcludedSource[];
+  memoryBoundaryEpoch?: number;
 }): TtoInputEvidence {
   const messages = args.packet.exact_thread.messages;
   const last = messages.at(-1) ?? null;
@@ -1508,7 +1554,7 @@ export function buildTtoInputEvidence(args: {
         }
       : null,
     thread_message_count: messages.length,
-    goal_text: args.packet.current_goal.text,
+    goal_text: args.packet.goal_facts_fingerprint?.trim() || args.packet.current_goal.text,
     existing_body_sha256: body && body.trim() ? hashSmsSnippet(body) : null,
     existing_body_source: args.existingBodySource ?? null,
     edited_by_tyler: args.editedByTyler === true,
@@ -1523,6 +1569,9 @@ export function buildTtoInputEvidence(args: {
     },
     attempt_id: args.attemptId,
     ...(sundayContext ? { sunday_context: sundayContext } : {}),
+    ...(typeof args.memoryBoundaryEpoch === "number"
+      ? { memory_boundary_epoch: args.memoryBoundaryEpoch }
+      : {}),
   };
 }
 
@@ -1910,7 +1959,13 @@ export async function maybeLoadOptionalMorningPatEvidence(args: {
   if (isRealBriefString(brief.human_situation.direct_question_or_need)) return null;
   if (isRealBriefString(brief.conversation_continuity.open_loop)) return null;
   if (brief.goal_role_today.role === "central") return null;
-  if (packet.hard_state.pending_goal_change != null) return null;
+  if (
+    packet.hard_state.pending_goal_change != null ||
+    brief.goal_role_today.pending_goal != null ||
+    (packet.coached_goals ?? []).some((goal) => goal.pending_change != null)
+  ) {
+    return null;
+  }
   const stale = brief.conversation_continuity.stale_or_exhausted_topics;
   const hasStaleTopic =
     Array.isArray(stale) && stale.some((item) => typeof item === "string" && item.trim().length > 0);
@@ -2052,6 +2107,7 @@ function failSoftInterpreterInputFromPacket(
     thread_memory_hint: null,
     historical_evidence: packet.historical_evidence,
     coach_relationship_memory: packet.coach_relationship_memory,
+    ...(packet.future_context ? { future_context: packet.future_context } : {}),
     exact_thread: {
       window_days: 21 as const,
       max_messages: 30 as const,
@@ -2139,6 +2195,7 @@ export async function runObservationalMorningBriefInterpreter(args: {
 }): Promise<{
   morning_brief_interpreter_v1: Record<string, unknown>;
   morning_coaching_brief_v1: MorningCoachingBriefV1;
+  lifetime_memory_for_writer?: LifetimeMemoryInterpreterView | null;
 }> {
   const quiet =
     args.quietFacts ??
@@ -2155,6 +2212,7 @@ export async function runObservationalMorningBriefInterpreter(args: {
     const extras = await loadMorningBriefCanonicalExtrasV1({
       clerkUserId: args.clerkUserId,
       commitmentId: args.commitmentId,
+      coachedGoals: args.packet.coached_goals,
     });
     const assembled = assembleMorningBriefInterpreterInputFromPacket({
       packet: args.packet,
@@ -2178,14 +2236,63 @@ export async function runObservationalMorningBriefInterpreter(args: {
       };
     }
 
-    const result = await runMorningBriefInterpreterV1({ input: assembled });
+    const userTurns = args.packet.exact_thread.messages
+      .filter((message) => message.sender === "user")
+      .map((message) => message.body.trim())
+      .filter(Boolean);
+    const newest = userTurns[userTurns.length - 1] ?? "";
+    const previous = [...userTurns].reverse().find((body) => body !== newest) ?? "";
+    const queryText = (newest.length >= 24 || !previous ? newest : `${newest}\n${previous}`).slice(0, 1500);
+    const excludeEvidenceIds = args.packet.exact_thread.messages.flatMap((message) => {
+      const id = typeof message.source_id === "string" ? message.source_id.trim() : "";
+      if (!id) return [];
+      return id.includes(":") ? [id] : [`inbound:${id}`, `outbound:${id}`];
+    });
+    const lifetime = await retrieveLifetimeMemory({
+      clerkUserId: args.clerkUserId,
+      mode: "proactive",
+      queryText,
+      excludeEvidenceIds,
+      threadBodies: args.packet.exact_thread.messages.map((message) => message.body),
+      beforeIso: args.packet.message_for.utc_instant ?? null,
+      localDate: args.packet.message_for.local_date,
+    });
+    const input = lifetime.interpreter && lifetime.interpreter.episodes.length > 0
+      ? { ...assembled, lifetime_memory: lifetime.interpreter }
+      : assembled;
+    const result = await runMorningBriefInterpreterV1({ input });
     const meta = buildMorningBriefInterpreterMetadataV1(result.capture);
     if (!result.ok) {
       meta.fallback_brief_used = true;
     }
+    const requestedLifetimeIds = result.brief?.lifetime_evidence_ids ?? [];
+    const selected = selectLifetimeMemoryForWriter({
+      interpreter: lifetime.interpreter,
+      selectedIds: requestedLifetimeIds,
+    });
+    const lifetimeMoveUnavailable = writerLifetimeEvidenceUnavailable({
+      requestedIds: requestedLifetimeIds,
+      supplied: selected,
+    });
+    if (lifetimeMoveUnavailable) meta.fallback_brief_used = true;
+    const morningBrief = !result.brief
+      ? buildLowConfidenceUnknownBriefFromCanonical(input)
+      : lifetimeMoveUnavailable
+        ? withholdCoachingMoveWithoutLifetimeEvidence(result.brief)
+        : result.brief;
     return {
-      morning_brief_interpreter_v1: meta,
-      morning_coaching_brief_v1: result.brief,
+      morning_brief_interpreter_v1: {
+        ...meta,
+        lifetime_memory_retrieval: lifetime.diagnostics,
+        lifetime_memory_for_interpreter: lifetime.interpreter,
+      },
+      morning_coaching_brief_v1: {
+        ...morningBrief,
+        lifetime_evidence_ids: lifetimeMoveUnavailable
+          ? []
+          : (selected?.episodes.map((episode) => episode.evidence_id) ?? []),
+      },
+      lifetime_memory_for_writer: lifetimeMoveUnavailable ? null : selected,
     };
   } catch (e) {
     return {
@@ -2309,6 +2416,9 @@ export async function generateTylerTextOverviewDraftForUser(args: {
 
   const v2Status = await resolveUserFullyOnV2ForCutoverMessaging(clerkUserId);
   if (!v2Status.fullyOnV2) {
+    if (v2Status.reason === "database_failure") {
+      return { ok: false, reason: "upsert_failed", error: "goal_read_failed" };
+    }
     return { ok: false, reason: "not_v2" };
   }
 
@@ -2383,8 +2493,11 @@ export async function generateTylerTextOverviewDraftForUser(args: {
   const modelPacket: MorningRelationshipPacket = args.reconsideration
     ? { ...packet, existing_saved_text: savedTextForFence(args.reconsideration) }
     : packet;
+  const boundaryForEvidence = await readMemoryBoundaryEpoch(clerkUserId);
   const inputEvidence = buildTtoInputEvidence({
     packet: modelPacket,
+    memoryBoundaryEpoch:
+      boundaryForEvidence.ok && !boundaryForEvidence.missing ? boundaryForEvidence.epoch : undefined,
     attemptId: args.reconsideration?.claimOwnerId ?? args.claimOwnerId ?? "initial",
     existingBody: args.reconsideration?.currentBody,
     existingBodySource: args.reconsideration?.expectedBodySource,
@@ -2429,7 +2542,9 @@ export async function generateTylerTextOverviewDraftForUser(args: {
     thread_message_count: modelPacket.exact_thread.messages.length,
     days_since_last_user_response: modelPacket.last_user_response.days_since,
     never_replied: modelPacket.last_user_response.never_replied,
-    has_pending_goal_change: modelPacket.hard_state.pending_goal_change != null,
+    has_pending_goal_change:
+      modelPacket.hard_state.pending_goal_change != null ||
+      (modelPacket.coached_goals ?? []).some((goal) => goal.pending_change != null),
   };
 
   const quietFacts = await resolveQuietRelationshipMechanicalFacts({
@@ -2558,7 +2673,9 @@ export async function generateTylerTextOverviewDraftForUser(args: {
     quietFacts,
   });
   const writerResult = await writeMorningTtoBody({
-    packet,
+    packet: briefMetadataExtra.lifetime_memory_for_writer
+      ? { ...packet, lifetime_memory: briefMetadataExtra.lifetime_memory_for_writer }
+      : packet,
     morningCoachingBrief,
     ...(optionalPatSourceEvidence ? { optionalPatSourceEvidence } : {}),
   });
@@ -2686,6 +2803,14 @@ export async function generateTylerTextOverviewDraftForUser(args: {
       intentional_space: false,
       message_for: modelPacket.message_for,
       morning_relationship_packet_v1: modelPacket,
+      ...proactiveQuestionMetadata({
+        writerBody: writerResult.body,
+        smsBody,
+        questionGoalId: writerResult.question_goal_id,
+        objectiveInquiryGoalId: writerResult.objective_inquiry_goal_id,
+        goals: packet.coached_goals,
+      }),
+      lifetime_evidence_ids_used: writerResult.used_lifetime_evidence_ids,
     },
     ...replaceFinish,
     ...persistProtect, ...scheduledAttach,
@@ -2934,6 +3059,9 @@ export async function generateTylerTextOverviewEveningPreviewForUser(args: {
 
   const v2Status = await resolveUserFullyOnV2ForCutoverMessaging(clerkUserId);
   if (!v2Status.fullyOnV2) {
+    if (v2Status.reason === "database_failure") {
+      return { ok: false, reason: "upsert_failed", error: "goal_read_failed" };
+    }
     return { ok: false, reason: "not_v2" };
   }
 
@@ -3055,8 +3183,11 @@ export async function generateTylerTextOverviewEveningPreviewForUser(args: {
   const modelPacket: MorningRelationshipPacket = args.reconsideration
     ? { ...packet, existing_saved_text: savedTextForFence(args.reconsideration) }
     : packet;
+  const boundaryForEvidence = await readMemoryBoundaryEpoch(clerkUserId);
   const inputEvidence = buildTtoInputEvidence({
     packet: modelPacket,
+    memoryBoundaryEpoch:
+      boundaryForEvidence.ok && !boundaryForEvidence.missing ? boundaryForEvidence.epoch : undefined,
     attemptId: args.reconsideration?.claimOwnerId ?? args.claimOwnerId ?? "initial",
     existingBody: args.reconsideration?.currentBody,
     existingBodySource: args.reconsideration?.expectedBodySource,
@@ -3101,7 +3232,9 @@ export async function generateTylerTextOverviewEveningPreviewForUser(args: {
     thread_message_count: modelPacket.exact_thread.messages.length,
     days_since_last_user_response: packet.last_user_response.days_since,
     never_replied: packet.last_user_response.never_replied,
-    has_pending_goal_change: packet.hard_state.pending_goal_change != null,
+    has_pending_goal_change:
+      packet.hard_state.pending_goal_change != null ||
+      (packet.coached_goals ?? []).some((goal) => goal.pending_change != null),
   };
 
   const quietFacts = await resolveQuietRelationshipMechanicalFacts({
@@ -3235,7 +3368,9 @@ export async function generateTylerTextOverviewEveningPreviewForUser(args: {
     quietFacts,
   });
   const writerResult = await writeMorningTtoBody({
-    packet,
+    packet: briefMetadataExtra.lifetime_memory_for_writer
+      ? { ...packet, lifetime_memory: briefMetadataExtra.lifetime_memory_for_writer }
+      : packet,
     morningCoachingBrief,
     ...(optionalPatSourceEvidence ? { optionalPatSourceEvidence } : {}),
   });
@@ -3280,6 +3415,7 @@ export async function generateTylerTextOverviewEveningPreviewForUser(args: {
     intentional_space: false,
     message_for: modelPacket.message_for,
     morning_relationship_packet_v1: modelPacket,
+    lifetime_evidence_ids_used: writerResult.ok ? writerResult.used_lifetime_evidence_ids : [],
   };
 
   if (!writerResult.ok) {
@@ -3363,7 +3499,16 @@ export async function generateTylerTextOverviewEveningPreviewForUser(args: {
     },
     packetMetadata,
     ...persistEffectiveAskFromPacket(packet),
-    generationMetadataExtra,
+    generationMetadataExtra: {
+      ...generationMetadataExtra,
+      ...proactiveQuestionMetadata({
+        writerBody: writerResult.body,
+        smsBody,
+        questionGoalId: writerResult.question_goal_id,
+        objectiveInquiryGoalId: writerResult.objective_inquiry_goal_id,
+        goals: packet.coached_goals,
+      }),
+    },
     respectProtectedMorningDraft: true,
     ...replaceFinish,
     ...persistProtect, ...scheduledAttach,

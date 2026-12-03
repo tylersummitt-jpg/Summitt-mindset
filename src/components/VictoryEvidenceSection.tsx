@@ -58,7 +58,7 @@ export function VictoryEvidenceSection({ counts }: VictoryEvidenceSectionProps) 
             return (
               <li key={t.label} className={`${vrEvidenceTileBase} ${tone.evidenceTile}`}>
                 <p
-                  className={`font-serif text-4xl font-semibold tabular-nums leading-none sm:text-5xl ${tone.evidenceCount}`}
+                  className={`font-sans text-4xl font-semibold tabular-nums leading-none sm:text-5xl ${tone.evidenceCount}`}
                 >
                   {t.count}
                 </p>

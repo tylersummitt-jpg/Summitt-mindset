@@ -12,6 +12,11 @@ vi.mock("@/lib/supabase-server", () => ({
 
 vi.mock("@/lib/v2-commitment", () => ({
   getActiveCommitment: getActiveCommitmentMock,
+  readActiveCommitments: async (clerkUserId: string) => {
+    const row = await getActiveCommitmentMock(clerkUserId);
+    return { ok: true, commitments: row ? [row] : [] };
+  },
+  reloadOwnedCommitment: async (row: unknown) => row,
 }));
 
 vi.mock("@/lib/v2-guided-resolution", () => ({

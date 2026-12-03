@@ -26,7 +26,7 @@ const toolbarRowClass =
   "flex flex-col items-center gap-3 sm:flex-row sm:items-start sm:gap-6";
 
 /** Shared Add + Edit/Done chrome. `!` tokens beat global `a { color: inherit; text-decoration: none }`. */
-const toolbarActionClass = `${vrAccentLink} inline-flex min-h-11 items-center !text-amber-300 !underline !decoration-amber-500/50 hover:!text-amber-200 hover:!decoration-amber-400/80`;
+const toolbarActionClass = `${vrAccentLink} inline-flex min-h-11 items-center !text-[#FF892E] !underline !decoration-[#FF892E]/50 hover:!text-[#FF892E] hover:!decoration-[#FF892E]/80`;
 
 type VictoryProudMomentsEditChromeProps = {
   addHref: string;
@@ -127,7 +127,7 @@ export function VictoryProudMomentsEditChrome({
       {listHeading ? (
         <>
           {betweenToolbarAndList}
-          <div className="mb-12">
+          <div className="mb-5">
             <h2 className={vrSectionTitle}>{listHeading}</h2>
             {toolbar}
             {listBlock}

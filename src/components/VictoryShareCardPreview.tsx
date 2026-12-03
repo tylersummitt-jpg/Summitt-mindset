@@ -79,11 +79,11 @@ export function VictoryShareCardPreview({ snippet, onClose }: VictoryShareCardPr
       onClick={onClose}
     >
       <div
-        className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-amber-500/30 bg-gradient-to-b from-[#0e131d] to-[#0a0e16] shadow-[0_24px_80px_-24px_rgba(0,0,0,0.9)]"
+        className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-[#FF892E]/30 bg-gradient-to-b from-[#0e131d] to-[#0a0e16] shadow-[0_24px_80px_-24px_rgba(0,0,0,0.9)]"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-start justify-between gap-3 border-b border-amber-500/20 px-4 py-3 sm:px-5">
-          <h2 id="victory-share-title" className="font-serif text-base font-semibold text-stone-50 sm:text-lg">
+        <div className="flex items-start justify-between gap-3 border-b border-[#FF892E]/20 px-4 py-3 sm:px-5">
+          <h2 id="victory-share-title" className="font-sans text-base font-semibold text-stone-50 sm:text-lg">
             Share your Victory Card
           </h2>
           <button
@@ -113,7 +113,7 @@ export function VictoryShareCardPreview({ snippet, onClose }: VictoryShareCardPr
           You choose what to copy or save. Nothing posts from Summitt.
         </p>
 
-        <div className="flex flex-col gap-2 border-t border-amber-500/20 px-4 py-3 sm:flex-row sm:flex-wrap sm:justify-end sm:px-5">
+        <div className="flex flex-col gap-2 border-t border-[#FF892E]/20 px-4 py-3 sm:flex-row sm:flex-wrap sm:justify-end sm:px-5">
           <button
             type="button"
             onClick={handleCopy}
@@ -126,7 +126,7 @@ export function VictoryShareCardPreview({ snippet, onClose }: VictoryShareCardPr
             type="button"
             onClick={handleDownloadImage}
             disabled={exportLoading}
-            className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-sm font-medium text-amber-50 hover:bg-amber-500/20 disabled:opacity-50"
+            className="rounded-lg border border-[#FF892E]/40 bg-[#FF892E]/10 px-4 py-2.5 text-sm font-medium text-white hover:bg-[#FF892E]/20 disabled:opacity-50"
           >
             {exportLoading ? "Preparing image…" : "Save image"}
           </button>
@@ -134,11 +134,11 @@ export function VictoryShareCardPreview({ snippet, onClose }: VictoryShareCardPr
             <p className="self-center text-sm text-emerald-400">Copied.</p>
           ) : null}
           {copyState === "error" ? (
-            <p className="self-center text-sm text-amber-200">
+            <p className="self-center text-sm text-[#FF892E]">
               Couldn&apos;t copy automatically — select the caption above and copy manually.
             </p>
           ) : null}
-          {exportError ? <p className="w-full text-sm text-amber-200">{exportError}</p> : null}
+          {exportError ? <p className="w-full text-sm text-[#FF892E]">{exportError}</p> : null}
         </div>
       </div>
     </div>

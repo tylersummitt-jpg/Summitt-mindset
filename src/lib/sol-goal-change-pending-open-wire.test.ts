@@ -48,7 +48,8 @@ describe("Slice 2 Goal Change pending-open production seam", () => {
 
   it("passes authorization into Sol and guards V3 body after the main lane writer", () => {
     expect(src).toContain("goalChangeConfirmationAuthorization");
-    expect(turn).toContain("goalChangeConfirmationAuthorization: args.goalChangeConfirmationAuthorization ?? null");
+    expect(turn).toContain("args.goalChangeConfirmationAuthorization ?? null");
+    expect(turn).toContain("goalChangeConfirmationAuthorization: goalChangeAuthorization");
     expect(turn).toContain("applyGoalChangeMachineBodySafety");
     const openIdx = src.indexOf("await runSolGoalChangePendingOpenForInbound");
     const v3Idx = src.indexOf("const laneRes = await produceInboundV3RelationshipSms", openIdx);

@@ -46,8 +46,8 @@ export function VictoryCalendarSection({
       />
 
       {selectedDay && heading ? (
-        <div className="mt-8 border-t border-amber-500/20 pt-8">
-          <h3 className="font-serif text-xl font-semibold tracking-tight text-stone-50 sm:text-2xl">
+        <div className="mt-8 border-t border-[#FF892E]/20 pt-8">
+          <h3 className="font-sans text-xl font-semibold tracking-tight text-stone-50 sm:text-2xl">
             {heading}
           </h3>
           <p className={`mt-2 ${vrBodyMuted}`}>{winCountLabel}</p>

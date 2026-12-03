@@ -1,7 +1,7 @@
 import "server-only";
 
 import type { ActiveV2CommitmentRow } from "@/lib/v2-commitment";
-import { getActiveCommitment } from "@/lib/v2-commitment";
+import { readActiveCommitments, reloadOwnedCommitment } from "@/lib/v2-commitment";
 import { EVOLUTION_V1_SURFACED_ACTIONS } from "@/lib/v2-commitment-evolution-engine-v1";
 import { evolutionVictoryRoomNudgeCopy } from "@/lib/v2-evolution-surface-copy";
 import { getPendingResolutionOrNull } from "@/lib/v2-guided-resolution";
@@ -16,13 +16,9 @@ export type VictoryEvolutionNudge = {
   href: string;
 };
 
-export async function loadVictoryEvolutionNudge(args: {
-  clerkUserId: string;
-  commitment?: ActiveV2CommitmentRow | null;
-}): Promise<VictoryEvolutionNudge | null> {
-  const commitment =
-    args.commitment ?? (await getActiveCommitment(args.clerkUserId));
-  if (!commitment) return null;
+async function nudgeForCommitment(
+  commitment: ActiveV2CommitmentRow
+): Promise<VictoryEvolutionNudge | null> {
 
   const pending = getPendingResolutionOrNull(commitment);
   if (pending) return null;
@@ -53,4 +49,25 @@ export async function loadVictoryEvolutionNudge(args: {
     body: copy.body,
     href: EVOLUTION_REVIEW_HREF,
   };
+}
+
+export async function loadVictoryEvolutionNudge(args: {
+  clerkUserId: string;
+  commitment?: ActiveV2CommitmentRow | null;
+}): Promise<VictoryEvolutionNudge | null> {
+  if (args.commitment) {
+    try {
+      return nudgeForCommitment(await reloadOwnedCommitment(args.commitment));
+    } catch {
+      return null;
+    }
+  }
+  const goals = await readActiveCommitments(args.clerkUserId);
+  if (!goals.ok) return null;
+  const nudges: VictoryEvolutionNudge[] = [];
+  for (const commitment of goals.commitments) {
+    const nudge = await nudgeForCommitment(commitment);
+    if (nudge) nudges.push(nudge);
+  }
+  return nudges.length === 1 ? nudges[0]! : null;
 }

@@ -133,7 +133,9 @@ describe("retention intelligence on the admin pages", () => {
     expect(details?.querySelector("summary")?.textContent).toBe("How this works");
     expect(retention.container.textContent).toContain("Copy Complete Facts Report");
     expect(retention.container.textContent).toContain("Generate Report");
-    expect(retention.container.textContent).toContain("Retention cohorts have not been calculated.");
+    expect(retention.container.textContent).toContain(
+      "Milestone retention is in the sections below. A quiet member is not an incident."
+    );
     expect(retention.container.textContent).toContain("Monthly D30");
     expect(retention.container.textContent).toContain("Annual subscribers");
     expect(retention.container.textContent).toContain("Unclassified members");
@@ -189,7 +191,7 @@ describe("retention intelligence on the admin pages", () => {
     expect(text).toContain("Current paying members");
     expect(text).toContain("2500");
     expect(text).toContain("Last 7 days");
-    expect(text).toContain("Retention cohorts have not been calculated.");
+    expect(text).toContain("D30, D60, and D90 cohorts are not available.");
     expect(text).toContain("Paid membership cohorts were not calculated in this snapshot.");
     expect(text).not.toContain("Annual members:");
     expect(text).not.toContain("Unclassified members:");

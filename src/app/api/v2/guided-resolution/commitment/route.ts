@@ -1,11 +1,12 @@
 import { auth } from "@clerk/nextjs/server";
 import { NextResponse } from "next/server";
 import { applyCanonicalGoalChangeWithSeasonMutation } from "@/lib/v2-apply-canonical-goal-change";
-import { getActiveCommitment } from "@/lib/v2-commitment";
+import { reloadOwnedCommitment } from "@/lib/v2-commitment";
 import {
   clearPendingResolution,
   clearPendingResolutionIfExpired,
   getPendingResolutionOrNull,
+  loadPendingCommitmentForMember,
   type V2AppGoalChangePendingPayload,
 } from "@/lib/v2-guided-resolution";
 import { isUnsafeSmsGoalCandidateText } from "@/lib/sms-inbound-safety";
@@ -71,15 +72,26 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: false, error: "unsafe_goal_content" }, { status: 400 });
     }
 
-    let commitment = await getActiveCommitment(userId);
-    if (!commitment?.id) {
+    const found = await loadPendingCommitmentForMember({
+      clerkUserId: userId,
+      kind: "commitment_replace",
+    });
+    if (found.status === "database_failure") {
+      return NextResponse.json({ ok: false, error: "Database error" }, { status: 503 });
+    }
+    if (found.status === "ambiguous") {
+      return NextResponse.json({ ok: false, error: "Choose which goal to update" }, { status: 409 });
+    }
+    if (found.status === "none") {
       return NextResponse.json({ ok: false, error: "No active commitment" }, { status: 404 });
     }
 
+    let commitment = found.commitment;
     await clearPendingResolutionIfExpired(commitment.id, commitment);
-    commitment = (await getActiveCommitment(userId)) ?? commitment;
-    if (!commitment?.id) {
-      return NextResponse.json({ ok: false, error: "No active commitment" }, { status: 404 });
+    try {
+      commitment = await reloadOwnedCommitment(commitment);
+    } catch {
+      return NextResponse.json({ ok: false, error: "Database error" }, { status: 503 });
     }
 
     const pending = getPendingResolutionOrNull(commitment);

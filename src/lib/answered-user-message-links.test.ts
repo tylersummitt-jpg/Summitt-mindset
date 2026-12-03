@@ -45,12 +45,24 @@ const BROOKE_QUESTION = "Did you set alarms at night?";
 const BROOKE_ANSWER = "Absolutely!";
 
 function chain(rows: unknown[] | unknown | null, error: { message: string } | null = null) {
-  const result = { data: error ? null : rows, error };
+  const list = Array.isArray(rows) ? rows : rows ? [rows] : [];
+  const result = {
+    data: error ? null : rows,
+    error,
+    count: error ? null : list.length,
+  };
   const builder = {
     select: () => builder,
     eq: () => builder,
     in: () => builder,
     is: () => builder,
+    or: () => builder,
+    gte: () => builder,
+    lte: () => builder,
+    lt: () => builder,
+    gt: () => builder,
+    range: () => builder,
+    not: () => builder,
     order: () => builder,
     limit: () => builder,
     maybeSingle: () =>
@@ -119,16 +131,43 @@ function setupPacketTables(args: { jobRows?: unknown[]; sendRows?: unknown[] }) 
       case "important_people":
         return chain([]);
       case "v2_commitment": {
-        const priorResult = { data: [], error: null };
+        let savedList = false;
+        const goal = {
+          id: "cmt_morning",
+          clerk_user_id: "user_morning",
+          status: "active",
+          title: "Writing",
+          behavior_statement: "One hour of focused writing each morning",
+          cadence_kind: "daily",
+          created_at: "2026-01-01T12:00:00.000Z",
+          updated_at: "2026-06-01T12:00:00.000Z",
+          started_at: "2026-01-01T12:00:00.000Z",
+          ended_at: null,
+        };
         const builder = {
           select: () => builder,
           eq: () => builder,
-          in: () => builder,
+          in: () => {
+            savedList = true;
+            return builder;
+          },
           is: () => builder,
+          or: () => builder,
+          gte: () => builder,
+          lte: () => builder,
+          lt: () => builder,
+          gt: () => builder,
+          range: () => builder,
+          not: () => builder,
           order: () => builder,
           limit: () => builder,
-          maybeSingle: () => Promise.resolve({ data: activeCommitment(), error: null }),
-          then: (resolve: (v: typeof priorResult) => void) => resolve(priorResult),
+          maybeSingle: () => Promise.resolve({ data: { ...activeCommitment(), status: "active" }, error: null }),
+          then: (resolve: (v: { data: unknown; error: null; count: number }) => void) =>
+            resolve(
+              savedList
+                ? { data: [], error: null, count: 0 }
+                : { data: [goal], error: null, count: 1 }
+            ),
         };
         return builder;
       }

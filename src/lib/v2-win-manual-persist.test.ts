@@ -2,15 +2,24 @@ import fs from "fs";
 import path from "path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { insertMaybeSingle, existingMaybeSingle, fromMock, seasonMaybeSingle, pastLimit, state } =
+const { insertMaybeSingle, existingMaybeSingle, fromMock, seasonMaybeSingle, pastLimit, rpcMock, state } =
   vi.hoisted(() => {
     const insertMaybeSingle = vi.fn();
     const existingMaybeSingle = vi.fn();
     const seasonMaybeSingle = vi.fn();
     const pastLimit = vi.fn();
     const fromMock = vi.fn();
+    const rpcMock = vi.fn();
     const state = { lastInsertRow: null as Record<string, unknown> | null };
-    return { insertMaybeSingle, existingMaybeSingle, fromMock, seasonMaybeSingle, pastLimit, state };
+    return {
+      insertMaybeSingle,
+      existingMaybeSingle,
+      fromMock,
+      seasonMaybeSingle,
+      pastLimit,
+      rpcMock,
+      state,
+    };
   });
 
 vi.mock("server-only", () => ({}));
@@ -18,6 +27,7 @@ vi.mock("server-only", () => ({}));
 vi.mock("@/lib/supabase-server", () => ({
   supabaseServer: {
     from: fromMock,
+    rpc: rpcMock,
   },
 }));
 
@@ -186,6 +196,38 @@ describe("v2-win-manual-persist season ownership", () => {
   });
 });
 
+function recordedRpc(args: {
+  id: string;
+  kind: "goal_win" | "proud_moment";
+  commitmentId?: string | null;
+  outcome?: string;
+  status?: string;
+}) {
+  rpcMock.mockResolvedValue({
+    data: [
+      {
+        outcome: args.outcome ?? "recorded",
+        item_index: 0,
+        result_win_id: args.id,
+        result_occurred_at: "2026-08-01T00:00:00.000Z",
+        result_status: args.status ?? "active",
+        result_win_kind: args.kind,
+        result_commitment_id: args.commitmentId ?? null,
+        result_event_id: null,
+        result_idempotency_key: "manual-key",
+      },
+    ],
+    error: null,
+  });
+}
+
+function lastRpcItem(): Record<string, unknown> {
+  const payload = rpcMock.mock.calls.at(-1)?.[1] as
+    | { p_items?: Array<Record<string, unknown>> }
+    | undefined;
+  return payload?.p_items?.[0] ?? {};
+}
+
 describe("persistManualV2Win", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -213,7 +255,7 @@ describe("persistManualV2Win", () => {
   });
 
   it("persists Overall manual Win with required provenance law", async () => {
-    insertMaybeSingle.mockResolvedValue({ data: { id: "win-overall" }, error: null });
+    recordedRpc({ id: "win-overall", kind: "proud_moment" });
     const r = await persistManualV2Win({
       clerkUserId: "user_1",
       clientRequestId: REQ,
@@ -222,50 +264,38 @@ describe("persistManualV2Win", () => {
       occurredOn: "2026-08-01",
       timeZone: "UTC",
       winKind: "proud_moment",
-      season: null,
     });
     expect(r).toMatchObject({ ok: true, status: "inserted", id: "win-overall" });
-    const row = state.lastInsertRow!;
+    const row = lastRpcItem();
     expect(row.source_type).toBe("manual");
     expect(row.recognition_mode).toBe("user_identified");
-    expect(row.candidate_ordinal).toBe(0);
     expect(row.commitment_id).toBeNull();
-    expect(row.relationship_type).toBe("whole_life");
-    expect(row.win_kind).toBe("proud_moment");
-    expect(row.source_message_sid).toBeNull();
-    expect(row.source_message_id).toBeNull();
-    expect(row.source_event_id).toBeNull();
-    expect(row.supporting_quote).toBeNull();
-    expect(row.why_meaningful).toBeNull();
-    expect(row.model_confidence).toBeNull();
-    expect(row.celebration_appropriate).toBe(false);
-    expect(row.user_expressed_pride).toBe(false);
-    expect(row.identity_related).toBe(false);
-    expect(row.sensitivity_caution).toBe(false);
+    expect(row.kind).toBe("proud_moment");
+    expect(row.attribution).toBe("explicit");
     expect(row.display_title).toBe("Done");
-    expect(row.display_body).toBe("Done");
     expect(row.action_fact).toBe("Done");
-    expect(row.idempotency_key).toBe(`win_v1:manual:user_1:${REQ}`);
-    expect(row.schema_version).toBe("win_v1");
+    expect(rpcMock).toHaveBeenCalledWith(
+      "v2_record_accomplishments",
+      expect.objectContaining({ p_clerk_user_id: "user_1" })
+    );
   });
 
-  it("persists Season-attached manual Win from owned commitment_id", async () => {
-    insertMaybeSingle.mockResolvedValue({ data: { id: "win-season" }, error: null });
+  it("a Proud Moment does not attach to a goal and still allows any date", async () => {
+    recordedRpc({ id: "win-proud", kind: "proud_moment" });
     const r = await persistManualV2Win({
       clerkUserId: "user_1",
       clientRequestId: REQ,
       title: "Lifted",
       details: "Full set",
-      occurredOn: "2026-01-01", // outside season window — still allowed
+      occurredOn: "2026-01-01",
       timeZone: "UTC",
       winKind: "proud_moment",
-      season: { seasonId: "season-1", commitmentId: "c-owned" },
+      commitmentId: "c-owned",
     });
     expect(r.ok).toBe(true);
-    const row = state.lastInsertRow!;
-    expect(row.commitment_id).toBe("c-owned");
-    expect(row.relationship_type).toBe("goal");
-    expect(row.win_kind).toBe("proud_moment");
+    const row = lastRpcItem();
+    expect(row.commitment_id).toBeNull();
+    expect(row.kind).toBe("proud_moment");
     expect(row.display_body).toBe("Full set");
     // No season date-range check in persist path
     const persistSrc = fs.readFileSync(
@@ -275,8 +305,7 @@ describe("persistManualV2Win", () => {
     expect(persistSrc).not.toMatch(/started_at.*occurred|ended_at.*occurred|inside.*season/i);
   });
 
-  it("persists Overall manual Goal Win without coupling kind to season", async () => {
-    insertMaybeSingle.mockResolvedValue({ data: { id: "win-goal-overall" }, error: null });
+  it("refuses a Goal Win that does not name a goal", async () => {
     const r = await persistManualV2Win({
       clerkUserId: "user_1",
       clientRequestId: REQ,
@@ -284,19 +313,13 @@ describe("persistManualV2Win", () => {
       occurredOn: "2026-08-01",
       timeZone: "UTC",
       winKind: "goal_win",
-      season: null,
     });
-    expect(r).toMatchObject({ ok: true, status: "inserted", id: "win-goal-overall" });
-    const row = state.lastInsertRow!;
-    expect(row.source_type).toBe("manual");
-    expect(row.win_kind).toBe("goal_win");
-    expect(row.relationship_type).toBe("whole_life");
-    expect(row.commitment_id).toBeNull();
-    expect(row.source_message_sid).toBeNull();
+    expect(r).toMatchObject({ ok: false, code: "validation" });
+    expect(rpcMock).not.toHaveBeenCalled();
   });
 
-  it("persists Season-attached manual Goal Win with orthogonal kind", async () => {
-    insertMaybeSingle.mockResolvedValue({ data: { id: "win-goal-season" }, error: null });
+  it("persists a Goal Win on the named goal", async () => {
+    recordedRpc({ id: "win-goal", kind: "goal_win", commitmentId: "c-owned" });
     const r = await persistManualV2Win({
       clerkUserId: "user_1",
       clientRequestId: REQ,
@@ -304,13 +327,12 @@ describe("persistManualV2Win", () => {
       occurredOn: "2026-08-01",
       timeZone: "UTC",
       winKind: "goal_win",
-      season: { seasonId: "season-1", commitmentId: "c-owned" },
+      commitmentId: "c-owned",
     });
     expect(r.ok).toBe(true);
-    const row = state.lastInsertRow!;
+    const row = lastRpcItem();
     expect(row.source_type).toBe("manual");
-    expect(row.win_kind).toBe("goal_win");
-    expect(row.relationship_type).toBe("goal");
+    expect(row.kind).toBe("goal_win");
     expect(row.commitment_id).toBe("c-owned");
   });
 
@@ -324,15 +346,11 @@ describe("persistManualV2Win", () => {
       winKind: "mixed" as "goal_win",
     });
     expect(r).toMatchObject({ ok: false, code: "validation" });
-    expect(insertMaybeSingle).not.toHaveBeenCalled();
+    expect(rpcMock).not.toHaveBeenCalled();
   });
 
   it("idempotent same client_request_id returns existing", async () => {
-    insertMaybeSingle.mockResolvedValue({
-      data: null,
-      error: { code: "23505", message: "duplicate key" },
-    });
-    existingMaybeSingle.mockResolvedValue({ data: { id: "win-existing" }, error: null });
+    recordedRpc({ id: "win-existing", kind: "proud_moment", outcome: "replayed" });
     const r = await persistManualV2Win({
       clerkUserId: "user_1",
       clientRequestId: REQ,
@@ -345,14 +363,11 @@ describe("persistManualV2Win", () => {
   });
 
   it("same client_request_id after user Delete returns existing without reactivate update", async () => {
-    insertMaybeSingle.mockResolvedValue({
-      data: null,
-      error: { code: "23505", message: "duplicate key" },
-    });
-    // Hidden row still owns the key — conflict returns id; default mock has no update().
-    existingMaybeSingle.mockResolvedValue({
-      data: { id: "win-hidden-manual" },
-      error: null,
+    recordedRpc({
+      id: "win-hidden-manual",
+      kind: "proud_moment",
+      outcome: "replayed",
+      status: "hidden",
     });
     const r = await persistManualV2Win({
       clerkUserId: "user_1",
@@ -367,24 +382,22 @@ describe("persistManualV2Win", () => {
       path.join(process.cwd(), "src/lib/v2-win-manual-persist.ts"),
       "utf8"
     );
-    const conflictBlock = persistSrc.slice(
-      persistSrc.indexOf("isUniqueViolation"),
-      persistSrc.indexOf("manual_win_persist_failed")
-    );
-    expect(conflictBlock).not.toContain(".update(");
+    expect(persistSrc).not.toContain('.from("v2_win")');
+    expect(persistSrc).not.toContain(".update(");
   });
 
   it("different client_request_id creates distinct keys", async () => {
-    insertMaybeSingle.mockResolvedValue({ data: { id: "w1" }, error: null });
+    recordedRpc({ id: "w1", kind: "proud_moment" });
     await persistManualV2Win({
       clerkUserId: "user_1",
       clientRequestId: REQ,
       title: "One",
       occurredOn: "2026-08-01",
       timeZone: "UTC",
-      winKind: "goal_win",
+      winKind: "proud_moment",
     });
-    const key1 = state.lastInsertRow!.idempotency_key;
+    const key1 = lastRpcItem().accomplishment_id;
+    recordedRpc({ id: "w2", kind: "proud_moment" });
     await persistManualV2Win({
       clerkUserId: "user_1",
       clientRequestId: REQ2,
@@ -393,7 +406,9 @@ describe("persistManualV2Win", () => {
       timeZone: "UTC",
       winKind: "proud_moment",
     });
-    const key2 = state.lastInsertRow!.idempotency_key;
+    const key2 = lastRpcItem().accomplishment_id;
+    expect(key1).toBe(REQ);
+    expect(key2).toBe(REQ2);
     expect(key1).not.toBe(key2);
   });
 });
@@ -449,8 +464,8 @@ describe("manual Win Overall + Season count integration", () => {
       path.join(process.cwd(), "src/lib/v2-win-manual-persist.ts"),
       "utf8"
     );
-    expect(manualSrc).toContain('source_type: "manual"');
-    expect(manualSrc).toContain("candidate_ordinal: 0");
+    expect(manualSrc).toContain('sourceType: "manual"');
+    expect(manualSrc).toContain('recognitionMode: "user_identified"');
     expect(manualSrc).not.toContain("openai-win-recognition");
     expect(manualSrc).not.toContain("persistInboundWinsWithAccountability");
     expect(manualSrc).not.toContain("OpenAI(");

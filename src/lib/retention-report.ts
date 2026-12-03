@@ -4,6 +4,7 @@ import { churnSurveyNotCalculated } from "@/lib/churn-survey-facts";
 import { deletionReasonsNotInReport } from "@/lib/account-deletion/deletion-reason-facts";
 import { youreInVideoNotInReport } from "@/lib/youre-in-video";
 import {
+  productFactsNotInReport,
   RETENTION_NOT_LOADED,
   unreadableRetentionIntelligence,
   type RetentionIntelligence,
@@ -165,6 +166,7 @@ function withStoredSections(intel: RetentionIntelligence): RetentionIntelligence
     );
   const deletionReasons = intel.deletionReasons ?? deletionReasonsNotInReport();
   const youreInVideo = intel.youreInVideo ?? youreInVideoNotInReport();
+  const productFacts = intel.productFacts ?? productFactsNotInReport();
   if (
     monthlyAchievement === intel.monthlyAchievement &&
     annualAchievement === intel.annualAchievement &&
@@ -172,7 +174,8 @@ function withStoredSections(intel: RetentionIntelligence): RetentionIntelligence
     annualMobile === intel.annualMobile &&
     intel.churnSurvey &&
     intel.deletionReasons &&
-    intel.youreInVideo
+    intel.youreInVideo &&
+    intel.productFacts
   ) {
     return intel;
   }
@@ -185,6 +188,7 @@ function withStoredSections(intel: RetentionIntelligence): RetentionIntelligence
     churnSurvey,
     deletionReasons,
     youreInVideo,
+    productFacts,
   };
 }
 

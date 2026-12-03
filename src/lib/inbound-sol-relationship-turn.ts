@@ -4,11 +4,10 @@
  */
 
 import type { ActiveV2CommitmentRow, V2EventRowForAi } from "@/lib/v2-commitment";
+import { supabaseServer } from "@/lib/supabase-server";
 import type { V2InboundGatedDecision } from "@/lib/v2-ai-inbound";
 import type { V2InboundEventType } from "@/lib/v2-sms-accountability";
-import { buildProofMomentForAccountabilityOutcome } from "@/lib/v2-proof-moment";
 import {
-  persistInboundAccountabilityOutcomeEvent,
   type InboundOutcomePersistResult,
   type InboundOutcomePersistSkipReason,
 } from "@/lib/v2-inbound-accountability-outcome-persist";
@@ -21,9 +20,20 @@ import {
   type InboundRelationshipPacket,
 } from "@/lib/inbound-relationship-packet";
 import {
+  alignInboundBriefGoalToSuppliedContext,
   compactInboundSolBriefForTelemetry,
   type InboundCoachingBriefV1,
 } from "@/lib/inbound-sol-coaching-brief";
+import { persistFutureContextChanges } from "@/lib/future-context";
+import {
+  allowedLifetimeEvidenceIds,
+  persistMemoryBoundary,
+  readMemoryBoundaryEpoch,
+  retrieveLifetimeMemory,
+  selectLifetimeMemoryForWriter,
+  writerLifetimeEvidenceUnavailable,
+} from "@/lib/lifetime-memory";
+import { withholdCoachingMoveWithoutLifetimeEvidence } from "@/lib/morning-tto-coaching-brief-v1";
 import {
   INBOUND_SOL_INTERPRETER_MODEL,
   INBOUND_SOL_INTERPRETER_REASONING_EFFORT,
@@ -33,6 +43,7 @@ import {
   INBOUND_SOL_WRITER_MODEL,
   INBOUND_SOL_WRITER_REASONING_EFFORT,
   writeInboundSolBody,
+  type InboundSolAccomplishmentFact,
 } from "@/lib/inbound-sol-writer";
 import {
   candidatePhotoTargetWinIdFromPersistResult,
@@ -42,13 +53,31 @@ import {
 } from "@/lib/inbound-photo-request-state";
 import { applyGoalChangeMachineBodySafety } from "@/lib/sol-goal-change-confirmation-guard";
 import type { SolGoalChangeConfirmationAuthorization } from "@/lib/sol-goal-change-confirmation-guard";
-import { shouldPersistSolInboundAccountabilityOutcome } from "@/lib/inbound-sol-persist-advice";
-import { persistSolInboundWins } from "@/lib/inbound-sol-wins";
 import { persistSolInboundUserEvidence } from "@/lib/inbound-sol-user-evidence";
 import { persistSolCoachRelationshipMemory } from "@/lib/inbound-sol-coach-relationship-memory";
 import { applySolInboundOutcomeSideEffects } from "@/lib/inbound-sol-outcome-side-effects";
 import { evaluateInboundSolBlockOnlyReply } from "@/lib/inbound-sol-reply-validate";
 import { applySolAnsweredOpenCoachQuestion } from "@/lib/v2-commitment-sms-thread-memory";
+import { recordAccomplishments } from "@/lib/v2-accomplishment-persist";
+import { displayBodyFromGroundedAction } from "@/lib/v2-win-persist";
+import { occurredAtIsoFromLocalDateKey } from "@/lib/v2-win-manual-persist";
+import { getDateKeyInTimezone } from "@/lib/timezone";
+import {
+  loadAcceptedCoachingDecision,
+  saveAcceptedCoachingDecision,
+  stableRequestUuid,
+  ACCEPTED_COACHING_DECISION_VERSION,
+  type AcceptedCoachingDecision,
+} from "@/lib/inbound-sol-accepted-decision";
+import { applyAcceptedGoalChange, capturePendingBinding } from "@/lib/inbound-sol-goal-apply";
+import { runSolGoalChangePendingOpenForInbound } from "@/lib/sol-goal-change-pending-open";
+import { loadCommitmentById } from "@/lib/v2-commitment";
+import { getClerkPublicMetadata } from "@/lib/clerk-rest";
+import { runSolGoalChangeSemanticInterpreter } from "@/lib/sol-goal-change-semantic-interpreter";
+import {
+  buildSolGoalChangeSemanticInputFromPacket,
+  emptySolGoalChangeSemanticResult,
+} from "@/lib/sol-goal-change-semantic";
 import { scheduleInboundMmsD1SemanticClaim } from "@/lib/victory-media/inbound-mms-d1-claim";
 import { scheduleInboundMmsD2cSemanticClaim } from "@/lib/victory-media/inbound-mms-d2c-claim";
 import { isInboundMmsPendingClarificationContext } from "@/lib/victory-media/inbound-mms-d2c-pending-context";
@@ -106,6 +135,8 @@ export type InboundSolRelationshipTurnResult = {
   winResult: PersistRecognizedWinsResult | null;
   photoRequested: boolean;
   candidatePhotoTargetWinId: string | null;
+  /** Validated coached goal the final SMS actually asks about. Null when it does not. */
+  questionGoalId?: string | null;
   forensics: Record<string, unknown>;
 };
 
@@ -147,6 +178,13 @@ export function inboundSolFreshWinInsertProof(args: {
   };
 }
 
+function photoCandidateWinId(winId: string | null): string | null {
+  if (!winId) return null;
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(winId)
+    ? winId
+    : null;
+}
+
 function skippedPersist(skipReason: InboundOutcomePersistSkipReason): InboundOutcomePersistResult {
   return { status: "skipped", skipReason };
 }
@@ -154,7 +192,10 @@ function skippedPersist(skipReason: InboundOutcomePersistSkipReason): InboundOut
 export async function runInboundSolRelationshipTurn(args: {
   clerkUserId: string;
   timezone: string;
-  commitment: ActiveV2CommitmentRow;
+  commitment: ActiveV2CommitmentRow | null;
+  /** When true, goal changes run after accomplishments and use the stored decision. */
+  applyGoalChanges?: boolean;
+  onboardingCompleted?: boolean;
   latestInboundText: string;
   messageSid: string;
   recentEventsNewestFirst: V2EventRowForAi[];
@@ -162,6 +203,8 @@ export async function runInboundSolRelationshipTurn(args: {
   classifierEventType: V2InboundEventType;
   classifierNormalizedHint: string | null;
   exclusiveLaneOwnsTurn: boolean;
+  /** Ownership token from v2_claim_inbound_member_turn. Absent only outside the cron. */
+  memberTurnToken?: string | null;
   /**
    * Texting relationship-exit phrases. Sol still judges the opt-out hold.
    * Accountability, wins, evidence, and standing memory do not commit,
@@ -174,6 +217,8 @@ export async function runInboundSolRelationshipTurn(args: {
   /** Current coalesced turn SIDs: split-suppressed + newest claimed job. */
   currentTurnMessageSids?: string[];
   goalChangeConfirmationAuthorization?: SolGoalChangeConfirmationAuthorization | null;
+  /** Server already knows a planned interruption for this turn. */
+  plannedInterruptionKnown?: boolean;
 }): Promise<InboundSolRelationshipTurnResult> {
   const baseForensics: Record<string, unknown> = {
     inbound_sol_interpreter_model: INBOUND_SOL_INTERPRETER_MODEL,
@@ -222,22 +267,144 @@ export async function runInboundSolRelationshipTurn(args: {
     return noSend(`packet_${loaded.error}`);
   }
 
-  const packet = loaded.packet;
+  let packet = loaded.packet;
   const threadHash = hashInboundRelationshipThread(packet.exact_thread.messages);
   baseForensics.inbound_sol_thread_hash = threadHash;
   baseForensics.inbound_sol_historical_evidence_count = packet.historical_evidence.length;
 
-  const interpreted = await runInboundSolBriefInterpreter({ packet });
-  baseForensics.inbound_sol_retry_interpreter = interpreted.capture.retry_occurred;
-  if (!interpreted.ok) {
-    return noSend(`interpreter_${interpreted.error}`, {
-      packet,
-      persistResult: skippedPersist("sol_not_applicable"),
-      forensics: { inbound_sol_retry_interpreter: interpreted.capture.retry_occurred },
+  const stored = await loadAcceptedCoachingDecision(args.messageSid);
+  if (!stored.ok) throw new Error("accepted_decision_read_failed");
+  let decision: AcceptedCoachingDecision = stored.decision ?? {
+    version: ACCEPTED_COACHING_DECISION_VERSION,
+    goal_change: null,
+    goal_request_id: stableRequestUuid(`${args.messageSid}:goal`),
+    brief: null,
+    accomplishment_ids: [],
+  };
+  let persistedRevision: number | null = stored.decision ? (stored.decision.revision ?? 0) : null;
+  const commitDecision = async (
+    next: AcceptedCoachingDecision
+  ): Promise<AcceptedCoachingDecision> => {
+    const saved = await saveAcceptedCoachingDecision({
+      messageSid: args.messageSid,
+      decision: next,
+      expectedRevision: persistedRevision,
+      turnToken: args.memberTurnToken,
     });
+    if (!saved.ok) {
+      throw new Error(
+        saved.error === "conflict" ? "accepted_decision_conflict" : "accepted_decision_write_failed"
+      );
+    }
+    persistedRevision = saved.revision;
+    return { ...next, revision: saved.revision };
+  };
+  if (args.applyGoalChanges === true && decision.goal_change == null) {
+    const goalInput = buildSolGoalChangeSemanticInputFromPacket({
+      packet,
+      canonicalBehaviorStatement:
+        packet.coached_goals.length === 1 ? packet.coached_goals[0]?.statement ?? "" : "",
+      plannedInterruptionKnown: args.plannedInterruptionKnown === true,
+    });
+    const goalInterpreted = await runSolGoalChangeSemanticInterpreter({ input: goalInput });
+    if (!goalInterpreted.ok || !goalInterpreted.result) {
+      decision = { ...decision, goal_change: emptySolGoalChangeSemanticResult() };
+      baseForensics.inbound_sol_goal_interpreter_failed = goalInterpreted.ok
+        ? "missing_result"
+        : goalInterpreted.error;
+    } else {
+      decision = { ...decision, goal_change: goalInterpreted.result };
+    }
+    const objective = decision.goal_change?.goal_change;
+    const objectiveGoalId = objective?.objective_goal_id?.trim() || "";
+    if (objective?.objective_posture && objectiveGoalId && decision.objective_binding === undefined) {
+      const coached = packet.coached_goals.find((goal) => goal.goal_id === objectiveGoalId);
+      const saved = packet.saved_goals.goals.find((goal) => goal.goal_id === objectiveGoalId);
+      const seen = coached ?? saved ?? null;
+      decision = {
+        ...decision,
+        objective_binding: seen
+          ? {
+              goal_id: objectiveGoalId,
+              seen_posture: seen.objective_posture ?? null,
+              seen_text: seen.overarching_objective ?? null,
+            }
+          : null,
+      };
+    }
+    const change = decision.goal_change?.goal_change;
+    if (
+      change &&
+      (change.confirms_existing_pending ||
+        change.rejects_existing_pending ||
+        change.modifies_existing_pending_candidate) &&
+      !Object.prototype.hasOwnProperty.call(decision, "pending_binding")
+    ) {
+      decision = {
+        ...decision,
+        pending_binding: await capturePendingBinding({
+          clerkUserId: args.clerkUserId,
+          semantic: decision.goal_change!,
+        }),
+      };
+    }
+    decision = await commitDecision(decision);
   }
-
-  const brief = interpreted.brief;
+  let brief = decision.brief;
+  if (brief && decision.lifetime_evidence_snapshot && !packet.lifetime_memory) {
+    const boundaryNow = await readMemoryBoundaryEpoch(args.clerkUserId);
+    const blocked = await supabaseServer.rpc("sms_account_deletion_member_blocked", {
+      p_clerk_user_id: args.clerkUserId,
+    });
+    const deletionBlocked = !blocked.error && blocked.data === true;
+    if (brief.inbound.memory_boundary || boundaryNow.withhold || deletionBlocked) {
+      packet = {
+        ...packet,
+        lifetime_memory: null,
+        lifetime_boundary: { persistence: boundaryNow.withhold || deletionBlocked ? "applied" : "failed" },
+      };
+    } else if (!deletionBlocked && boundaryNow.ok && !boundaryNow.withhold) {
+      packet = { ...packet, lifetime_memory: decision.lifetime_evidence_snapshot };
+    }
+  }
+  if (!brief) {
+    const excludeEvidenceIds = packet.exact_thread.messages.flatMap((message) => {
+      const id = typeof message.source_id === "string" ? message.source_id.trim() : "";
+      if (!id) return [];
+      return id.includes(":") ? [id] : [`inbound:${id}`, `outbound:${id}`];
+    });
+    const lifetime = await retrieveLifetimeMemory({
+      clerkUserId: args.clerkUserId,
+      mode: "reactive",
+      queryText: args.latestInboundText.trim().slice(0, 1500),
+      excludeEvidenceIds,
+      threadBodies: packet.exact_thread.messages.map((message) => message.body),
+      localDate: packet.message_for.local_date,
+    });
+    baseForensics.lifetime_memory_retrieval = lifetime.diagnostics;
+    if (lifetime.interpreter && lifetime.interpreter.episodes.length > 0) {
+      packet = { ...packet, lifetime_memory: lifetime.interpreter };
+    }
+    const interpreted = await runInboundSolBriefInterpreter({ packet });
+    baseForensics.inbound_sol_retry_interpreter = interpreted.capture.retry_occurred;
+    if (!interpreted.ok) {
+      return noSend(`interpreter_${interpreted.error}`, {
+        packet,
+        persistResult: skippedPersist("sol_not_applicable"),
+        forensics: { inbound_sol_retry_interpreter: interpreted.capture.retry_occurred },
+      });
+    }
+    brief = alignInboundBriefGoalToSuppliedContext(interpreted.brief, packet.coached_goals);
+    decision = {
+      ...decision,
+      brief,
+      lifetime_evidence_snapshot: packet.lifetime_memory ?? null,
+      accomplishment_ids: brief.inbound.accomplishments.map((_, index) =>
+        stableRequestUuid(`${args.messageSid}:accomplishment:${index}`)
+      ),
+    };
+    decision = await commitDecision(decision);
+  }
   Object.assign(baseForensics, compactInboundSolBriefForTelemetry(brief));
 
   if (brief.inbound.likely_all_proactive_sms_stop === "yes") {
@@ -258,79 +425,262 @@ export async function runInboundSolRelationshipTurn(args: {
   }
 
   const commitment = args.commitment;
-  const goalChangeAuthorization = args.goalChangeConfirmationAuthorization ?? null;
+  let goalChangeAuthorization = args.goalChangeConfirmationAuthorization ?? null;
   const relationshipBoundaryTurn = args.relationshipBoundaryTurn === true;
   if (relationshipBoundaryTurn) {
     baseForensics.inbound_sol_relationship_boundary = true;
   }
 
-  if (!relationshipBoundaryTurn) try {
-    const openQuestionApply = await applySolAnsweredOpenCoachQuestion({
-      commitmentId: commitment.id,
-      clerkUserId: args.clerkUserId,
-      messageSid: args.messageSid,
-      expectedOpenQuestion: packet.hard_state.open_coach_question,
-      answeredQuestion: brief.conversation_continuity.answered_question,
-      canonicalHumanTurnText: packet.latest_inbound_text,
+  const persistResult: InboundOutcomePersistResult = skippedPersist("sol_not_applicable");
+  let goalWinFreshlyInserted = false;
+  let freshGoalWinId: string | null = null;
+  let sawFreshGoalWin = false;
+  let lifeWinFreshlyInserted = false;
+  let photoWinId: string | null = null;
+  let freshLifeWinId: string | null = null;
+  let sawFreshLifeWin = false;
+  const savedAccomplishments: InboundSolAccomplishmentFact[] = [];
+  const unsavedAccomplishments: InboundSolAccomplishmentFact[] = [];
+  const accountabilityQuestionIds = new Set<string>();
+
+  if (args.memberTurnToken) {
+    const held = await supabaseServer.rpc("v2_hold_inbound_member_turn", {
+      p_message_sid: args.messageSid,
+      p_turn_token: args.memberTurnToken,
+      p_renew_seconds: 240,
+      p_expected_clerk_user_id: args.clerkUserId,
     });
-    if (openQuestionApply.ok && openQuestionApply.applied) {
-      baseForensics.inbound_sol_open_question_apply = "applied";
-    } else if (openQuestionApply.ok) {
-      baseForensics.inbound_sol_open_question_apply = openQuestionApply.reason;
-    } else {
-      baseForensics.inbound_sol_open_question_apply = `error:${openQuestionApply.error}`;
-    }
-  } catch (err) {
-    console.warn("[inbound-sol-open-question-apply-failed]", {
-      message_sid: args.messageSid,
-      error: err instanceof Error ? err.message.slice(0, 120) : "unknown",
-    });
-    baseForensics.inbound_sol_open_question_apply = "error";
+    if (held.error || held.data !== true) throw new Error("inbound_turn_lost");
   }
 
-  const advice = shouldPersistSolInboundAccountabilityOutcome({
-    inbound: brief.inbound,
-    messageSid: args.messageSid,
-    commitmentId: commitment.id,
-    hasActiveCommitment: true,
-    exclusiveLaneOwnsTurn: args.exclusiveLaneOwnsTurn,
-    pendingConfirmationConflict: args.pendingConfirmationConflict,
-    recentEventsNewestFirst: args.recentEventsNewestFirst,
-    timezone: packet.message_for.timezone,
-    localDayKey: packet.message_for.local_date,
-    classifierEventType: args.classifierEventType,
-  });
-
-  let persistResult: InboundOutcomePersistResult;
-  if (!advice.persist) {
-    persistResult = skippedPersist(advice.skipReason);
-  } else {
-    const proofMeta = buildProofMomentForAccountabilityOutcome({
-      finalEventType: advice.resolvedEventType,
-      eventsNewestFirst: args.recentEventsNewestFirst,
-      isRepairOutcome: false,
-      userMessageCharCount: args.latestInboundText.trim().length,
-      rawBody: args.latestInboundText,
-    });
-    persistResult = await persistInboundAccountabilityOutcomeEvent({
-      commitmentId: commitment.id,
-      clerkUserId: args.clerkUserId,
-      messageSid: args.messageSid,
-      rawBody: args.latestInboundText,
-      eventType: advice.resolvedEventType,
-      branch: "main",
-      classifierEventType: args.classifierEventType,
-      classifierNormalizedHint: args.classifierNormalizedHint,
-      gatedDecision: args.gatedDecision,
-      liveAccountabilityPromptDetected: false,
-      overrideGatedNoWrite: args.gatedDecision.should_write_outcome_event === false,
-      proofMeta,
-      payloadJson: {
-        source_path: "sms_inbound_sol",
-        sol_accountability_interpretation: brief.inbound.accountability_interpretation,
-        sol_classifier_event_type_unused: args.classifierEventType,
-      },
-    });
+  if (!relationshipBoundaryTurn && !args.exclusiveLaneOwnsTurn) {
+    const inputs = [];
+    for (let index = 0; index < brief.inbound.accomplishments.length; index += 1) {
+      const item = brief.inbound.accomplishments[index];
+      if (!item) continue;
+      const accomplishmentId = decision.accomplishment_ids[index];
+      if (!accomplishmentId) continue;
+      const suppliedGoalCount = packet.coached_goals.length + packet.saved_goals.goals.length;
+      const goalOutcome =
+        item.kind === "goal_win" || item.kind === "missed" || item.kind === "partial";
+      const linkUnresolved =
+        goalOutcome &&
+        suppliedGoalCount > 1 &&
+        item.attribution === "independent" &&
+        item.goal_link !== "named";
+      if (linkUnresolved) {
+        item.goal_id = null;
+        item.outcome = "unclear";
+        item.kind = "not_saved";
+      }
+      const persistable =
+        (item.confidence === "medium" || item.confidence === "high") &&
+        ((item.kind === "goal_win" && item.outcome === "completed") ||
+          (item.kind === "missed" && item.outcome === "missed") ||
+          (item.kind === "partial" && item.outcome === "partial") ||
+          (item.kind === "proud_moment" && item.outcome === "completed"));
+      if (!persistable) continue;
+      if (item.kind !== "proud_moment" && !item.goal_id) continue;
+      const messageDay = getDateKeyInTimezone(loaded.receivedAt, args.timezone);
+      const statedDay =
+        item.occurrence_local_date && item.occurrence_local_date <= messageDay
+          ? item.occurrence_local_date
+          : null;
+      const historical = Boolean(statedDay && statedDay !== messageDay);
+      const occurrenceUnknown = item.attribution === "explicit" && !statedDay;
+      const occurredAt =
+        statedDay != null
+          ? occurredAtIsoFromLocalDateKey(statedDay, args.timezone) ?? loaded.receivedAt.toISOString()
+          : loaded.receivedAt.toISOString();
+      const modelBody = item.display_body?.trim() || "";
+      const groundedBody =
+        !item.existing_win_id &&
+        (item.kind === "goal_win" || item.kind === "proud_moment") &&
+        !modelBody &&
+        item.display_title?.trim() &&
+        item.grounded_action?.trim()
+          ? displayBodyFromGroundedAction(item.grounded_action)
+          : null;
+      inputs.push({
+        kind: item.kind as "goal_win" | "proud_moment" | "missed" | "partial",
+        accomplishmentId,
+        attribution: item.attribution,
+        commitmentId: item.kind === "proud_moment" ? null : item.goal_id,
+        occurredAt,
+        occurrenceLocalDate: statedDay,
+        occurredTimeKnown: statedDay == null && !occurrenceUnknown,
+        actionFact: item.grounded_action,
+        displayTitle: item.display_title,
+        displayBody: modelBody || groundedBody,
+        displayBodyIsArchivalDetail: Boolean(modelBody),
+        whyMeaningful: item.why_meaningful,
+        supportingQuote: item.supporting_quote,
+        sourceType: "sms_inbound" as const,
+        sourceMessageSid: args.messageSid,
+        recognitionMode: item.recognition_mode,
+        questionSourceMessageSid:
+          item.attribution === "accountability_reply" ? item.question_source_message_sid : null,
+        questionAskedAt: item.attribution === "accountability_reply" ? item.question_asked_at : null,
+        existingWinId: item.existing_win_id,
+      });
+    }
+    if (inputs.length > 0) {
+      const saved = await recordAccomplishments({
+        clerkUserId: args.clerkUserId,
+        items: inputs,
+        turn: args.memberTurnToken
+          ? { messageSid: args.messageSid, token: args.memberTurnToken }
+          : null,
+      });
+      if (saved.status === "failed" || saved.status === "invalid_response") {
+        throw new Error("accomplishment_persistence_failed");
+      }
+      if (saved.status === "rejected") {
+        for (const source of inputs) {
+          unsavedAccomplishments.push({
+            kind: source.kind,
+            goal_id: source.commitmentId,
+          });
+        }
+      }
+      if (saved.status === "completed") {
+        for (const item of saved.items) {
+          const source = inputs[item.index];
+          if (!source) continue;
+          const fact = {
+            kind: source.kind,
+            goal_id: source.commitmentId,
+          };
+          const fresh = item.status === "recorded" || item.status === "outcome_recorded";
+          const replayed = item.status === "replayed";
+          if (item.status === "rejected" || item.status === "failed") {
+            unsavedAccomplishments.push(fact);
+            continue;
+          }
+          if (!fresh && !replayed) continue;
+          savedAccomplishments.push(fact);
+          if (fresh && source.kind === "goal_win" && item.status === "recorded") {
+            goalWinFreshlyInserted = true;
+            if (item.winId) {
+              if (sawFreshGoalWin) freshGoalWinId = null;
+              else {
+                sawFreshGoalWin = true;
+                freshGoalWinId = item.winId;
+              }
+            }
+          }
+          if (fresh && source.kind === "proud_moment" && item.status === "recorded" && item.winId) {
+            lifeWinFreshlyInserted = true;
+            if (sawFreshLifeWin) freshLifeWinId = null;
+            else {
+              sawFreshLifeWin = true;
+              freshLifeWinId = item.winId;
+            }
+          }
+          const outcomeDay = getDateKeyInTimezone(new Date(source.occurredAt), args.timezone);
+          const reportDay = getDateKeyInTimezone(loaded.receivedAt, args.timezone);
+          if (
+            item.eventId &&
+            source.commitmentId &&
+            source.attribution !== "explicit" &&
+            outcomeDay === reportDay &&
+            (source.kind === "goal_win" || source.kind === "missed" || source.kind === "partial")
+          ) {
+            const applied = decision.consequences_applied ?? [];
+            if (!applied.includes(source.accomplishmentId)) {
+              const eventType =
+                source.kind === "goal_win" ? "user_yes" : source.kind === "missed" ? "user_no" : "user_partial";
+              const effects = await applySolInboundOutcomeSideEffects({
+                commitmentId: source.commitmentId,
+                persistResult: {
+                  status: replayed ? "duplicate" : "inserted",
+                  eventType,
+                  eventId: item.eventId,
+                  idempotencyKey: source.accomplishmentId,
+                  overrideGatedNoWrite: false,
+                },
+              });
+              const needsBlocker = eventType === "user_no" || eventType === "user_partial";
+              const effectsSucceeded =
+                effects.recomputed === true &&
+                (needsBlocker
+                  ? effects.blockerCaptureSet === eventType
+                  : effects.blockerCaptureSet == null);
+              if (!effectsSucceeded) throw new Error("outcome_side_effects_incomplete");
+              decision = await commitDecision({
+                ...decision,
+                consequences_applied: [...applied, source.accomplishmentId],
+              });
+            }
+          }
+          if (
+            brief.inbound.pending_photo_relation.relation === "current_turn_win" &&
+            source.kind !== "missed" &&
+            item.winId &&
+            source.actionFact &&
+            source.actionFact === brief.inbound.pending_photo_relation.target_grounded_action
+          ) {
+            if (fresh) photoWinId = photoWinId ? null : item.winId;
+          }
+          if (
+            fresh &&
+            source.attribution === "accountability_reply" &&
+            source.questionSourceMessageSid &&
+            source.commitmentId
+          ) {
+            const goal = packet.coached_goals.find((row) => row.goal_id === source.commitmentId);
+            const question = goal?.open_question;
+            if (
+              question?.pending &&
+              question.source_message_sid === source.questionSourceMessageSid &&
+              question.asked_at === source.questionAskedAt
+            ) {
+              accountabilityQuestionIds.add(question.source_message_sid);
+              await applySolAnsweredOpenCoachQuestion({
+                commitmentId: source.commitmentId,
+                clerkUserId: args.clerkUserId,
+                messageSid: args.messageSid,
+                expectedOpenQuestion: question,
+                answeredQuestion: {
+                  question: question.text,
+                  answer: packet.latest_inbound_text,
+                },
+                canonicalHumanTurnText: packet.latest_inbound_text,
+              });
+            }
+          }
+        }
+      }
+    }
+    const attemptedIds = new Set(inputs.map((source) => source.accomplishmentId));
+    for (let index = 0; index < brief.inbound.accomplishments.length; index += 1) {
+      const item = brief.inbound.accomplishments[index];
+      const accomplishmentId = decision.accomplishment_ids[index];
+      if (!item || !accomplishmentId || attemptedIds.has(accomplishmentId)) continue;
+      unsavedAccomplishments.push({
+        kind: item.kind,
+        goal_id: item.kind === "proud_moment" ? null : item.goal_id,
+      });
+    }
+    const answered = brief.conversation_continuity.answered_question;
+    if (answered && answered !== "unknown" && commitment) {
+      const named = packet.coached_goals.find(
+        (goal) =>
+          goal.open_question?.text === answered.question &&
+          goal.open_question.source_message_sid &&
+          !accountabilityQuestionIds.has(goal.open_question.source_message_sid)
+      );
+      if (named?.open_question) {
+        await applySolAnsweredOpenCoachQuestion({
+          commitmentId: named.goal_id,
+          clerkUserId: args.clerkUserId,
+          messageSid: args.messageSid,
+          expectedOpenQuestion: named.open_question,
+          answeredQuestion: answered,
+          canonicalHumanTurnText: packet.latest_inbound_text,
+        });
+      }
+    }
   }
 
   baseForensics.inbound_sol_persist_status = persistResult.status;
@@ -348,51 +698,81 @@ export async function runInboundSolRelationshipTurn(args: {
     baseForensics.inbound_truth_persist_succeeded_before_writer = false;
   }
 
-  const sideEffects = await applySolInboundOutcomeSideEffects({
-    commitmentId: commitment.id,
-    persistResult,
-  });
-  baseForensics.inbound_sol_memory_recomputed = sideEffects.recomputed;
-  baseForensics.inbound_sol_blocker_capture_pending = sideEffects.blockerCaptureSet;
+  baseForensics.inbound_sol_memory_recomputed = goalWinFreshlyInserted || lifeWinFreshlyInserted;
+  baseForensics.inbound_sol_blocker_capture_pending = null;
 
-  let winResult: PersistRecognizedWinsResult | null = null;
-  const persistedUserYes =
-    (persistResult.status === "inserted" || persistResult.status === "duplicate") &&
-    persistResult.eventType === "user_yes";
+  const winResult: PersistRecognizedWinsResult | null = photoWinId
+    ? {
+        attempted: 1,
+        persisted: 1,
+        conflicts: 0,
+        failed: 0,
+        allDurable: true,
+        wins: [
+          {
+            ordinal: 0,
+            id: photoWinId,
+            status: "inserted",
+            idempotency_key: null,
+          },
+        ],
+      }
+    : null;
+  const persistedUserYes = goalWinFreshlyInserted;
 
-  if (!relationshipBoundaryTurn) try {
-    winResult = await persistSolInboundWins({
-      persistResult,
-      inbound: brief.inbound,
-      inboundText: args.latestInboundText,
+  if (args.applyGoalChanges === true && !relationshipBoundaryTurn) {
+    const onboarded =
+      args.onboardingCompleted ??
+      (await getClerkPublicMetadata(args.clerkUserId)).onboardingCompleted === true;
+    goalChangeAuthorization = await applyAcceptedGoalChange({
       clerkUserId: args.clerkUserId,
       messageSid: args.messageSid,
-      commitmentId: commitment.id,
-      occurredAtIso: loaded.receivedAt.toISOString(),
-      effectiveAsk: packet.current_goal.text,
-      behaviorStatement: commitment.behavior_statement,
+      inboundText: args.latestInboundText,
+      decision,
+      onboardingCompleted: onboarded,
+      timezone: args.timezone,
+      plannedInterruptionKnown: args.plannedInterruptionKnown === true,
+      turn: args.memberTurnToken
+        ? { messageSid: args.messageSid, token: args.memberTurnToken }
+        : null,
     });
-    if (winResult) {
-      baseForensics.inbound_sol_win_persisted = winResult.persisted;
-      baseForensics.inbound_sol_win_attempted = winResult.attempted;
-    } else {
-      baseForensics.inbound_sol_win_persisted = 0;
+    const storedIntent = decision.goal_change?.goal_change.intent;
+    if (
+      decision.goal_change &&
+      (storedIntent === "temporary_adjustment" ||
+        storedIntent === "possible_saved_replace" ||
+        decision.goal_change.goal_change.reverts_active_temporary_overlay)
+    ) {
+      const namedId = decision.goal_change.goal_change.goal_id;
+      const named = namedId
+        ? await loadCommitmentById({ clerkUserId: args.clerkUserId, commitmentId: namedId })
+        : { ok: true as const, commitment: args.commitment };
+      if (!named.ok) throw new Error("goal_read_failed");
+      if (named.commitment) {
+        const opened = await runSolGoalChangePendingOpenForInbound({
+          clerkUserId: args.clerkUserId,
+          commitment: named.commitment,
+          inboundRaw: args.latestInboundText,
+          messageSid: args.messageSid,
+          plannedInterruptionKnown: args.plannedInterruptionKnown === true,
+          timezone: args.timezone,
+          semanticResult: decision.goal_change,
+        });
+        goalChangeAuthorization = opened.authorization;
+      }
     }
-  } catch (err) {
-    console.warn("[inbound-sol-win-persist-failed]", {
-      message_sid: args.messageSid,
-      error: err instanceof Error ? err.message.slice(0, 120) : "unknown",
-    });
-    baseForensics.inbound_sol_win_persisted = 0;
   }
 
-  if (!relationshipBoundaryTurn) try {
+  if (!relationshipBoundaryTurn && !brief.inbound.memory_boundary) try {
     const evidencePersist = await persistSolInboundUserEvidence({
       clerkUserId: args.clerkUserId,
       messageSid: args.messageSid,
       latestInboundText: packet.latest_inbound_text,
       occurredAtIso: loaded.receivedAt.toISOString(),
       durableUserEvidence: brief.inbound.durable_user_evidence,
+      turn: args.memberTurnToken
+        ? { messageSid: args.messageSid, token: args.memberTurnToken }
+        : null,
     });
     baseForensics.inbound_sol_durable_user_evidence_persist_status = evidencePersist.status;
   } catch (err) {
@@ -407,10 +787,19 @@ export async function runInboundSolRelationshipTurn(args: {
   baseForensics.inbound_sol_coach_relationship_memory_old_item_count =
     oldMemoryItems.length;
   if (!relationshipBoundaryTurn) try {
+    const standingChanges = brief.inbound.memory_boundary
+      ? {
+          add: [],
+          delete: brief.inbound.coach_relationship_memory_changes?.delete ?? [],
+        }
+      : brief.inbound.coach_relationship_memory_changes;
     const memoryPersist = await persistSolCoachRelationshipMemory({
       clerkUserId: args.clerkUserId,
-      changes: brief.inbound.coach_relationship_memory_changes,
+      changes: standingChanges,
       oldItems: oldMemoryItems,
+      turn: args.memberTurnToken
+        ? { messageSid: args.messageSid, token: args.memberTurnToken }
+        : null,
     });
     baseForensics.inbound_sol_coach_relationship_memory_persist_status =
       memoryPersist.status;
@@ -438,6 +827,33 @@ export async function runInboundSolRelationshipTurn(args: {
     baseForensics.inbound_sol_coach_relationship_memory_persist_status = "failed";
   }
 
+  if (!relationshipBoundaryTurn) {
+    const allowedGoalIds = new Set<string>();
+    for (const goal of packet.coached_goals) allowedGoalIds.add(goal.goal_id);
+    for (const goal of packet.saved_goals.goals) allowedGoalIds.add(goal.goal_id);
+    try {
+      const futurePersist = await persistFutureContextChanges({
+        clerkUserId: args.clerkUserId,
+        messageSid: args.messageSid,
+        learnedAtIso: loaded.receivedAt.toISOString(),
+        changes: brief.inbound.memory_boundary && brief.inbound.future_context_changes
+          ? { remember: [], update: [], close: brief.inbound.future_context_changes.close }
+          : brief.inbound.future_context_changes,
+        allowedGoalIds,
+        turn: args.memberTurnToken
+          ? { messageSid: args.messageSid, token: args.memberTurnToken }
+          : null,
+      });
+      baseForensics.inbound_sol_future_context_persist_status = futurePersist.status;
+    } catch (err) {
+      console.warn("[inbound-sol-future-context-persist-failed]", {
+        message_sid: args.messageSid,
+        error: err instanceof Error ? err.message.slice(0, 120) : "unknown",
+      });
+      baseForensics.inbound_sol_future_context_persist_status = "failed";
+    }
+  }
+
   try {
     if (isInboundMmsPendingClarificationContext(packet.pending_media_context)) {
       const d2cTarget = scheduleInboundMmsD2cSemanticClaim({
@@ -463,6 +879,65 @@ export async function runInboundSolRelationshipTurn(args: {
   } catch {
     baseForensics.inbound_sol_d1_claim_scheduled = false;
     baseForensics.inbound_sol_d2c_claim_scheduled = false;
+  }
+
+  const storedReply = decision.outbound_reply;
+  if (storedReply?.body.trim()) {
+    const replayIds = storedReply.lifetime_evidence_ids ?? [];
+    const replayEvidence = selectLifetimeMemoryForWriter({
+      interpreter: decision.lifetime_evidence_snapshot ?? packet.lifetime_memory ?? null,
+      selectedIds: replayIds,
+    });
+    const storedEvidenceMissing = writerLifetimeEvidenceUnavailable({
+      requestedIds: replayIds,
+      supplied: replayEvidence,
+    });
+    const boundaryOnThisTurn = brief.inbound.memory_boundary != null;
+    const safeBoundaryAcknowledgement =
+      storedReply.boundary_acknowledgement === true &&
+      boundaryOnThisTurn &&
+      replayIds.length === 0;
+    if (boundaryOnThisTurn && !safeBoundaryAcknowledgement) {
+      await persistMemoryBoundary({
+        clerkUserId: args.clerkUserId,
+        request: brief.inbound.memory_boundary,
+        requestId: args.messageSid,
+        allowedEvidenceIds: allowedLifetimeEvidenceIds({
+          episodes: decision.lifetime_evidence_snapshot?.episodes,
+          threadSourceIds: packet.exact_thread.messages.flatMap((message) => {
+            const id = typeof message.source_id === "string" ? message.source_id.trim() : "";
+            if (!id) return [];
+            return id.includes(":") ? [id] : [`inbound:${id}`, `outbound:${id}`];
+          }),
+        }),
+        turn: args.memberTurnToken
+          ? { messageSid: args.messageSid, token: args.memberTurnToken }
+          : null,
+      });
+    } else if (
+      safeBoundaryAcknowledgement ||
+      (!boundaryOnThisTurn && !storedEvidenceMissing)
+    ) {
+      return {
+        shouldSend: true,
+        noSendReason: null,
+        body: storedReply.body,
+        packet,
+        brief,
+        persistResult,
+        winResult,
+        photoRequested: storedReply.photo_requested === true,
+        candidatePhotoTargetWinId: storedReply.candidate_photo_win_id,
+        questionGoalId: storedReply.question_goal_id,
+        forensics: {
+          ...baseForensics,
+          inbound_sol_outbound_reused: true,
+          photo_requested: storedReply.photo_requested === true,
+          inbound_sol_body_preview: previewInboundText(storedReply.body),
+          inbound_sol_body_hash: hashInboundText(storedReply.body),
+        },
+      };
+    }
   }
 
   let patSourceEvidence: PatSourceEvidencePacketV1 | null = null;
@@ -495,13 +970,12 @@ export async function runInboundSolRelationshipTurn(args: {
     Object.assign(baseForensics, skippedPatSourceEvidenceForensics());
   }
 
-  const { goalWinFreshlyInserted, lifeWinFreshlyInserted } = inboundSolFreshWinInsertProof({
-    winResult,
-    persistedUserYes,
-  });
-
-  const candidatePhotoTargetWinId = candidatePhotoTargetWinIdFromPersistResult(
-    winResult?.wins
+  const singleFreshWinId =
+    freshGoalWinId && freshLifeWinId ? null : freshGoalWinId ?? freshLifeWinId;
+  const candidatePhotoTargetWinId = photoCandidateWinId(
+    photoWinId ??
+      singleFreshWinId ??
+      candidatePhotoTargetWinIdFromPersistResult(winResult?.wins)
   );
   let photoRequestAllowed = false;
   if (candidatePhotoTargetWinId) {
@@ -550,14 +1024,80 @@ export async function runInboundSolRelationshipTurn(args: {
   }
   baseForensics.photo_request_allowed = photoRequestAllowed;
 
+  const selectedLifetime = selectLifetimeMemoryForWriter({
+    interpreter: packet.lifetime_memory ?? null,
+    selectedIds: brief.lifetime_evidence_ids ?? [],
+  });
+  try {
+    const boundary = await persistMemoryBoundary({
+      clerkUserId: args.clerkUserId,
+      request: brief.inbound.memory_boundary,
+      requestId: args.messageSid,
+      allowedEvidenceIds: allowedLifetimeEvidenceIds({
+        episodes: packet.lifetime_memory?.episodes,
+        threadSourceIds: packet.exact_thread.messages.flatMap((message) => {
+          const id = typeof message.source_id === "string" ? message.source_id.trim() : "";
+          if (!id) return [];
+          return id.includes(":") ? [id] : [`inbound:${id}`, `outbound:${id}`];
+        }),
+      }),
+      turn: args.memberTurnToken
+        ? { messageSid: args.messageSid, token: args.memberTurnToken }
+        : null,
+    });
+    baseForensics.lifetime_memory_boundary_status = boundary;
+    if (boundary === "account_deletion_blocked" || boundary === "applied") {
+      packet = { ...packet, lifetime_memory: null, lifetime_boundary: { persistence: "applied" } };
+    } else if (brief.inbound.memory_boundary) {
+      packet = { ...packet, lifetime_memory: null, lifetime_boundary: { persistence: "failed" } };
+    } else {
+      packet = { ...packet, lifetime_memory: selectedLifetime };
+    }
+  } catch {
+    baseForensics.lifetime_memory_boundary_status = "failed";
+    packet = brief.inbound.memory_boundary
+      ? { ...packet, lifetime_memory: null, lifetime_boundary: { persistence: "failed" } }
+      : { ...packet, lifetime_memory: selectedLifetime };
+  }
+
+  const requestedLifetimeIds = brief.lifetime_evidence_ids ?? [];
+  const suppliedLifetime =
+    packet.lifetime_boundary || !packet.lifetime_memory ? null : packet.lifetime_memory;
+  const lifetimeMoveUnavailable =
+    packet.lifetime_boundary != null ||
+    writerLifetimeEvidenceUnavailable({
+      requestedIds: requestedLifetimeIds,
+      supplied: suppliedLifetime,
+    });
+  const groundedBrief = lifetimeMoveUnavailable
+    ? withholdCoachingMoveWithoutLifetimeEvidence(brief)
+    : brief;
+  const writerBrief = {
+    ...groundedBrief,
+    lifetime_evidence_ids: lifetimeMoveUnavailable
+      ? []
+      : (suppliedLifetime?.episodes.map((episode) => episode.evidence_id) ?? []),
+  };
+  if (args.memberTurnToken) {
+    const held = await supabaseServer.rpc("v2_hold_inbound_member_turn", {
+      p_message_sid: args.messageSid,
+      p_turn_token: args.memberTurnToken,
+      p_renew_seconds: 240,
+      p_expected_clerk_user_id: args.clerkUserId,
+    });
+    if (held.error || held.data !== true) throw new Error("inbound_turn_lost");
+  }
+
   const written = await writeInboundSolBody({
     packet,
-    brief,
+    brief: writerBrief,
     patSourceEvidence,
-    goalChangeConfirmationAuthorization: args.goalChangeConfirmationAuthorization ?? null,
+    goalChangeConfirmationAuthorization: goalChangeAuthorization,
     goalWinFreshlyInserted,
     lifeWinFreshlyInserted,
     photoRequestAllowed,
+    savedAccomplishments,
+    unsavedAccomplishments,
     relationshipExitGuardrails: relationshipBoundaryTurn
       ? buildRelationshipExitLaneGuardrails()
       : null,
@@ -645,6 +1185,31 @@ export async function runInboundSolRelationshipTurn(args: {
     });
   }
 
+  const bodyUnchanged = guarded.body.trim() === written.body.trim();
+  const usedLifetimeEvidenceIds = written.used_lifetime_evidence_ids ?? [];
+  const namedQuestionGoal = bodyUnchanged ? written.question_goal_id : null;
+  const questionGoalId =
+    namedQuestionGoal != null &&
+    packet.coached_goals.some((goal) => goal.goal_id === namedQuestionGoal)
+      ? namedQuestionGoal
+      : null;
+  const finalPhotoRequested = bodyUnchanged && photoRequested;
+  decision = await commitDecision({
+    ...decision,
+    outbound_reply: {
+      body: guarded.body,
+      question_goal_id: questionGoalId,
+      photo_requested: finalPhotoRequested,
+      candidate_photo_win_id: candidatePhotoTargetWinId,
+      ...(bodyUnchanged && !packet.lifetime_boundary && usedLifetimeEvidenceIds.length > 0
+        ? { lifetime_evidence_ids: usedLifetimeEvidenceIds }
+        : {}),
+      ...(packet.lifetime_boundary && usedLifetimeEvidenceIds.length === 0
+        ? { boundary_acknowledgement: true as const }
+        : {}),
+    },
+  });
+
   return {
     shouldSend: true,
     noSendReason: null,
@@ -653,11 +1218,12 @@ export async function runInboundSolRelationshipTurn(args: {
     brief,
     persistResult,
     winResult,
-    photoRequested,
+    photoRequested: finalPhotoRequested,
     candidatePhotoTargetWinId,
+    questionGoalId,
     forensics: {
       ...baseForensics,
-      photo_requested: photoRequested,
+      photo_requested: finalPhotoRequested,
       inbound_sol_body_preview: previewInboundText(guarded.body),
       inbound_sol_body_hash: hashInboundText(guarded.body),
       inbound_sol_reasoning_effort: INBOUND_SOL_WRITER_REASONING_EFFORT,

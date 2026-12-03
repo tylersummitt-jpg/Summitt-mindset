@@ -61,6 +61,8 @@ export const TTO_MANIFEST_DRAFT_PAGE_SIZE = 500 as const;
 export const TTO_MANIFEST_PAGE_SIZE = TTO_MANIFEST_DRAFT_PAGE_SIZE;
 /** Safe chunk size for `.in("clerk_user_id"|"id", …)` lists. */
 export const TTO_MANIFEST_ID_CHUNK_SIZE = 250 as const;
+/** Member ids per latest-generation request. Keeps the filter under request limits. */
+export const TTO_LATEST_GENERATION_USER_CHUNK = 100 as const;
 
 export const TTO_MANIFEST_INCOMPLETE_ERROR_PREFIX = "tto_manifest_incomplete:" as const;
 
@@ -78,7 +80,10 @@ export function requireTtoExactCount(
   return count;
 }
 
-export function chunkIdsForTtoManifestQuery<T>(ids: T[], chunkSize = TTO_MANIFEST_ID_CHUNK_SIZE): T[][] {
+export function chunkIdsForTtoManifestQuery<T>(
+  ids: T[],
+  chunkSize: number = TTO_MANIFEST_ID_CHUNK_SIZE
+): T[][] {
   const unique = [...new Set(ids)];
   const chunks: T[][] = [];
   for (let i = 0; i < unique.length; i += chunkSize) {
@@ -107,11 +112,20 @@ export function mapDbSendSlotToAdminDto(
   if (parsed) return parsed;
   return SMS_DAILY_PRODUCTION_SEND_SLOT;
 }
+export type AudienceActiveGoal = {
+  id: string;
+  behaviorStatement: string;
+};
+
 type SendableAudienceMember = {
   clerkUserId: string;
   phoneNumber: string;
   timezone: string | null;
   preferredName: string | null;
+  /** Every active goal from a completed read. Empty means none. Null means this row was not in that read. */
+  activeGoals: AudienceActiveGoal[] | null;
+  /** Current preference row only. Not a history of earlier schedules. */
+  textingPreferenceNote: string;
 };
 
 const DRAFT_OVERLAY_STATUS_PRIORITY: Record<string, number> = {
@@ -494,14 +508,16 @@ async function fetchCompleteSmsAudienceBaseRows(): Promise<Array<Record<string, 
 
 async function fetchActiveCommitmentsByUserIds(
   clerkUserIds: string[]
-): Promise<Map<string, { clerk_user_id: string; behavior_statement: string | null }>> {
-  const result = new Map<string, { clerk_user_id: string; behavior_statement: string | null }>();
+): Promise<Map<string, AudienceActiveGoal[]>> {
+  const result = new Map<string, AudienceActiveGoal[]>();
   if (clerkUserIds.length === 0) return result;
 
   for (const chunk of chunkIdsForTtoManifestQuery(clerkUserIds)) {
     const { rows } = await paginateExactQueryRows<{
+      id: string;
       clerk_user_id: string;
       behavior_statement: string | null;
+      created_at: string | null;
       status: string;
     }>({
       countUnavailableCode: "commitment_count_unavailable",
@@ -509,17 +525,21 @@ async function fetchActiveCommitmentsByUserIds(
       runPage: async (from, to, withCount) => {
         const { data, error, count } = await supabaseServer
           .from("v2_commitment")
-          .select("clerk_user_id, behavior_statement, status", {
+          .select("id, clerk_user_id, behavior_statement, created_at, status", {
             count: withCount ? "exact" : undefined,
           })
           .eq("status", "active")
           .in("clerk_user_id", chunk)
           .order("clerk_user_id", { ascending: true })
+          .order("created_at", { ascending: true })
+          .order("id", { ascending: true })
           .range(from, to);
         return {
           data: (data ?? null) as Array<{
+            id: string;
             clerk_user_id: string;
             behavior_statement: string | null;
+            created_at: string | null;
             status: string;
           }> | null,
           error,
@@ -529,21 +549,36 @@ async function fetchActiveCommitmentsByUserIds(
     });
 
     for (const row of rows) {
-      if (typeof row.clerk_user_id !== "string") continue;
-      if (result.has(row.clerk_user_id)) {
-        throw ttoManifestIncompleteError(
-          `duplicate_active_commitment:${row.clerk_user_id}`
-        );
-      }
-      result.set(row.clerk_user_id, {
-        clerk_user_id: row.clerk_user_id,
-        behavior_statement:
-          typeof row.behavior_statement === "string" ? row.behavior_statement : null,
+      if (typeof row.clerk_user_id !== "string" || typeof row.id !== "string") continue;
+      const list = result.get(row.clerk_user_id) ?? [];
+      list.push({
+        id: row.id,
+        behaviorStatement:
+          typeof row.behavior_statement === "string" ? row.behavior_statement.trim() : "",
       });
+      result.set(row.clerk_user_id, list);
     }
   }
 
   return result;
+}
+
+function textingPreferenceNote(row: {
+  pause_until?: string | null;
+  pause_indefinite?: boolean | null;
+  weekly_schedule?: unknown;
+} | null): string {
+  if (!row) return "No saved preference row. The current schedule is not recorded here.";
+  const paused =
+    row.pause_indefinite === true ||
+    (typeof row.pause_until === "string" && Number.isFinite(Date.parse(row.pause_until)) && Date.parse(row.pause_until) > Date.now());
+  const savedSchedule = row.weekly_schedule != null;
+  return [
+    paused ? "Paused now." : "Not paused now.",
+    savedSchedule
+      ? "A weekday schedule is saved on the current preference row."
+      : "No weekday schedule is saved. That is the current default, not a history of earlier times.",
+  ].join(" ");
 }
 
 async function fetchPrefsByUserIds(
@@ -556,13 +591,15 @@ async function fetchPrefsByUserIds(
     const { rows } = await paginateExactQueryRows<{
       clerk_user_id: string;
       pause_until: string | null;
+      pause_indefinite: boolean | null;
+      weekly_schedule: unknown;
     }>({
       countUnavailableCode: "preference_count_unavailable",
       truncationCode: "preference_truncated",
       runPage: async (from, to, withCount) => {
         const { data, error, count } = await supabaseServer
           .from("v2_user_sms_comms_preferences")
-          .select("clerk_user_id, pause_until", {
+          .select("clerk_user_id, pause_until, pause_indefinite, weekly_schedule", {
             count: withCount ? "exact" : undefined,
           })
           .in("clerk_user_id", chunk)
@@ -572,6 +609,8 @@ async function fetchPrefsByUserIds(
           data: (data ?? null) as Array<{
             clerk_user_id: string;
             pause_until: string | null;
+            pause_indefinite: boolean | null;
+            weekly_schedule: unknown;
           }> | null,
           error,
           count,
@@ -587,6 +626,8 @@ async function fetchPrefsByUserIds(
       result.set(row.clerk_user_id, {
         clerk_user_id: row.clerk_user_id,
         pause_until: typeof row.pause_until === "string" ? row.pause_until : null,
+        pause_indefinite: row.pause_indefinite === true,
+        weekly_schedule: row.weekly_schedule ?? null,
       } as V2UserSmsCommsPreferencesRow);
     }
   }
@@ -660,7 +701,7 @@ export async function loadSendableTylerTextOverviewAudienceMembers(
     ...new Set(smsEligible.map((row) => row.clerk_user_id as string)),
   ];
 
-  let commitmentsByUserId: Map<string, { clerk_user_id: string; behavior_statement: string | null }>;
+  let commitmentsByUserId: Map<string, AudienceActiveGoal[]>;
   let prefsByUserId: Map<string, V2UserSmsCommsPreferencesRow>;
   let preferredNameByUserId: Map<string, string>;
   try {
@@ -678,17 +719,8 @@ export async function loadSendableTylerTextOverviewAudienceMembers(
   const members: SendableAudienceMember[] = [];
   for (const row of smsEligible) {
     const clerkUserId = row.clerk_user_id as string;
-    const commitment = commitmentsByUserId.get(clerkUserId);
-    if (!commitment) continue;
-    const behavior =
-      typeof commitment.behavior_statement === "string"
-        ? commitment.behavior_statement.trim()
-        : "";
-    if (!behavior) continue;
-    if (
-      !options?.includeCurrentlyPaused &&
-      isPauseActive(prefsByUserId.get(clerkUserId) ?? null, now)
-    ) {
+    const preference = prefsByUserId.get(clerkUserId) ?? null;
+    if (!options?.includeCurrentlyPaused && isPauseActive(preference, now)) {
       continue;
     }
 
@@ -697,6 +729,8 @@ export async function loadSendableTylerTextOverviewAudienceMembers(
       phoneNumber: (row.phone_number as string).trim(),
       timezone: typeof row.timezone === "string" ? row.timezone : null,
       preferredName: preferredNameByUserId.get(clerkUserId) ?? null,
+      activeGoals: commitmentsByUserId.get(clerkUserId) ?? [],
+      textingPreferenceNote: textingPreferenceNote(preference),
     });
   }
 
@@ -709,6 +743,91 @@ export async function loadSendableTylerTextOverviewAudienceMembers(
   return members;
 }
 
+function acceptedSendEvidenceNote(metadata: unknown, found: boolean): string {
+  if (!found) {
+    return "The accepted-send record was not found. That is not proof that no memory was used.";
+  }
+  const record =
+    metadata && typeof metadata === "object" && !Array.isArray(metadata)
+      ? (metadata as Record<string, unknown>)
+      : null;
+  if (!record) return "Not on the send record. Missing metadata is not proof that no memory was used.";
+  const association = record.lifetime_evidence_association;
+  const ids = Array.isArray(record.lifetime_evidence_ids)
+    ? record.lifetime_evidence_ids.filter((id): id is string => typeof id === "string" && id.length > 0)
+    : null;
+  if (association === "tyler_edit") {
+    return "Tyler edited this text. The machine evidence list was not copied onto the send.";
+  }
+  if (association === "recorded_none") return "Recorded as none on the accepted send.";
+  if (association === "recorded_reference" || (ids != null && ids.length > 0)) {
+    return ids && ids.length > 0
+      ? ids.join(", ")
+      : "Recorded as a reference, but the id list could not be read.";
+  }
+  if (ids && ids.length === 0) return "Recorded as none on the accepted send.";
+  return "Not on the send record. Missing metadata is not proof that no memory was used.";
+}
+
+async function loadAcceptedSendEvidenceByDraftId(drafts: DraftDbRow[]): Promise<Map<string, string>> {
+  const notes = new Map<string, string>();
+  const pending: DraftDbRow[] = [];
+  const eventIds: string[] = [];
+  const sids: string[] = [];
+  for (const draft of drafts) {
+    const eventId = draft.source_sms_send_event_id?.trim() ?? "";
+    const sid = draft.twilio_message_sid?.trim() ?? "";
+    if (!eventId && !sid) {
+      notes.set(draft.id, "This text has not been accepted by the provider.");
+      continue;
+    }
+    pending.push(draft);
+    if (eventId) eventIds.push(eventId);
+    else sids.push(sid);
+  }
+  const byId = new Map<string, unknown>();
+  const bySid = new Map<string, unknown>();
+  try {
+    for (let index = 0; index < eventIds.length; index += 80) {
+      const group = [...new Set(eventIds.slice(index, index + 80))];
+      if (group.length === 0) continue;
+      const { data, error } = await supabaseServer.from("sms_send_events").select("id, metadata").in("id", group);
+      if (error) throw error;
+      for (const row of data ?? []) {
+        if (typeof row.id === "string") byId.set(row.id, row.metadata);
+      }
+    }
+    for (let index = 0; index < sids.length; index += 80) {
+      const group = [...new Set(sids.slice(index, index + 80))];
+      if (group.length === 0) continue;
+      const { data, error } = await supabaseServer
+        .from("sms_send_events")
+        .select("message_sid, metadata")
+        .in("message_sid", group);
+      if (error) throw error;
+      for (const row of data ?? []) {
+        if (typeof row.message_sid === "string") bySid.set(row.message_sid, row.metadata);
+      }
+    }
+  } catch {
+    for (const draft of pending) {
+      notes.set(
+        draft.id,
+        "Accepted-send evidence could not be read. That is not proof that no memory was used."
+      );
+    }
+    return notes;
+  }
+  for (const draft of pending) {
+    const eventId = draft.source_sms_send_event_id?.trim() ?? "";
+    const sid = draft.twilio_message_sid?.trim() ?? "";
+    const metadata = eventId ? byId.get(eventId) : bySid.get(sid);
+    const found = eventId ? byId.has(eventId) : bySid.has(sid);
+    notes.set(draft.id, acceptedSendEvidenceNote(metadata, found));
+  }
+  return notes;
+}
+
 function mapAudienceOverlayToAdminRow(args: {
   member: SendableAudienceMember;
   sendSlot: SmsDailySendSlot;
@@ -716,8 +835,13 @@ function mapAudienceOverlayToAdminRow(args: {
   generation: GenerationDbRow | undefined;
   latestGenerationsByKey?: Map<string, LatestGenerationRef>;
   overlayDayKey?: string | null;
+  acceptedSendEvidenceByDraftId?: Map<string, string>;
 }): TylerTextOverviewAdminDraftRow {
   const { member, sendSlot, draft, generation, latestGenerationsByKey, overlayDayKey } = args;
+  const audienceFacts = {
+    activeGoals: member.activeGoals,
+    textingPreferenceNote: member.textingPreferenceNote,
+  };
 
   if (!draft) {
     return {
@@ -744,6 +868,7 @@ function mapAudienceOverlayToAdminRow(args: {
       morningAnchorSent: null,
       morningAnchorBodyPreview: null,
       generationLinkageError: false,
+      ...audienceFacts,
     };
   }
 
@@ -752,6 +877,7 @@ function mapAudienceOverlayToAdminRow(args: {
     generationsById: generation ? new Map([[generation.id, generation]]) : new Map(),
     latestGenerationsByKey,
     audienceByUserId: new Map([[member.clerkUserId, member]]),
+    acceptedSendEvidenceByDraftId: args.acceptedSendEvidenceByDraftId,
   })[0];
 
   const linkageError =
@@ -1161,7 +1287,22 @@ export function mapMorningBriefInterpreterPanel(
     fallbackBriefUsed:
       typeof c.fallback_brief_used === "boolean" ? c.fallback_brief_used : null,
     parsedBrief,
+    lifetimeMemoryRetrieval:
+      c.lifetime_memory_retrieval &&
+      typeof c.lifetime_memory_retrieval === "object" &&
+      !Array.isArray(c.lifetime_memory_retrieval)
+        ? (c.lifetime_memory_retrieval as Record<string, unknown>)
+        : null,
+    lifetimeMemoryForInterpreter:
+      "lifetime_memory_for_interpreter" in c ? c.lifetime_memory_for_interpreter : null,
+    lifetimeMemoryForWriter:
+      "lifetime_memory_for_writer" in c ? c.lifetime_memory_for_writer : null,
   };
+}
+
+function stringIdList(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  return value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
 }
 
 export function mapMorningCoachingBriefFromMetadata(
@@ -1350,6 +1491,8 @@ function mapGenerationToNotebookFields(
   | "messageFor"
   | "morningRelationshipPacketV1"
   | "coachingStack"
+  | "lifetimeEvidenceIdsUsed"
+  | "deliveredLifetimeEvidenceIds"
 > {
   const writerOpenAiMessages = parseWriterOpenAiMessages(generation?.writer_openai_messages);
   const notebookMessageCount = writerOpenAiMessages.length;
@@ -1435,6 +1578,10 @@ function mapGenerationToNotebookFields(
     messageFor: mapMessageForFromMetadata(metadata),
     morningRelationshipPacketV1: mapMorningRelationshipPacketFromMetadata(metadata),
     coachingStack: mapCoachingStackFromMetadata(metadata),
+    lifetimeEvidenceIdsUsed: Object.prototype.hasOwnProperty.call(metadata, "lifetime_evidence_ids_used")
+      ? stringIdList(metadata.lifetime_evidence_ids_used)
+      : null,
+    deliveredLifetimeEvidenceIds: null,
   };
 }
 
@@ -1443,6 +1590,7 @@ export function mapDraftRowsToAdminDto(args: {
   generationsById: Map<string, GenerationDbRow>;
   latestGenerationsByKey?: Map<string, LatestGenerationRef>;
   audienceByUserId?: Map<string, SendableAudienceMember>;
+  acceptedSendEvidenceByDraftId?: Map<string, string>;
 }): TylerTextOverviewAdminDraftRow[] {
   return args.drafts.map((draft) => {
     const generation = args.generationsById.get(draft.current_generation_id);
@@ -1482,6 +1630,7 @@ export function mapDraftRowsToAdminDto(args: {
         typeof draft.source_sms_send_event_id === "string"
           ? draft.source_sms_send_event_id
           : null,
+      acceptedSendEvidenceNote: args.acceptedSendEvidenceByDraftId?.get(draft.id) ?? null,
       reconsiderationRecord: formatReconsiderationRecord(metadata),
       currentBodyToSend: draft.current_body_to_send,
       currentBodySource:
@@ -1495,6 +1644,12 @@ export function mapDraftRowsToAdminDto(args: {
       ...notebookFields,
       ...previewFields,
       ...weeklyPeriodFields,
+      ...(audience
+        ? {
+            activeGoals: audience.activeGoals,
+            textingPreferenceNote: audience.textingPreferenceNote,
+          }
+        : {}),
       latestGenerationId: latest?.id ?? notebookFields.currentGenerationId,
       latestGenerationNumber: latest?.generation_number ?? notebookFields.currentGenerationNumber,
       isLatestGeneration:
@@ -1550,19 +1705,44 @@ async function fetchLatestGenerationsForDrafts(
 
   const clerkUserIds = [...new Set(drafts.map((d) => d.clerk_user_id))];
   const draftForDayKeys = [...new Set(drafts.map((d) => d.draft_for_day_key))];
+  const generationRows: GenerationDbRow[] = [];
 
-  const { data: generationRows, error } = await supabaseServer
-    .from(SMS_DAILY_DRAFT_GENERATIONS_TABLE)
-    .select("id, clerk_user_id, draft_for_day_key, generation_number, send_slot")
-    .in("clerk_user_id", clerkUserIds)
-    .in("draft_for_day_key", draftForDayKeys)
-    .eq("send_slot", sendSlot);
-
-  if (error) {
-    throw new Error(`tyler_text_overview_latest_generations_failed:${error.message}`);
+  for (const chunk of chunkIdsForTtoManifestQuery(
+    clerkUserIds,
+    TTO_LATEST_GENERATION_USER_CHUNK
+  )) {
+    let rows: GenerationDbRow[];
+    try {
+      const page = await paginateExactQueryRows<GenerationDbRow>({
+        countUnavailableCode: "latest_generation_count_unavailable",
+        truncationCode: "latest_generation_truncated",
+        runPage: async (from, to, withCount) => {
+          const { data, error, count } = await supabaseServer
+            .from(SMS_DAILY_DRAFT_GENERATIONS_TABLE)
+            .select("id, clerk_user_id, draft_for_day_key, generation_number, send_slot", {
+              count: withCount ? "exact" : undefined,
+            })
+            .in("clerk_user_id", chunk)
+            .in("draft_for_day_key", draftForDayKeys)
+            .eq("send_slot", sendSlot)
+            .order("id", { ascending: true })
+            .range(from, to);
+          return {
+            data: (data ?? null) as GenerationDbRow[] | null,
+            error,
+            count,
+          };
+        },
+      });
+      rows = page.rows;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "latest_generations_failed";
+      throw new Error(`tyler_text_overview_latest_generations_failed:${message}`);
+    }
+    generationRows.push(...rows);
   }
 
-  return buildLatestGenerationsByKey((generationRows ?? []) as GenerationDbRow[], drafts);
+  return buildLatestGenerationsByKey(generationRows, drafts);
 }
 
 export async function listCurrentTylerTextOverviewDrafts(args?: {
@@ -1622,7 +1802,8 @@ export async function listCurrentTylerTextOverviewDrafts(args?: {
     }
   }
 
-  return mapDraftRowsToAdminDto({ drafts, generationsById, latestGenerationsByKey });
+  const acceptedSendEvidenceByDraftId = await loadAcceptedSendEvidenceByDraftId(drafts);
+  return mapDraftRowsToAdminDto({ drafts, generationsById, latestGenerationsByKey, acceptedSendEvidenceByDraftId });
 }
 
 async function fetchAvailableDraftDayKeys(sendSlot: SmsDailySendSlot): Promise<string[]> {
@@ -2306,6 +2487,7 @@ async function buildScheduledBatchDashboard(args: {
       availableDayKeysPromise,
     ]);
 
+  const acceptedSendEvidenceByDraftId = await loadAcceptedSendEvidenceByDraftId(drafts);
   const draftsByIdentity = new Map<string, DraftDbRow>();
   for (const draft of drafts) {
     draftsByIdentity.set(occurrenceIdentity(draft.clerk_user_id, draft.draft_for_day_key), draft);
@@ -2318,6 +2500,9 @@ async function buildScheduledBatchDashboard(args: {
       phoneNumber: "",
       timezone: occurrence.timeZone || null,
       preferredName: null,
+      activeGoals: null,
+      textingPreferenceNote:
+        "This member was not in the completed audience read, so the texting preference is unavailable.",
     };
     const draft = draftsByIdentity.get(
       occurrenceIdentity(occurrence.clerkUserId, occurrence.memberLocalDate)
@@ -2342,6 +2527,7 @@ async function buildScheduledBatchDashboard(args: {
       draft: matches && draft ? draft : null,
       generation: matches ? generation : undefined,
       latestGenerationsByKey,
+      acceptedSendEvidenceByDraftId,
       overlayDayKey: occurrence.memberLocalDate,
     });
     const generatedDelivery = matches ? generatedDeliveryFromMetadata(generation?.generation_metadata) : null;
@@ -2385,6 +2571,9 @@ async function buildScheduledBatchDashboard(args: {
       phoneNumber: "",
       timezone: null,
       preferredName: null,
+      activeGoals: null,
+      textingPreferenceNote:
+        "This member was not in the completed audience read, so the texting preference is unavailable.",
     };
     const row = mapAudienceOverlayToAdminRow({
       member,
@@ -2392,6 +2581,7 @@ async function buildScheduledBatchDashboard(args: {
       draft,
       generation,
       latestGenerationsByKey,
+      acceptedSendEvidenceByDraftId,
       overlayDayKey: draft.draft_for_day_key,
     });
     historicalRows.push({
@@ -2603,6 +2793,7 @@ export async function listSendableTylerTextOverviewRows(args?: {
     ]);
 
   const { generationsById, missingIds } = generationResult;
+  const acceptedSendEvidenceByDraftId = await loadAcceptedSendEvidenceByDraftId(overlayDrafts);
   const missingGenerationIdSet = new Set(missingIds);
   const generationQueryComplete = true;
 
@@ -2624,6 +2815,7 @@ export async function listSendableTylerTextOverviewRows(args?: {
       draft: overlay,
       generation,
       latestGenerationsByKey,
+      acceptedSendEvidenceByDraftId,
       overlayDayKey: dayKey,
     });
     if (
@@ -3072,6 +3264,7 @@ export async function updateTylerTextOverviewDraftBody(args: {
     [dtoDraft],
     draftSendSlot
   );
+  const acceptedSendEvidenceByDraftId = await loadAcceptedSendEvidenceByDraftId([dtoDraft]);
 
   return {
     ok: true,
@@ -3079,6 +3272,7 @@ export async function updateTylerTextOverviewDraftBody(args: {
       drafts: [dtoDraft],
       generationsById: new Map([[generation.id, generation]]),
       latestGenerationsByKey,
+      acceptedSendEvidenceByDraftId,
     })[0],
   };
 }

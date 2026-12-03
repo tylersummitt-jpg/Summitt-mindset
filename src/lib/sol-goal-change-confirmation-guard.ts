@@ -34,6 +34,31 @@ export type SolGoalChangeConfirmationAuthorization = {
   temporary_expires_at?: string | null;
   temporary_duration_kind?: string | null;
   duration_clarification_required?: boolean;
+  applied_operation?:
+    | "create_active"
+    | "create_saved"
+    | "refine"
+    | "pause"
+    | "complete"
+    | "reactivate"
+    | "delete"
+    | "replace"
+    | null;
+  /** A clear candidate is pending and the member has not chosen which current goal pauses. */
+  outgoing_goal_required?: boolean;
+  /** The operation waiting for confirmation. Not applied. */
+  pending_operation?:
+    | "add_coached"
+    | "save_without_coaching"
+    | "refine"
+    | "pause"
+    | "complete"
+    | "reactivate"
+    | "delete"
+    | "replace"
+    | null;
+  /** applied, pending, needs_choice, or unchanged. The writer must follow this, not the prose of the request. */
+  mutation_result?: "applied" | "pending" | "needs_choice" | "unchanged" | null;
 };
 
 export const SOL_GOAL_CHANGE_CONFIRMATION_UNAUTHORIZED: SolGoalChangeConfirmationAuthorization =
@@ -331,6 +356,26 @@ export function buildAuthorizedAppliedGoalAck(
   authorization: SolGoalChangeConfirmationAuthorization
 ): string {
   const canon = (authorization.canonical_behavior_statement ?? "").trim().replace(/\.+$/, "");
+  const operation = authorization.applied_operation;
+  if (operation === "create_active") {
+    return canon ? `Got it. I'll coach that goal: ${canon}.` : "Got it. I'll coach that goal.";
+  }
+  if (operation === "create_saved") {
+    return canon
+      ? `Got it. I saved that goal without coaching it: ${canon}.`
+      : "Got it. I saved that goal without coaching it.";
+  }
+  if (operation === "refine") {
+    return canon ? `Got it. That goal now reads: ${canon}.` : "Got it. I updated that goal.";
+  }
+  if (operation === "pause") return canon ? `Got it. I paused ${canon}.` : "Got it. I paused that goal.";
+  if (operation === "complete") {
+    return canon ? `Got it. That goal is complete: ${canon}.` : "Got it. That goal is complete.";
+  }
+  if (operation === "reactivate") {
+    return canon ? `Got it. I'm coaching ${canon} again.` : "Got it. I'm coaching that goal again.";
+  }
+  if (operation === "delete") return "Got it. I removed that goal. Your wins stay.";
   if (canon) {
     return `Got it. Your goal going forward is ${canon}.`;
   }

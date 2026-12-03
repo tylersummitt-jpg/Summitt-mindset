@@ -392,7 +392,7 @@ export default function DailyTextsSection() {
                 {pauseSaving ? "Saving…" : paused ? "Resume Daily Texts" : "Pause Daily Texts"}
               </button>
             )}
-            {canTextCoach ? <p className={utBody}>{STILL_TEXT_COACH}</p> : null}
+            {paused && canTextCoach ? <p className={utBody}>{STILL_TEXT_COACH}</p> : null}
             {timedPauseLabel ? (
               <p className={utBody}>A timed pause is still on until {timedPauseLabel}.</p>
             ) : null}

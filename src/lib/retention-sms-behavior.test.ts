@@ -66,7 +66,7 @@ describe("sms behavior facts", () => {
       { clerkUserId: "user_a", atMs: Date.parse(REPLY_AT), signal: "coaching_reply" },
     ]);
     const inbound = result.hits.filter((hit) => hit.signal === "reply").map((hit) => hit.clerkUserId);
-    expect(inbound).toEqual(["user_a", "user_a", "user_b"]);
+    expect(inbound).toEqual(["user_a", "user_b"]);
     expect(JSON.stringify(result.hits)).not.toContain("yes");
     expect(JSON.stringify(result.hits)).not.toContain("STOP");
     expect(JSON.stringify(result.hits)).not.toContain("hello");

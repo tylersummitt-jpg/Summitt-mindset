@@ -184,6 +184,13 @@ function makeChain(handlers: {
     state.payload[col] = val;
     return self;
   });
+  self.or = vi.fn(() => self);
+  self.in = vi.fn(() => self);
+  self.gte = vi.fn(() => self);
+  self.lte = vi.fn(() => self);
+  self.lt = vi.fn(() => self);
+  self.range = vi.fn(() => self);
+  self.not = vi.fn(() => self);
   self.neq = vi.fn((col: string, val: unknown) => {
     state.payload[`neq_${col}`] = val;
     return self;
@@ -225,9 +232,10 @@ vi.mock("@/lib/daily-sms-build", () => ({
   buildDailySmsContent: buildDailySmsContentMock,
 }));
 
-vi.mock("@/lib/morning-tto-relationship-packet", () => ({
-  loadMorningRelationshipPacket: loadMorningPacketMock,
-}));
+vi.mock("@/lib/morning-tto-relationship-packet", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/morning-tto-relationship-packet")>();
+  return { ...actual, loadMorningRelationshipPacket: loadMorningPacketMock };
+});
 
 vi.mock("@/lib/morning-tto-writer", () => ({
   writeMorningTtoBody: writeMorningTtoBodyMock,

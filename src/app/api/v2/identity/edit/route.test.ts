@@ -16,6 +16,10 @@ vi.mock("@/lib/clerk-rest", () => ({
 
 vi.mock("@/lib/v2-commitment", () => ({
   getActiveCommitment: (...args: unknown[]) => getActiveCommitmentMock(...args),
+  readActiveCommitments: async () => {
+    const row = await getActiveCommitmentMock();
+    return { ok: true, commitments: row ? [row] : [] };
+  },
 }));
 
 vi.mock("@/lib/v2-guided-resolution", () => ({

@@ -6,7 +6,8 @@
 
 import { supabaseServer } from "@/lib/supabase-server";
 import { getDateKeyInTimezone } from "@/lib/timezone";
-import { getActiveCommitment } from "@/lib/v2-commitment";
+import { loadCommitmentById } from "@/lib/v2-commitment";
+import { readActiveGoals } from "@/lib/v2-goal-operations";
 import { recordV2WeakNoReplyForSendWindow, type V2SendTimeWindow } from "@/lib/v2-send-time-profile";
 
 const ONE_DAY_MS = 86400000;
@@ -82,8 +83,14 @@ export async function maybeRecordV2WeakNoReplyFromPriorAccountabilityDay(args: {
   const tz = args.timezone;
   const yesterdayKey = getDateKeyInTimezone(new Date(args.now.getTime() - ONE_DAY_MS), tz);
 
-  const commitment = await getActiveCommitment(args.clerkUserId);
-  if (!commitment?.id) return;
+  const goals = await readActiveGoals(args.clerkUserId);
+  if (!goals.ok || goals.goals.length !== 1) return;
+  const loaded = await loadCommitmentById({
+    clerkUserId: args.clerkUserId,
+    commitmentId: goals.goals[0]!.id,
+  });
+  if (!loaded.ok || !loaded.commitment) return;
+  const commitment = loaded.commitment;
 
   const { data: sendRow, error: sendErr } = await supabaseServer
     .from("sms_send_events")

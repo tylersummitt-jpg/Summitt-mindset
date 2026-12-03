@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { NextResponse } from "next/server";
+import { reconcileConfirmedOutboundAcceptance } from "@/lib/operator-sms-qa-view";
 import { supabaseServer } from "@/lib/supabase-server";
 import { getClerkPublicMetadata } from "@/lib/clerk-rest";
 import { checkInboundCoachSmsEligibility } from "@/lib/account-deletion/inbound-coach-send-eligibility";
@@ -47,7 +48,7 @@ import {
   V2_SMS_CONVERSATION_BRAIN_PROMPT_VERSION,
 } from "@/lib/v2-sms-conversation-brain";
 import { getDateKeyInTimezone, resolveUserTimezone } from "@/lib/timezone";
-import { sendSMSChunked, isTwilioReady } from "@/lib/twilio";
+import { sendSMSChunked, isTwilioReady, classifyTwilioSendFailure, lookupTwilioMessageAcceptance } from "@/lib/twilio";
 import {
   buildInboundSmsSafetyReplyBody,
   classifyInboundSmsSafetyTier,
@@ -314,6 +315,12 @@ import {
   type ShouldPersistInboundAccountabilityOutcomeResult,
 } from "@/lib/v2-inbound-accountability-outcome-persist";
 import {
+  enqueueMemberMemoryIndex,
+  processMemberMemoryIndexQueue,
+  readLifetimeBoundaryGate,
+  reconcileMissingMemberMemoryIndex,
+} from "@/lib/lifetime-memory";
+import {
   isInboundSolMainCoachingBranch,
   isLikelyInboundSolMainBeforeHandoff,
   runInboundSolRelationshipTurn,
@@ -355,6 +362,8 @@ import {
   clearBlockerCapturePending,
   exitLowPressureReactivationOnInbound,
   getActiveCommitment,
+  loadCommitmentById,
+  reloadOwnedCommitment,
   getRecentV2EventsForAi,
   isBlockerCapturePendingActive,
   isBlockerCapturePendingExpired,
@@ -362,6 +371,9 @@ import {
   type ActiveV2CommitmentRow,
   type V2AccountabilityOutcome,
 } from "@/lib/v2-commitment";
+import { readActiveGoals } from "@/lib/v2-goal-operations";
+import { isSummittSubscribedFromClerkMetadata } from "@/lib/v2-cutover-gates";
+import { evaluateOutboundSmsForAccountDeletion } from "@/lib/account-deletion/deletion-guards";
 import {
   inboundSignalsCompletion,
   pickNorthStarWriterAttributionFields,
@@ -529,6 +541,7 @@ import {
 import { V3_REFINE_ONLY_GATED } from "@/lib/v3-sms-machine-refine";
 import { coalesceOlderPendingSplitJobsForClaimedJob } from "@/lib/sms-inbound-split-coalesce";
 import {
+  deferCoachJobBurstQuiet,
   deferCoachJobForNewerPendingBurst,
   deferCoachJobForUserInFlight,
   findNewerReadyPendingCoachJobMessageSid,
@@ -546,6 +559,7 @@ import {
 } from "@/lib/sms-opt-out-review-hold";
 
 export const runtime = "nodejs";
+export const maxDuration = 300;
 export const dynamic = "force-dynamic";
 
 /**
@@ -557,8 +571,11 @@ export const dynamic = "force-dynamic";
  */
 const CRON_SECRET = process.env.CRON_SECRET;
 
-const BATCH_SIZE = 5;
+const BATCH_SIZE = 8;
 const MAX_ATTEMPTS = 25;
+const INBOUND_TICK_BUDGET_MS = 240_000;
+const INBOUND_JOB_RESERVE_MS = 45_000;
+const INBOUND_TURN_LEASE_SECONDS = 240;
 const STALE_PROCESSING_MINUTES = 15;
 
 const farFutureIso = () =>
@@ -626,6 +643,7 @@ type JobRow = {
   last_error: string | null;
   outbound_message_sid: string | null;
   created_at?: string;
+  member_turn_token?: string | null;
 };
 
 async function northStarGatePersistBodyAsync(
@@ -1890,29 +1908,32 @@ function finalVoiceSkipLastError(
 async function repairOutboundSidWithoutSentAt(): Promise<number> {
   const { data: rows, error } = await supabaseServer
     .from("sms_inbound_coach_jobs")
-    .select("message_sid")
+    .select("message_sid, clerk_user_id, outbound_message_sid, status")
     .not("outbound_message_sid", "is", null)
     .is("sent_at", null)
-    .neq("status", AWAITING_SMS_OPT_OUT_REVIEW_STATUS)
+    .in("status", ["provider_uncertain", "sending"])
     .limit(25);
 
   if (error || !rows?.length) return 0;
 
   let n = 0;
   for (const r of rows) {
-    const { error: upErr } = await supabaseServer
-      .from("sms_inbound_coach_jobs")
-      .update({
-        status: "sent",
-        sent_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-        last_error: null,
-      })
-      .eq("message_sid", r.message_sid);
-    if (!upErr) n += 1;
+    const messageSid = typeof r.message_sid === "string" ? r.message_sid : "";
+    const clerkUserId = typeof r.clerk_user_id === "string" ? r.clerk_user_id : "";
+    const outboundSid = typeof r.outbound_message_sid === "string" ? r.outbound_message_sid.trim() : "";
+    if (!messageSid || !clerkUserId || !outboundSid) continue;
+    const lookup = await lookupTwilioMessageAcceptance(outboundSid);
+    if (lookup.result !== "accepted" || !lookup.acceptedAt) continue;
+    const reconciled = await reconcileConfirmedOutboundAcceptance({
+      messageSid,
+      clerkUserId,
+      outboundMessageSid: outboundSid,
+      acceptedAt: lookup.acceptedAt,
+    });
+    if (reconciled === "reconciled") n += 1;
   }
   if (n > 0) {
-    console.log("[sms-inbound-coach] repaired partial send finalization", { count: n });
+    console.log("[sms-inbound-coach] reconciled confirmed provider acceptance", { count: n });
   }
   return n;
 }
@@ -1921,23 +1942,6 @@ async function reclaimStaleJobs(nowIso: string): Promise<void> {
   const staleCutoff = new Date(
     Date.now() - STALE_PROCESSING_MINUTES * 60 * 1000
   ).toISOString();
-
-  const { error: e1 } = await supabaseServer
-    .from("sms_inbound_coach_jobs")
-    .update({
-      status: "failed",
-      last_error: "stale_processing_reclaimed",
-      next_retry_at: nowIso,
-      updated_at: nowIso,
-    })
-    .eq("status", "processing")
-    .is("sent_at", null)
-    .is("outbound_message_sid", null)
-    .lt("updated_at", staleCutoff);
-
-  if (e1) {
-    console.error("[sms-inbound-coach] stale processing reclaim error", e1);
-  }
 
   const { error: e2 } = await supabaseServer
     .from("sms_inbound_coach_jobs")
@@ -1959,9 +1963,8 @@ async function reclaimStaleJobs(nowIso: string): Promise<void> {
   const { error: e3 } = await supabaseServer
     .from("sms_inbound_coach_jobs")
     .update({
-      status: "needs_manual_review",
-      last_error:
-        "stale_sending_no_outbound_sid: possible Twilio delivery unknown; operator verify before resetting",
+      status: "provider_uncertain",
+      last_error: "provider_outcome_uncertain",
       next_retry_at: farFutureIso(),
       updated_at: nowIso,
     })
@@ -2041,6 +2044,14 @@ type InboundOutcomePersistOrchestrationArgs = {
 async function tryPersistInboundAccountabilityOutcomeBeforeSend(
   args: InboundOutcomePersistOrchestrationArgs
 ): Promise<InboundOutcomePersistResult> {
+  const activeForOutcome = await readActiveGoals(args.userId);
+  if (
+    !activeForOutcome.ok ||
+    activeForOutcome.goals.length !== 1 ||
+    activeForOutcome.goals[0]?.id !== args.commitment.id
+  ) {
+    return { status: "skipped", skipReason: "sol_not_applicable" };
+  }
   const laneExclusion =
     args.laneExclusion ?? laneExclusionFromGatedMode(args.gatedDecision.mode);
 
@@ -2385,27 +2396,49 @@ async function processV2NormalInboundOutcome(
   const recentEvents = await getRecentV2EventsForAi(commitment.id);
   let inboundContextPacketThreadTelemetry: BriefThreadBuildTelemetry | null = null;
   let inboundContextPacketBuildFailed = false;
-  let inboundRelationshipMemoryPacket: ReturnType<typeof slimMemoryPacketForFacts>;
-  try {
-    const fullInboundMemoryPacket = await buildSmsRelationshipMemoryPacket({
-      exactThreadPath: "inbound",
-      clerkUserId: userId,
-      commitmentId: commitment.id,
-      timezone,
-    });
-    inboundContextPacketThreadTelemetry =
-      fullInboundMemoryPacket.meta.thread_build_telemetry ??
-      fullInboundMemoryPacket.recent_exact_thread_72h.build_telemetry ??
-      null;
-    inboundRelationshipMemoryPacket = slimMemoryPacketForFacts(fullInboundMemoryPacket);
-  } catch (memoryPacketErr) {
-    inboundContextPacketBuildFailed = true;
-    console.warn("[sms-inbound-coach] relationship_memory_packet_failed", {
-      clerk_user_id: userId,
-      commitment_id: commitment.id,
-      message: memoryPacketErr instanceof Error ? memoryPacketErr.message : String(memoryPacketErr),
-    });
-    throw memoryPacketErr;
+  let inboundRelationshipMemoryPacket: ReturnType<typeof slimMemoryPacketForFacts> = {
+    latest_open_question: null,
+    open_question_expected_answer_type: null,
+    open_question_pending: false,
+    last_outbound_full_body: null,
+    latest_answer_after_open_question: null,
+  } as ReturnType<typeof slimMemoryPacketForFacts>;
+  let legacyRelationshipPacketReady = false;
+  const solLikelyBeforeLegacyPacket = isLikelyInboundSolMainBeforeHandoff({
+    relationshipExitLaneActive: relationshipExitLaneActiveEarly,
+    identityEditLaneActive: identityEditLaneActiveEarly,
+    commitmentChangeIntentLikely: false,
+    conversationBrainControlTurnActive: false,
+  });
+  async function ensureLegacyRelationshipMemoryPacket(): Promise<boolean> {
+    if (legacyRelationshipPacketReady) return true;
+    try {
+      const fullInboundMemoryPacket = await buildSmsRelationshipMemoryPacket({
+        exactThreadPath: "inbound",
+        clerkUserId: userId,
+        commitmentId: commitment.id,
+        timezone,
+      });
+      inboundContextPacketThreadTelemetry =
+        fullInboundMemoryPacket.meta.thread_build_telemetry ??
+        fullInboundMemoryPacket.recent_exact_thread_72h.build_telemetry ??
+        null;
+      inboundRelationshipMemoryPacket = slimMemoryPacketForFacts(fullInboundMemoryPacket);
+      legacyRelationshipPacketReady = true;
+      return true;
+    } catch (memoryPacketErr) {
+      inboundContextPacketBuildFailed = true;
+      console.warn("[sms-inbound-coach] relationship_memory_packet_failed", {
+        clerk_user_id: userId,
+        commitment_id: commitment.id,
+        message: memoryPacketErr instanceof Error ? memoryPacketErr.message : String(memoryPacketErr),
+      });
+      return false;
+    }
+  }
+  if (!solLikelyBeforeLegacyPacket) {
+    const legacyReady = await ensureLegacyRelationshipMemoryPacket();
+    if (!legacyReady) throw new Error("relationship_memory_packet_failed");
   }
 
   let victoryBackgroundFacts: V3VictoryBackgroundFacts | null = null;
@@ -4455,15 +4488,33 @@ async function processV2NormalInboundOutcome(
       arcWriteOutcomeType === "user_no" ||
       arcWriteOutcomeType === "user_partial");
 
+  const activeGoalReadForBranch = await readActiveGoals(userId);
+  if (!activeGoalReadForBranch.ok) throw new Error(`active_goals_${activeGoalReadForBranch.error}`);
+  const exactlyOneActiveGoal = activeGoalReadForBranch.goals.length === 1;
+  const solOwnsOrdinaryTurn = isInboundSolMainCoachingBranch({
+    normalInboundV3OwnershipEligible: true,
+    relationshipExitLaneActive: relationshipExitSuppressesOrdinaryCoaching,
+    identityEditLaneActive,
+    commitmentChangeHeuristicContext: false,
+    conversationBrainControlTurnActive: conversationBrainControlTurn != null,
+  });
+  if (!solOwnsOrdinaryTurn) {
+    if (await processV2SmsInboundPendingResolution(job, userId, commitment, timezone)) {
+      return;
+    }
+  }
+
   const smsBrainControlEnabled = isV2CentralSmsBrainControlEnabled();
   if (
+    exactlyOneActiveGoal &&
     smsBrainControlEnabled &&
     gatedDecision.should_write_outcome_event &&
     centralSmsTurnShadowStored != null &&
     shouldCentralBrainBlockOutcomeScoring({
       stored: centralSmsTurnShadowStored,
       controlEnabled: smsBrainControlEnabled,
-    })
+    }) &&
+    (await ensureLegacyRelationshipMemoryPacket())
   ) {
     const pivotTetherMachine = buildCentralBrainHumanTetherReply({
       turnPurpose: centralSmsTurnShadowStored.central_turn_purpose,
@@ -4935,7 +4986,11 @@ async function processV2NormalInboundOutcome(
       behaviorStatement: commitment.behavior_statement,
       effectiveAsk: effectiveBehavior,
     });
-    if (activeReplyCtx.should_force_clarification_for_ambiguous_short_reply) {
+    if (
+      exactlyOneActiveGoal &&
+      activeReplyCtx.should_force_clarification_for_ambiguous_short_reply &&
+      (await ensureLegacyRelationshipMemoryPacket())
+    ) {
       const clarificationMachine = buildActiveReplyContextClarificationSms({
         inboundText: userMessage,
         tentativeOutcomeType: arcWriteOutcomeType,
@@ -5406,7 +5461,15 @@ async function processV2NormalInboundOutcome(
         identityEditLaneActive,
       }),
     });
-  } else {
+  } else if (
+    !isInboundSolMainCoachingBranch({
+      normalInboundV3OwnershipEligible: true,
+      relationshipExitLaneActive: relationshipExitSuppressesOrdinaryCoaching,
+      identityEditLaneActive,
+      commitmentChangeHeuristicContext: false,
+      conversationBrainControlTurnActive: conversationBrainControlTurn != null,
+    })
+  ) {
     try {
       const solGoalChangePendingOpen = await runSolGoalChangePendingOpenForInbound({
         clerkUserId: userId,
@@ -5504,10 +5567,13 @@ async function processV2NormalInboundOutcome(
         classifierNormalizedHint: normalizedHint ?? null,
         exclusiveLaneOwnsTurn: textingSoftOptOutHoldJudgment,
         relationshipBoundaryTurn: textingSoftOptOutHoldJudgment,
+        memberTurnToken: job.member_turn_token ?? null,
         pendingConfirmationConflict: isSmsInboundPendingResolutionActionable(commitment),
         receivedAt: job.created_at ?? null,
         currentTurnMessageSids: [...splitSuppressedMessageSids, job.message_sid],
         goalChangeConfirmationAuthorization,
+        applyGoalChanges: true,
+        plannedInterruptionKnown: plannedInterruptionActionable,
       });
 
       const solLaneMetadata: Record<string, unknown> = {
@@ -5770,7 +5836,10 @@ async function processV2NormalInboundOutcome(
         .maybeSingle();
 
       const solThreadMemory: InboundCoachReplyThreadMemoryContext = {
-        commitmentId: commitment.id,
+        commitmentId:
+          inboundReplyBody.trim() === (solTurn.body ?? "").trim()
+            ? (solTurn.questionGoalId ?? "")
+            : "",
         expectedAnswerType: null,
         meaningShadow: null,
         photoRequested: solTurn.photoRequested === true,
@@ -10482,6 +10551,7 @@ async function sendSolGoalChangeOwnedPendingInboundReply(args: {
       classifierEventType: classifyV2InboundReply(inboundRaw).eventType,
       classifierNormalizedHint: null,
       exclusiveLaneOwnsTurn: true,
+      memberTurnToken: job.member_turn_token ?? null,
       pendingConfirmationConflict: isSmsInboundPendingResolutionActionable(commitment),
       receivedAt: job.created_at ?? null,
       currentTurnMessageSids: [job.message_sid],
@@ -10712,14 +10782,31 @@ async function processV2SmsInboundPendingResolution(
   timezone: string
 ): Promise<boolean> {
   let c = commitment;
-  const reloaded = await getActiveCommitment(userId);
-  if (reloaded) c = reloaded;
+  const reloaded = await loadCommitmentById({
+    clerkUserId: userId,
+    commitmentId: commitment.id,
+  });
+  if (!reloaded.ok) throw new Error("goal_read_failed");
+  if (reloaded.commitment) c = reloaded.commitment;
+  if (!isSmsInboundPendingResolutionActionable(c)) {
+    const active = await readActiveGoals(userId);
+    if (!active.ok) throw new Error(`active_goals_${active.error}`);
+    const actionable = [];
+    for (const goal of active.goals) {
+      const loaded = await loadCommitmentById({ clerkUserId: userId, commitmentId: goal.id });
+      if (!loaded.ok) throw new Error("goal_read_failed");
+      if (loaded.commitment && isSmsInboundPendingResolutionActionable(loaded.commitment)) {
+        actionable.push(loaded.commitment);
+      }
+    }
+    if (actionable.length === 1 && actionable[0]) c = actionable[0];
+  }
 
   // Write-back clear expired pending BEFORE the actionable early-return so ghost
   // columns cannot linger when inbound decides the pending is no longer actionable.
   const clearedExpired = await clearPendingResolutionIfExpired(c.id, c);
   if (clearedExpired) {
-    c = (await getActiveCommitment(userId)) ?? c;
+    c = await reloadOwnedCommitment(c);
   }
 
   if (!isSmsInboundPendingResolutionActionable(c)) {
@@ -10858,7 +10945,7 @@ async function processV2SmsInboundPendingResolution(
   }
 
   const rawPr = (job.raw_body || "").trim();
-  const cAfter = (await getActiveCommitment(userId)) ?? c;
+  const cAfter = await reloadOwnedCommitment(c);
   const classificationPr = classifyV2InboundReply(rawPr);
   const pendingConfirmationParse = parseSmsConfirmation(rawPr);
   const pendingConfirmationParseReasonText = pendingConfirmationParseReason(pendingConfirmationParse);
@@ -12210,18 +12297,6 @@ async function handleV2SmsInboundCoachJob(
     return;
   }
 
-  if (await processV2SmsInboundPendingResolution(job, userId, c, timezone)) {
-    if (deferredBlockerGate) {
-      logBlockerGateTransactionalHandlerConsumed({
-        job,
-        commitmentId: c.id,
-        handler: "pending_resolution",
-        deferredBlockerGate,
-      });
-    }
-    return;
-  }
-
   if (await processV2ContractProposalConsent(job, userId, c, timezone)) {
     if (deferredBlockerGate) {
       logBlockerGateTransactionalHandlerConsumed({
@@ -12360,6 +12435,8 @@ async function commitAndSendInboundCoachReply(
     })
     .eq("message_sid", job.message_sid)
     .eq("status", "reply_ready")
+    .eq("member_turn_token", job.member_turn_token ?? "")
+    .gt("member_turn_lease_until", new Date().toISOString())
     .select()
     .maybeSingle();
 
@@ -12418,6 +12495,58 @@ async function commitAndSendInboundCoachReply(
     return;
   }
 
+  const storedDecision = await supabaseServer
+    .from("sms_inbound_coach_jobs")
+    .select("accepted_coaching_decision")
+    .eq("message_sid", job.message_sid)
+    .maybeSingle();
+  const acceptedForBoundary = storedDecision.data?.accepted_coaching_decision as
+    | { outbound_reply?: { lifetime_evidence_ids?: unknown; boundary_acknowledgement?: unknown } }
+    | null
+    | undefined;
+  const replyEvidenceIds = Array.isArray(acceptedForBoundary?.outbound_reply?.lifetime_evidence_ids)
+    ? acceptedForBoundary.outbound_reply.lifetime_evidence_ids.filter(
+        (id): id is string => typeof id === "string" && id.includes(":")
+      )
+    : [];
+  const boundary = await readLifetimeBoundaryGate(userId);
+  const boundaryActive = boundary.withhold || boundary.pending;
+  const explicitBoundaryAcknowledgement =
+    acceptedForBoundary?.outbound_reply?.boundary_acknowledgement === true &&
+    boundary.boundaryMessageSid != null &&
+    boundary.boundaryMessageSid === job.message_sid &&
+    replyEvidenceIds.length === 0;
+  const boundaryReadFailed = !boundary.ok && !boundary.missing;
+  if (
+    (boundaryActive && !explicitBoundaryAcknowledgement) ||
+    (replyEvidenceIds.length > 0 && boundaryReadFailed)
+  ) {
+    await supabaseServer
+      .from("sms_inbound_coach_jobs")
+      .update({
+        status: "needs_manual_review",
+        updated_at: new Date().toISOString(),
+        last_error: "lifetime_boundary_blocks_unsent_reply",
+      })
+      .eq("message_sid", job.message_sid)
+      .eq("status", "sending");
+    return;
+  }
+
+  const turnToken = job.member_turn_token;
+  if (turnToken) {
+    const { data: stillOwner } = await supabaseServer
+      .from("sms_inbound_coach_jobs")
+      .update({ updated_at: new Date().toISOString() })
+      .eq("message_sid", job.message_sid)
+      .eq("status", "sending")
+      .eq("member_turn_token", turnToken)
+      .gt("member_turn_lease_until", new Date().toISOString())
+      .select("message_sid")
+      .maybeSingle();
+    if (!stillOwner) return;
+  }
+
   console.log("[sms-inbound-coach] sending sms", job.message_sid);
   let sendResult;
   try {
@@ -12458,6 +12587,20 @@ async function commitAndSendInboundCoachReply(
       });
       return;
     }
+    if (classifyTwilioSendFailure(sendErr) === "uncertain") {
+      let uncertain = supabaseServer
+        .from("sms_inbound_coach_jobs")
+        .update({
+          status: "provider_uncertain",
+          last_error: "provider_outcome_uncertain",
+          updated_at: new Date().toISOString(),
+        })
+        .eq("message_sid", job.message_sid)
+        .eq("status", "sending");
+      if (turnToken) uncertain = uncertain.eq("member_turn_token", turnToken);
+      await uncertain;
+      return;
+    }
     throw sendErr;
   }
 
@@ -12476,7 +12619,17 @@ async function commitAndSendInboundCoachReply(
     .eq("status", "sending");
 
   if (sidErr) {
-    throw new Error(`outbound_message_sid persist failed: ${sidErr.message}`);
+    await supabaseServer
+      .from("sms_inbound_coach_jobs")
+      .update({
+        status: "provider_uncertain",
+        outbound_message_sid: sid,
+        last_error: "provider_accepted_persist_incomplete",
+        updated_at: new Date().toISOString(),
+      })
+      .eq("message_sid", job.message_sid)
+      .eq("status", "sending");
+    return;
   }
 
   try {
@@ -12507,7 +12660,45 @@ async function commitAndSendInboundCoachReply(
     .eq("status", "sending");
 
   if (finalErr) {
-    throw new Error(`sent_at finalization failed: ${finalErr.message}`);
+    await supabaseServer
+      .from("sms_inbound_coach_jobs")
+      .update({
+        status: "provider_uncertain",
+        outbound_message_sid: sid,
+        last_error: "provider_accepted_persist_incomplete",
+        updated_at: new Date().toISOString(),
+      })
+      .eq("message_sid", job.message_sid)
+      .eq("status", "sending");
+    return;
+  }
+
+  try {
+    const stored = await supabaseServer
+      .from("sms_inbound_coach_jobs")
+      .select("accepted_coaching_decision, reply_body")
+      .eq("message_sid", job.message_sid)
+      .maybeSingle();
+    const decision = stored.data?.accepted_coaching_decision as
+      | { outbound_reply?: { body?: unknown; lifetime_evidence_ids?: unknown } }
+      | null;
+    const reply = decision?.outbound_reply;
+    const ids = Array.isArray(reply?.lifetime_evidence_ids)
+      ? reply.lifetime_evidence_ids.filter((id): id is string => typeof id === "string" && id.includes(":"))
+      : [];
+    const acceptedBody = typeof reply?.body === "string" ? reply.body.trim() : "";
+    if (ids.length > 0 && acceptedBody && acceptedBody === bodyToSend.trim()) {
+      await supabaseServer
+        .from("sms_inbound_coach_jobs")
+        .update({ delivered_lifetime_evidence: { lifetime_evidence_ids: ids } })
+        .eq("message_sid", job.message_sid)
+        .eq("clerk_user_id", userId);
+    }
+  } catch (evidenceErr) {
+    console.warn("[sms-inbound-coach] delivered_lifetime_evidence_failed_soft", {
+      message_sid: job.message_sid,
+      message: evidenceErr instanceof Error ? evidenceErr.message.slice(0, 120) : "unknown",
+    });
   }
 
   console.log("[sms-inbound-coach] sms sent", job.message_sid, {
@@ -12669,10 +12860,136 @@ async function processJob(claimedJob: JobRow): Promise<void> {
     return;
   }
 
-  const activeV2Commitment = await getActiveCommitment(userId);
-  if (activeV2Commitment) {
+  if (!isSummittSubscribedFromClerkMetadata(md)) {
+    await markJobFinal({
+      messageSid: job.message_sid,
+      status: "cancelled",
+      lastError: "not_subscribed",
+      nextRetry: farFutureIso(),
+    });
+    return;
+  }
+  const deletion = await evaluateOutboundSmsForAccountDeletion(userId);
+  if (deletion.decision === "lookup_failed") {
+    throw new Error("deletion_lookup_failed");
+  }
+  if (deletion.decision !== "allowed") {
+    await markJobFinal({
+      messageSid: job.message_sid,
+      status: "cancelled",
+      lastError: "account_deleting",
+      nextRetry: farFutureIso(),
+    });
+    return;
+  }
+  const activeGoals = await readActiveGoals(userId);
+  if (!activeGoals.ok) {
+    throw new Error(`active_goals_${activeGoals.error}`);
+  }
+  const onboardingCompleted = md.onboardingCompleted === true;
+  if (!onboardingCompleted && activeGoals.goals.length === 0) {
+    await markJobFinal({
+      messageSid: job.message_sid,
+      status: "cancelled",
+      lastError: "onboarding_incomplete",
+      nextRetry: farFutureIso(),
+    });
+    return;
+  }
+  if (activeGoals.goals.length !== 1) {
+    const rawZero = (job.raw_body || "").trim();
+    if (isAppleMessengerTapbackLine(rawZero)) {
+      await markJobFinal({
+        messageSid: job.message_sid,
+        status: "cancelled",
+        lastError: "imessage_tapback_suppressed",
+        nextRetry: farFutureIso(),
+      });
+      return;
+    }
+    if (await processInboundSmsSafetyShortCircuit(job, userId, null)) {
+      return;
+    }
+    await applyInboundSmsCommsPreferencesFromMessage({
+      clerkUserId: userId,
+      messageSid: job.message_sid,
+      body: rawZero,
+      timezone: resolveUserTimezone(md.timezone),
+    });
     const v2Timezone = resolveUserTimezone(md.timezone);
-    await handleV2SmsInboundCoachJob(job, userId, activeV2Commitment, v2Timezone, splitSuppressedMessageSids);
+    const exitDetection = detectSmsRelationshipExitIntent(rawZero);
+    const exitActive = isRelationshipExitLaneActive({
+      detection: exitDetection,
+      deferToGoalHandoff: shouldDeferRelationshipExitToGoalHandoff({
+        detection: exitDetection,
+        plannedInterruptionActionable: isPlannedInterruptionActionable(
+          detectSmsPlannedInterruption(rawZero)
+        ),
+      }),
+    });
+    const identityActive = isIdentityEditLaneActive({
+      detection: detectSmsIdentityEditIntent(rawZero),
+      relationshipExitLaneActive: exitActive,
+    });
+    const solTurn = await runInboundSolRelationshipTurn({
+      clerkUserId: userId,
+      timezone: v2Timezone,
+      commitment: null,
+      latestInboundText: job.raw_body,
+      messageSid: job.message_sid,
+      recentEventsNewestFirst: [],
+      gatedDecision: exitActive
+        ? applyRelationshipExitGatedOverride(exitDetection)
+        : identityActive
+          ? applyIdentityEditGatedOverride(detectSmsIdentityEditIntent(rawZero))
+          : defaultGatedDecision(
+              "user_partial",
+              activeGoals.goals.length === 0 ? "zero_active_goals" : "multiple_active_goals"
+            ),
+      classifierEventType: "user_partial",
+      classifierNormalizedHint: null,
+      exclusiveLaneOwnsTurn: exitActive || identityActive,
+      relationshipBoundaryTurn: exitActive,
+      memberTurnToken: job.member_turn_token ?? null,
+      pendingConfirmationConflict: false,
+      receivedAt: job.created_at ?? null,
+      applyGoalChanges: true,
+      onboardingCompleted: true,
+    });
+    if (solTurn.shouldSend && solTurn.body?.trim()) {
+      const now = new Date().toISOString();
+      await supabaseServer
+        .from("sms_inbound_coach_jobs")
+        .update({
+          reply_body: solTurn.body.trim(),
+          status: "reply_ready",
+          next_retry_at: now,
+          updated_at: now,
+          last_error: null,
+        })
+        .eq("message_sid", job.message_sid)
+        .eq("status", "processing")
+        .eq("member_turn_token", job.member_turn_token ?? "");
+      const fresh = (await loadJob(job.message_sid)) ?? job;
+      await commitAndSendInboundCoachReply(fresh, userId);
+    } else {
+      await markJobFinal({
+        messageSid: job.message_sid,
+        status: "cancelled",
+        lastError: solTurn.noSendReason ?? "zero_goal_no_send",
+        nextRetry: farFutureIso(),
+      });
+    }
+    return;
+  }
+  const primary = await loadCommitmentById({
+    clerkUserId: userId,
+    commitmentId: activeGoals.goals[0]?.id ?? "",
+  });
+  if (!primary.ok) throw new Error("primary_goal_read_failed");
+  if (primary.commitment) {
+    const v2Timezone = resolveUserTimezone(md.timezone);
+    await handleV2SmsInboundCoachJob(job, userId, primary.commitment, v2Timezone, splitSuppressedMessageSids);
     return;
   }
 
@@ -12706,62 +13023,114 @@ export async function GET(req: Request) {
     repairedPartialSends: 0,
   };
 
-  const nowIso = new Date().toISOString();
+  const tickDeadline = Date.now() + INBOUND_TICK_BUDGET_MS;
 
   stats.repairedPartialSends = await repairOutboundSidWithoutSentAt();
-  await reclaimStaleJobs(nowIso);
+  await reclaimStaleJobs(new Date().toISOString());
 
-  const { data: candidates, error: listErr } = await supabaseServer
-    .from("sms_inbound_coach_jobs")
-    .select("*")
-    .in("status", ["pending", "failed", "reply_ready"])
-    .lte("next_retry_at", nowIso)
-    .lt("attempt_count", MAX_ATTEMPTS)
-    .order("next_retry_at", { ascending: true })
-    .order("created_at", { ascending: false })
-    .limit(BATCH_SIZE);
-
-  if (listErr) {
-    console.error("[sms-inbound-coach] list error", listErr);
-    return NextResponse.json(
-      { ok: false, error: listErr.message },
-      { status: 500 }
-    );
+  async function liveIndependentTurns(): Promise<number | null> {
+    const nowIso = new Date().toISOString();
+    const { data, error } = await supabaseServer
+      .from("sms_inbound_coach_jobs")
+      .select("message_sid")
+      .in("status", ["processing", "generating_reply"])
+      .is("sent_at", null)
+      .is("outbound_message_sid", null)
+      .gt("member_turn_lease_until", nowIso)
+      .limit(BATCH_SIZE);
+    if (error) return null;
+    return data?.length ?? 0;
   }
 
-  stats.scanned = candidates?.length ?? 0;
+  while (Date.now() + INBOUND_JOB_RESERVE_MS < tickDeadline) {
+  const live = await liveIndependentTurns();
+  if (live == null) break;
+  if (live >= BATCH_SIZE) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    continue;
+  }
+  const nowIso = new Date().toISOString();
+  const staleLeaseCutoff = new Date(
+    Date.now() - STALE_PROCESSING_MINUTES * 60 * 1000
+  ).toISOString();
+  const room = BATCH_SIZE - live;
+  const [readyResult, expiredResult] = await Promise.all([
+    supabaseServer
+      .from("sms_inbound_coach_jobs")
+      .select("*")
+      .in("status", ["pending", "failed", "reply_ready"])
+      .lte("next_retry_at", nowIso)
+      .lt("attempt_count", MAX_ATTEMPTS)
+      .order("next_retry_at", { ascending: true })
+      .order("created_at", { ascending: false })
+      .limit(room),
+    supabaseServer
+      .from("sms_inbound_coach_jobs")
+      .select("*")
+      .in("status", ["processing", "generating_reply"])
+      .is("sent_at", null)
+      .is("outbound_message_sid", null)
+      .or(
+        `member_turn_lease_until.lte.${nowIso},and(member_turn_lease_until.is.null,updated_at.lt.${staleLeaseCutoff})`
+      )
+      .order("updated_at", { ascending: true })
+      .limit(room),
+  ]);
 
-  for (const row of candidates ?? []) {
-    const job = row as JobRow;
-
-    const inFlightSid = await findUserInFlightCoachJobMessageSid(
-      job.clerk_user_id,
-      job.message_sid
-    );
-    if (inFlightSid) {
-      await deferCoachJobForUserInFlight({
-        messageSid: job.message_sid,
-        blockingMessageSid: inFlightSid,
-      });
-      console.info("[sms-inbound-coach] inbound_user_in_flight_deferred", {
-        message_sid: job.message_sid,
-        clerk_user_id: job.clerk_user_id,
-        blocking_message_sid: inFlightSid,
-      });
-      continue;
+  if (readyResult.error || expiredResult.error) {
+    const listErr = readyResult.error ?? expiredResult.error;
+    console.error("[sms-inbound-coach] list error", listErr);
+    if (stats.claimed === 0) {
+      return NextResponse.json(
+        { ok: false, error: listErr?.message ?? "list_failed" },
+        { status: 500 }
+      );
     }
+    break;
+  }
+
+  const seen = new Set<string>();
+  const candidates = [...(readyResult.data ?? []), ...(expiredResult.data ?? [])].filter((row) => {
+    const sid = typeof row.message_sid === "string" ? row.message_sid : "";
+    if (!sid || seen.has(sid)) return false;
+    seen.add(sid);
+    return true;
+  }).slice(0, room);
+
+  stats.scanned += candidates.length;
+  if (candidates.length === 0) break;
+
+  const claimedJobs: JobRow[] = [];
+  for (const row of candidates) {
+    if (Date.now() + INBOUND_JOB_RESERVE_MS >= tickDeadline) break;
+    const liveNow = await liveIndependentTurns();
+    if (liveNow == null || liveNow >= BATCH_SIZE) break;
+    const job = row as JobRow;
 
     if (
       job.status === "pending" &&
       typeof job.created_at === "string" &&
       job.created_at.trim()
     ) {
-      const newerSid = await findNewerReadyPendingCoachJobMessageSid({
-        clerkUserId: job.clerk_user_id,
-        messageSid: job.message_sid,
-        createdAt: job.created_at,
-        nowIso,
-      });
+      const newer = await supabaseServer
+        .from("sms_inbound_coach_jobs")
+        .select("message_sid")
+        .eq("clerk_user_id", job.clerk_user_id)
+        .eq("status", "pending")
+        .neq("message_sid", job.message_sid)
+        .gt("created_at", job.created_at)
+        .lte("next_retry_at", nowIso)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (newer.error) {
+        await deferCoachJobBurstQuiet({
+          messageSid: job.message_sid,
+          lastError: "ownership_read_failed",
+        });
+        continue;
+      }
+      const newerSid = typeof newer.data?.message_sid === "string" ? newer.data.message_sid : null;
       if (newerSid) {
         await deferCoachJobForNewerPendingBurst({
           messageSid: job.message_sid,
@@ -12776,27 +13145,55 @@ export async function GET(req: Request) {
       }
     }
 
-    const { data: claimed } = await supabaseServer
-      .from("sms_inbound_coach_jobs")
-      .update({
-        status: "processing",
-        updated_at: new Date().toISOString(),
-      })
-      .eq("message_sid", job.message_sid)
-      .in("status", ["pending", "failed", "reply_ready"])
-      .select()
-      .maybeSingle();
-
-    if (!claimed) {
+    const claimed = await supabaseServer.rpc("v2_claim_inbound_member_turn", {
+      p_message_sid: job.message_sid,
+      p_lease_seconds: INBOUND_TURN_LEASE_SECONDS,
+    });
+    if (claimed.error) {
+      await deferCoachJobBurstQuiet({
+        messageSid: job.message_sid,
+        lastError: "ownership_read_failed",
+      });
+      continue;
+    }
+    const claimRow = (Array.isArray(claimed.data) ? claimed.data[0] : claimed.data) as
+      | { outcome?: string; turn_token?: string | null }
+      | null
+      | undefined;
+    const claimOutcome = claimRow?.outcome ?? "not_claimable";
+    if (claimOutcome === "member_busy") {
+      await deferCoachJobForUserInFlight({
+        messageSid: job.message_sid,
+        blockingMessageSid: job.clerk_user_id,
+      });
+      continue;
+    }
+    if (claimOutcome === "account_deletion_blocked") {
+      await markJobFinal({
+        messageSid: job.message_sid,
+        status: "cancelled",
+        lastError: "account_deleting",
+        nextRetry: farFutureIso(),
+      });
+      continue;
+    }
+    if (claimOutcome !== "claimed" || typeof claimRow?.turn_token !== "string") {
       continue;
     }
 
     stats.claimed += 1;
-    const claimedJob = claimed as JobRow;
-
+    claimedJobs.push({ ...job, status: "processing", member_turn_token: claimRow.turn_token });
+  }
+  if (claimedJobs.length === 0) break;
+  await Promise.all(claimedJobs.map(async (claimedJob) => {
     try {
       await processJob(claimedJob);
       stats.completed += 1;
+      await enqueueMemberMemoryIndex(
+        claimedJob.clerk_user_id,
+        claimedJob.message_sid,
+        claimedJob.created_at ?? null
+      );
     } catch (err) {
       stats.errors += 1;
       const msg =
@@ -12830,10 +13227,10 @@ export async function GET(req: Request) {
           "[sms-inbound-coach] needs_manual_review orphan generating_reply",
           claimedJob.message_sid
         );
-        continue;
+        return;
       }
 
-      await supabaseServer
+      let failureUpdate = supabaseServer
         .from("sms_inbound_coach_jobs")
         .update({
           status: terminal ? "needs_manual_review" : "failed",
@@ -12847,6 +13244,11 @@ export async function GET(req: Request) {
           updated_at: new Date().toISOString(),
         })
         .eq("message_sid", claimedJob.message_sid);
+      if (claimedJob.member_turn_token) {
+        failureUpdate = failureUpdate.eq("member_turn_token", claimedJob.member_turn_token);
+      }
+      failureUpdate = failureUpdate.neq("status", "provider_uncertain").neq("status", "sent");
+      await failureUpdate;
 
       if (terminal) {
         console.error(
@@ -12856,6 +13258,16 @@ export async function GET(req: Request) {
         );
       }
     }
+  }));
+  }
+
+  try {
+    if (Date.now() + 5_000 < tickDeadline) {
+      await reconcileMissingMemberMemoryIndex(4);
+      await processMemberMemoryIndexQueue(2);
+    }
+  } catch {
+    // Indexing is optional and must not change the coaching result.
   }
 
   return NextResponse.json(stats);

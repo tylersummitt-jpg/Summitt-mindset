@@ -282,6 +282,60 @@ export type V2UserSmsCommsPreferencesRead =
  * Distinguishes a missing row from a failed read.
  * Does not insert or update.
  */
+const SCHEDULING_PREFERENCE_CHUNK = 250;
+const SCHEDULING_PREFERENCE_PAGE = 250;
+const SCHEDULING_PREFERENCE_COLUMNS =
+  "clerk_user_id, updated_at, created_at, weekly_schedule, schedule_timezone, pause_indefinite, pause_until, cadence_override, weekend_send_policy";
+
+export type SchedulingPreferenceBulkRead =
+  | { ok: true; rows: Map<string, Record<string, unknown>> }
+  | { ok: false; error: string };
+
+/**
+ * Every requested member is either present or confirmed absent.
+ * A short page, a missing count, or a repeated id fails the whole read.
+ * Callers must not treat that failure as "this member has no schedule."
+ */
+export async function readSchedulingPreferencesByClerkIds(
+  clerkUserIds: string[]
+): Promise<SchedulingPreferenceBulkRead> {
+  const ids = [...new Set(clerkUserIds.map((id) => id.trim()).filter(Boolean))];
+  const rows = new Map<string, Record<string, unknown>>();
+  for (let index = 0; index < ids.length; index += SCHEDULING_PREFERENCE_CHUNK) {
+    const chunk = ids.slice(index, index + SCHEDULING_PREFERENCE_CHUNK);
+    let from = 0;
+    let expected: number | null = null;
+    let received = 0;
+    for (;;) {
+      const { data, error, count } = await supabaseServer
+        .from("v2_user_sms_comms_preferences")
+        .select(SCHEDULING_PREFERENCE_COLUMNS, { count: from === 0 ? "exact" : undefined })
+        .in("clerk_user_id", chunk)
+        .order("clerk_user_id", { ascending: true })
+        .range(from, from + SCHEDULING_PREFERENCE_PAGE - 1);
+      if (error) return { ok: false, error: error.message };
+      if (from === 0) {
+        if (typeof count !== "number") return { ok: false, error: "preference_count_unavailable" };
+        expected = count;
+      }
+      const page = (data ?? []) as Record<string, unknown>[];
+      for (const row of page) {
+        const id = typeof row.clerk_user_id === "string" ? row.clerk_user_id : "";
+        if (!id || rows.has(id)) return { ok: false, error: "preference_read_unstable" };
+        rows.set(id, row);
+      }
+      received += page.length;
+      if (page.length < SCHEDULING_PREFERENCE_PAGE) break;
+      from += SCHEDULING_PREFERENCE_PAGE;
+      if (expected != null && from > expected) return { ok: false, error: "preference_page_overrun" };
+    }
+    if (expected == null || received !== expected) {
+      return { ok: false, error: `preference_truncated:returned=${received}:exact=${expected ?? "null"}` };
+    }
+  }
+  return { ok: true, rows };
+}
+
 export async function readV2UserSmsCommsPreferences(
   clerkUserId: string
 ): Promise<V2UserSmsCommsPreferencesRead> {

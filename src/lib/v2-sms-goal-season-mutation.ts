@@ -54,8 +54,11 @@ export function mapSmsGoalSeasonMutationRpcRow(
       : fallbackOldCommitmentId;
   const newCommitmentId =
     typeof row.new_commitment_id === "string" && row.new_commitment_id.trim()
-      ? row.new_commitment_id
-      : oldCommitmentId;
+      ? row.new_commitment_id.trim()
+      : "";
+  if (!newCommitmentId || row.warning_code === "replay_goal_unresolved") {
+    return { ok: false, code: "replay_goal_unresolved" };
+  }
 
   // Prefer RPC-reported action; saved-goal law maps legacy same_season_sync truth to new_chapter.
   void seasonMode;

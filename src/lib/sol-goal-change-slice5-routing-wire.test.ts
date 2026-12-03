@@ -97,11 +97,11 @@ describe("Slice 5 first-turn Goal Change routing", () => {
   });
 
   it("5: existing pending remains exclusive Slice 3; pending-open must not duplicate", () => {
-    const handleStart = src.indexOf("async function handleV2SmsInboundCoachJob");
-    const pendingIdx = src.indexOf("await processV2SmsInboundPendingResolution", handleStart);
-    const normalIdx = src.indexOf("await processV2NormalInboundOutcome", handleStart);
-    expect(pendingIdx).toBeGreaterThan(handleStart);
-    expect(normalIdx).toBeGreaterThan(pendingIdx);
+    const normalStart = src.indexOf("async function processV2NormalInboundOutcome");
+    const pendingIdx = src.indexOf("await processV2SmsInboundPendingResolution", normalStart);
+    const solIdx = src.indexOf("await runInboundSolRelationshipTurn", pendingIdx);
+    expect(pendingIdx).toBeGreaterThan(normalStart);
+    expect(solIdx).toBeGreaterThan(pendingIdx);
     expect(src).toContain("runSolGoalChangePendingConfirmForInbound");
     expect(pendingOpen).toContain('pending_skip_reason: "existing_pending"');
     expect(pendingConfirm).toContain("applyCanonicalGoalChangeWithSeasonMutation");
@@ -120,11 +120,13 @@ describe("Slice 5 first-turn Goal Change routing", () => {
   it("8: STOP / identity / relationship-exit retain ownership ahead of Sol pending-open", () => {
     const handleStart = src.indexOf("async function handleV2SmsInboundCoachJob");
     const safetyIdx = src.indexOf("processInboundSmsSafetyShortCircuit", handleStart);
-    const pendingIdx = src.indexOf("await processV2SmsInboundPendingResolution", handleStart);
     const normalIdx = src.indexOf("await processV2NormalInboundOutcome", handleStart);
+    const normalStart = src.indexOf("async function processV2NormalInboundOutcome");
+    const pendingIdx = src.indexOf("await processV2SmsInboundPendingResolution", normalStart);
     expect(safetyIdx).toBeGreaterThan(handleStart);
-    expect(pendingIdx).toBeGreaterThan(safetyIdx);
-    expect(normalIdx).toBeGreaterThan(pendingIdx);
+    expect(normalIdx).toBeGreaterThan(safetyIdx);
+    expect(pendingIdx).toBeGreaterThan(normalStart);
+    expect(src.indexOf("await runInboundSolRelationshipTurn", pendingIdx)).toBeGreaterThan(pendingIdx);
 
     const fnStart = src.indexOf("async function processV2NormalInboundOutcome");
     const identityIdx = src.indexOf("identityEditLaneActive", fnStart);

@@ -44,7 +44,7 @@ function SeasonCard({
     <article className={active ? vrSeasonActive : vrSeasonPast}>
       {active ? (
         <div
-          className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-amber-400/40 to-transparent"
+          className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-[#FF892E]/40 to-transparent"
           aria-hidden
         />
       ) : null}
@@ -53,7 +53,7 @@ function SeasonCard({
           <VrIconSeason />
         </div>
         <div className="min-w-0 flex-1">
-          <p className="font-serif text-xl font-semibold text-stone-50 sm:text-2xl">{card.seasonName}</p>
+          <p className="font-sans text-xl font-semibold text-stone-50 sm:text-2xl">{card.seasonName}</p>
           <p className="mt-1.5 text-sm text-stone-400">
             {formatSeasonRange(card.startedAt, card.endedAt, timeZone)}
           </p>

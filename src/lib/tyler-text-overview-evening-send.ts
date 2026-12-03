@@ -20,6 +20,7 @@ import {
   type EveningLaneTimingDecision,
 } from "@/lib/daily-sms-scheduling";
 import { recentEventsIncludeUserYesOnLocalDay } from "@/lib/north-star-sms-context-packet";
+import { acceptedSendLifetimeEvidencePatch } from "@/lib/lifetime-memory";
 import { supabaseServer } from "@/lib/supabase-server";
 import {
   TWILIO_SMS_BODY_MAX_CHARS,
@@ -34,7 +35,12 @@ import {
   SMS_DAILY_EVENING_PREVIEW_SEND_SLOT,
 } from "@/lib/tyler-text-overview-types";
 import { resolveUserFullyOnV2ForCutoverMessaging } from "@/lib/v2-cutover-gates";
-import { getActiveCommitment } from "@/lib/v2-commitment";
+import {
+  readProactiveCoachedGoals,
+  objectiveInquiryGoalIdForAcceptedBody,
+  readStoredProactiveQuestionGoal,
+} from "@/lib/morning-tto-relationship-packet";
+import { readActiveGoals } from "@/lib/v2-goal-operations";
 import { upsertCommitmentSmsThreadMemoryFromOutbound } from "@/lib/v2-commitment-sms-thread-memory";
 import { insertV2CheckSentEventBestEffort } from "@/lib/v2-outbound-check-sent";
 import {
@@ -90,6 +96,7 @@ export type TylerTextOverviewEveningSendRefusalCode =
   | "stopped_or_unsubscribed"
   | "paused_or_canceled"
   | "not_fully_on_v2"
+  | "goal_read_failed"
   | "user_completed_today"
   | "twilio_not_configured"
   | "body_empty"
@@ -501,6 +508,9 @@ export async function evaluateEveningCronAudienceEligibility(args: {
 
   const v2Status = await resolveUserFullyOnV2ForCutoverMessaging(args.clerkUserId);
   if (!v2Status.fullyOnV2) {
+    if (v2Status.reason === "database_failure") {
+      return refuse("goal_read_failed", "Active goals could not be read", base);
+    }
     return refuse("not_fully_on_v2", "User is not fully on V2 messaging", base);
   }
 
@@ -509,22 +519,29 @@ export async function evaluateEveningCronAudienceEligibility(args: {
     return refuse("stopped_or_unsubscribed", "User failed SMS audience eligibility", base);
   }
 
-  const commitment = await getActiveCommitment(args.clerkUserId);
+  const activeGoals = await readActiveGoals(args.clerkUserId);
+  if (!activeGoals.ok) {
+    return refuse("goal_read_failed", "Active goals could not be read", base);
+  }
   const timezone =
     typeof audienceRaw.timezone === "string" && audienceRaw.timezone.trim()
       ? audienceRaw.timezone.trim()
       : "America/New_York";
+  const onlyGoalId = activeGoals.goals.length === 1 ? activeGoals.goals[0]?.id ?? null : null;
 
-  if (commitment?.id) {
+  if (onlyGoalId) {
     const { data: yesEvents, error: yesError } = await supabaseServer
       .from("v2_commitment_event")
       .select("event_type, occurred_at")
-      .eq("commitment_id", commitment.id)
+      .eq("commitment_id", onlyGoalId)
       .eq("event_type", "user_yes")
       .order("occurred_at", { ascending: false })
       .limit(24);
 
-    if (!yesError && yesEvents?.length) {
+    if (yesError) {
+      return refuse("goal_read_failed", "Today's goal outcome could not be read", base);
+    }
+    if (yesEvents?.length) {
       const hasYesToday = recentEventsIncludeUserYesOnLocalDay(
         yesEvents.map((e) => ({
           event_type: String(e.event_type),
@@ -1028,6 +1045,20 @@ export async function sendEveningTtoAuthoritativeCronSend(args: {
         final_body_sent: smsBody,
         final_body_sent_hash: hashSmsSnippet(smsBody),
         sent_at: sentAtIso,
+        ...(revalidated.refreshed
+          ? {}
+          : (acceptedSendLifetimeEvidencePatch({
+              editedByTyler: draft.editedByTyler === true || draft.tylerEdited === true,
+              bodySource: draft.currentBodySource ?? null,
+              writerEvidenceIds:
+                draft.generationMetadata &&
+                Object.prototype.hasOwnProperty.call(
+                  draft.generationMetadata,
+                  "lifetime_evidence_ids_used"
+                )
+                  ? draft.generationMetadata.lifetime_evidence_ids_used
+                  : null,
+            }) ?? {})),
       },
     })
     .eq("id", reserved.smsSendEventId);
@@ -1057,12 +1088,46 @@ export async function sendEveningTtoAuthoritativeCronSend(args: {
   }
 
   // Best-effort operational markers — never regenerate / never change body.
-  const commitmentId =
-    draft.commitmentId ?? (await getActiveCommitment(args.clerkUserId))?.id ?? null;
-  if (commitmentId) {
+  const goalFacts = await readProactiveCoachedGoals({
+    clerkUserId: args.clerkUserId,
+    nowMs: now.getTime(),
+  });
+  if (!goalFacts.ok) {
+    console.warn("[evening-sms] goal context unreadable after send; question was not attributed", {
+      clerk_user_id: args.clerkUserId,
+    });
+  }
+  const storedQuestion = readStoredProactiveQuestionGoal(draft.generationMetadata);
+  const questionGoalId =
+    goalFacts.ok &&
+    storedQuestion.goalId &&
+    storedQuestion.bodySha256 === hashSmsSnippet(smsBody) &&
+    goalFacts.goals.some((goal) => goal.goal_id === storedQuestion.goalId)
+      ? storedQuestion.goalId
+      : null;
+  const objectiveGoalId = goalFacts.ok
+    ? objectiveInquiryGoalIdForAcceptedBody({
+        metadata: draft.generationMetadata,
+        acceptedBody: smsBody,
+        knownGoalIds: goalFacts.goals.map((goal) => goal.goal_id),
+      })
+    : null;
+  if (objectiveGoalId) {
+    const noted = await supabaseServer.rpc("v2_note_accepted_objective_question", {
+      p_clerk_user_id: args.clerkUserId,
+      p_commitment_id: objectiveGoalId,
+    });
+    if (noted.error) {
+      console.error("[evening-sms] accepted objective question was not recorded", {
+        clerk_user_id: args.clerkUserId,
+        error: noted.error.message,
+      });
+    }
+  }
+  if (questionGoalId) {
     try {
       await insertV2CheckSentEventBestEffort({
-        commitmentId,
+        commitmentId: questionGoalId,
         clerkUserId: args.clerkUserId,
         dayKey,
         sendSlot: SMS_DAILY_EVENING_PREVIEW_SEND_SLOT,
@@ -1079,13 +1144,14 @@ export async function sendEveningTtoAuthoritativeCronSend(args: {
     }
     try {
       await upsertCommitmentSmsThreadMemoryFromOutbound({
-        commitmentId,
+        commitmentId: questionGoalId,
         clerkUserId: args.clerkUserId,
         sentBody: smsBody,
         sentAt: now,
         messageSid,
         source: "daily_sms",
         clearBindingOpenQuestion: true,
+        recordOpenQuestion: true,
       });
     } catch (err) {
       console.warn("[evening-sms] thread_memory best-effort failed", {

@@ -10,7 +10,8 @@ import { supabaseServer } from "@/lib/supabase-server";
 import { buildRecentExactThread72h } from "@/lib/sms-recent-exact-thread-72h";
 import { isTwilioReady, sendSMSChunked } from "@/lib/twilio";
 import { resolveUserTimezone } from "@/lib/timezone";
-import { getActiveCommitment } from "@/lib/v2-commitment";
+import { loadCommitmentById } from "@/lib/v2-commitment";
+import { readActiveGoals } from "@/lib/v2-goal-operations";
 import { upsertCommitmentSmsThreadMemoryFromOutbound } from "@/lib/v2-commitment-sms-thread-memory";
 
 export const MANUAL_PAT_ANSWER_STATUS = "awaiting_manual_pat_answer";
@@ -380,10 +381,14 @@ export async function sendManualPatCoachReply(messageSid: string): Promise<
   }
 
   try {
-    const commitment = await getActiveCommitment(userId);
-    if (commitment?.id) {
+    const goals = await readActiveGoals(userId);
+    const only = goals.ok && goals.goals.length === 1 ? goals.goals[0] : null;
+    const commitment = only
+      ? await loadCommitmentById({ clerkUserId: userId, commitmentId: only.id })
+      : null;
+    if (commitment?.ok && commitment.commitment?.id) {
       const mem = await upsertCommitmentSmsThreadMemoryFromOutbound({
-        commitmentId: commitment.id,
+        commitmentId: commitment.commitment.id,
         clerkUserId: userId,
         sentBody: bodyToSend,
         sentAt: new Date(sentAt),

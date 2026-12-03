@@ -13,7 +13,7 @@ describe("dashboard Current goal display", () => {
     expect(src).toContain("No current goal set yet.");
     // Current-goal card must not render commitment.title as the headline.
     const cardStart = src.indexOf("Current goal");
-    const cardEnd = src.indexOf("No active commitment on file", cardStart);
+    const cardEnd = src.indexOf("No current goal set yet.", cardStart);
     expect(cardStart).toBeGreaterThan(-1);
     expect(cardEnd).toBeGreaterThan(cardStart);
     const card = src.slice(cardStart, cardEnd);
@@ -23,7 +23,7 @@ describe("dashboard Current goal display", () => {
 
   it("does not duplicate behavior_statement under Coach Pat check-in when bars match", () => {
     const cardStart = src.indexOf("Current goal");
-    const cardEnd = src.indexOf("No active commitment on file", cardStart);
+    const cardEnd = src.indexOf("Update my goal", cardStart);
     const card = src.slice(cardStart, cardEnd);
     expect(card).not.toContain("Coach Pat is checking in on:");
     expect(card).toContain("showSplitAsk");

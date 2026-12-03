@@ -1,16 +1,15 @@
 import { auth, currentUser } from "@clerk/nextjs/server";
 import { NextResponse } from "next/server";
 import { resolveUserTimezone } from "@/lib/timezone";
-import {
-  loadOwnedSeasonForManualWin,
-  parseManualWinKind,
-  persistManualV2Win,
-} from "@/lib/v2-win-manual-persist";
+import { readGoalForMember } from "@/lib/v2-goal-operations";
+import { parseManualWinKind, persistManualV2Win } from "@/lib/v2-win-manual-persist";
 
 export const dynamic = "force-dynamic";
 
 const UI_SESSION = "Your session expired. Please sign in again.";
 const UI_GENERIC = "We couldn’t save this Victory. Please try again.";
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export async function POST(req: Request) {
   try {
@@ -25,17 +24,11 @@ export async function POST(req: Request) {
 
     const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
 
-    // Never accept client commitment_id / relationship_type / provenance.
     if (body.commitment_id != null || body.commitmentId != null) {
-      return NextResponse.json(
-        { ok: false, error: "Invalid request." },
-        { status: 400 }
-      );
+      return NextResponse.json({ ok: false, error: "Invalid request." }, { status: 400 });
     }
 
-    const winKind = parseManualWinKind(
-      body.win_kind !== undefined ? body.win_kind : body.winKind
-    );
+    const winKind = parseManualWinKind(body.win_kind !== undefined ? body.win_kind : body.winKind);
     if (!winKind) {
       return NextResponse.json(
         { ok: false, error: "Choose Goal Win or Proud Moment.", code: "validation" },
@@ -43,26 +36,31 @@ export async function POST(req: Request) {
       );
     }
 
-    const seasonIdRaw =
-      typeof body.season_id === "string"
-        ? body.season_id.trim()
-        : typeof body.seasonId === "string"
-          ? body.seasonId.trim()
-          : "";
-
-    let season: { seasonId: string; commitmentId: string } | null = null;
-    if (seasonIdRaw) {
-      const owned = await loadOwnedSeasonForManualWin({
-        clerkUserId: userId,
-        seasonId: seasonIdRaw,
-      });
-      if (!owned) {
+    let commitmentId: string | null = null;
+    if (winKind === "goal_win") {
+      const goalId =
+        typeof body.goal_id === "string"
+          ? body.goal_id.trim()
+          : typeof body.goalId === "string"
+            ? body.goalId.trim()
+            : "";
+      if (!UUID_RE.test(goalId)) {
         return NextResponse.json(
-          { ok: false, error: "That Season isn’t available.", code: "season_not_found" },
+          { ok: false, error: "Choose the goal this win belongs to.", code: "validation" },
+          { status: 400 }
+        );
+      }
+      const owned = await readGoalForMember(userId, goalId);
+      if (!owned.ok) {
+        return NextResponse.json({ ok: false, error: UI_GENERIC }, { status: 500 });
+      }
+      if (!owned.goal) {
+        return NextResponse.json(
+          { ok: false, error: "That goal is no longer available.", code: "validation" },
           { status: 404 }
         );
       }
-      season = { seasonId: owned.id, commitmentId: owned.commitment_id };
+      commitmentId = owned.goal.id;
     }
 
     const result = await persistManualV2Win({
@@ -75,11 +73,7 @@ export async function POST(req: Request) {
             : "",
       title: typeof body.title === "string" ? body.title : "",
       details:
-        typeof body.details === "string"
-          ? body.details
-          : body.details == null
-            ? null
-            : "",
+        typeof body.details === "string" ? body.details : body.details == null ? null : "",
       occurredOn:
         typeof body.occurred_on === "string"
           ? body.occurred_on
@@ -88,24 +82,19 @@ export async function POST(req: Request) {
             : "",
       timeZone,
       winKind,
-      season,
+      commitmentId,
     });
 
     if (!result.ok) {
       const status =
         result.code === "unauthorized"
           ? 401
-          : result.code === "unsafe_content"
+          : result.code === "unsafe_content" || result.code === "future_date" || result.code === "validation"
             ? 400
-            : result.code === "future_date" || result.code === "validation"
-              ? 400
-              : result.code === "season_not_found"
-                ? 404
-                : 500;
-      return NextResponse.json(
-        { ok: false, error: result.error, code: result.code },
-        { status }
-      );
+            : result.code === "season_not_found"
+              ? 404
+              : 500;
+      return NextResponse.json({ ok: false, error: result.error, code: result.code }, { status });
     }
 
     return NextResponse.json({
@@ -113,10 +102,7 @@ export async function POST(req: Request) {
       status: result.status,
       win_id: result.id,
       idempotency_key: result.idempotency_key,
-      season_id: season?.seasonId ?? null,
-      redirect_to: season
-        ? `/dashboard/victory-room/seasons/${season.seasonId}`
-        : "/dashboard/victory-room",
+      redirect_to: "/dashboard/victory-room",
     });
   } catch (e) {
     console.warn("[api/v2/wins/manual]", e instanceof Error ? e.message.slice(0, 120) : "unknown");

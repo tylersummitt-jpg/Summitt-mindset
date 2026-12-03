@@ -1,4 +1,5 @@
 import { auth } from "@clerk/nextjs/server";
+import { readActiveCommitments } from "@/lib/v2-commitment";
 import { NextResponse } from "next/server";
 import { getClerkPublicMetadata } from "@/lib/clerk-rest";
 import {
@@ -14,11 +15,6 @@ import {
   IDENTITY_INGREDIENT_OTHER_ID,
   normalizeIngredientIds,
 } from "@/lib/onboarding-identity-templates";
-import { getActiveCommitment } from "@/lib/v2-commitment";
-import {
-  getPendingResolutionOrNull,
-  isSmsInboundPendingResolutionActionable,
-} from "@/lib/v2-guided-resolution";
 import { loadIdentityEditDraft } from "@/lib/load-identity-edit-draft";
 import { persistAppIdentityEdit } from "@/lib/v2-persist-identity-edit";
 import { normalizeIdentityAnchorText } from "@/lib/v2-identity-anchor-validation";
@@ -47,26 +43,6 @@ export async function POST(req: Request) {
       return NextResponse.json(
         { ok: false, error: "Complete onboarding before editing identity." },
         { status: 403 }
-      );
-    }
-
-    const commitment = await getActiveCommitment(userId);
-    if (!commitment?.id) {
-      return NextResponse.json({ ok: false, error: "No active commitment" }, { status: 404 });
-    }
-
-    if (commitment.accountability_phase === "low_pressure_reactivation") {
-      return NextResponse.json(
-        { ok: false, error: "Identity edit is not available during low-pressure pause." },
-        { status: 409 }
-      );
-    }
-
-    const pending = getPendingResolutionOrNull(commitment);
-    if (pending || isSmsInboundPendingResolutionActionable(commitment)) {
-      return NextResponse.json(
-        { ok: false, error: "Finish your pending check-in update before editing identity." },
-        { status: 409 }
       );
     }
 
@@ -130,6 +106,21 @@ export async function POST(req: Request) {
       body.expected_active_version_id.trim().length > 0
         ? body.expected_active_version_id.trim()
         : null;
+
+    const goals = await readActiveCommitments(userId);
+    if (!goals.ok) {
+      return NextResponse.json({ ok: false, error: UI_SAVE_GENERIC }, { status: 503 });
+    }
+    if (
+      goals.commitments.some(
+        (row) => row.accountability_phase === "low_pressure_reactivation"
+      )
+    ) {
+      return NextResponse.json(
+        { ok: false, error: "Identity editing is paused during low-pressure coaching." },
+        { status: 409 }
+      );
+    }
 
     const draft = await loadIdentityEditDraft(userId);
     if (draft.activeIdentityVersionId && !expectedActiveVersionId) {

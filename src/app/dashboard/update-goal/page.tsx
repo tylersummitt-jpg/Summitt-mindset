@@ -1,60 +1,67 @@
 import { auth, currentUser } from "@clerk/nextjs/server";
+import Link from "next/link";
 import { redirect } from "next/navigation";
 import { loadIdentityEditDraft } from "@/lib/load-identity-edit-draft";
 import { getEffectiveCoachingAsk } from "@/lib/v2-adaptive-contract";
-import { getActiveCommitment } from "@/lib/v2-commitment";
-import { isUserFullyOnV2AccountabilityPath } from "@/lib/v2-cutover-gates";
-import {
-  getPendingResolutionOrNull,
-  isSmsInboundPendingResolutionActionable,
-} from "@/lib/v2-guided-resolution";
-import { MEMBER_APP_HOME_PATH } from "@/lib/member-app-home-path";
+import { loadCommitmentById } from "@/lib/v2-commitment";
+import { readActiveGoals } from "@/lib/v2-goal-operations";
 import UpdateGoalClient from "./update-goal-client";
 
 export const dynamic = "force-dynamic";
 
 export default async function UpdateGoalPage() {
   const user = await currentUser();
-  if (!user) {
-    redirect("/sign-in");
-  }
+  if (!user) redirect("/sign-in");
 
   const { userId } = await auth();
-  if (!userId) {
-    redirect("/sign-in");
+  if (!userId) redirect("/sign-in");
+
+  const [activeResult, identityDraft] = await Promise.all([
+    readActiveGoals(userId),
+    loadIdentityEditDraft(userId),
+  ]);
+
+  if (!activeResult.ok) {
+    return (
+      <main className="mx-auto max-w-2xl px-6 py-10">
+        <h1 className="text-xl font-semibold text-gray-900">Edit a goal</h1>
+        <p className="mt-3 text-sm text-gray-600">Your goals could not be loaded.</p>
+      </main>
+    );
   }
 
-  const fullyOnV2 = await isUserFullyOnV2AccountabilityPath(userId);
-  if (!fullyOnV2) {
-    redirect(MEMBER_APP_HOME_PATH);
+  if (activeResult.goals.length === 0) {
+    return (
+      <main className="mx-auto max-w-2xl px-6 py-10">
+        <h1 className="text-xl font-semibold text-gray-900">Edit a goal</h1>
+        <p className="mt-3 text-sm leading-relaxed text-gray-600">You do not have a coached goal yet.</p>
+        <p className="mt-6">
+          <Link href="/dashboard/victory-room/goals/new" className="text-sm font-medium text-gray-900 underline">
+            Add a Goal
+          </Link>
+        </p>
+      </main>
+    );
   }
 
-  const commitment = await getActiveCommitment(userId);
-  if (!commitment?.id) {
-    redirect(MEMBER_APP_HOME_PATH);
-  }
-
-  if (commitment.accountability_phase === "low_pressure_reactivation") {
-    redirect(MEMBER_APP_HOME_PATH);
-  }
-
-  const pending = getPendingResolutionOrNull(commitment);
-  if (pending || isSmsInboundPendingResolutionActionable(commitment)) {
-    redirect(MEMBER_APP_HOME_PATH);
-  }
-
-  const identityDraft = await loadIdentityEditDraft(userId);
   const identityAnchor = identityDraft.identityAnchorText?.trim() ?? "";
-  if (!identityAnchor) {
-    redirect(MEMBER_APP_HOME_PATH);
+  const sole = activeResult.goals.length === 1 ? activeResult.goals[0] : null;
+  const loadedSole = sole
+    ? await loadCommitmentById({ clerkUserId: userId, commitmentId: sole.id })
+    : null;
+  if (loadedSole && !loadedSole.ok) {
+    return (
+      <main className="mx-auto max-w-2xl px-6 py-10">
+        <h1 className="text-xl font-semibold text-gray-900">Edit a goal</h1>
+        <p className="mt-3 text-sm text-gray-600">Your goals could not be loaded.</p>
+      </main>
+    );
   }
-
-  const nowMs = Date.now();
-  const effectiveAsk = getEffectiveCoachingAsk(commitment, nowMs);
+  const active = loadedSole?.ok && loadedSole.commitment?.status === "active" ? loadedSole.commitment : null;
+  const effectiveAsk = active ? getEffectiveCoachingAsk(active, Date.now()) : null;
   const showSplitAsk =
-    Boolean(effectiveAsk) &&
-    effectiveAsk.trim().replace(/\s+/g, " ") !==
-      commitment.behavior_statement.trim().replace(/\s+/g, " ");
+    Boolean(sole && effectiveAsk) &&
+    effectiveAsk!.trim().replace(/\s+/g, " ") !== sole!.behaviorStatement.trim().replace(/\s+/g, " ");
 
   return (
     <UpdateGoalClient
@@ -66,7 +73,11 @@ export default async function UpdateGoalPage() {
         })),
         identityAnchor,
       }}
-      currentBehaviorStatement={commitment.behavior_statement}
+      goals={activeResult.goals.map((goal) => ({
+        id: goal.id,
+        behaviorStatement: goal.behaviorStatement,
+        updatedAt: goal.updatedAt,
+      }))}
       effectiveCoachingAsk={showSplitAsk ? effectiveAsk : null}
     />
   );

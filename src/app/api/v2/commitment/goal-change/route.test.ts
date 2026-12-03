@@ -18,6 +18,14 @@ vi.mock("@clerk/nextjs/server", () => ({
 
 vi.mock("@/lib/v2-commitment", () => ({
   getActiveCommitment: (...args: unknown[]) => getActiveCommitmentMock(...args),
+  readActiveCommitments: async () => {
+    const row = await getActiveCommitmentMock();
+    return { ok: true as const, commitments: row ? [row] : [] };
+  },
+  loadCommitmentById: async () => {
+    const row = await getActiveCommitmentMock();
+    return { ok: true as const, commitment: row };
+  },
 }));
 
 vi.mock("@/lib/v2-guided-resolution", () => ({

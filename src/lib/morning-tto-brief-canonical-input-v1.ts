@@ -6,6 +6,8 @@
 
 import { isQuotableIdentitySource } from "@/lib/v2-identity-anchor-validation";
 import { EMPTY_HISTORICAL_EVIDENCE, type HistoricalEvidenceSlice } from "@/lib/historical-evidence";
+import type { LifetimeMemoryInterpreterView } from "@/lib/lifetime-memory";
+import type { FutureContextView } from "@/lib/future-context";
 import type { AnsweredUserMessageLink } from "@/lib/sms-recent-exact-thread-72h";
 import {
   isImportantPeopleRelationshipType,
@@ -67,6 +69,9 @@ export type MorningBriefInterpreterInputV1 = {
   canonical_goal: {
     text: string;
   };
+  /** Present on proactive Morning and Evening. Weekly views omit it. */
+  coached_goals?: MorningRelationshipPacket["coached_goals"];
+  saved_goals?: MorningRelationshipPacket["saved_goals"];
   pending_goal_change: {
     candidate_text: string;
     status: "awaiting_user_confirmation";
@@ -107,6 +112,10 @@ export type MorningBriefInterpreterInputV1 = {
    * Read-only on Morning / Evening / Weekly. Null when empty.
    */
   coach_relationship_memory: string | null;
+  /** Same proactive view the writer packet carries. Omitted on older packets. */
+  future_context?: FutureContextView;
+  /** Optional historical episodes retrieved before this interpretation. */
+  lifetime_memory?: LifetimeMemoryInterpreterView | null;
   exact_thread: {
     window_days: typeof MORNING_BRIEF_THREAD_WINDOW_DAYS;
     max_messages: typeof MORNING_BRIEF_THREAD_MAX_MESSAGES;
@@ -232,6 +241,10 @@ export type AssembleMorningBriefInterpreterInputArgs = {
   recentUnansweredOutboundCount: number;
   /** Effective coaching ask / behavior text — not goal title. */
   canonicalGoalText: string;
+  /** When true, an empty canonical goal is a deliberate zero-goal or multi-goal packet. */
+  allowEmptyCanonicalGoal?: boolean;
+  coachedGoals?: MorningRelationshipPacket["coached_goals"];
+  savedGoals?: MorningRelationshipPacket["saved_goals"];
   pendingGoalChange: {
     candidate_text: string;
     status: "awaiting_user_confirmation";
@@ -278,6 +291,8 @@ export type AssembleMorningBriefInterpreterInputArgs = {
   historicalEvidence?: HistoricalEvidenceSlice;
   /** Copied from packet.coach_relationship_memory. Do not load separately. */
   coachRelationshipMemory?: string | null;
+  /** Copied from packet.future_context. Do not load separately. */
+  futureContext?: FutureContextView;
   /** Copied from packet.answered_user_message_links. Do not infer. */
   answeredUserMessageLinks?: AnsweredUserMessageLink[];
   /** Copied from packet.sunday_coaching. Do not load separately. */
@@ -306,7 +321,7 @@ export function assembleMorningBriefInterpreterInputV1(
   | MorningBriefCanonicalMergeInput
   | { ok: false; error: string } {
   const goalText = trimOrNull(args.canonicalGoalText);
-  if (!goalText) {
+  if (!goalText && args.allowEmptyCanonicalGoal !== true) {
     return { ok: false, error: "missing_canonical_goal" };
   }
 
@@ -434,7 +449,9 @@ export function assembleMorningBriefInterpreterInputV1(
       message_required_today: args.messageRequiredToday === true,
       quiet_relationship_eligible: args.quietRelationshipEligible === true,
     },
-    canonical_goal: { text: capValue(goalText, 400) },
+    canonical_goal: { text: capValue(goalText ?? "", 400) },
+    ...(args.coachedGoals ? { coached_goals: args.coachedGoals } : {}),
+    ...(args.savedGoals ? { saved_goals: args.savedGoals } : {}),
     pending_goal_change,
     available_identity,
     available_important_people,
@@ -456,6 +473,7 @@ export function assembleMorningBriefInterpreterInputV1(
       args.coachRelationshipMemory.trim()
         ? args.coachRelationshipMemory
         : null,
+    ...(args.futureContext ? { future_context: args.futureContext } : {}),
     exact_thread: {
       window_days: MORNING_BRIEF_THREAD_WINDOW_DAYS,
       max_messages: MORNING_BRIEF_THREAD_MAX_MESSAGES,

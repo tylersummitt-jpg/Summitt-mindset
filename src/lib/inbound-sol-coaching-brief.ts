@@ -1,6 +1,6 @@
 /**
  * Inbound Coaching Brief — six Morning sections plus compact inbound extras.
- * Persistence reads only inbound.accountability_interpretation, not prose most_alive.
+ * Persistence reads only inbound.accomplishments, not prose most_alive.
  */
 
 import {
@@ -8,6 +8,14 @@ import {
   parseCoachRelationshipMemoryChanges,
   type CoachRelationshipMemoryChanges,
 } from "@/lib/coach-relationship-memory";
+import {
+  parseFutureContextChanges,
+  type FutureContextChanges,
+} from "@/lib/future-context";
+import {
+  parseMemoryBoundaryRequest,
+  type LifetimeMemoryBoundaryRequest,
+} from "@/lib/lifetime-memory";
 import {
   MORNING_COACHING_BRIEF_VERSION,
   parseMorningCoachingBriefV1,
@@ -91,11 +99,61 @@ export type InboundSolPendingPhotoRelationKind =
 export type InboundSolPendingPhotoRelation = {
   relation: InboundSolPendingPhotoRelationKind;
   target_win_id: string | null;
+  /** Exact grounded_action of the one accomplishment this photo belongs to. */
+  target_grounded_action: string | null;
 };
 
 export const EMPTY_INBOUND_SOL_PENDING_PHOTO_RELATION: InboundSolPendingPhotoRelation = {
   relation: "none",
   target_win_id: null,
+  target_grounded_action: null,
+};
+
+export const INBOUND_SOL_ACCOMPLISHMENT_KINDS = [
+  "goal_win",
+  "proud_moment",
+  "missed",
+  "partial",
+  "not_saved",
+] as const;
+export type InboundSolAccomplishmentKind = (typeof INBOUND_SOL_ACCOMPLISHMENT_KINDS)[number];
+
+export const INBOUND_SOL_ACCOMPLISHMENT_ATTRIBUTIONS = [
+  "accountability_reply",
+  "independent",
+  "explicit",
+] as const;
+export type InboundSolAccomplishmentAttribution =
+  (typeof INBOUND_SOL_ACCOMPLISHMENT_ATTRIBUTIONS)[number];
+
+export const INBOUND_SOL_RECOGNITION_MODES = ["user_identified", "coach_recognized"] as const;
+export type InboundSolRecognitionMode = (typeof INBOUND_SOL_RECOGNITION_MODES)[number];
+
+export type InboundSolAccomplishment = {
+  kind: InboundSolAccomplishmentKind;
+  goal_id: string | null;
+  attribution: InboundSolAccomplishmentAttribution;
+  existing_win_id: string | null;
+  outcome: InboundSolAccountabilityOutcome;
+  confidence: InboundSolConfidence;
+  evidence: string;
+  grounded_action: string | null;
+  question_text: string | null;
+  question_source_message_sid: string | null;
+  question_asked_at: string | null;
+  recognition_mode: InboundSolRecognitionMode | null;
+  display_title: string | null;
+  display_body: string | null;
+  supporting_quote: string | null;
+  why_meaningful: string | null;
+  /**
+   * named: the member identified the goal. only_active_goal: exactly one goal
+   * is in play. unresolved: more than one goal could fit. Missing on older
+   * stored briefs is resolved by the persistence gate.
+   */
+  goal_link?: "named" | "only_active_goal" | "unresolved";
+  /** Member-local YYYY-MM-DD when the member established the day. Null when unknown. */
+  occurrence_local_date?: string | null;
 };
 
 /** Matches v2_win.display_title CHECK / WIN_FIELD_LIMITS.display_title. */
@@ -147,13 +205,7 @@ export type InboundSolBriefExtras = {
    */
   requires_pat_personal_knowledge: InboundSolRequiresPatPersonalKnowledge;
   user_is_correcting_coach: InboundSolBoolOrUnknown;
-  accountability_interpretation: {
-    relevance: InboundSolAccountabilityRelevance;
-    outcome: InboundSolAccountabilityOutcome;
-    confidence: InboundSolConfidence;
-    evidence: string;
-  };
-  meaningful_win: InboundSolMeaningfulWin | null;
+  accomplishments: InboundSolAccomplishment[];
   pending_photo_relation: InboundSolPendingPhotoRelation;
   durable_user_evidence: InboundSolDurableUserEvidence | null;
   /** Display-only. Never Win truth. Parser defaults when missing/malformed. */
@@ -163,6 +215,10 @@ export type InboundSolBriefExtras = {
    * null and do not invalidate extras.
    */
   coach_relationship_memory_changes: CoachRelationshipMemoryChanges | null;
+  /** Null on most turns. Malformed values become null and do not invalidate the brief. */
+  future_context_changes: FutureContextChanges | null;
+  /** Explicit do-not-remember or do-not-discuss. Malformed values become null. */
+  memory_boundary: LifetimeMemoryBoundaryRequest | null;
   /**
    * yes only when Sol says the newest text is a clear request to stop all
    * proactive texts. Missing or anything other than "yes" is no.
@@ -196,6 +252,66 @@ function parseRequiresPatPersonalKnowledge(
   return value;
 }
 
+function trimOrNull(value: unknown, max: number): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  return trimmed.slice(0, max);
+}
+
+function parseGoalLink(value: unknown): InboundSolAccomplishment["goal_link"] {
+  if (value === "named" || value === "only_active_goal" || value === "unresolved") return value;
+  return "unresolved";
+}
+
+function parseOccurrenceLocalDate(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const day = value.trim();
+  return /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : null;
+}
+
+function parseAccomplishments(raw: unknown): InboundSolAccomplishment[] | null {
+  if (!Array.isArray(raw) || raw.length > 8) return null;
+  const out: InboundSolAccomplishment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const row = item as Record<string, unknown>;
+    if (!isInSet(row.kind, INBOUND_SOL_ACCOMPLISHMENT_KINDS)) return null;
+    if (!isInSet(row.attribution, INBOUND_SOL_ACCOMPLISHMENT_ATTRIBUTIONS)) return null;
+    if (!isInSet(row.outcome, INBOUND_SOL_ACCOUNTABILITY_OUTCOME)) return null;
+    if (!isInSet(row.confidence, INBOUND_SOL_CONFIDENCE)) return null;
+    if (typeof row.evidence !== "string") return null;
+    if (row.goal_id != null && typeof row.goal_id !== "string") return null;
+    if (row.existing_win_id != null && typeof row.existing_win_id !== "string") return null;
+    if (row.recognition_mode != null && !isInSet(row.recognition_mode, INBOUND_SOL_RECOGNITION_MODES)) {
+      return null;
+    }
+    out.push({
+      kind: row.kind,
+      goal_id: trimOrNull(row.goal_id, 80),
+      attribution: row.attribution,
+      existing_win_id: trimOrNull(row.existing_win_id, 80),
+      outcome: row.outcome,
+      confidence: row.confidence,
+      evidence: row.evidence.trim().slice(0, 400),
+      grounded_action: trimOrNull(row.grounded_action, 240),
+      question_text: trimOrNull(row.question_text, 500),
+      question_source_message_sid: trimOrNull(row.question_source_message_sid, 80),
+      question_asked_at: trimOrNull(row.question_asked_at, 40),
+      recognition_mode: isInSet(row.recognition_mode, INBOUND_SOL_RECOGNITION_MODES)
+        ? row.recognition_mode
+        : null,
+      display_title: normalizeSolTrophyTitle(row.display_title),
+      display_body: normalizeWinArchivalDetail(row.display_body),
+      supporting_quote: trimOrNull(row.supporting_quote, 240),
+      why_meaningful: trimOrNull(row.why_meaningful, 240),
+      goal_link: parseGoalLink(row.goal_link),
+      occurrence_local_date: parseOccurrenceLocalDate(row.occurrence_local_date),
+    });
+  }
+  return out;
+}
+
 export function parseInboundSolBriefExtras(raw: unknown): InboundSolBriefExtras | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const o = raw as Record<string, unknown>;
@@ -209,47 +325,23 @@ export function parseInboundSolBriefExtras(raw: unknown): InboundSolBriefExtras 
   const user_is_correcting_coach = parseBoolOrUnknown(o.user_is_correcting_coach);
   if (user_is_correcting_coach == null) return null;
 
-  const acc = o.accountability_interpretation;
-  if (!acc || typeof acc !== "object" || Array.isArray(acc)) return null;
-  const a = acc as Record<string, unknown>;
-  if (!isInSet(a.relevance, INBOUND_SOL_ACCOUNTABILITY_RELEVANCE)) return null;
-  if (!isInSet(a.outcome, INBOUND_SOL_ACCOUNTABILITY_OUTCOME)) return null;
-  if (!isInSet(a.confidence, INBOUND_SOL_CONFIDENCE)) return null;
-  if (typeof a.evidence !== "string") return null;
-  const evidence = a.evidence.trim().slice(0, 400);
-
-  let meaningful_win: InboundSolMeaningfulWin | null = null;
-  if (o.meaningful_win != null) {
-    if (typeof o.meaningful_win !== "object" || Array.isArray(o.meaningful_win)) return null;
-    const w = o.meaningful_win as Record<string, unknown>;
-    if (w.present !== true) return null;
-    if (typeof w.grounded_action !== "string" || !w.grounded_action.trim()) return null;
-    if (!isInSet(w.relationship, INBOUND_SOL_WIN_RELATIONSHIP)) return null;
-    meaningful_win = {
-      present: true,
-      grounded_action: w.grounded_action.trim().slice(0, 240),
-      relationship: w.relationship,
-    };
-  }
+  const accomplishments = parseAccomplishments(o.accomplishments);
+  if (!accomplishments) return null;
 
   return {
     answer_priority: o.answer_priority,
     coaching_after_answer: o.coaching_after_answer,
     requires_pat_personal_knowledge,
     user_is_correcting_coach,
-    accountability_interpretation: {
-      relevance: a.relevance,
-      outcome: a.outcome,
-      confidence: a.confidence,
-      evidence,
-    },
-    meaningful_win,
+    accomplishments,
     pending_photo_relation: parsePendingPhotoRelation(o.pending_photo_relation),
     durable_user_evidence: parseDurableUserEvidence(o.durable_user_evidence),
     win_presentation: parseWinPresentation(o.win_presentation),
     coach_relationship_memory_changes: parseCoachRelationshipMemoryChanges(
       o.coach_relationship_memory_changes
     ),
+    future_context_changes: parseFutureContextChanges(o.future_context_changes),
+    memory_boundary: parseMemoryBoundaryRequest(o.memory_boundary),
     likely_all_proactive_sms_stop:
       o.likely_all_proactive_sms_stop === "yes" ? "yes" : "no",
   };
@@ -316,10 +408,35 @@ function parsePendingPhotoRelation(raw: unknown): InboundSolPendingPhotoRelation
   if (typeof o.target_win_id === "string" && o.target_win_id.trim()) {
     target_win_id = o.target_win_id.trim();
   }
-  if (o.relation !== "existing_win") {
-    return { relation: o.relation, target_win_id: null };
+  const target_grounded_action =
+    typeof o.target_grounded_action === "string" && o.target_grounded_action.trim()
+      ? o.target_grounded_action.trim().slice(0, 240)
+      : null;
+  if (o.relation === "existing_win") {
+    return { relation: "existing_win", target_win_id, target_grounded_action: null };
   }
-  return { relation: "existing_win", target_win_id };
+  if (o.relation === "current_turn_win") {
+    return { relation: "current_turn_win", target_win_id: null, target_grounded_action };
+  }
+  return { relation: o.relation, target_win_id: null, target_grounded_action: null };
+}
+
+/** Fresh model output only. A stored decision is not passed through this. */
+export function alignInboundBriefGoalToSuppliedContext(
+  brief: InboundCoachingBriefV1,
+  goals: ReadonlyArray<{ goal_id: string; statement: string }>
+): InboundCoachingBriefV1 {
+  const named = brief.goal_role_today.goal_id
+    ? goals.find((goal) => goal.goal_id === brief.goal_role_today.goal_id)
+    : undefined;
+  return {
+    ...brief,
+    goal_role_today: {
+      ...brief.goal_role_today,
+      goal_id: named?.goal_id ?? null,
+      canonical_goal: named?.statement ?? "",
+    },
+  };
 }
 
 export function parseInboundCoachingBriefV1(raw: unknown): InboundCoachingBriefV1 | null {
@@ -343,11 +460,7 @@ export function compactInboundSolBriefForTelemetry(
     inbound_sol_requires_pat_personal_knowledge:
       brief.inbound.requires_pat_personal_knowledge,
     inbound_sol_user_is_correcting_coach: brief.inbound.user_is_correcting_coach,
-    inbound_sol_accountability_relevance: brief.inbound.accountability_interpretation.relevance,
-    inbound_sol_accountability_outcome: brief.inbound.accountability_interpretation.outcome,
-    inbound_sol_accountability_confidence: brief.inbound.accountability_interpretation.confidence,
-    inbound_sol_meaningful_win_relationship:
-      brief.inbound.meaningful_win?.relationship ?? null,
+    inbound_sol_accomplishment_count: brief.inbound.accomplishments.length,
     inbound_sol_durable_user_evidence_returned:
       brief.inbound.durable_user_evidence != null,
     inbound_sol_coach_relationship_memory_returned:

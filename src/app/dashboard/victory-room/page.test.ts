@@ -10,9 +10,11 @@ describe("Victory Room main — legacy proof surface retirement", () => {
     "utf8"
   );
 
-  it("keeps Wins and Seasons and hides Coach Pat Feedback and Pat Principles", () => {
+  it("keeps victories and All Goals and hides Coach Pat Feedback and Pat Principles", () => {
     expect(pageSrc).toContain("VictoryRecentProofSection");
-    expect(pageSrc).toContain("VictorySeasonsSection");
+    expect(pageSrc).toContain("readActiveGoals");
+    expect(pageSrc).not.toContain("VictorySeasonsSection");
+    expect(pageSrc).not.toContain("loadVictorySeasonListForRoom");
     expect(pageSrc).toContain("VictoryRoomTopCard");
     expect(pageSrc).not.toContain("VictoryPatReadSection");
     expect(pageSrc).not.toContain("VictoryPatPrinciplesSection");
@@ -55,19 +57,16 @@ describe("Victory Room Victory Calendar wiring", () => {
     const top = pageSrc.indexOf("<VictoryRoomTopCard");
     const wins = pageSrc.indexOf("<VictoryRecentProofSection");
     const cal = pageSrc.indexOf("<VictoryCalendarSection");
-    const seasons = pageSrc.indexOf("<VictorySeasonsSection");
     expect(top).toBeGreaterThan(-1);
     expect(wins).toBeGreaterThan(top);
     expect(cal).toBeGreaterThan(wins);
-    expect(seasons).toBeGreaterThan(cal);
     expect((pageSrc.match(/<VictoryCalendarSection/g) ?? []).length).toBe(1);
-    expect(pageSrc.slice(wins, seasons)).toContain("<VictoryCalendarSection");
-    expect(pageSrc.slice(seasons)).not.toContain("VictoryCalendarSection");
+    expect(pageSrc.slice(wins)).toContain("<VictoryCalendarSection");
+    expect(pageSrc).not.toContain("VictorySeasonsSection");
     expect(pageSrc).not.toMatch(
       /<VictoryRecentProofSection[\s\S]*?\/>\s*<VictoryCalendarSection/
     );
-    const notReady = pageSrc.indexOf("Not quite ready");
-    expect(cal).toBeGreaterThan(notReady);
+    expect(pageSrc).not.toContain("Not quite ready");
     expect(pageSrc).toContain("calendarState.selectedDay");
     expect(pageSrc).toContain("Promise.resolve([] as PublicWinDto[])");
     const calendarSrc = fs.readFileSync(
@@ -99,22 +98,22 @@ describe("Victory Room Victory Calendar wiring", () => {
     expect(top).toBeGreaterThan(h1);
     expect(wins).toBeGreaterThan(top);
     expect(pageSrc).toContain(">Victory Room<");
-    expect(pageSrc).toContain("PROUD_MOMENT_STAT_QUOTE");
-    expect(pageSrc).toContain('from "@/lib/v2-victory-room-display"');
-    expect(pageSrc).toContain("“{PROUD_MOMENT_STAT_QUOTE}”");
-    expect(pageSrc).toContain("— Pat Summitt");
+    expect(pageSrc).toContain("VictoryRoomInfoButton");
+    expect(pageSrc).toContain("memberLocalDateLabel");
+    expect(pageSrc).not.toContain("PROUD_MOMENT_STAT_QUOTE");
     expect(pageSrc).not.toContain("Build your identity one day at a time.");
-    expect(pageSrc).not.toContain(
-      "Confidence comes from seeing a stack of evidence from your own life"
+    const infoSrc = fs.readFileSync(
+      path.join(process.cwd(), "src/components/VictoryRoomInfoButton.tsx"),
+      "utf8"
     );
+    expect(infoSrc).toContain("PROUD_MOMENT_STAT_QUOTE");
+    expect(infoSrc).toContain("— Pat Summitt");
+    expect(infoSrc).toContain("personal stack of evidence for who you");
     expect(PROUD_MOMENT_STAT_QUOTE).toBe(
       "Confidence comes from seeing a stack of evidence from your own life that proves what you’re capable of."
     );
     expect(PROUD_MOMENT_STAT_QUOTE).not.toContain("Pat Summitt");
-    expect(pageSrc).toContain("vrSectionSubtitle");
-    const tagline = pageSrc.indexOf("{PROUD_MOMENT_STAT_QUOTE}");
-    expect(tagline).toBeGreaterThan(h1);
-    expect(top).toBeGreaterThan(tagline);
+    expect(pageSrc).not.toContain("vrSectionSubtitle");
     expect(pageSrc).not.toContain("A place to remember who you&apos;re becoming");
     expect(pageSrc).not.toContain("saved from your");
     expect(pageSrc).not.toContain("real choices.");

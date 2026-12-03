@@ -20,7 +20,8 @@
 
 import { supabaseServer } from "@/lib/supabase-server";
 import { getEffectiveCoachingAsk } from "@/lib/v2-adaptive-contract";
-import { getActiveCommitment } from "@/lib/v2-commitment";
+import { loadCommitmentById } from "@/lib/v2-commitment";
+import { readActiveGoals } from "@/lib/v2-goal-operations";
 import { isQuotableIdentitySource } from "@/lib/v2-identity-anchor";
 import { proofQuoteDisplayScore } from "@/lib/v2-victory-proof-quote";
 
@@ -1707,10 +1708,19 @@ export async function loadVictoryRoomView(
       anchorRaw && anchorRaw.length > 0 && isQuotableIdentitySource(idSrc) ? anchorRaw : null,
   };
 
-  const commitment = await getActiveCommitment(clerkUserId);
+  const activeGoals = await readActiveGoals(clerkUserId);
+  if (!activeGoals.ok) {
+    throw new Error("victory_room_goals_unreadable");
+  }
+  const onlyGoalId = activeGoals.goals.length === 1 ? activeGoals.goals[0]?.id ?? null : null;
+  const onlyGoal = onlyGoalId
+    ? await loadCommitmentById({ clerkUserId, commitmentId: onlyGoalId })
+    : { ok: true as const, commitment: null };
+  if (!onlyGoal.ok) throw new Error("victory_room_goals_unreadable");
+  const commitment = onlyGoal.commitment;
 
   let activeSeason: VictoryRoomActiveSeason | null = null;
-  if (commitment?.id) {
+  {
     const { data: seasonRow, error: seasonErr } = await supabaseServer
       .from("user_accountability_season")
       .select("season_name, started_at")
@@ -1735,10 +1745,10 @@ export async function loadVictoryRoomView(
 
   if (!commitment) {
     return {
-      hasActiveV2Commitment: false,
+      hasActiveV2Commitment: activeGoals.goals.length > 0,
       profile,
       commitment: null,
-      activeSeason: null,
+      activeSeason,
       effectiveCoachingAsk: null,
       chapterRecord: {
         openedAt: null,

@@ -1,0 +1,200 @@
+/**
+ * Durable accepted interpretation for one inbound MessageSid.
+ * Written before goal or accomplishment mutations.
+ * A technical retry reads this row and does not replace it with a later model run.
+ */
+
+import { createHash } from "node:crypto";
+import { supabaseServer } from "@/lib/supabase-server";
+import type { InboundCoachingBriefV1 } from "@/lib/inbound-sol-coaching-brief";
+import type { LifetimeMemoryInterpreterView } from "@/lib/lifetime-memory";
+import type { SolGoalChangeSemanticResult } from "@/lib/sol-goal-change-semantic";
+
+export const ACCEPTED_COACHING_DECISION_VERSION = "inbound_sol_decision_v1" as const;
+
+/** The pending row the member actually confirmed, captured once before any mutation. */
+export type AcceptedPendingBinding = {
+  commitment_id: string;
+  inbound_message_sid: string;
+  candidate: string;
+  expected_updated_at: string;
+  intent: string;
+  outgoing_commitment_id: string | null;
+  outgoing_expected_updated_at: string | null;
+};
+
+/** Final outbound body and the goal question that belongs to that body. */
+export type AcceptedOutboundReply = {
+  body: string;
+  question_goal_id: string | null;
+  photo_requested: boolean;
+  candidate_photo_win_id: string | null;
+  /** Evidence used in this body. Present only when the sent body matches the writer body. */
+  lifetime_evidence_ids?: string[];
+  /**
+   * Set only when this body was written as the acknowledgement of the boundary
+   * on this same turn. An empty evidence list is not this flag.
+   */
+  boundary_acknowledgement?: boolean;
+};
+
+export type AcceptedCoachingDecision = {
+  version: typeof ACCEPTED_COACHING_DECISION_VERSION;
+  goal_change: SolGoalChangeSemanticResult | null;
+  goal_request_id: string;
+  brief: InboundCoachingBriefV1 | null;
+  accomplishment_ids: string[];
+  /** Accomplishment ids whose coaching-memory and blocker consequences finished. */
+  consequences_applied?: string[];
+  /** Increases on each accepted write. Competing processing cannot replace an older revision. */
+  revision?: number;
+  /** Present, including null, once this turn has bound the pending it interpreted. */
+  pending_binding?: AcceptedPendingBinding | null;
+  outbound_reply?: AcceptedOutboundReply | null;
+  /** Episodes the brief was allowed to select. Restored on retry unless a boundary or deletion forbids it. */
+  lifetime_evidence_snapshot?: LifetimeMemoryInterpreterView | null;
+  /**
+   * Objective state this turn saw before it wrote. A later member objective is not overwritten.
+   * Absent when this turn does not change an objective.
+   */
+  objective_binding?: {
+    goal_id: string;
+    seen_posture: string | null;
+    seen_text: string | null;
+  } | null;
+};
+
+export function stableRequestUuid(parts: string): string {
+  const hex = createHash("sha256").update(parts).digest("hex").slice(0, 32).split("");
+  hex[12] = "4";
+  const variantNibble = Number.parseInt(hex[16] ?? "0", 16);
+  hex[16] = ["8", "9", "a", "b"][variantNibble % 4] ?? "8";
+  const s = hex.join("");
+  return `${s.slice(0, 8)}-${s.slice(8, 12)}-${s.slice(12, 16)}-${s.slice(16, 20)}-${s.slice(20)}`;
+}
+
+function isText(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isPendingBinding(value: unknown): value is AcceptedPendingBinding {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  return (
+    isText(row.commitment_id) &&
+    isText(row.inbound_message_sid) &&
+    typeof row.candidate === "string" &&
+    isText(row.expected_updated_at) &&
+    isText(row.intent) &&
+    (row.outgoing_commitment_id == null || isText(row.outgoing_commitment_id)) &&
+    (row.outgoing_expected_updated_at == null || isText(row.outgoing_expected_updated_at))
+  );
+}
+
+function isOutboundReply(value: unknown): value is AcceptedOutboundReply {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  return (
+    typeof row.body === "string" &&
+    row.body.trim().length > 0 &&
+    (row.question_goal_id == null || isText(row.question_goal_id)) &&
+    typeof row.photo_requested === "boolean" &&
+    (row.candidate_photo_win_id == null || isText(row.candidate_photo_win_id))
+  );
+}
+
+function isDecision(value: unknown): value is AcceptedCoachingDecision {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  if (row.version !== ACCEPTED_COACHING_DECISION_VERSION) return false;
+  if (typeof row.goal_request_id !== "string" || !row.goal_request_id.trim()) return false;
+  if (!Array.isArray(row.accomplishment_ids)) return false;
+  if (!row.accomplishment_ids.every((id) => typeof id === "string" && id.trim())) return false;
+  if (row.goal_change != null && (typeof row.goal_change !== "object" || Array.isArray(row.goal_change))) {
+    return false;
+  }
+  if (row.brief != null && (typeof row.brief !== "object" || Array.isArray(row.brief))) return false;
+  if (
+    row.consequences_applied != null &&
+    (!Array.isArray(row.consequences_applied) ||
+      !row.consequences_applied.every((id) => typeof id === "string" && id.trim()))
+  ) {
+    return false;
+  }
+  if (
+    row.revision != null &&
+    (typeof row.revision !== "number" || !Number.isInteger(row.revision) || row.revision < 0)
+  ) {
+    return false;
+  }
+  if (row.pending_binding != null && !isPendingBinding(row.pending_binding)) return false;
+  if (row.outbound_reply != null && !isOutboundReply(row.outbound_reply)) return false;
+  return true;
+}
+
+export async function loadAcceptedCoachingDecision(
+  messageSid: string
+): Promise<
+  | { ok: true; decision: AcceptedCoachingDecision | null }
+  | { ok: false; error: "database_failure" }
+> {
+  const sid = messageSid.trim();
+  if (!sid) return { ok: true, decision: null };
+  const { data, error } = await supabaseServer
+    .from("sms_inbound_coach_jobs")
+    .select("accepted_coaching_decision")
+    .eq("message_sid", sid)
+    .maybeSingle();
+  if (error) return { ok: false, error: "database_failure" };
+  const raw = data?.accepted_coaching_decision;
+  if (raw == null) return { ok: true, decision: null };
+  if (!isDecision(raw)) return { ok: false, error: "database_failure" };
+  return { ok: true, decision: raw };
+}
+
+export async function saveAcceptedCoachingDecision(args: {
+  messageSid: string;
+  decision: AcceptedCoachingDecision;
+  /** Null only for the first write, while the column is still null. */
+  expectedRevision: number | null;
+  /** Present for a claimed inbound turn. A stale or expired token cannot write. */
+  turnToken?: string | null;
+}): Promise<{ ok: true; revision: number } | { ok: false; error: "database_failure" | "conflict" }> {
+  const sid = args.messageSid.trim();
+  if (!sid) return { ok: false, error: "database_failure" };
+  const revision = (args.expectedRevision ?? 0) + 1;
+  const stored: AcceptedCoachingDecision = { ...args.decision, revision };
+  const turnToken = args.turnToken?.trim() || "";
+  if (turnToken) {
+    const saved = await supabaseServer.rpc("v2_save_inbound_accepted_decision", {
+      p_message_sid: sid,
+      p_turn_token: turnToken,
+      p_decision: stored,
+      p_expected_revision: args.expectedRevision,
+    });
+    if (saved.error) return { ok: false, error: "database_failure" };
+    if (typeof saved.data !== "number") return { ok: false, error: "conflict" };
+    return { ok: true, revision: saved.data };
+  }
+  let query = supabaseServer
+    .from("sms_inbound_coach_jobs")
+    .update({
+      accepted_coaching_decision: stored,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("message_sid", sid)
+    .eq("status", "processing");
+  if (args.expectedRevision == null) {
+    query = query.is("accepted_coaching_decision", null);
+  } else if (args.expectedRevision === 0) {
+    query = query.or(
+      "accepted_coaching_decision->>revision.is.null,accepted_coaching_decision->>revision.eq.0"
+    );
+  } else {
+    query = query.eq("accepted_coaching_decision->>revision", String(args.expectedRevision));
+  }
+  const { data, error } = await query.select("message_sid").maybeSingle();
+  if (error) return { ok: false, error: "database_failure" };
+  if (!data?.message_sid) return { ok: false, error: "conflict" };
+  return { ok: true, revision };
+}

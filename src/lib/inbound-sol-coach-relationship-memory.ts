@@ -91,6 +91,7 @@ export async function persistSolCoachRelationshipMemory(args: {
   clerkUserId: string;
   changes: CoachRelationshipMemoryChanges | null | undefined;
   oldItems: readonly CoachRelationshipMemoryItem[];
+  turn?: { messageSid: string; token: string } | null;
 }): Promise<PersistSolCoachRelationshipMemoryResult> {
   const oldItems = Array.isArray(args.oldItems) ? args.oldItems : [];
 
@@ -116,14 +117,20 @@ export async function persistSolCoachRelationshipMemory(args: {
 
   try {
     const { data, error } = await supabaseServer.rpc(
-      V2_APPLY_COACH_RELATIONSHIP_MEMORY_MUTATIONS_RPC,
+      args.turn?.token
+        ? "v2_apply_coach_relationship_memory_for_turn"
+        : V2_APPLY_COACH_RELATIONSHIP_MEMORY_MUTATIONS_RPC,
       {
         p_clerk_user_id: clerkUserId,
         p_adds: validated.changes.add,
         p_updates: [],
         p_deletes: validated.changes.delete,
+        ...(args.turn?.token
+          ? { p_turn_message_sid: args.turn.messageSid, p_turn_token: args.turn.token }
+          : {}),
       }
     );
+    if (firstRpcRow(data)?.result === "turn_lost") throw new Error("inbound_turn_lost");
 
     if (error) {
       warnPersistFailed(

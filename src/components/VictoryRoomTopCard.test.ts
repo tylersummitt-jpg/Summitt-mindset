@@ -8,6 +8,10 @@ vi.mock("@/lib/supabase-server", () => ({
   supabaseServer: {},
 }));
 
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ refresh: () => undefined }),
+}));
+
 import { VictoryRoomTopCard } from "@/components/VictoryRoomTopCard";
 import { vrAccentLink, vrFoundationBtn } from "@/components/victory-room-visual";
 
@@ -16,9 +20,32 @@ const TOP_CARD_SRC = fs.readFileSync(
   "utf8"
 );
 
+const baseGoal = {
+  id: "11111111-1111-4111-8111-111111111111",
+  behaviorStatement: "Ten minutes of planning before email.",
+  overarchingObjective: "Run my first marathon",
+  objectivePosture: "established" as const,
+  goalWinCount: 2,
+  completedToday: true,
+  completionId: "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+};
+
 const baseProps = {
-  profile: { identity_anchor_text: "I keep my word." },
-  commitment: { title: "Morning focus", behavior_statement: "Ten minutes of planning before email." },
+  profile: { preferred_name: null, identity_anchor_text: "I keep my word." },
+  goals: [baseGoal],
+  progressKnown: true,
+  completedCount: 1,
+  futureGoals: [
+    {
+      id: "22222222-2222-4222-8222-222222222222",
+      behaviorStatement: "Cook dinner at home.",
+      overarchingObjective: null,
+      objectivePosture: null,
+      goalWinCount: 0,
+    },
+  ],
+  futureTotal: 1,
+  futureHasMore: false,
 };
 
 const LONG_IDENTITY =
@@ -27,148 +54,109 @@ const LONG_GOAL =
   "Lift weights for fifteen minutes every weekday before opening email, then write one sentence about what mattered, and protect that bar even when travel, meetings, or tired evenings make it tempting to skip, postpone, or quietly lower the standard I asked Pat to hold me to.";
 
 describe("VictoryRoomTopCard", () => {
-  it("is a server component with no page H1 or subtitle", () => {
+  it("is a server component with no page H1", () => {
     expect(TOP_CARD_SRC).not.toContain('"use client"');
     expect(TOP_CARD_SRC).not.toContain("<h1");
     expect(TOP_CARD_SRC).not.toContain(">Victory Room<");
-    expect(TOP_CARD_SRC).not.toContain("A place to remember who you&apos;re becoming");
-    expect(TOP_CARD_SRC).not.toContain("saved from your");
+    expect(TOP_CARD_SRC).not.toContain("Part of it");
+    expect(TOP_CARD_SRC).not.toContain("Health");
   });
 
-  it("renders My Identity and My Current Goal without page chrome or helpers", () => {
+  it("renders the new room sections without category labels", () => {
     const html = renderToStaticMarkup(React.createElement(VictoryRoomTopCard, baseProps));
-    expect(html).not.toContain("<h1");
-    expect(html).not.toContain("Victory Room");
-    expect(html).not.toContain("A place to remember who you&#x27;re becoming");
-    expect(html).not.toContain("saved from your");
-    expect(html).not.toContain("real choices.");
-    expect(html).not.toContain("calm home for proof");
-    expect(html).not.toContain("proof of who you are becoming");
-    expect(html).not.toContain("Summitt Mindset");
-    expect(html).not.toContain("Update who you&#x27;re becoming");
-    expect(html).not.toContain("your current goal stays the same");
-    expect(html).not.toContain("Adjust what Pat holds you to next.");
-    expect(html).toContain("My identity");
-    expect(html).toContain("My current goal");
+    expect(html).toContain("Who I");
+    expect(html).toContain("My Personal Identity");
     expect(html).toContain("I keep my word.");
+    expect(html).toContain("Today");
+    expect(html).toContain("1 of 1");
+    expect(html).toContain("You won the day!");
+    expect(html).toContain("My Goals");
+    expect(html).toContain("Run my first marathon");
     expect(html).toContain("Ten minutes of planning before email.");
-    expect(html).not.toContain("Morning focus");
-    expect(html).not.toContain("Your Foundation");
+    expect(html).toContain("2 Goal Wins");
+    expect(html).toContain("Completed Today");
+    expect(html).toContain("Manage My Goals");
+    expect(html).toContain("My Future Goals");
+    expect(html).toContain("1 goal saved for later");
+    expect(html).toContain("Cook dinner at home.");
+    expect(html).not.toContain("0 Goal Wins");
+    expect(html).not.toContain("Part of it");
+    expect(html).not.toContain("Larger objective");
+    expect(html).not.toContain("Coached goal");
     expect(html).not.toContain("Current season");
-    expect(html).not.toContain("Daily OS");
-    expect(html).not.toContain("Open dashboard");
-  });
-
-  it("does not render distinct commitment.title under Current Goal when behavior_statement exists", () => {
-    const html = renderToStaticMarkup(
-      React.createElement(VictoryRoomTopCard, {
-        profile: { identity_anchor_text: "I keep my word." },
-        commitment: {
-          title: "SaaS App",
-          behavior_statement: "Lift weights for 15 minutes a day",
-        },
-      })
-    );
-    expect(html).toContain("Lift weights for 15 minutes a day");
-    expect(html).not.toContain("SaaS App");
-  });
-
-  it("shows identity fallback when identity is missing", () => {
-    const html = renderToStaticMarkup(
-      React.createElement(VictoryRoomTopCard, {
-        profile: { identity_anchor_text: null },
-        commitment: { title: "Morning focus", behavior_statement: "Walk ten minutes." },
-      })
-    );
-    expect(html).toContain("Still being shaped — your identity line will show here.");
-    expect(html).toContain("Walk ten minutes.");
-  });
-
-  it("shows neutral empty state and never title when behavior_statement is empty", () => {
-    const html = renderToStaticMarkup(
-      React.createElement(VictoryRoomTopCard, {
-        profile: { identity_anchor_text: "I keep my word." },
-        commitment: { title: "Morning focus", behavior_statement: null },
-      })
-    );
-    expect(html).toContain("No current goal set yet.");
-    expect(html).not.toContain("Morning focus");
-  });
-
-  it("shows Update goal as an accent text link when showUpdateGoalLink is true", () => {
-    const html = renderToStaticMarkup(
-      React.createElement(VictoryRoomTopCard, { ...baseProps, showUpdateGoalLink: true })
-    );
-    expect(html).toContain("Update goal");
-    expect(html).not.toContain("Update my goal");
-    expect(html).toContain('href="/dashboard/update-goal"');
-    expect(html).toContain(vrAccentLink);
-    expect(html).toContain("min-h-11");
     expect(html).not.toContain(vrFoundationBtn);
-    expect(html).not.toContain("Adjust what Pat holds you to next.");
   });
 
-  it("hides Update goal when showUpdateGoalLink is false", () => {
+  it("shows an encouraging empty state instead of 0 of 0", () => {
     const html = renderToStaticMarkup(
-      React.createElement(VictoryRoomTopCard, { ...baseProps, showUpdateGoalLink: false })
+      React.createElement(VictoryRoomTopCard, {
+        ...baseProps,
+        goals: [],
+        completedCount: 0,
+        showAddGoal: true,
+        futureGoals: [],
+        futureTotal: 0,
+      })
     );
-    expect(html).not.toContain("Update goal");
-    expect(html).not.toContain("/dashboard/update-goal");
+    expect(html).toContain("Add a goal to coach, and today can start counting.");
+    expect(html).not.toContain("0 of 0");
+    expect(html).toContain("+ Add Goal");
+    expect(html).toContain('href="/dashboard/victory-room/goals/new"');
+    expect(html).toContain("0 goals saved for later");
   });
 
-  it("shows Edit identity as an accent text link when showEditIdentityLink is true", () => {
+  it("marks an achieved objective instead of leaving it as an open aspiration", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(VictoryRoomTopCard, {
+        ...baseProps,
+        goals: [{ ...baseGoal, objectivePosture: "achieved", completedToday: false, goalWinCount: null }],
+        completedCount: 0,
+      })
+    );
+    expect(html).toContain("Achieved");
+    expect(html).toContain("0 of 1");
+    expect(html).not.toContain("Goal Win");
+  });
+
+  it("shows Edit Identity through the existing edit path", () => {
     const html = renderToStaticMarkup(
       React.createElement(VictoryRoomTopCard, { ...baseProps, showEditIdentityLink: true })
     );
-    expect(html).toContain("Edit identity");
+    expect(html).toContain("Edit Identity");
     expect(html).toContain('href="/dashboard/edit-identity"');
-    expect(html).toContain(vrAccentLink);
-    expect(html).toContain("min-h-11");
     expect(html).not.toContain(vrFoundationBtn);
-    expect(html).not.toContain("Update who you&#x27;re becoming");
   });
 
-  it("hides Edit identity when showEditIdentityLink is false", () => {
+  it("hides Edit Identity when the link is off", () => {
     const html = renderToStaticMarkup(
       React.createElement(VictoryRoomTopCard, { ...baseProps, showEditIdentityLink: false })
     );
-    expect(html).not.toContain("Edit identity");
+    expect(html).not.toContain("Edit Identity");
     expect(html).not.toContain("/dashboard/edit-identity");
   });
 
-  it("keeps stacked mobile layout, two-column sm+ layout, and a mobile-only divider", () => {
-    expect(TOP_CARD_SRC).toContain("grid-cols-1");
-    expect(TOP_CARD_SRC).toContain("sm:grid-cols-2");
-    expect(TOP_CARD_SRC).toContain("sm:gap-8");
-    expect(TOP_CARD_SRC).toContain("min-w-0");
-    expect(TOP_CARD_SRC).toContain("vrDivider");
-    expect(TOP_CARD_SRC).toContain("my-4");
-    expect(TOP_CARD_SRC).toContain("sm:hidden");
-    expect(TOP_CARD_SRC).not.toContain("my-8");
-    expect(TOP_CARD_SRC).toContain("!h-8");
-    expect(TOP_CARD_SRC).toContain("!w-8");
-    expect(TOP_CARD_SRC).toContain("!p-5");
-    expect(TOP_CARD_SRC).toContain("sm:!p-8");
-    expect(TOP_CARD_SRC).toContain("!mb-8");
-    expect(TOP_CARD_SRC).toContain("sm:!mb-12");
-  });
-
-  it("wraps long identity and goal text without clamping or truncating", () => {
+  it("wraps long identity and goal text without clamping", () => {
     const html = renderToStaticMarkup(
       React.createElement(VictoryRoomTopCard, {
-        profile: { identity_anchor_text: LONG_IDENTITY },
-        commitment: { title: "Ignored title", behavior_statement: LONG_GOAL },
+        ...baseProps,
+        profile: { preferred_name: null, identity_anchor_text: LONG_IDENTITY },
+        goals: [{ ...baseGoal, behaviorStatement: LONG_GOAL, overarchingObjective: null }],
       })
     );
     expect(html).toContain(LONG_IDENTITY);
     expect(html).toContain(LONG_GOAL);
     expect(html).not.toMatch(/line-clamp/);
     expect(html).not.toMatch(/truncate/);
-    expect(html).not.toMatch(/ellipsis/);
-    expect(html).not.toContain("…");
     expect(TOP_CARD_SRC).toContain("break-words");
-    expect(TOP_CARD_SRC).not.toContain("line-clamp");
-    expect(TOP_CARD_SRC).not.toContain("truncate");
-    expect(TOP_CARD_SRC).not.toContain("text-ellipsis");
+  });
+
+  it("keeps the manage link and accent treatment", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(VictoryRoomTopCard, { ...baseProps, showAddGoal: true })
+    );
+    expect(html).toContain('href="/dashboard/victory-room/goals"');
+    expect(html).not.toContain("/dashboard/update-goal");
+    expect(html).toContain("min-h-11");
+    expect(vrAccentLink).toContain("text-[#FF892E]");
   });
 });

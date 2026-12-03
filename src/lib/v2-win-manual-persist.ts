@@ -5,6 +5,7 @@
 
 import "server-only";
 
+import { recordAccomplishments } from "@/lib/v2-accomplishment-persist";
 import { supabaseServer } from "@/lib/supabase-server";
 import { evaluateTextSafetyTier } from "@/lib/onboarding-input-safety";
 import { getDateKeyInTimezone, resolveUserTimezone } from "@/lib/timezone";
@@ -21,9 +22,6 @@ import {
   MANUAL_WIN_TITLE_MAX,
   type ManualWinSeasonOption,
 } from "@/lib/v2-win-manual-fields";
-
-/** Matches live win_v1 schema_version without importing recognition/OpenAI modules. */
-const MANUAL_WIN_SCHEMA_VERSION = "win_v1" as const;
 
 export {
   buildManualWinIdempotencyKey,
@@ -289,15 +287,8 @@ export async function loadManualWinSeasonOptionsForUser(args: {
   return out;
 }
 
-function isUniqueViolation(error: { code?: string; message?: string } | null): boolean {
-  if (!error) return false;
-  if (error.code === "23505") return true;
-  const msg = (error.message ?? "").toLowerCase();
-  return msg.includes("duplicate key") || msg.includes("unique constraint");
-}
-
 /**
- * Persist a user-authored manual Win. Server owns provenance + season linkage.
+ * Persist a user-authored manual Win through the shared accomplishment writer.
  */
 export async function persistManualV2Win(args: {
   clerkUserId: string;
@@ -308,8 +299,8 @@ export async function persistManualV2Win(args: {
   timeZone: unknown;
   /** Required. Server-validated `goal_win` | `proud_moment` only. */
   winKind: V2WinKind;
-  /** When set, must already be ownership-verified. */
-  season?: { seasonId: string; commitmentId: string } | null;
+  /** Required for a Goal Win. Server-verified and ignored for a Proud Moment. */
+  commitmentId?: string | null;
 }): Promise<ManualWinPersistResult> {
   const clerk = args.clerkUserId.trim();
   if (!clerk) {
@@ -349,73 +340,53 @@ export async function persistManualV2Win(args: {
     details: validated.details,
   });
 
-  const season = args.season ?? null;
-  const commitmentId = season?.commitmentId?.trim() || null;
-  const relationshipType = commitmentId ? "goal" : "whole_life";
-
-  const idempotencyKey = buildManualWinIdempotencyKey(clerk, validated.clientRequestId);
-
-  const row = {
-    clerk_user_id: clerk,
-    source_type: "manual" as const,
-    source_message_sid: null,
-    source_message_id: null,
-    source_event_id: null,
-    commitment_id: commitmentId,
-    occurred_at: occurredAtIso,
-    action_fact: fields.action_fact,
-    why_meaningful: null,
-    display_title: fields.display_title,
-    display_body: fields.display_body,
-    supporting_quote: null,
-    relationship_type: relationshipType,
-    win_kind: winKind,
-    recognition_mode: "user_identified" as const,
-    user_expressed_pride: false,
-    identity_related: false,
-    sensitivity_caution: false,
-    celebration_appropriate: false,
-    status: "active" as const,
-    candidate_ordinal: 0 as const,
-    idempotency_key: idempotencyKey,
-    schema_version: MANUAL_WIN_SCHEMA_VERSION,
-    model_confidence: null,
-  };
-
-  const { data, error } = await supabaseServer
-    .from("v2_win")
-    .insert(row)
-    .select("id")
-    .maybeSingle();
-
-  if (!error && data?.id) {
+  const commitmentId =
+    winKind === "goal_win" ? args.commitmentId?.trim() || null : null;
+  if (winKind === "goal_win" && !commitmentId) {
     return {
-      ok: true,
-      status: "inserted",
-      id: typeof data.id === "string" ? data.id : String(data.id),
-      idempotency_key: idempotencyKey,
+      ok: false,
+      error: "Choose the goal this win belongs to.",
+      code: "validation",
     };
   }
 
-  if (isUniqueViolation(error)) {
-    const { data: existing } = await supabaseServer
-      .from("v2_win")
-      .select("id")
-      .eq("idempotency_key", idempotencyKey)
-      .maybeSingle();
-    if (existing?.id) {
+  const idempotencyKey = buildManualWinIdempotencyKey(clerk, validated.clientRequestId);
+  const saved = await recordAccomplishments({
+    clerkUserId: clerk,
+    items: [
+      {
+        kind: winKind,
+        accomplishmentId: validated.clientRequestId,
+        attribution: "explicit",
+        commitmentId,
+        occurredAt: occurredAtIso,
+        actionFact: fields.action_fact,
+        displayTitle: fields.display_title,
+        displayBody: fields.display_body,
+        sourceType: "manual",
+        recognitionMode: "user_identified",
+      },
+    ],
+  });
+  if (saved.status === "completed") {
+    const item = saved.items[0];
+    if (
+      item &&
+      (item.status === "recorded" || item.status === "replayed" || item.status === "hidden") &&
+      item.winId
+    ) {
       return {
         ok: true,
-        status: "existing",
-        id: typeof existing.id === "string" ? existing.id : String(existing.id),
-        idempotency_key: idempotencyKey,
+        status: item.status === "recorded" ? "inserted" : "existing",
+        id: item.winId,
+        idempotency_key: item.idempotencyKey ?? idempotencyKey,
       };
     }
+    if (item && item.status === "rejected" && item.outcome === "conflict_deleted") {
+      return { ok: false, error: "That goal is no longer available.", code: "validation" };
+    }
   }
-
-  console.warn("[manual_win_persist_failed]", {
-    error: error?.message?.slice(0, 120) ?? "unknown",
-  });
+  console.warn("[manual_win_persist_failed]", { scope: "accomplishment" });
   return {
     ok: false,
     error: "We couldn’t save this Victory. Please try again.",

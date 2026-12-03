@@ -73,7 +73,7 @@ export function VictoryCalendarGrid({
         >
           <VrIconArrow className="h-5 w-5 rotate-180" />
         </button>
-        <p className="min-w-0 flex-1 text-center font-serif text-lg font-semibold tracking-[0.14em] text-stone-50 sm:text-xl">
+        <p className="min-w-0 flex-1 text-center font-sans text-lg font-semibold tracking-[0.14em] text-stone-50 sm:text-xl">
           {monthLabel.toUpperCase()}
         </p>
         <button
@@ -163,14 +163,14 @@ export function VictoryCalendarGrid({
             >
               <span>{slot.dayOfMonth}</span>
               {winCount > 0 && (hasGoalWin || hasProudMoment || winCount > 1) ? (
-                <span className="flex items-center gap-0.5 text-[11px] leading-none text-amber-300" aria-hidden>
+                <span className="flex items-center gap-0.5 text-[11px] leading-none text-[#FF892E]" aria-hidden>
                   {hasGoalWin ? (
                     <VrIconGoal className="h-3 w-3" />
                   ) : hasProudMoment ? (
                     <VrIconStar className="h-3 w-3" />
                   ) : null}
                   {winCount > 1 ? (
-                    <span className="tabular-nums text-amber-200/90">{winCount}</span>
+                    <span className="tabular-nums text-[#FF892E]">{winCount}</span>
                   ) : null}
                 </span>
               ) : null}

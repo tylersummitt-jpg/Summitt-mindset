@@ -66,6 +66,14 @@ export async function runSobCompleteOnboardingActivation(
     };
   }
 
+  if (row.result === "ambiguous_goals") {
+    return {
+      ok: false,
+      code: "error",
+      message: "Onboarding found more than one goal. Nothing was activated.",
+    };
+  }
+
   if (row.result === "conflict") {
     return {
       ok: false,

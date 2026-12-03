@@ -212,6 +212,10 @@ export async function maybePersistInboundWinRecognitionBundle(args: {
   const hasRecognition = Boolean(args.bundle?.result.has_win);
   const hasUserYes = Boolean(args.confirmedUserYes?.commitmentId);
   if (!hasRecognition && !hasUserYes) return null;
+  const { readActiveGoals } = await import("@/lib/v2-goal-operations");
+  const active = await readActiveGoals(args.clerkUserId);
+  if (!active.ok || active.goals.length !== 1) return null;
+  if (args.activeCommitmentId && active.goals[0]?.id !== args.activeCommitmentId) return null;
 
   try {
     return await persistInboundRecognizedWinsBeforeSend({

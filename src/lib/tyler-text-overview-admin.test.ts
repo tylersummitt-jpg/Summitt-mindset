@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import {
   chunkIdsForTtoManifestQuery,
+  TTO_LATEST_GENERATION_USER_CHUNK,
   computeTylerTextOverviewAdminCounts,
   computeTylerTextOverviewEdited,
   levenshteinCharDistance,
@@ -329,7 +330,12 @@ function makeChain(handlers: {
             (g) => (g.send_slot ?? "morning") === payload.send_slot
           );
         }
-        return { data: rows, error: null, count: rows.length };
+        rows.sort((a, b) => a.id.localeCompare(b.id));
+        const exactCount = db.countForceNull ? null : rows.length;
+        if (typeof payload.rangeFrom === "number" && typeof payload.rangeTo === "number") {
+          rows = rows.slice(payload.rangeFrom, payload.rangeTo + 1);
+        }
+        return { data: rows, error: null, count: exactCount };
       }
       return { data: [], error: null, count: 0 };
     }
@@ -1176,6 +1182,8 @@ describe("tyler-text-overview-admin read model", () => {
             phoneNumber: "+15551234567",
             timezone: "America/New_York",
             preferredName: "Admin Test",
+            activeGoals: [],
+            textingPreferenceNote: "No saved preference row. The current schedule is not recorded here.",
           },
         ],
       ]),
@@ -2590,7 +2598,7 @@ describe("tyler-text-overview sendable audience coverage", () => {
     expect(rows[0].draftStatus).toBe("sent");
   });
 
-  it("excludes no-phone, stopped, sms disabled, not subscribed, paused, and not V2 users", async () => {
+  it("excludes no-phone, stopped, sms disabled, not subscribed, and paused members, and keeps a member with zero goals", async () => {
     seedSendableUser({ clerkUserId: "user_ok", preferredName: "Brandon" });
     seedSendableUser({ clerkUserId: "user_no_phone", noPhone: true });
     seedSendableUser({ clerkUserId: "user_stopped", stopped: true });
@@ -2600,7 +2608,7 @@ describe("tyler-text-overview sendable audience coverage", () => {
     seedSendableUser({ clerkUserId: "user_not_v2", notV2: true });
 
     const members = await loadSendableTylerTextOverviewAudienceMembers();
-    expect(members.map((m) => m.clerkUserId)).toEqual(["user_ok"]);
+    expect(members.map((m) => m.clerkUserId).sort()).toEqual(["user_not_v2", "user_ok"]);
   });
 
   it("counts and search work", async () => {
@@ -3006,6 +3014,20 @@ describe("tyler-text-overview morning manifest completeness", () => {
     expect(chunks[0]).toHaveLength(250);
     expect(chunks[1]).toHaveLength(250);
     expect(chunks[2]).toHaveLength(20);
+  });
+
+  it("latest generation reads stay in 100-member pages and fail closed when the count is missing", () => {
+    expect(TTO_LATEST_GENERATION_USER_CHUNK).toBe(100);
+    const src = readFileSync(join(process.cwd(), "src/lib/tyler-text-overview-admin.ts"), "utf8");
+    const reader = src.slice(
+      src.indexOf("async function fetchLatestGenerationsForDrafts"),
+      src.indexOf("export async function listCurrentTylerTextOverviewDrafts")
+    );
+    expect(reader).toContain("TTO_LATEST_GENERATION_USER_CHUNK");
+    expect(reader).toContain("paginateExactQueryRows");
+    expect(reader).toContain("latest_generation_truncated");
+    expect(reader).toContain('.order("id", { ascending: true })');
+    expect(reader).not.toContain("clerkUserIds)");
   });
 });
 

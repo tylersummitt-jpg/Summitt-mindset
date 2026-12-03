@@ -60,7 +60,7 @@ const STATS: StatExplanation[] = [
 const PANEL_ID = "victory-stat-explanation";
 
 const infoButtonClass =
-  "inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-amber-300/80 -mt-1 sm:mt-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/50 focus-visible:ring-offset-2 focus-visible:ring-offset-[#060a11]";
+  "inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[#FF892E] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF892E] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0C121D]";
 
 type VictorySummaryCountsProps = {
   counts: PublicVictorySummaryCounts;
@@ -104,16 +104,16 @@ export function VictorySummaryCounts({ counts }: VictorySummaryCountsProps) {
               className="flex min-w-0 flex-col items-center sm:items-start"
             >
               <div className="flex items-center justify-center gap-1 sm:justify-start">
-                <p className="font-serif text-2xl font-semibold tabular-nums leading-none text-amber-50 sm:text-4xl">
+                <p className="font-sans text-3xl font-bold tabular-nums leading-none text-white sm:text-5xl">
                   {counts[stat.countKey]}
                 </p>
                 {Icon ? (
-                  <Icon className="h-5 w-5 shrink-0 text-amber-200" />
+                  <Icon className="h-5 w-5 shrink-0 text-[#FF892E]" />
                 ) : null}
               </div>
               <div className="mt-1 flex w-full min-w-0 flex-col items-center sm:flex-row sm:items-center sm:justify-start">
                 <div className="flex min-w-0 max-w-full items-center justify-center sm:justify-start">
-                  <p className="min-w-0 text-center text-[10px] font-semibold uppercase leading-tight tracking-[0.12em] text-stone-400 sm:text-left sm:text-xs">
+                  <p className="min-w-0 break-words text-center text-xs font-semibold uppercase leading-tight tracking-wide text-stone-400 sm:text-left sm:text-sm">
                     {stat.label}
                   </p>
                 </div>
@@ -146,7 +146,7 @@ export function VictorySummaryCounts({ counts }: VictorySummaryCountsProps) {
         >
           <h3
             id={`${headingPrefix}-${openStat.id}`}
-            className="font-serif text-lg font-semibold text-stone-50"
+            className="font-sans text-lg font-bold text-white"
           >
             {openStat.heading}
           </h3>

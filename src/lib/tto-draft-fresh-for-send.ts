@@ -7,6 +7,7 @@
  * Tyler blank and machine intentional silence stay no-send.
  */
 
+import { readProactiveCoachedGoals } from "@/lib/morning-tto-relationship-packet";
 import { supabaseServer } from "@/lib/supabase-server";
 import { markCurrentTtoDraftUnusable } from "@/lib/tto-mark-current-draft-unusable";
 import {
@@ -28,9 +29,6 @@ import {
   SMS_DAILY_WEEKLY_REVIEW_SEND_SLOT,
   type SmsDailySendSlot,
 } from "@/lib/tyler-text-overview-types";
-import { getEffectiveCoachingAsk } from "@/lib/v2-adaptive-contract";
-import { getActiveCommitment } from "@/lib/v2-commitment";
-
 const LOG_PREFIX = "[tto-draft-fresh-for-send]";
 const PRE_SEND_GENERATION_REASON = "pre_send_stale_refresh" as const;
 
@@ -257,16 +255,16 @@ async function proveAskFreshness(args: {
 }): Promise<EnsureCurrentTtoDraftFreshForSendResult> {
   let currentAsk: string;
   try {
-    const commitment = await getActiveCommitment(args.clerkUserId);
-    if (!commitment) {
+    const facts = await readProactiveCoachedGoals({
+      clerkUserId: args.clerkUserId,
+      nowMs: args.now.getTime(),
+      memberLocalDate: args.draftForDayKey,
+    });
+    if (!facts.ok) {
       warnFresh("relationship_unproven", { clerk_user_id: args.clerkUserId });
       return { ok: false, reason: "relationship_unproven" };
     }
-    currentAsk = getEffectiveCoachingAsk(commitment, args.now.getTime()).trim();
-    if (!currentAsk) {
-      warnFresh("relationship_unproven_empty_ask", { clerk_user_id: args.clerkUserId });
-      return { ok: false, reason: "relationship_unproven" };
-    }
+    currentAsk = facts.fingerprint;
   } catch (error) {
     warnFresh("relationship_load_threw", {
       clerk_user_id: args.clerkUserId,
@@ -276,10 +274,12 @@ async function proveAskFreshness(args: {
   }
 
   const generatedAsk = readPersistedGenerationEffectiveAsk(args.draft);
-  if (
+  const sameFacts =
     generatedAsk != null &&
-    normalizeEffectiveAskBar(generatedAsk) === normalizeEffectiveAskBar(currentAsk)
-  ) {
+    (generatedAsk.trim().startsWith("goals:v1") || currentAsk.trim().startsWith("goals:v1")
+      ? generatedAsk.trim() === currentAsk.trim()
+      : normalizeEffectiveAskBar(generatedAsk) === normalizeEffectiveAskBar(currentAsk));
+  if (sameFacts) {
     return okResult("fresh", args.draft);
   }
 
@@ -340,18 +340,16 @@ async function proveSingleRegeneration(args: {
 
   let liveAsk: string;
   try {
-    const liveCommitment = await getActiveCommitment(args.clerkUserId);
-    if (!liveCommitment) {
+    const facts = await readProactiveCoachedGoals({
+      clerkUserId: args.clerkUserId,
+      nowMs: args.now.getTime(),
+      memberLocalDate: args.draftForDayKey,
+    });
+    if (!facts.ok) {
       warnFresh("relationship_unproven_after_regen", { clerk_user_id: args.clerkUserId });
       return { ok: false, reason: "relationship_unproven" };
     }
-    liveAsk = getEffectiveCoachingAsk(liveCommitment, args.now.getTime()).trim();
-    if (!liveAsk) {
-      warnFresh("relationship_unproven_empty_ask_after_regen", {
-        clerk_user_id: args.clerkUserId,
-      });
-      return { ok: false, reason: "relationship_unproven" };
-    }
+    liveAsk = facts.fingerprint;
   } catch (error) {
     warnFresh("relationship_load_threw_after_regen", {
       clerk_user_id: args.clerkUserId,
@@ -360,7 +358,11 @@ async function proveSingleRegeneration(args: {
     return { ok: false, reason: "relationship_unproven" };
   }
 
-  if (normalizeEffectiveAskBar(rereadAsk) !== normalizeEffectiveAskBar(liveAsk)) {
+  const regeneratedFactsMatch =
+    rereadAsk.trim().startsWith("goals:v1") || liveAsk.trim().startsWith("goals:v1")
+      ? rereadAsk.trim() === liveAsk.trim()
+      : normalizeEffectiveAskBar(rereadAsk) === normalizeEffectiveAskBar(liveAsk);
+  if (!regeneratedFactsMatch) {
     warnFresh("generation_effective_ask_mismatch_after_regen", {
       clerk_user_id: args.clerkUserId,
       draft_id: reread.draft.id,

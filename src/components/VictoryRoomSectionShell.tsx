@@ -21,7 +21,7 @@ export function VictoryRoomSectionShell({
   return (
     <section className={`${vrSectionCard} ${className}`.trim()}>
       <div
-        className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-amber-400/20 to-transparent"
+        className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-[#FF892E]/30 to-transparent"
         aria-hidden
       />
       <div>

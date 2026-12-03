@@ -102,6 +102,8 @@ describe("morning coaching brief OpenAI JSON schema v1", () => {
       "goal_role_today",
       "coaching_direction",
       "boundaries",
+      "lifetime_evidence_ids",
+      "objective_inquiry_goal_id",
     ]);
     expect(schema.properties.version.enum).toEqual([MORNING_COACHING_BRIEF_VERSION]);
   });

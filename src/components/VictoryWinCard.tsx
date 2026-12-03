@@ -44,17 +44,17 @@ export function VictoryWinCard({
   showEditingControls = false,
 }: VictoryWinCardProps) {
   const quiet = celebrationAppropriate === false;
-  const border = quiet ? "border-white/12" : "border-amber-500/30";
+  const border = quiet ? "border-white/12" : "border-[#FF892E]/30";
   const shadow = quiet
     ? "shadow-[0_8px_40px_-16px_rgba(0,0,0,0.85),inset_0_1px_0_rgba(255,255,255,0.04)]"
-    : "shadow-[0_8px_40px_-16px_rgba(0,0,0,0.85),0_0_40px_-20px_rgba(251,191,36,0.18),inset_0_1px_0_rgba(255,255,255,0.06)]";
+    : "shadow-[0_8px_40px_-16px_rgba(0,0,0,0.85),0_0_40px_-20px_rgba(255,137,46,0.18),inset_0_1px_0_rgba(255,255,255,0.06)]";
   const accent = quiet
     ? "bg-gradient-to-b from-stone-400/25 via-stone-500/10 to-transparent"
-    : "bg-gradient-to-b from-amber-400/45 via-amber-500/20 to-transparent";
-  const divider = quiet ? "border-white/10" : "border-amber-500/20";
+    : "bg-gradient-to-b from-[#FF892E]/45 via-[#FF892E]/20 to-transparent";
+  const divider = quiet ? "border-white/10" : "border-[#FF892E]/20";
   const titleClass = quiet
-    ? "font-serif text-xl font-semibold tracking-tight text-stone-200 sm:text-2xl"
-    : "font-serif text-xl font-semibold tracking-tight text-stone-50 sm:text-2xl";
+    ? "font-sans text-xl font-semibold tracking-tight text-stone-200 sm:text-2xl"
+    : "font-sans text-xl font-semibold tracking-tight text-stone-50 sm:text-2xl";
   const bodyClass = quiet
     ? "relative mt-3 text-base leading-relaxed text-stone-400 sm:text-[17px]"
     : "relative mt-3 text-base leading-relaxed text-stone-300 sm:text-[17px]";
@@ -68,7 +68,7 @@ export function VictoryWinCard({
       : winKind === "proud_moment"
         ? { Icon: VrIconStar, label: "Proud Moment" }
         : null;
-  const kindIconClass = `mt-1 h-5 w-5 shrink-0 ${quiet ? "text-stone-400" : "text-amber-200"}`;
+  const kindIconClass = `mt-1 h-5 w-5 shrink-0 ${quiet ? "text-stone-400" : "text-[#FF892E]"}`;
 
   const actionsReady =
     showEditingControls &&
@@ -81,11 +81,11 @@ export function VictoryWinCard({
       {!quiet ? (
         <>
           <div
-            className="pointer-events-none absolute -left-10 -top-10 h-32 w-32 rounded-full bg-amber-500/10 blur-3xl"
+            className="pointer-events-none absolute -left-10 -top-10 h-32 w-32 rounded-full bg-[#FF892E]/10 blur-3xl"
             aria-hidden
           />
           <div
-            className="pointer-events-none absolute -right-6 -top-6 h-24 w-24 rounded-full bg-amber-500/8 blur-2xl"
+            className="pointer-events-none absolute -right-6 -top-6 h-24 w-24 rounded-full bg-[#FF892E]/8 blur-2xl"
             aria-hidden
           />
         </>

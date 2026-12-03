@@ -229,8 +229,8 @@ describe("weekly generate-all classification", () => {
   });
 
   it("reuses Morning chunk size, concurrency, and budget", () => {
-    expect(WEEKLY_TTO_GENERATE_ALL_CHUNK_USER_CAP).toBe(8);
-    expect(WEEKLY_TTO_GENERATE_ALL_CONCURRENCY).toBe(2);
+    expect(WEEKLY_TTO_GENERATE_ALL_CHUNK_USER_CAP).toBe(48);
+    expect(WEEKLY_TTO_GENERATE_ALL_CONCURRENCY).toBe(6);
     expect(WEEKLY_TTO_GENERATE_ALL_TIME_BUDGET_MS).toBe(180_000);
   });
 });

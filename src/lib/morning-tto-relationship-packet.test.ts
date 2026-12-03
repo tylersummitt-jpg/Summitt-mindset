@@ -35,6 +35,13 @@ function chain(rows: unknown[] | unknown | null, error: { message: string } | nu
     eq: () => builder,
     in: () => builder,
     is: () => builder,
+    or: () => builder,
+    gte: () => builder,
+    lte: () => builder,
+    lt: () => builder,
+    gt: () => builder,
+    range: () => builder,
+    not: () => builder,
     order: () => builder,
     limit: () => builder,
     maybeSingle: () =>
@@ -79,16 +86,56 @@ function setupPacketSupabase(args: {
         return chain(args.importantPeople ?? []);
       case "v2_commitment": {
         const priorRows = args.priorCommitmentRows ?? [];
-        const priorResult = { data: priorRows, error: null };
+        const filters: { statusIn?: unknown } = {};
         const builder = {
           select: () => builder,
           eq: () => builder,
-          in: () => builder,
+          in: (column: string, value: unknown) => {
+            if (column === "status") filters.statusIn = value;
+            return builder;
+          },
           is: () => builder,
+          or: () => builder,
           order: () => builder,
           limit: () => builder,
-          maybeSingle: () => Promise.resolve({ data: activeCommitment(), error: null }),
-          then: (resolve: (v: typeof priorResult) => void) => resolve(priorResult),
+          range: () => builder,
+          maybeSingle: async () => {
+            const row = await getActiveCommitment();
+            if (!row) return { data: null, error: null };
+            return {
+              data: { ...row, status: (row as { status?: string }).status ?? "active" },
+              error: null,
+            };
+          },
+          then: async (resolve: (value: { data: unknown; error: null; count: number }) => void) => {
+            if (filters.statusIn != null) {
+              resolve({ data: priorRows, error: null, count: priorRows.length });
+              return;
+            }
+            const row = await getActiveCommitment();
+            if (!row) {
+              resolve({ data: [], error: null, count: 0 });
+              return;
+            }
+            resolve({
+              data: [
+                {
+                  id: row.id,
+                  clerk_user_id: row.clerk_user_id,
+                  status: (row as { status?: string }).status ?? "active",
+                  title: row.title ?? "",
+                  behavior_statement: row.behavior_statement,
+                  cadence_kind: "daily",
+                  created_at: row.started_at ?? "2026-01-01T12:00:00.000Z",
+                  updated_at: "2026-06-01T12:00:00.000Z",
+                  started_at: row.started_at ?? "2026-01-01T12:00:00.000Z",
+                  ended_at: null,
+                },
+              ],
+              error: null,
+              count: 1,
+            });
+          },
         };
         return builder;
       }
@@ -661,7 +708,11 @@ describe("loadMorningRelationshipPacket", () => {
       draftForDayKey: "2026-06-22",
     });
 
-    expect(result).toEqual({ ok: false, error: "no_active_commitment" });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.packet.coached_goals).toEqual([]);
+    expect(result.packet.current_goal.text).toBe("");
+    expect(result.commitmentId).toBe("");
   });
 
   it("fails with missing_current_goal when goal is empty", async () => {
@@ -928,16 +979,7 @@ describe("loadMorningRelationshipPacket", () => {
       now: NOW,
       draftForDayKey: "2026-06-22",
     });
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.packet.historical_evidence).toEqual([
-      {
-        source: "user_message",
-        occurred_at: "2026-05-01",
-        evidence: "I like when you challenge me directly.",
-        user_quote: "I like when you challenge me directly.",
-      },
-    ]);
+    expect(result).toEqual({ ok: false, error: "database_failure" });
   });
 
   it("empty Wins preserves Commit 2 user-evidence output", async () => {

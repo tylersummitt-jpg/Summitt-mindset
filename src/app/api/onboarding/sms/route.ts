@@ -94,14 +94,21 @@ export async function POST(req: Request) {
       .limit(1)
       .maybeSingle();
 
-    const { data: active } = await supabaseServer
+    const { count: activeCount, error: activeCountError } = await supabaseServer
       .from("v2_commitment")
-      .select("id")
+      .select("id", { count: "exact", head: true })
       .eq("clerk_user_id", userId)
       .eq("status", "active")
-      .maybeSingle();
+      .is("member_deleted_at", null);
 
-    if (!proposed?.id && !active?.id) {
+    if (activeCountError) {
+      await note("validation_blocked", "missing_goal");
+      return new Response(JSON.stringify({ error: "Could not check your commitment." }), {
+        status: 503,
+      });
+    }
+
+    if (!proposed?.id && (activeCount ?? 0) === 0) {
       await note("validation_blocked", "missing_goal");
       return new Response(
         JSON.stringify({ error: "Save your commitment before SMS setup." }),
@@ -109,7 +116,7 @@ export async function POST(req: Request) {
       );
     }
 
-    if (proposed?.id && !active?.id) {
+    if (proposed?.id && (activeCount ?? 0) === 0) {
       const { data: intake } = await supabaseServer
         .from("v2_commitment_intake")
         .select("commitment_id, review_acknowledged_at")

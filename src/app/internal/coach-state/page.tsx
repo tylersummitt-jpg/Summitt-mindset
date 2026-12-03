@@ -46,8 +46,11 @@ export default async function OperatorCoachStatePage({
   const rawTarget = sp.target;
   const targetParam = Array.isArray(rawTarget) ? rawTarget[0] : rawTarget;
   const target = typeof targetParam === "string" ? targetParam.trim() : "";
+  const rawGoal = sp.goalId;
+  const goalParam = Array.isArray(rawGoal) ? rawGoal[0] : rawGoal;
+  const goalId = typeof goalParam === "string" ? goalParam.trim() : "";
 
-  const view = await loadOperatorCoachStateView(target || null);
+  const view = await loadOperatorCoachStateView(target || null, goalId || null);
 
   return (
     <main className="space-y-6">
@@ -82,6 +85,17 @@ export default async function OperatorCoachStatePage({
               autoComplete="off"
             />
           </label>
+          <label className="flex-1">
+            <span className="mb-1 block text-xs font-medium text-gray-600">Goal id</span>
+            <input
+              name="goalId"
+              type="text"
+              defaultValue={goalId}
+              placeholder="optional"
+              className="w-full rounded border border-gray-300 px-3 py-2 font-mono text-sm outline-none ring-gray-400 focus:ring-2"
+              autoComplete="off"
+            />
+          </label>
           <button
             type="submit"
             className="rounded bg-gray-900 px-4 py-2 text-sm font-medium text-white hover:bg-gray-800"
@@ -94,6 +108,53 @@ export default async function OperatorCoachStatePage({
       {view.kind === "needs_target" ? (
         <Card title="Empty state" subtitle="Enter a Clerk user id and submit">
           <p className="text-sm text-gray-600">No user selected. Paste a Clerk user id from the Clerk dashboard.</p>
+        </Card>
+      ) : null}
+
+      {view.kind === "goals_unreadable" ? (
+        <Card title="Goals could not be read" subtitle={view.target_clerk_user_id}>
+          <p className="text-sm text-gray-700">
+            The goal read failed. This is not an empty goal list.
+          </p>
+        </Card>
+      ) : null}
+
+      {view.kind === "several_active_goals" ? (
+        <Card title="Active goals" subtitle="No single goal was chosen">
+          <ul className="space-y-2 text-sm">
+            {view.goals.map((goal) => (
+              <li key={goal.id}>
+                <Link
+                  className="font-mono text-xs underline"
+                  href={`/internal/coach-state?target=${encodeURIComponent(view.target_clerk_user_id)}&goalId=${encodeURIComponent(goal.id)}`}
+                >
+                  {goal.id}
+                </Link>{" "}
+                — {goal.status}
+                {goal.behaviorStatement ? ` — ${goal.behaviorStatement}` : ""}
+              </li>
+            ))}
+          </ul>
+          <p className="text-sm text-gray-600">
+            {view.selectedGoalNote ??
+              "Events and coaching memory are not loaded until one goal is opened by its id."}
+          </p>
+          {view.otherGoalsNote ? <p className="text-sm text-gray-600">{view.otherGoalsNote}</p> : null}
+          {view.otherGoals.length > 0 ? (
+            <ul className="space-y-1 text-sm">
+              {view.otherGoals.map((goal) => (
+                <li key={goal.id}>
+                  {goal.status}:{" "}
+                  <Link
+                    className="font-mono text-xs underline"
+                    href={`/internal/coach-state?target=${encodeURIComponent(view.target_clerk_user_id)}&goalId=${encodeURIComponent(goal.id)}`}
+                  >
+                    {goal.id}
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          ) : null}
         </Card>
       ) : null}
 
@@ -119,8 +180,19 @@ export default async function OperatorCoachStatePage({
           </Card>
           <Card title="V2 commitment" subtitle="Source of truth: v2_commitment">
             <p className="text-sm text-amber-800">
-              No active V2 commitment for this user (<code className="font-mono">status = active</code>).
+              No active goal. This read finished and found none.
             </p>
+            {view.otherGoalsNote ? <p className="text-sm text-gray-600">{view.otherGoalsNote}</p> : null}
+            {view.otherGoals.length > 0 ? (
+              <ul className="space-y-1 text-sm">
+                {view.otherGoals.map((goal) => (
+                  <li key={goal.id}>
+                    {goal.status}: <span className="font-mono text-xs">{goal.id}</span>
+                    {goal.behaviorStatement ? ` — ${goal.behaviorStatement}` : ""}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
           </Card>
           <MessagingForensicsSection data={view.messagingForensics} />
         </div>

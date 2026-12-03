@@ -24,6 +24,7 @@ describe("Daily Texts account section", () => {
     expect(section).toContain("Resume Daily Texts");
     expect(section).not.toContain("Pause All Texts");
     expect(section).toContain("You can still text Coach Pat anytime while your daily texts are paused.");
+    expect(section).toContain("{paused && canTextCoach ? <p className={utBody}>{STILL_TEXT_COACH}</p> : null}");
     expect(section).toContain('view.relationshipStatus !== "not_configured"');
     expect(section).toContain("Status: Daily texts are paused.");
     expect(section).toContain("Text START to resume text messages");

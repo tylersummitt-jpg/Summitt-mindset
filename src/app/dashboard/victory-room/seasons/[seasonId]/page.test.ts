@@ -22,7 +22,7 @@ describe("Victory Season detail — Wins-only surface", () => {
     expect(sectionSrc).toContain("Add a Victory");
     expect(sectionSrc).not.toContain("editLabel");
     expect(sectionSrc).not.toContain("listHeading");
-    expect(sectionSrc).toContain("/dashboard/victory-room/add-win?seasonId=");
+    expect(sectionSrc).toContain("/dashboard/victory-room/add-win");
   });
 
   it("no longer renders Season Summary or Proof from this season", () => {

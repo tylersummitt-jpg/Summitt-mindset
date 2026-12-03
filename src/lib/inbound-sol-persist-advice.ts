@@ -6,7 +6,6 @@
 import type { V2AccountabilityOutcome, V2EventRowForAi } from "@/lib/v2-commitment";
 import type { V2InboundEventType } from "@/lib/v2-sms-accountability";
 import type { InboundOutcomePersistSkipReason } from "@/lib/v2-inbound-accountability-outcome-persist";
-import { recentEventsIncludeUserYesOnLocalDay } from "@/lib/north-star-sms-context-packet";
 import type { InboundSolBriefExtras } from "@/lib/inbound-sol-coaching-brief";
 
 export type SolInboundPersistAdvice =
@@ -66,7 +65,14 @@ export function shouldPersistSolInboundAccountabilityOutcome(args: {
     };
   }
 
-  const acc = args.inbound.accountability_interpretation;
+  const first = args.inbound.accomplishments.find(
+    (item) => item.kind === "goal_win" || item.kind === "missed" || item.kind === "partial"
+  );
+  const acc = {
+    confidence: first?.confidence ?? "low",
+    relevance: first ? "central" : "unrelated",
+    outcome: first?.outcome ?? "not_applicable",
+  } as const;
 
   if (acc.confidence === "low") {
     return { persist: false, resolvedEventType: null, skipReason: "sol_low_confidence" };
@@ -74,16 +80,6 @@ export function shouldPersistSolInboundAccountabilityOutcome(args: {
 
   if (acc.relevance === "unrelated") {
     return { persist: false, resolvedEventType: null, skipReason: "sol_unrelated" };
-  }
-  if (acc.relevance === "unclear") {
-    return { persist: false, resolvedEventType: null, skipReason: "sol_unclear" };
-  }
-  if (acc.relevance !== "central" && acc.relevance !== "related") {
-    return {
-      persist: false,
-      resolvedEventType: null,
-      skipReason: "sol_relevance_not_related",
-    };
   }
 
   if (acc.outcome === "attempt") {
@@ -110,21 +106,6 @@ export function shouldPersistSolInboundAccountabilityOutcome(args: {
 
   if (!resolvedEventType) {
     return { persist: false, resolvedEventType: null, skipReason: "sol_not_applicable" };
-  }
-
-  if (resolvedEventType === "user_yes") {
-    const events = args.recentEventsNewestFirst;
-    const timezone = args.timezone?.trim();
-    const localDayKey = args.localDayKey?.trim();
-    if (events && events.length > 0 && timezone && localDayKey) {
-      if (recentEventsIncludeUserYesOnLocalDay(events, timezone, localDayKey)) {
-        return {
-          persist: false,
-          resolvedEventType: null,
-          skipReason: "same_day_user_yes_already_recorded",
-        };
-      }
-    }
   }
 
   return { persist: true, resolvedEventType };

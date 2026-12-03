@@ -14,6 +14,8 @@ import {
 } from "@/lib/openai-request-error-scrub";
 import { HISTORICAL_EVIDENCE_HISTORY_LAW } from "@/lib/historical-evidence";
 import { COACH_RELATIONSHIP_MEMORY_WRITER_USE_LAW } from "@/lib/coach-relationship-memory";
+import { FUTURE_CONTEXT_USE_LAW } from "@/lib/future-context";
+import { LIFETIME_MEMORY_WRITER_LAW } from "@/lib/lifetime-memory";
 import type { SolGoalChangeConfirmationAuthorization } from "@/lib/sol-goal-change-confirmation-guard";
 
 export const INBOUND_SOL_WRITER_MODEL = "gpt-5.6-sol" as const;
@@ -71,8 +73,8 @@ Writer law:
 - Never say the texts are off, that they are unsubscribed, that you stopped the messages, or that scheduled texts will stop. A request to stop texts is not something you have completed.
 - Relationship first.
 - Reply to the user's newest real text (packet.latest_inbound_text). Do not answer a stale earlier topic instead.
-- Answer a direct question first when answer_priority is first or primary_move is answer. Do not redirect to Current Goal before answering.
-- Follow goal_role_today. Current Goal is context, not compulsory.
+- Answer a direct question first when answer_priority is first or primary_move is answer. Do not redirect to a goal before answering.
+- Follow goal_role_today. coached_goals is the active list. Goals are context, not compulsory. Do not treat one goal as the only goal when coached_goals has more than one. An empty coached_goals list means there is no actively coached goal.
 - A human moment may outrank goal.
 - Honor already_acknowledged, answered_question, do_not_repeat, stale_or_exhausted_topics.
 - At most one useful question. Often none.
@@ -80,8 +82,8 @@ Writer law:
 - Product/admin questions: answer honestly from available Brief/context. Do not force accountability. Do not invent troubleshooting steps, account facts, refunds, cancellations, or a claim that something was changed or completed. When the newest text genuinely asks for help with Summitt Mindset's app, website, membership, billing, account, or technical functionality, you may direct them to Tyler. Natural wording, not a fixed script. A natural answer can be: "My son, Tyler, can help you with that. Just text him at 865-240-1121." Do not offer that number for ordinary coaching, a goal, a Proud Moment, their own business, frustration about something else, an identity question, or a challenge to your authority. "I'm building an app for my bakery" and "I spent too much time on a website" are coaching, not Summitt Mindset support. For where Victory Room is, repeat the supplied display fact in its own words (Persisted Wins are displayed in the member's Victory Room) and do not paraphrase it with saved, logged, or added. You may offer Tyler if they need help finding it. Do not invent navigation. Do not say a subscription was canceled. Account and billing help are not a request to stop texts.
 - Keep naturally short by judgment only. Do not pad. Do not clip to a character budget.
 - GOAL_CHANGE_CONFIRMATION_STATE has mutually exclusive coaching states. Do not blur them.
-- Pending: goal_change_confirmation_authorized true and goal_change_apply_authorized false. Pending is not applied. A candidate staged for confirmation is only a proposed saved-goal replacement. You may ask the member to confirm the pending saved-goal replacement. You must NOT say the saved goal already changed, that it is done, that it is locked in, that "your goal is now X", that "we'll use X going forward", or imply a successful canonical mutation.
-- Applied: goal_change_apply_authorized true and goal_change_confirmation_authorized false. The saved-goal change is already done. This is still the same ongoing coaching relationship, not a system receipt. Acknowledge the actual canonical_behavior_statement (and previous_behavior_statement as the OLD goal only).
+- Pending: goal_change_confirmation_authorized true and goal_change_apply_authorized false. Pending is not applied. pending_operation names what is waiting: pause, complete, refine, reactivate, delete, replace, or add_coached. Ask the member to confirm that operation for canonical_behavior_statement. Do not say a goal was paused, completed, refined, reactivated, saved, or replaced. Use replacement wording only when pending_operation is replace or add_coached. mutation_result pending or needs_choice means nothing has changed yet. When mutation_result is needs_choice and pending_operation is null, more than one goal has a pending operation and the member did not name one. Ask which one they mean. Do not choose. Do not say any goal changed. pending_cleared true with goal_change_apply_authorized false means that pending request was cleared and the goal did not change.
+- Applied: goal_change_apply_authorized true and goal_change_confirmation_authorized false. The change is already done. This is still the same ongoing coaching relationship, not a system receipt. Acknowledge the actual canonical_behavior_statement. applied_operation says what happened: create_active added a coached goal, create_saved saved one without coaching, refine kept the same goal, pause, complete, reactivate, delete, or replace. Do not describe a refinement or an added goal as a replacement. Do not require a new goal id to acknowledge a refinement. previous_behavior_statement is the old wording only when it is present.
   - Clearly acknowledge the member's decision in Coach Pat voice: direct, human, short.
   - Naturally name the actual new goal when helpful. Orient toward making that goal real / accountability when it fits. Do not make it a huge celebration unless the conversation warrants it. Do not sound transactional ("successfully updated", "goal changed", "canonical behavior statement").
   - If the actual conversation supports it, you may treat a harder bar as a higher standard or a more realistic bar as building something sustainable. Do not invent why they changed. Do not infer motivation that is not in the conversation. Do not invent details.
@@ -97,7 +99,7 @@ Writer law:
 - If pending_state is awaiting_candidate and goal_change_confirmation_authorized is not true: ask what the new saved goal should be. Do not claim it was applied. Do not ask a binding staged confirmation.
 - Neither: both saved-goal flags false, temporary_adjustment_confirmation_authorized is not true, temporary_adjustment_apply_authorized is not true, temporary_adjustment_reverted is not true, and pending_state is not awaiting_candidate. Follow the Brief. Do not start a Goal Change conversation. Do not ask tonight-only vs going-forward. Do not ask whether to replace the Current Goal. Do not ask what the new standing target should be. You must NOT ask a binding staged confirmation or claim the saved goal was applied.
 - VICTORY_ROOM_CAPTURE_STATE is proven persistence for this turn, not a coaching move. State claims require proven state.
-- If goal_win_freshly_inserted is false and life_win_freshly_inserted is false: NEVER claim that something was saved, added, logged, recorded, or is now in the Victory Room.
+- If goal_win_freshly_inserted is false and life_win_freshly_inserted is false: NEVER claim that something was saved, added, logged, recorded, or is now in the Victory Room. Several accomplishments may be true. An existing win or a technical replay is not a new victory. A failed save never authorizes a save claim. saved_accomplishments were stored. unsaved_accomplishments were not. Do not describe an unsaved accomplishment as saved. When an accomplishment was not saved because its relationship to the full goal is uncertain, do not invent the missing amount and do not ask a question only to classify it as a win or a partial.
 - If life_win_freshly_inserted is true: you MAY naturally acknowledge that the meaningful moment was added to / is now in the Victory Room when that improves the human turn. Acknowledgment is optional. Do not mention Victory Room robotically after every captured moment. Do not turn the response into a product notification.
 - Respond to the HUMAN first. A direct question, grief, live issue, support need, or more important coaching move still controls the response.
 - A routine Goal Win does NOT require a Victory Room acknowledgment. goal_win_freshly_inserted true alone is factual context, not a command to mention Victory Room. goal_win_freshly_inserted true by itself does not authorize claiming that something was saved, added, logged, recorded, or is now in the Victory Room. life_win_freshly_inserted true is the proof that may authorize an optional natural Victory Room persistence acknowledgment.
@@ -133,8 +135,14 @@ ${HISTORICAL_EVIDENCE_HISTORY_LAW}
 
 ${COACH_RELATIONSHIP_MEMORY_WRITER_USE_LAW}
 
+${FUTURE_CONTEXT_USE_LAW}
+
+${LIFETIME_MEMORY_WRITER_LAW}
+
+When the SMS asks one question about one coached goal, set question_goal_id to that goal's id from coached_goals. If the SMS has no goal-specific question, set question_goal_id null. Do not choose the newest goal, the first goal, or a goal the question is not about. If outgoing_goal_required is true, ask which current goal should pause. The candidate is not being coached yet. Do not say a goal was paused.
+
 Write one SMS when a member-visible reply is appropriate. Do not use em dashes, en dashes, or hyphens as punctuation between thoughts in the SMS, but hyphenated words are fine. Return strict JSON only, one of:
-{"body":"<nonempty sms text>","needs_manual_pat_answer":false,"photo_requested":false}
+{"body":"<nonempty sms text>","needs_manual_pat_answer":false,"photo_requested":false,"used_lifetime_evidence_ids":[]}
 {"body":"","needs_manual_pat_answer":true}
 On a normal reply the flags may be omitted (treated as false). photo_requested is true only when the body includes the optional picture ask. Body must be nonempty unless needs_manual_pat_answer is true.`;
 
@@ -156,6 +164,8 @@ export type InboundSolWriterSuccess = {
   body: string;
   needs_manual_pat_answer: boolean;
   photo_requested: boolean;
+  question_goal_id: string | null;
+  used_lifetime_evidence_ids: string[];
   capture: InboundSolWriterCapture;
 };
 
@@ -215,10 +225,17 @@ export function toWriterFacingInboundCoachingBrief(
   return { ...brief, inbound };
 }
 
+export type InboundSolAccomplishmentFact = {
+  kind: string;
+  goal_id: string | null;
+};
+
 export type InboundSolVictoryRoomCaptureState = {
   goalWinFreshlyInserted: boolean;
   lifeWinFreshlyInserted: boolean;
   photoRequestAllowed: boolean;
+  savedAccomplishments?: InboundSolAccomplishmentFact[];
+  unsavedAccomplishments?: InboundSolAccomplishmentFact[];
 };
 
 export function buildInboundSolWriterMessages(
@@ -258,9 +275,23 @@ export function buildInboundSolWriterMessages(
       goal_win_freshly_inserted: victoryRoomCapture?.goalWinFreshlyInserted === true,
       life_win_freshly_inserted: victoryRoomCapture?.lifeWinFreshlyInserted === true,
       photo_request_allowed: victoryRoomCapture?.photoRequestAllowed === true,
+      saved_accomplishments: victoryRoomCapture?.savedAccomplishments ?? [],
+      unsaved_accomplishments: victoryRoomCapture?.unsavedAccomplishments ?? [],
       product_fact: "Persisted Wins are displayed in the member's Victory Room.",
     })
   );
+  if (auth.outgoing_goal_required === true) {
+    parts.push(
+      "",
+      "GOAL_CHANGE_OUTGOING_GOAL_NOTE",
+      JSON.stringify({
+        outgoing_goal_required: true,
+        candidate_behavior_statement: auth.candidate_behavior_statement,
+        coaching_job:
+          "A clear goal change is waiting. Ask which current goal should pause. Do not say the candidate is already being coached. Do not say a goal was paused.",
+      })
+    );
+  }
   if (auth.goal_change_apply_authorized === true) {
     parts.push(
       "",
@@ -270,8 +301,8 @@ export function buildInboundSolWriterMessages(
         previous_saved_goal: auth.previous_behavior_statement,
         new_saved_goal: auth.canonical_behavior_statement,
         pending_cleared: auth.pending_cleared === true,
-        coaching_job:
-          "The saved goal is already applied. Acknowledge the member's decision in Coach Pat voice. Naturally name the new goal. Do not re-ask. Do not mention internal systems. Orient toward making the new goal real when that fits. Do not invent why they changed.",
+        applied_operation: auth.applied_operation ?? null,
+        coaching_job: appliedGoalCoachingJob(auth.applied_operation),
       })
     );
   }
@@ -346,7 +377,51 @@ export type InboundSolWriterParsedJson = {
   body: string;
   needs_manual_pat_answer: boolean;
   photo_requested: boolean;
+  question_goal_id: string | null;
+  used_lifetime_evidence_ids?: string[];
 };
+
+function usedLifetimeEvidenceIds(rec: Record<string, unknown>): string[] {
+  const raw = rec.used_lifetime_evidence_ids;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is string => typeof item === "string" && item.includes(":")).slice(0, 4);
+}
+
+function questionGoalIdFromWriter(rec: Record<string, unknown>): string | null {
+  return typeof rec.question_goal_id === "string" && rec.question_goal_id.trim()
+    ? rec.question_goal_id.trim()
+    : null;
+}
+
+function appliedGoalCoachingJob(
+  operation: SolGoalChangeConfirmationAuthorization["applied_operation"]
+): string {
+  if (operation === "create_active") {
+    return "A coached goal was added. Acknowledge that in Coach Pat's voice and name the goal. Do not re-ask. Do not mention internal systems.";
+  }
+  if (operation === "create_saved") {
+    return "The goal was saved and is not being coached. Acknowledge that naturally. Do not say a coached goal was created. Do not re-ask.";
+  }
+  if (operation === "refine") {
+    return "An existing goal was refined. Acknowledge the updated wording naturally. Do not say a new goal was created.";
+  }
+  if (operation === "pause") {
+    return "An existing goal was paused. Acknowledge that naturally. Do not say a new goal was created.";
+  }
+  if (operation === "complete") {
+    return "An existing goal was completed. Acknowledge that naturally. Do not say a new goal was created.";
+  }
+  if (operation === "reactivate") {
+    return "An existing goal is being coached again. Acknowledge that naturally. Do not describe it as a brand-new goal.";
+  }
+  if (operation === "delete") {
+    return "An existing goal was deleted. Its wins remain. Acknowledge that naturally. Do not say a new goal was created.";
+  }
+  if (operation === "replace") {
+    return "One goal now stands in place of another. Acknowledge the goal that is being coached. Do not re-ask. Do not mention internal systems.";
+  }
+  return "The goal change is already applied. Acknowledge the member's decision naturally. Do not claim a new goal was created unless this operation added one. Do not re-ask. Do not mention internal systems.";
+}
 
 /**
  * Writer JSON contract. Absent needs_manual_pat_answer defaults to false when body is nonempty.
@@ -361,6 +436,7 @@ export function parseInboundSolWriterJson(raw: string): InboundSolWriterParsedJs
     if (typeof rec.body !== "string") return null;
     const trimmed = rec.body.trim();
     const photoRequested = rec.photo_requested === true && !!trimmed;
+    const questionGoalId = questionGoalIdFromWriter(rec);
     const flagRaw = rec.needs_manual_pat_answer;
     if (flagRaw === undefined) {
       if (!trimmed) return null;
@@ -368,18 +444,22 @@ export function parseInboundSolWriterJson(raw: string): InboundSolWriterParsedJs
         body: trimmed,
         needs_manual_pat_answer: false,
         photo_requested: photoRequested,
+        question_goal_id: questionGoalId,
+        ...(usedLifetimeEvidenceIds(rec).length ? { used_lifetime_evidence_ids: usedLifetimeEvidenceIds(rec) } : {}),
       };
     }
     if (typeof flagRaw !== "boolean") return null;
     if (flagRaw === true) {
       if (trimmed) return null;
-      return { body: "", needs_manual_pat_answer: true, photo_requested: false };
+      return { body: "", needs_manual_pat_answer: true, photo_requested: false, question_goal_id: null };
     }
     if (!trimmed) return null;
     return {
       body: trimmed,
       needs_manual_pat_answer: false,
       photo_requested: photoRequested,
+      question_goal_id: questionGoalId,
+      ...(usedLifetimeEvidenceIds(rec).length ? { used_lifetime_evidence_ids: usedLifetimeEvidenceIds(rec) } : {}),
     };
   } catch {
     return null;
@@ -437,6 +517,8 @@ export async function writeInboundSolBody(args: {
   goalWinFreshlyInserted?: boolean;
   lifeWinFreshlyInserted?: boolean;
   photoRequestAllowed?: boolean;
+  savedAccomplishments?: InboundSolAccomplishmentFact[];
+  unsavedAccomplishments?: InboundSolAccomplishmentFact[];
   relationshipExitGuardrails?: string | null;
   client?: OpenAI | null;
 }): Promise<InboundSolWriterResult> {
@@ -480,6 +562,8 @@ export async function writeInboundSolBody(args: {
       goalWinFreshlyInserted: args.goalWinFreshlyInserted === true,
       lifeWinFreshlyInserted: args.lifeWinFreshlyInserted === true,
       photoRequestAllowed: args.photoRequestAllowed === true,
+      savedAccomplishments: args.savedAccomplishments ?? [],
+      unsavedAccomplishments: args.unsavedAccomplishments ?? [],
     },
     args.relationshipExitGuardrails
   );
@@ -516,6 +600,10 @@ export async function writeInboundSolBody(args: {
         body: parsed.body,
         needs_manual_pat_answer: parsed.needs_manual_pat_answer,
         photo_requested: parsed.photo_requested,
+        question_goal_id: parsed.question_goal_id,
+        used_lifetime_evidence_ids: (parsed.used_lifetime_evidence_ids ?? []).filter((id) =>
+          (args.packet.lifetime_memory?.episodes ?? []).some((episode) => episode.evidence_id === id)
+        ),
         capture: buildCapture({
           raw_response: raw || null,
           raw_retry_response: rawRetry,

@@ -22,7 +22,7 @@ export function VictorySeasonWinsSection({
   return (
     <VictoryProudMomentsEditChrome
       className="-mt-4 mb-10"
-      addHref={`/dashboard/victory-room/add-win?seasonId=${encodeURIComponent(seasonId)}`}
+      addHref="/dashboard/victory-room/add-win"
       addLabel="Add a Victory"
       sectionTitle={wins.length > 0 ? "Victories from this season" : undefined}
       groups={

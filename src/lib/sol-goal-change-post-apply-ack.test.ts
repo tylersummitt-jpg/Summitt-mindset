@@ -51,6 +51,10 @@ function packet(latest: string, currentGoal: string): InboundRelationshipPacket 
     },
     preferred_name: "Angela",
     current_goal: { text: currentGoal },
+    coached_goals: [],
+    goal_capacity: { cap: 3, active_count: 1, at_capacity: false },
+    saved_goals: { complete: true, omitted_count: 0, goals: [] },
+    recent_accomplishments: [],
     current_identity: { text: null },
     personal_context: [],
     hard_state: { pending_goal_change: null, open_coach_question: null },
@@ -154,14 +158,10 @@ function brief(): InboundCoachingBriefV1 {
       requires_pat_personal_knowledge: "unknown",
       user_is_correcting_coach: false,
       likely_all_proactive_sms_stop: "no",
-      accountability_interpretation: {
-        relevance: "related",
-        outcome: "not_applicable",
-        confidence: "high",
-        evidence: "Yes",
-      },
-      meaningful_win: null,
-      pending_photo_relation: { relation: "none", target_win_id: null },
+      accomplishments: [],
+      future_context_changes: null,
+      memory_boundary: null,
+      pending_photo_relation: { relation: "none", target_win_id: null, target_grounded_action: null },
       durable_user_evidence: null,
       win_presentation: EMPTY_INBOUND_SOL_WIN_PRESENTATION,
       coach_relationship_memory_changes: null,
@@ -204,7 +204,7 @@ describe("Slice 4 post-apply writer context", () => {
 describe("Slice 4 writer prompt — applied Coach Pat law", () => {
   it("requires relationship voice, no re-ask, no internals, no invented motivation", () => {
     expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).toContain(
-      "The saved-goal change is already done. This is still the same ongoing coaching relationship"
+      "The change is already done. This is still the same ongoing coaching relationship"
     );
     expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).toContain("Do NOT re-ask confirmation after apply");
     expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).toContain("Are you sure?");

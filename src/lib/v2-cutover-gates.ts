@@ -1,11 +1,15 @@
 /**
- * V2 cutover readiness: shared rules for “fully on V2” (active commitment + behavior_statement).
- * Side crons and product gates use these helpers; main SMS crons are V2-only (PR6).
+ * V2 messaging readiness. Onboarding decides this, not how many goals are active.
+ * A successful read of zero goals is fully on V2. A failed goal read is not.
  */
 
-import { getActiveCommitment } from "@/lib/v2-commitment";
+import { getClerkUser } from "@/lib/clerk-rest";
+import { readActiveGoals } from "@/lib/v2-goal-operations";
 
 export type FullyOnV2MessagingReason =
+  | "onboarded"
+  | "onboarding_incomplete"
+  | "database_failure"
   | "active_commitment_with_behavior"
   | "no_active_commitment"
   | "empty_behavior_statement";
@@ -16,25 +20,30 @@ export type FullyOnV2MessagingStatus = {
 };
 
 /**
- * True when the same conditions that enable the V2 daily/inbound fork are met:
- * active `v2_commitment` and non-empty `behavior_statement` (matches `buildDailySmsContent` gate).
- *
- * Callers that iterate `sms_audience` (summitt_subscribed + sms_enabled) already enforce SMS list membership.
+ * Fully onboarded members stay on V2 messaging with zero, one, or several active goals.
+ * Membership, trial, consent, and deletion stay on their existing gates.
+ * A failed goal read is not treated as an empty goal list.
  */
 export async function resolveUserFullyOnV2ForCutoverMessaging(
   clerkUserId: string
 ): Promise<FullyOnV2MessagingStatus> {
-  const c = await getActiveCommitment(clerkUserId);
-  if (!c) {
-    return { fullyOnV2: false, reason: "no_active_commitment" };
+  const goals = await readActiveGoals(clerkUserId);
+  if (!goals.ok) {
+    return { fullyOnV2: false, reason: "database_failure" };
   }
-  if (!c.behavior_statement?.trim()) {
-    return { fullyOnV2: false, reason: "empty_behavior_statement" };
+  try {
+    const user = await getClerkUser(clerkUserId);
+    const md = (user.public_metadata ?? {}) as Record<string, unknown>;
+    if (md.onboardingCompleted === true) {
+      return { fullyOnV2: true, reason: "onboarded" };
+    }
+  } catch {
+    return { fullyOnV2: false, reason: "database_failure" };
   }
-  return { fullyOnV2: true, reason: "active_commitment_with_behavior" };
+  return { fullyOnV2: false, reason: "onboarding_incomplete" };
 }
 
-/** Same rule as cutover / daily-sms V2 fork: active commitment + non-empty behavior_statement. */
+/** Same rule: onboarded V2 messaging, independent of active-goal count. */
 export async function isUserFullyOnV2AccountabilityPath(clerkUserId: string): Promise<boolean> {
   const s = await resolveUserFullyOnV2ForCutoverMessaging(clerkUserId);
   return s.fullyOnV2;

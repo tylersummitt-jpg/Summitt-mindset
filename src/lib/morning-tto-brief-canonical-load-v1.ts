@@ -18,6 +18,7 @@ import {
 import type {
   MorningRelationshipPacket,
   MorningRelationshipPacketAssemblerView,
+  ProactiveCoachedGoal,
 } from "@/lib/morning-tto-relationship-packet";
 import { loadV2CommitmentSmsThreadMemory } from "@/lib/v2-commitment-sms-thread-memory";
 
@@ -202,10 +203,50 @@ export async function loadMorningBriefOutcomeEventsReadOnly(args: {
  * Bundle extras for interpreter assembly. READ ONLY.
  * Thread memory uses loadV2CommitmentSmsThreadMemory only (no upserts).
  */
+function extrasFromCoachedGoals(
+  goals: ProactiveCoachedGoal[],
+  importantPeople: MorningBriefCanonicalPeopleRow[]
+): MorningBriefCanonicalExtrasV1 {
+  // One goal can use the member-level spine. Several goals keep their own outcomes
+  // on the goal objects and do not collapse into one daily result.
+  const sole = goals.length === 1 ? goals[0] : null;
+  const ordered = sole
+    ? [...sole.recent_outcomes].sort((a, b) => b.occurred_at.localeCompare(a.occurred_at))
+    : [];
+  const questions = goals
+    .map((goal) => goal.outstanding_question)
+    .filter((question): question is NonNullable<ProactiveCoachedGoal["outstanding_question"]> => question != null);
+  return {
+    importantPeople,
+    outcomeSpine: deriveOutcomeSpineFromEvents(
+      ordered.map((outcome) => ({
+        event_type: outcome.event_type,
+        occurred_at: outcome.occurred_at,
+        payload_json: null,
+      }))
+    ),
+    threadMemoryHint:
+      questions.length === 1
+        ? {
+            open_question_pending: true,
+            open_question_text: questions[0]?.text ?? null,
+            open_question_answer_text: null,
+          }
+        : null,
+  };
+}
+
 export async function loadMorningBriefCanonicalExtrasV1(args: {
   clerkUserId: string;
   commitmentId: string;
+  coachedGoals?: ProactiveCoachedGoal[];
 }): Promise<MorningBriefCanonicalExtrasV1> {
+  if (args.coachedGoals) {
+    const importantPeople = await loadMorningBriefImportantPeopleReadOnly({
+      clerkUserId: args.clerkUserId,
+    });
+    return extrasFromCoachedGoals(args.coachedGoals, importantPeople);
+  }
   const [importantPeople, outcomeEvents, threadMemory] = await Promise.all([
     loadMorningBriefImportantPeopleReadOnly({ clerkUserId: args.clerkUserId }),
     loadMorningBriefOutcomeEventsReadOnly({ commitmentId: args.commitmentId }),
@@ -295,6 +336,9 @@ export function assembleMorningBriefInterpreterInputFromPacket(args: {
     recentUnansweredOutboundCount:
       countRecentUnansweredOutboundFromExactThread(packet.exact_thread.messages),
     canonicalGoalText: packet.current_goal.text,
+    allowEmptyCanonicalGoal: Array.isArray(packet.coached_goals),
+    coachedGoals: packet.coached_goals,
+    savedGoals: packet.saved_goals,
     pendingGoalChange: packet.hard_state.pending_goal_change,
     identityAnchorText: identityText,
     identitySource: null,
@@ -313,6 +357,7 @@ export function assembleMorningBriefInterpreterInputFromPacket(args: {
     quietRelationshipEligible: args.quietRelationshipEligible === true,
     historicalEvidence: packet.historical_evidence,
     coachRelationshipMemory: packet.coach_relationship_memory,
+    futureContext: packet.future_context,
     answeredUserMessageLinks: packet.answered_user_message_links ?? [],
     ...(packet.existing_saved_text
       ? { existingSavedText: packet.existing_saved_text }

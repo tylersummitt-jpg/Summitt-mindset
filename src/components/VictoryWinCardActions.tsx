@@ -116,7 +116,7 @@ export function VictoryWinCardActions({
       </Link>
       <button
         type="button"
-        className="inline-flex min-h-11 items-center px-1 text-base font-medium text-stone-400 underline decoration-stone-500/40 underline-offset-[4px] transition hover:text-stone-300 hover:decoration-stone-400/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/50 focus-visible:ring-offset-2 focus-visible:ring-offset-[#060a11]"
+        className="inline-flex min-h-11 items-center px-1 text-base font-medium text-stone-400 underline decoration-stone-500/40 underline-offset-[4px] transition hover:text-stone-300 hover:decoration-stone-400/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF892E]/50 focus-visible:ring-offset-2 focus-visible:ring-offset-[#060a11]"
         onClick={() => {
           setError(null);
           setConfirming(true);

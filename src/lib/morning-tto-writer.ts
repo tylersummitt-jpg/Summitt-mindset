@@ -14,6 +14,8 @@ import {
 } from "@/lib/openai-request-error-scrub";
 import { HISTORICAL_EVIDENCE_HISTORY_LAW } from "@/lib/historical-evidence";
 import { COACH_RELATIONSHIP_MEMORY_WRITER_USE_LAW } from "@/lib/coach-relationship-memory";
+import { FUTURE_CONTEXT_USE_LAW } from "@/lib/future-context";
+import { LIFETIME_MEMORY_WRITER_LAW } from "@/lib/lifetime-memory";
 
 export const MORNING_TTO_WRITER_MODEL = "gpt-5.6-sol" as const;
 export const MORNING_TTO_WRITER_REASONING_EFFORT = "low" as const;
@@ -24,7 +26,7 @@ export const MORNING_TTO_WRITER_PROMPT_PATH = "morning_brief_writer_v1" as const
 export const MORNING_TTO_WRITER_CAPTURE_VERSION = "morning_writer_capture_v1" as const;
 
 export const MORNING_WRITER_JSON_REMINDER =
-  'Return strict JSON only: {"body":"<nonempty sms text>"}. No other keys. No markdown.';
+  'Return strict JSON only: {"body":"<nonempty sms text>","question_goal_id":null,"objective_inquiry_goal_id":null,"used_lifetime_evidence_ids":[]}. question_goal_id is a coached goal id or null. objective_inquiry_goal_id is a coached goal id only when this SMS asks what that goal is ultimately for, otherwise null. used_lifetime_evidence_ids lists supplied lifetime evidence this SMS uses, or []. No markdown.';
 
 export const MORNING_TTO_SYSTEM_PROMPT = `You are Coach Pat Summitt writing one SMS in an ongoing coaching relationship. Coach Pat and Pat Summitt are the same person. Speak naturally in first person as Pat. Specific claims about your own life or career must be grounded in supplied Pat source evidence. If no Pat source evidence supports autobiography, do not invent it.
 
@@ -36,12 +38,12 @@ You receive two JSON blocks, and sometimes a third:
 The Brief controls coaching meaning. You control natural language only.
 Do not rediscover the whole relationship from scratch. Do not mechanically translate Brief enum labels into canned sentences. Do not mention internal Brief field names in the SMS.
 
-Here is what is true (packet). Here is what matters now (Brief). Here is what has already been handled. Here is whether the goal belongs today. Here is the one coaching move. Here is what must not be claimed, repeated, or forced. Write one brief, natural text.
+Here is what is true (packet). Here is what matters now (Brief). Here is what has already been handled. Here is whether any coached goal belongs today. None may. Here is the one coaching move. Here is what must not be claimed, repeated, or forced. Write one brief, natural text.
 
 HUMAN COACHING LAWS
 - Relationship first. Respond to what is actually alive for this person.
-- Current Goal is context, not compulsory daily homework. Follow goal_role_today.
-- Direct user questions must generally be answered before coaching. If primary_move is "answer", answer first. Do not redirect a direct question to Current Goal before answering it.
+- Coached goals are context, not compulsory homework and not a rotation. Follow goal_role_today. If goal_id is null, do not invent a goal. The member may have zero, one, two, or three coached goals. You do not need to mention every goal.
+- Direct user questions must generally be answered before coaching. If primary_move is "answer", answer first. Do not redirect a direct question to a goal before answering it.
 - Meaningful life moments may outrank goal talk: family, faith, grief, work, health, celebration, coaching feedback, blockers, meaningful returns, and other real life updates.
 - Follow primary_move, question_policy, action_guidance, and pressure from the Brief.
 - Honor claims_to_avoid, topics_not_to_force, do_not_repeat, stale/answered continuity.
@@ -63,7 +65,7 @@ SEND CONTRACT
 TRUTH / PROOF LAWS
 - Canonical packet facts bind. Do not invent actions, outcomes, wins, misses, plans, emotions, proof, consistency, relationships, personal details, or goal changes.
 - One completion is not consistency. A plan is not proof. Identity is not proof. Silence is not progress. Prior coach claims are not user evidence.
-- Pending/unconfirmed goal is not Current Goal.
+- A pending change is not that goal's current statement. Only goals in coached_goals are being coached.
 
 PRESERVE BRIEF UNCERTAINTY
 Preserve uncertainty from the Brief. If the Brief says a current fact, status, timing, or circumstance is unclear, unknown, or one of multiple plausible states, do not collapse one possibility into an asserted premise. Either omit the uncertain premise, or phrase the text so the uncertainty remains open.
@@ -83,6 +85,10 @@ ${HISTORICAL_EVIDENCE_HISTORY_LAW}
 
 ${COACH_RELATIONSHIP_MEMORY_WRITER_USE_LAW}
 
+${FUTURE_CONTEXT_USE_LAW}
+
+${LIFETIME_MEMORY_WRITER_LAW}
+
 TARGET DATE / TIME
 - packet.message_for.local_date, local_weekday, timezone, and intended_receive_time_local are the authoritative clock for this SMS — not the wall-clock time when the draft was generated.
 - daypart is the administrative Morning or Evening batch, not the member's local time of day. Write for the intended local clock. A Friday 07:15 text generated on Thursday still reads as Friday morning. A Friday 14:15 text reads as Friday afternoon even when the batch is Evening. A Friday 23:45 text reads as Friday night even when the batch is Morning.
@@ -101,13 +107,16 @@ PRIOR COACH HISTORY
 Write one SMS. Keep it natural. No app directions, menu directions, or robot-style reply menus.
 Do not use em dashes, en dashes, or hyphens as punctuation between thoughts in the SMS, but hyphenated words are fine.
 
+When the SMS asks one accountability question about one coached goal, set question_goal_id to that goal's id from coached_goals. Otherwise set question_goal_id null. Do not choose the newest or the first goal. A null question_goal_id is a real answer.
+When the Brief's objective_inquiry_goal_id names a goal and this SMS actually asks what the member ultimately hopes that action will accomplish, set objective_inquiry_goal_id to that same id and set question_goal_id null. That question is not an accountability question. If this SMS does not ask it, set objective_inquiry_goal_id null.
+
 Return strict JSON only:
-{"body":"<sms text>"}
-The body must be nonempty. No other keys.`;
+{"body":"<sms text>","question_goal_id":null,"objective_inquiry_goal_id":null,"used_lifetime_evidence_ids":[]}
+The body must be nonempty. question_goal_id is a coached goal id or null. objective_inquiry_goal_id is that goal id or null. used_lifetime_evidence_ids is empty when this SMS does not use a supplied lifetime episode.`;
 
 /** Appended only when the packet is for an intended Sunday. Daily length stays. */
 export const SUNDAY_COACHING_WRITER_SUPPLEMENT = `SUNDAY COACHING
-When the packet includes sunday_coaching, this is still one ordinary daily SMS at packet.message_for.intended_receive_time_local. Do not lengthen it into a weekly letter, newsletter, or performance report. Do not use a fixed noon clock. Do not recite the event tape.
+When the packet includes sunday_coaching, this is still one ordinary daily SMS at packet.message_for.intended_receive_time_local. Use relevant information across coached_goals. Do not lengthen it into a weekly letter, newsletter, or performance report. Do not use a fixed noon clock. Do not recite the event tape.
 Use a weekly observation only when the Brief calls for it. An empty loaded tape is not a failure. An unavailable tape is not an empty tape and is not zero accomplishments. Do not invent completion, failure, consistency, or a pattern. A stored interruption is the supplied signal, not a guess from silence. A recent live concern outranks a weekly recap. Sunday alone is not a reason to add filler. Keep the ordinary daily length.`;
 
 export type MorningWriterCaptureV1 = {
@@ -132,6 +141,9 @@ export type MorningWriterCaptureV1 = {
 export type MorningWriterSuccess = {
   ok: true;
   body: string;
+  question_goal_id: string | null;
+  objective_inquiry_goal_id: string | null;
+  used_lifetime_evidence_ids: string[];
   /** Exact original system+user array passed as primaryMessages. */
   messages: ChatCompletionMessageParam[];
   /** Alias of messages (primary input only). */
@@ -176,6 +188,9 @@ export type WriteMorningTtoBodyArgs = {
 
 type MorningWriterJson = {
   body: string;
+  question_goal_id: string | null;
+  objective_inquiry_goal_id: string | null;
+  used_lifetime_evidence_ids?: string[];
 };
 
 function parseMorningWriterJson(raw: string): MorningWriterJson | null {
@@ -186,7 +201,26 @@ function parseMorningWriterJson(raw: string): MorningWriterJson | null {
     if (typeof body !== "string") return null;
     const trimmed = body.trim().replace(/\r?\n/g, " ");
     if (!trimmed) return null;
-    return { body: trimmed };
+    const rawGoalId = (parsed as { question_goal_id?: unknown }).question_goal_id;
+    let question_goal_id: string | null = null;
+    if (rawGoalId == null) question_goal_id = null;
+    else if (typeof rawGoalId === "string") question_goal_id = rawGoalId.trim() || null;
+    else return null;
+    const rawObjective = (parsed as { objective_inquiry_goal_id?: unknown }).objective_inquiry_goal_id;
+    let objective_inquiry_goal_id: string | null = null;
+    if (rawObjective == null) objective_inquiry_goal_id = null;
+    else if (typeof rawObjective === "string") objective_inquiry_goal_id = rawObjective.trim() || null;
+    else return null;
+    const rawUsed = (parsed as { used_lifetime_evidence_ids?: unknown }).used_lifetime_evidence_ids;
+    const used_lifetime_evidence_ids = Array.isArray(rawUsed)
+      ? rawUsed.filter((item): item is string => typeof item === "string" && item.includes(":")).slice(0, 4)
+      : undefined;
+    return {
+      body: trimmed,
+      question_goal_id,
+      objective_inquiry_goal_id,
+      ...(used_lifetime_evidence_ids?.length ? { used_lifetime_evidence_ids } : {}),
+    };
   } catch {
     return null;
   }
@@ -265,7 +299,7 @@ export function buildMorningWriterMessages(
       })
     );
   }
-  parts.push("", 'Return JSON only: {"body":"<sms text>"}');
+  parts.push("", 'Return JSON only: {"body":"<sms text>","question_goal_id":null,"objective_inquiry_goal_id":null,"used_lifetime_evidence_ids":[]}');
   const system = packet.sunday_coaching
     ? `${MORNING_TTO_SYSTEM_PROMPT}\n\n${SUNDAY_COACHING_WRITER_SUPPLEMENT}`
     : MORNING_TTO_SYSTEM_PROMPT;
@@ -341,9 +375,28 @@ export async function writeMorningTtoBody(
     };
 
     if (parsed?.body) {
+      const allowed = new Set((packet.coached_goals ?? []).map((goal) => goal.goal_id));
+      const briefObjective = morningCoachingBrief.objective_inquiry_goal_id?.trim() || null;
+      const objective_inquiry_goal_id =
+        briefObjective &&
+        parsed.objective_inquiry_goal_id === briefObjective &&
+        allowed.has(briefObjective)
+          ? briefObjective
+          : null;
+      const question_goal_id =
+        !objective_inquiry_goal_id &&
+        parsed.question_goal_id &&
+        allowed.has(parsed.question_goal_id)
+          ? parsed.question_goal_id
+          : null;
+      const supplied = new Set((packet.lifetime_memory?.episodes ?? []).map((episode) => episode.evidence_id));
+      const used_lifetime_evidence_ids = (parsed.used_lifetime_evidence_ids ?? []).filter((id) => supplied.has(id));
       return {
         ok: true,
         body: parsed.body,
+        question_goal_id,
+        objective_inquiry_goal_id,
+        used_lifetime_evidence_ids,
         messages,
         primaryMessages: messages,
         retryMessages,

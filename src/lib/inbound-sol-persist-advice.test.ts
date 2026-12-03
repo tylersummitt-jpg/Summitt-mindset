@@ -9,26 +9,82 @@ import { shouldPersistSolInboundAccountabilityOutcome } from "@/lib/inbound-sol-
 import { recentEventsIncludeUserYesOnLocalDay } from "@/lib/north-star-sms-context-packet";
 import type { V2EventRowForAi } from "@/lib/v2-commitment";
 
-function extras(overrides: Partial<InboundSolBriefExtras> = {}): InboundSolBriefExtras {
-  const { accountability_interpretation, likely_all_proactive_sms_stop, ...rest } = overrides;
+function extras(
+  overrides: Partial<InboundSolBriefExtras> & {
+    accountability_interpretation?: {
+      relevance?: string;
+      outcome?: string;
+      confidence?: string;
+      evidence?: string;
+    };
+    meaningful_win?: unknown;
+  } = {}
+): InboundSolBriefExtras {
+  const {
+    accountability_interpretation,
+    meaningful_win: _meaningfulWin,
+    likely_all_proactive_sms_stop,
+    accomplishments,
+    ...rest
+  } = overrides;
+  const interpretation = {
+    relevance: "central",
+    outcome: "completed",
+    confidence: "high",
+    evidence: "Got the whole thing finished before lunch.",
+    ...accountability_interpretation,
+  };
+  const confidence =
+    interpretation.confidence === "medium" || interpretation.confidence === "low"
+      ? interpretation.confidence
+      : "high";
+  const outcome = interpretation.outcome;
+  const kind = outcome === "missed" ? "missed" : outcome === "partial" ? "partial" : "goal_win";
+  const accountable =
+    (interpretation.relevance === "central" || interpretation.relevance === "related") &&
+    (outcome === "completed" ||
+      outcome === "missed" ||
+      outcome === "partial" ||
+      outcome === "plan" ||
+      outcome === "attempt" ||
+      outcome === "unclear" ||
+      outcome === "not_applicable");
   return {
     answer_priority: "normal",
     coaching_after_answer: "yes",
     requires_pat_personal_knowledge: "unknown",
     user_is_correcting_coach: false,
     likely_all_proactive_sms_stop: likely_all_proactive_sms_stop ?? "no",
-    accountability_interpretation: {
-      relevance: "central",
-      outcome: "completed",
-      confidence: "high",
-      evidence: "Got the whole thing finished before lunch.",
-      ...accountability_interpretation,
-    },
-    meaningful_win: null,
-    pending_photo_relation: { relation: "none", target_win_id: null },
+    accomplishments:
+      accomplishments ??
+      (accountable
+        ? [
+            {
+              kind,
+              goal_id: "c1",
+              attribution: "accountability_reply",
+              existing_win_id: null,
+              outcome,
+              confidence,
+              evidence: interpretation.evidence,
+              grounded_action: interpretation.evidence,
+              question_text: null,
+              question_source_message_sid: null,
+              question_asked_at: null,
+              recognition_mode: "user_identified",
+              display_title: null,
+              display_body: null,
+              supporting_quote: null,
+              why_meaningful: null,
+            },
+          ]
+        : []),
+    pending_photo_relation: { relation: "none", target_win_id: null, target_grounded_action: null },
     durable_user_evidence: null,
     win_presentation: EMPTY_INBOUND_SOL_WIN_PRESENTATION,
     coach_relationship_memory_changes: null,
+    future_context_changes: null,
+    memory_boundary: null,
     ...rest,
   };
 }
@@ -166,7 +222,7 @@ describe("shouldPersistSolInboundAccountabilityOutcome", () => {
       })
     );
     expect(r.persist).toBe(false);
-    if (!r.persist) expect(r.skipReason).toBe("sol_unrelated");
+    if (!r.persist) expect(r.skipReason).toBe("sol_low_confidence");
   });
 
   it("does not persist low confidence", () => {
@@ -203,8 +259,8 @@ describe("shouldPersistSolInboundAccountabilityOutcome", () => {
       messageSid: "SMsecond",
       recentEventsNewestFirst: priorYes,
     });
-    expect(second.persist).toBe(false);
-    if (!second.persist) expect(second.skipReason).toBe("same_day_user_yes_already_recorded");
+    expect(second.persist).toBe(true);
+    if (second.persist) expect(second.resolvedEventType).toBe("user_yes");
 
     const missAfterYes = advice(
       extras({
@@ -240,8 +296,8 @@ describe("shouldPersistSolInboundAccountabilityOutcome", () => {
       localDayKey: "2026-08-18",
       recentEventsNewestFirst: priorYes,
     });
-    expect(receiveDay.persist).toBe(false);
-    if (!receiveDay.persist) expect(receiveDay.skipReason).toBe("same_day_user_yes_already_recorded");
+    expect(receiveDay.persist).toBe(true);
+    if (receiveDay.persist) expect(receiveDay.resolvedEventType).toBe("user_yes");
 
     const processNextDay = advice(extras(), {
       localDayKey: "2026-08-19",
@@ -332,7 +388,7 @@ describe("parseInboundCoachingBriefV1 inbound extras", () => {
     };
     const parsed = parseInboundCoachingBriefV1(raw);
     expect(parsed).not.toBeNull();
-    expect(parsed?.inbound.accountability_interpretation.outcome).toBe("not_applicable");
+    expect(parsed?.inbound.accomplishments).toEqual([]);
     expect(parsed?.goal_role_today.role).toBe("do_not_mention");
     expect(parsed?.inbound.coach_relationship_memory_changes).toBeNull();
   });

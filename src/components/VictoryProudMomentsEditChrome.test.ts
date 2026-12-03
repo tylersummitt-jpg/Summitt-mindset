@@ -84,7 +84,7 @@ describe("VictoryProudMomentsEditChrome", () => {
     expect(addClass).toBeTruthy();
     expect(editClass).toBeTruthy();
     expect(addClass).toBe(editClass);
-    expect(addClass).toContain("text-amber-300");
+    expect(addClass).toContain("text-[#FF892E]");
     expect(addClass).toContain("underline");
   });
 
@@ -298,7 +298,7 @@ describe("VictoryProudMomentsEditChrome", () => {
     expect(add).toBeGreaterThan(heading);
     expect(edit).toBeGreaterThan(add);
     expect(first).toBeGreaterThan(edit);
-    expect(html).toContain("mb-12");
+    expect(html).toContain("mb-5");
   });
 
   it("keeps one isEditing when listHeading is set: Edit a Victory exposes card controls", async () => {

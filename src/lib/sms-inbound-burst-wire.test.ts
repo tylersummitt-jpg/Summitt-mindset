@@ -53,9 +53,10 @@ describe("sms-inbound-coach cron — burst gate wire", () => {
     const loopStart = src.indexOf("for (const row of candidates");
     const claimUpdate = src.indexOf('status: "processing"', loopStart);
     const gateBlock = src.slice(loopStart, claimUpdate);
-    expect(gateBlock).toContain("findUserInFlightCoachJobMessageSid");
+    expect(gateBlock).toContain("v2_claim_inbound_member_turn");
+    expect(gateBlock).toContain('claimOutcome === "member_busy"');
     expect(gateBlock).toContain("deferCoachJobForUserInFlight");
-    expect(gateBlock).toContain("findNewerReadyPendingCoachJobMessageSid");
+    expect(gateBlock).toContain("deferCoachJobForNewerPendingBurst");
   });
 
   it("still uses split coalesce at process time", () => {

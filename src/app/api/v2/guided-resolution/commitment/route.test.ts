@@ -24,12 +24,17 @@ vi.mock("@clerk/nextjs/server", () => ({
 
 vi.mock("@/lib/v2-commitment", () => ({
   getActiveCommitment: (...args: unknown[]) => getActiveCommitmentMock(...args),
+  reloadOwnedCommitment: async () => getActiveCommitmentMock(),
 }));
 
 vi.mock("@/lib/v2-guided-resolution", () => ({
   clearPendingResolutionIfExpired: (...args: unknown[]) => clearExpiredMock(...args),
   clearPendingResolution: (...args: unknown[]) => clearPendingMock(...args),
   getPendingResolutionOrNull: (...args: unknown[]) => getPendingMock(...args),
+  loadPendingCommitmentForMember: async () => ({
+    status: "found",
+    commitment: await getActiveCommitmentMock(),
+  }),
 }));
 
 vi.mock("@/lib/v2-apply-canonical-goal-change", () => ({

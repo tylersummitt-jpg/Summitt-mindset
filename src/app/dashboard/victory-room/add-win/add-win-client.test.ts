@@ -31,23 +31,8 @@ const baseProps = {
   timeZone: "America/New_York",
   initialOccurredOn: "2026-08-08",
   maxOccurredOn: "2026-08-08",
-  lockedSeason: null as null | {
-    seasonId: string;
-    seasonName: string;
-    goalLabel: string | null;
-  },
-  seasonOptions: [
-    {
-      seasonId: "s2",
-      seasonName: "Season 2",
-      goalLabel: "Lift weights for 30 minutes a day",
-      status: "active" as const,
-      startedAt: "2026-08-01T12:00:00Z",
-      endedAt: null,
-      isCurrent: true,
-      pickerLabel: "Season 2\nLift weights for 30 minutes a day\nAug 1, 2026 – Current",
-    },
-  ],
+  goals: [{ id: "goal-1", behaviorStatement: "Lift weights for 30 minutes a day" }],
+  goalsUnavailable: false,
   cancelHref: "/dashboard/victory-room",
 };
 
@@ -73,13 +58,16 @@ async function fillRequiredAndSubmit(kind: "goal_win" | "proud_moment" = "proud_
       name: kind === "goal_win" ? /^Goal Win/ : /^Proud Moment/,
     })
   );
+  if (kind === "goal_win") {
+    await user.selectOptions(screen.getByLabelText("Which goal?"), "goal-1");
+  }
   await user.type(screen.getByLabelText(/What happened/i), "Owned the apology");
   await user.click(screen.getByRole("button", { name: "Save Victory" }));
   return user;
 }
 
 describe("AddWinClient static markup", () => {
-  it("Overall form defaults Overall only and shows Season picker", () => {
+  it("form shows the victory kind and does not show a season", () => {
     const html = renderToStaticMarkup(React.createElement(AddWinClient, baseProps));
     expect(html).toContain("Add a Victory");
     expect(html).toContain("What kind of victory is this?");
@@ -89,7 +77,7 @@ describe("AddWinClient static markup", () => {
     expect(html).toContain("Details");
     expect(html).toContain("Add a photo");
     expect(html).toContain("Date");
-    expect(html).toContain("Not tied to a season");
+    expect(html).not.toContain("Not tied to a season");
     expect(html).not.toContain("Overall only");
     expect(html).toContain("Save Victory");
     expect(html).not.toMatch(/streak|score|badge|points|achievement/i);
@@ -120,21 +108,15 @@ describe("AddWinClient static markup", () => {
     expect(dateIdx).toBeGreaterThan(photoIdx);
   });
 
-  it("Season form shows fixed context and has no picker", () => {
-    const html = renderToStaticMarkup(
-      React.createElement(AddWinClient, {
-        ...baseProps,
-        lockedSeason: {
-          seasonId: "s2",
-          seasonName: "Season 2",
-          goalLabel: "Lift weights for 30 minutes a day",
-        },
-        seasonOptions: [],
-        cancelHref: "/dashboard/victory-room/seasons/s2",
-      })
+  it("a Goal Win asks which goal and does not offer a season", () => {
+    const clientSrc = fs.readFileSync(
+      path.join(process.cwd(), "src/app/dashboard/victory-room/add-win/add-win-client.tsx"),
+      "utf8"
     );
-    expect(html).toContain("Saving to");
-    expect(html).not.toContain('id="win-season"');
+    expect(clientSrc).toContain("Which goal?");
+    expect(clientSrc).toContain("You do not have a goal yet.");
+    expect(clientSrc).not.toContain('id="win-season"');
+    expect(clientSrc).not.toContain("Saving to");
   });
 
   it("accept list and no capture/multiple; no service-role or durable path helpers", () => {
@@ -245,46 +227,50 @@ describe("AddWinClient kind chooser", () => {
     expect(posted.occurred_on).toBe("2026-08-08");
   });
 
-  it.each(["goal_win", "proud_moment"] as const)(
-    "season-locked add still posts season_id with %s",
-    async (kind) => {
-      fetchMock.mockImplementation((url: string) => {
-        if (url === "/api/v2/wins/manual") {
-          return jsonResponse({
-            ok: true,
-            status: "inserted",
-            win_id: "win-locked",
-            redirect_to: "/dashboard/victory-room/seasons/s2",
-          });
-        }
-        throw new Error(`unexpected fetch ${url}`);
-      });
-      render(
-        React.createElement(AddWinClient, {
-          ...baseProps,
-          lockedSeason: {
-            seasonId: "s2",
-            seasonName: "Season 2",
-            goalLabel: "Lift weights for 30 minutes a day",
-          },
-          seasonOptions: [],
-          cancelHref: "/dashboard/victory-room/seasons/s2",
-        })
-      );
-      expect(screen.getByText("Saving to")).toBeTruthy();
-      expect(screen.queryByLabelText(/^Season/)).toBeNull();
-      await fillRequiredAndSubmit(kind);
-      await waitFor(() => {
-        expect(replaceMock).toHaveBeenCalled();
-      });
-      const posted = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body ?? "{}")) as Record<
-        string,
-        unknown
-      >;
-      expect(posted.win_kind).toBe(kind);
-      expect(posted.season_id).toBe("s2");
-    }
-  );
+  it("Goal Win posts the selected goal and Proud Moment posts no goal", async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url === "/api/v2/wins/manual") {
+        return jsonResponse({
+          ok: true,
+          status: "inserted",
+          win_id: "win-locked",
+          redirect_to: "/dashboard/victory-room",
+        });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    });
+    const user = userEvent.setup();
+    render(React.createElement(AddWinClient, baseProps));
+    await user.click(screen.getByRole("radio", { name: /^Goal Win/ }));
+    await user.selectOptions(screen.getByLabelText("Which goal?"), "goal-1");
+    await user.type(screen.getByLabelText(/What happened/i), "Owned the apology");
+    await user.click(screen.getByRole("button", { name: "Save Victory" }));
+    await waitFor(() => {
+      expect(replaceMock).toHaveBeenCalled();
+    });
+    const goalPosted = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body ?? "{}")) as Record<
+      string,
+      unknown
+    >;
+    expect(goalPosted.win_kind).toBe("goal_win");
+    expect(goalPosted.goal_id).toBe("goal-1");
+    expect(goalPosted.season_id).toBeUndefined();
+
+    cleanup();
+    fetchMock.mockClear();
+    replaceMock.mockClear();
+    render(React.createElement(AddWinClient, baseProps));
+    await fillRequiredAndSubmit("proud_moment");
+    await waitFor(() => {
+      expect(replaceMock).toHaveBeenCalled();
+    });
+    const proudPosted = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body ?? "{}")) as Record<
+      string,
+      unknown
+    >;
+    expect(proudPosted.win_kind).toBe("proud_moment");
+    expect(proudPosted.goal_id).toBeUndefined();
+  });
 });
 
 describe("AddWinClient photo flows", () => {
@@ -699,9 +685,9 @@ describe("AddWinClient source policy", () => {
       path.join(process.cwd(), "src/lib/v2-win-manual-persist.ts"),
       "utf8"
     );
-    expect(pageSrc).toContain("behavior_statement");
-    expect(pageSrc).toContain("formatUserFacingGoal");
-    expect(persistSrc).toContain("behavior_statement");
+    expect(pageSrc).toContain("behaviorStatement");
+    expect(pageSrc).toContain("readAllNonDeletedGoals");
+    expect(persistSrc).toContain('sourceType: "manual"');
     expect(persistSrc).not.toMatch(/commitment\.title|legacy.*title/i);
     expect(pageSrc).not.toMatch(/commitment\.title|legacy.*title/i);
     expect(pageSrc).toContain("occurredOn");
@@ -711,7 +697,8 @@ describe("AddWinClient source policy", () => {
     expect(pageSrc).toContain("initialOccurredOn={initialOccurredOn}");
     expect(pageSrc).toContain("maxOccurredOn={today}");
     expect(pageSrc).toContain("editWinOriginHref(parseEditWinOrigin(params.from))");
-    expect(pageSrc).toContain("lockedSeason");
+    expect(pageSrc).toContain("goalsUnavailable");
+    expect(pageSrc).not.toContain("lockedSeason");
     expect(pageSrc).not.toContain("returnTo");
     expect(pageSrc).not.toContain("Intl.DateTimeFormat");
     expect(pageSrc).not.toContain("persistManualV2Win");
@@ -731,7 +718,8 @@ describe("AddWinClient source policy", () => {
     expect(clientSrc).toContain("Saving Victory…");
     expect(clientSrc).toContain("Save Victory");
     expect(clientSrc).toContain("Add a Victory");
-    expect(clientSrc).toContain("Not tied to a season");
+    expect(clientSrc).toContain("Which goal?");
+    expect(clientSrc).not.toContain("Not tied to a season");
     expect(clientSrc).not.toContain("Overall only");
     expect(clientSrc).not.toContain("Add a Win");
     expect(clientSrc).not.toContain("Save Win");

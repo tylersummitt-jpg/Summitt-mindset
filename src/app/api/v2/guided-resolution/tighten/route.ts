@@ -4,12 +4,13 @@ import {
   normalizeShrinkProposalBindingText,
   proposeShrinkAskFromGuidedResolution,
 } from "@/lib/v2-adaptive-contract";
-import { getActiveCommitment } from "@/lib/v2-commitment";
+import { reloadOwnedCommitment } from "@/lib/v2-commitment";
 import { recomputeV2CoachingMemory } from "@/lib/v2-coaching-memory";
 import {
   clearPendingResolution,
   clearPendingResolutionIfExpired,
   getPendingResolutionOrNull,
+  loadPendingCommitmentForMember,
 } from "@/lib/v2-guided-resolution";
 
 export const dynamic = "force-dynamic";
@@ -42,15 +43,26 @@ export async function POST(req: Request) {
       );
     }
 
-    let commitment = await getActiveCommitment(userId);
-    if (!commitment?.id) {
+    const found = await loadPendingCommitmentForMember({
+      clerkUserId: userId,
+      kind: "commitment_tighten",
+    });
+    if (found.status === "database_failure") {
+      return NextResponse.json({ ok: false, error: "Database error" }, { status: 503 });
+    }
+    if (found.status === "ambiguous") {
+      return NextResponse.json({ ok: false, error: "Choose which goal to tighten" }, { status: 409 });
+    }
+    if (found.status === "none") {
       return NextResponse.json({ ok: false, error: "No active commitment" }, { status: 404 });
     }
 
+    let commitment = found.commitment;
     await clearPendingResolutionIfExpired(commitment.id, commitment);
-    commitment = await getActiveCommitment(userId);
-    if (!commitment?.id) {
-      return NextResponse.json({ ok: false, error: "No active commitment" }, { status: 404 });
+    try {
+      commitment = await reloadOwnedCommitment(commitment);
+    } catch {
+      return NextResponse.json({ ok: false, error: "Database error" }, { status: 503 });
     }
 
     const pending = getPendingResolutionOrNull(commitment);

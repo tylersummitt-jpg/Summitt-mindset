@@ -2,6 +2,7 @@ import Link from "next/link";
 import {
   loadOperatorSmsQaDetail,
   loadOperatorSmsQaRecentUsers,
+  loadSmsOperationsFacts,
   type OperatorSmsQaLoaded,
 } from "@/lib/operator-sms-qa-view";
 import { getV2SmsProductionActivationSnapshot } from "@/lib/v2-sms-production-activation-snapshot";
@@ -64,6 +65,8 @@ export default async function OperatorSmsQaPage({
   const sp = await resolveSearchParams(searchParams);
   const rawUser = sp.userId;
   const userId = typeof rawUser === "string" ? rawUser.trim() : Array.isArray(rawUser) ? rawUser[0]?.trim() ?? "" : "";
+  const rawGoal = sp.goalId;
+  const goalId = typeof rawGoal === "string" ? rawGoal.trim() : Array.isArray(rawGoal) ? rawGoal[0]?.trim() ?? "" : "";
   const rawPhone = sp.phone;
   const phoneFilter =
     typeof rawPhone === "string" ? rawPhone.trim() : Array.isArray(rawPhone) ? rawPhone[0]?.trim() ?? "" : "";
@@ -72,11 +75,41 @@ export default async function OperatorSmsQaPage({
     phoneFilter: phoneFilter || null,
   });
 
-  const detail = userId ? await loadOperatorSmsQaDetail(userId) : null;
+  const detail = userId ? await loadOperatorSmsQaDetail(userId, goalId || null) : null;
   const activation = getV2SmsProductionActivationSnapshot();
+  const operations = await loadSmsOperationsFacts();
 
   return (
     <main className="space-y-6">
+      <Card
+        title="Uncertain provider submissions"
+        subtitle="Read only. Nothing on this card sends a text."
+      >
+        <p>{operations.uncertainNote}</p>
+        {operations.uncertain.length === 0 ? (
+          <p>No uncertain or abandoned sending rows were in this read.</p>
+        ) : (
+          <ul className="space-y-2">
+            {operations.uncertain.map((row) => (
+              <li key={`${row.messageSid ?? "none"}-${row.updatedAt ?? row.age}`}>
+                {row.status}, age {row.age}
+                {row.outboundSid ? `, SID ${row.outboundSid}` : ", no SID"}
+                {row.lastError ? `, error ${row.lastError}` : ""}
+                {row.lookup ? `. ${row.lookup}` : ""}
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
+      <Card title="Lifetime-memory operations" subtitle="Infrastructure only. Not a retention result.">
+        <p>{operations.memoryNote}</p>
+        <p>Indexed active messages: {operations.indexed ?? "Not available"}.</p>
+        <p>Pending indexing work: {operations.pending ?? "Not available"}.</p>
+        <p>Oldest pending item: {operations.oldestPending ?? "Not available"}.</p>
+        <p>Rows with a failed or recoverable attempt: {operations.attempts ?? "Not available"}.</p>
+        <p>Historical review: {operations.review}</p>
+        <p>{operations.retrievalSample}</p>
+      </Card>
       <Card title="SMS / AI activation (this deploy)" subtitle="Effective flags from runtime helpers — compares to env on Vercel">
         <p className="text-xs text-gray-500">{activation.nodeEnv ? `NODE_ENV=${activation.nodeEnv}` : "NODE_ENV unset"}</p>
         <p className="mt-3 text-xs font-semibold uppercase tracking-wide text-gray-500">Infrastructure</p>
@@ -122,7 +155,7 @@ export default async function OperatorSmsQaPage({
         </p>
       </div>
 
-      <Card title="Load user" subtitle="GET ?userId=&phone=">
+      <Card title="Load user" subtitle="GET ?userId=&phone=&goalId=">
         <form method="get" action="/internal/sms-qa" className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-end">
           <label className="min-w-[12rem] flex-1">
             <span className="mb-1 block text-xs font-medium text-gray-600">Clerk user id</span>
@@ -142,6 +175,17 @@ export default async function OperatorSmsQaPage({
               type="text"
               defaultValue={phoneFilter}
               placeholder="digits"
+              className="w-full rounded border border-gray-300 px-3 py-2 font-mono text-sm outline-none ring-gray-400 focus:ring-2"
+              autoComplete="off"
+            />
+          </label>
+          <label className="min-w-[12rem] flex-1">
+            <span className="mb-1 block text-xs font-medium text-gray-600">Goal id</span>
+            <input
+              name="goalId"
+              type="text"
+              defaultValue={goalId}
+              placeholder="optional"
               className="w-full rounded border border-gray-300 px-3 py-2 font-mono text-sm outline-none ring-gray-400 focus:ring-2"
               autoComplete="off"
             />
@@ -213,6 +257,32 @@ function SmsQaLoadedView({ data }: { data: OperatorSmsQaLoaded }) {
           }
         />
         <Row label="responsibility" value={data.profile.responsibility ?? "—"} />
+        <Row
+          label="goals"
+          value={
+            data.goalRead === "failed" ? (
+              "Goals could not be read. This is not an empty list."
+            ) : data.goals.length === 0 ? (
+              "None. This read finished and found no goal."
+            ) : (
+              <ul className="space-y-1">
+                {data.goals.map((goal) => (
+                  <li key={goal.id}>
+                    {goal.status}:{" "}
+                    <Link
+                      className="font-mono text-xs underline"
+                      href={`/internal/sms-qa?userId=${encodeURIComponent(data.target_clerk_user_id)}&goalId=${encodeURIComponent(goal.id)}`}
+                    >
+                      {goal.id}
+                    </Link>
+                    {goal.behaviorStatement ? ` — ${goal.behaviorStatement}` : ""}
+                  </li>
+                ))}
+                {data.selectedGoalNote ? <li className="text-gray-600">{data.selectedGoalNote}</li> : null}
+              </ul>
+            )
+          }
+        />
         <Row label="commitment id" value={c ? <span className="font-mono text-xs">{c.id}</span> : "—"} />
         <Row label="title" value={c?.title ?? "—"} />
         <Row label="behavior_statement" value={c?.behavior_statement ?? "—"} />
@@ -276,8 +346,12 @@ function SmsQaLoadedView({ data }: { data: OperatorSmsQaLoaded }) {
       </Card>
 
       <Card title="Spine events (v2_commitment_event)" subtitle="Newest first; prompt-like keys redacted">
-        {!c ? (
-          <p className="text-sm text-gray-600">No active commitment — no spine for this user.</p>
+        {data.goalRead === "failed" ? (
+          <p className="text-sm text-gray-600">Goals could not be read, so events were not loaded.</p>
+        ) : !c ? (
+          <p className="text-sm text-gray-600">
+            Events are loaded for one active goal, or for the goal id opened above. Several goals are not collapsed into one.
+          </p>
         ) : data.spine.length === 0 ? (
           <p className="text-sm text-gray-600">No spine rows in window.</p>
         ) : (

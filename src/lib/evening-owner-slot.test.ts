@@ -48,7 +48,7 @@ const query = vi.hoisted(() => {
         Array.isArray(ids) ? ids.includes(row.clerk_user_id) : row.clerk_user_id === ids
       );
       return Array.isArray(ids)
-        ? { data: rows, error: null }
+        ? { data: rows, error: null, count: rows.length }
         : { data: rows[0] ?? null, error: null };
     }
     if (table === "sms_identities") {
@@ -94,6 +94,9 @@ const query = vi.hoisted(() => {
         return self;
       },
       order() {
+        return self;
+      },
+      range() {
         return self;
       },
       limit() {
@@ -232,21 +235,90 @@ describe("evening owner versus evening_checkin slot", () => {
       conversation: "same" as const,
       retrievalOk: true,
     };
+    const machineDraft = {
+      generationId: "gen-cari",
+      body: "Cari text",
+      bodyHash: "hash-cari",
+      bodySource: "machine",
+      editedByTyler: false,
+      editedAt: null,
+    };
     expect(scheduledDailyBodyAuthorization({
       ...shared,
       occurrenceState: "generated",
-      draft: {
-        generationId: "gen-cari",
-        body: "Cari text",
-        bodyHash: "hash-cari",
-        bodySource: "machine",
-        editedByTyler: false,
-        editedAt: null,
-      },
+      draft: machineDraft,
       machineShouldSend: true,
       machineNoSendReason: null,
       metadata: authorizedMetadata(),
     })).toEqual({ action: "send", body: "Cari text" });
+    const failedBody = {
+      ...authorizedMetadata(),
+      reconsideration_failure_evidence: {
+        succeeded: false,
+        applies_to_body_version: {
+          generation_id: "gen-cari",
+          body_hash: "hash-cari",
+          edited_at: null,
+          body_source: "machine",
+          edited_by_tyler: false,
+        },
+      },
+    };
+    expect(scheduledDailyBodyAuthorization({
+      ...shared,
+      occurrenceState: "generated",
+      draft: machineDraft,
+      machineShouldSend: true,
+      machineNoSendReason: null,
+      metadata: failedBody,
+    })).toEqual({ action: "hold", reason: "reconsideration_unresolved" });
+    expect(scheduledDailyBodyAuthorization({
+      ...shared,
+      occurrenceState: "generated",
+      draft: {
+        ...machineDraft,
+        generationId: "gen-recovered",
+        bodyHash: "hash-recovered",
+        body: "Recovered text",
+      },
+      machineShouldSend: true,
+      machineNoSendReason: null,
+      metadata: failedBody,
+    })).toEqual({ action: "send", body: "Recovered text" });
+    expect(scheduledDailyBodyAuthorization({
+      ...shared,
+      occurrenceState: "sent",
+      draft: machineDraft,
+      machineShouldSend: true,
+      machineNoSendReason: null,
+      metadata: failedBody,
+    })).toEqual({ action: "hold", reason: "occurrence_sent" });
+    const tylerFailure = {
+      ...authorizedMetadata(),
+      reconsideration_failure_evidence: {
+        succeeded: false,
+        applies_to_body_version: {
+          generation_id: "gen-cari",
+          body_hash: "hash-cari",
+          edited_at: null,
+          body_source: "tyler_edit",
+          edited_by_tyler: true,
+        },
+      },
+    };
+    const tylerDecision = scheduledDailyBodyAuthorization({
+      ...shared,
+      occurrenceState: "generated",
+      draft: {
+        ...machineDraft,
+        bodySource: "tyler_edit",
+        editedByTyler: true,
+      },
+      machineShouldSend: true,
+      machineNoSendReason: null,
+      metadata: tylerFailure,
+    });
+    expect(tylerDecision).not.toEqual({ action: "hold", reason: "reconsideration_unresolved" });
     expect(scheduledDailyBodyAuthorization({
       ...shared,
       occurrenceState: "intentional_space",

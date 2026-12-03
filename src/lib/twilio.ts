@@ -28,6 +28,61 @@ import {
 export const SMS_CHUNK_MAX_LENGTH = 280;
 
 /**
+ * Twilio error codes that refuse the request before a message is accepted.
+ * A later delivery failure is not in this set. Status alone is not enough.
+ */
+const PRE_ACCEPTANCE_REFUSAL_CODES = new Set([
+  20003, 20404, 21211, 21212, 21408, 21606, 21610, 21612, 21614,
+]);
+
+/**
+ * "rejected" means Twilio refused the request before accepting a message.
+ * Timeout, 408, 409, 429, 5xx, a missing code, or an error that already
+ * carries a message SID do not prove non-acceptance.
+ */
+export function classifyTwilioSendFailure(error: unknown): "rejected" | "uncertain" {
+  if (!error || typeof error !== "object") return "uncertain";
+  const record = error as { status?: unknown; code?: unknown; sid?: unknown };
+  if (typeof record.sid === "string" && record.sid.trim().length > 0) return "uncertain";
+  const status = Number(record.status);
+  const code = Number(record.code);
+  if (!Number.isFinite(status) || status < 400 || status >= 500) return "uncertain";
+  if (status === 408 || status === 409 || status === 429) return "uncertain";
+  if (!Number.isFinite(code) || !PRE_ACCEPTANCE_REFUSAL_CODES.has(code)) return "uncertain";
+  return "rejected";
+}
+
+export type TwilioMessageLookup =
+  | { result: "accepted"; messageStatus: string; acceptedAt: string | null }
+  | { result: "not_found" }
+  | { result: "unknown" };
+
+/** Read a known SID. Does not send. Accepted includes later delivery failure. */
+export async function lookupTwilioMessageAcceptance(sid: string): Promise<TwilioMessageLookup> {
+  const trimmed = sid.trim();
+  if (!trimmed || !isTwilioReady()) return { result: "unknown" };
+  try {
+    const message = await getTwilioClient().messages(trimmed).fetch();
+    const messageStatus = typeof message.status === "string" ? message.status : "unknown";
+    const created = message.dateCreated;
+    const acceptedAt =
+      created instanceof Date
+        ? created.toISOString()
+        : typeof created === "string" && Number.isFinite(Date.parse(created))
+          ? new Date(created).toISOString()
+          : null;
+    return { result: "accepted", messageStatus, acceptedAt };
+  } catch (error) {
+    const code =
+      error && typeof error === "object" && "code" in error
+        ? Number((error as { code: unknown }).code)
+        : Number.NaN;
+    if (code === 20404) return { result: "not_found" };
+    return { result: "unknown" };
+  }
+}
+
+/**
  * Hard Twilio SMS Body transport ceiling used by Morning/Evening TTO callers.
  * sendSMS remains pass-through and does not truncate, clip, or rewrite.
  */
@@ -116,6 +171,14 @@ export type SendSMSChunkedResult = {
   firstSid: string;
 };
 
+function safeJson(value: string): unknown {
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
+}
+
 function getTwilioClient() {
   const accountSid = process.env.TWILIO_ACCOUNT_SID;
   const authToken = process.env.TWILIO_AUTH_TOKEN;
@@ -124,7 +187,21 @@ function getTwilioClient() {
     throw new Error("Twilio env missing (ACCOUNT_SID / AUTH_TOKEN)");
   }
 
-  return Twilio(accountSid, authToken);
+  let lastBody: unknown = null;
+  const RequestClient = (Twilio as unknown as { RequestClient: new () => { request: (opts: unknown) => Promise<{ body?: unknown }> } }).RequestClient;
+  const inner = new RequestClient();
+  const httpClient = {
+    request(opts: never) {
+      return inner.request(opts).then((response) => {
+        lastBody = response?.body ?? null;
+        return response;
+      });
+    },
+  };
+  const client = Twilio(accountSid, authToken, { httpClient: httpClient as never });
+  return Object.assign(client, {
+    lastProviderBody: () => lastBody,
+  });
 }
 
 function getMessagingServiceSid() {
@@ -272,11 +349,22 @@ export async function sendSMS({
 
   if (beforeCreate) await beforeCreate();
 
-  const message = await client.messages.create(
-    messagingServiceSid
-      ? { messagingServiceSid, to, body }
-      : { from: fallbackFrom!, to, body }
-  );
+  let message: Awaited<ReturnType<typeof client.messages.create>>;
+  try {
+    message = await client.messages.create(
+      messagingServiceSid
+        ? { messagingServiceSid, to, body }
+        : { from: fallbackFrom!, to, body }
+    );
+  } catch (error) {
+    const raw = client.lastProviderBody();
+    const parsed = typeof raw === "string" ? safeJson(raw) : raw;
+    const sid = parsed && typeof parsed === "object" && "sid" in parsed ? String((parsed as { sid?: unknown }).sid ?? "") : "";
+    if (sid.trim() && error && typeof error === "object" && !("sid" in error && (error as { sid?: unknown }).sid)) {
+      (error as { sid?: string }).sid = sid.trim();
+    }
+    throw error;
+  }
 
   if (
     lastOutbound?.clerkUserId &&

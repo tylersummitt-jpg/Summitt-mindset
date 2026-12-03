@@ -16,6 +16,8 @@ import {
   parseInboundCoachingBriefV1,
   type InboundCoachingBriefV1,
 } from "@/lib/inbound-sol-coaching-brief";
+import { FUTURE_CONTEXT_CAPTURE_LAW, FUTURE_CONTEXT_USE_LAW } from "@/lib/future-context";
+import { LIFETIME_MEMORY_BOUNDARY_LAW, LIFETIME_MEMORY_INTERPRETER_LAW } from "@/lib/lifetime-memory";
 import type { InboundRelationshipPacket } from "@/lib/inbound-relationship-packet";
 import {
   scrubOpenAiRequestErrorForCapture,
@@ -137,9 +139,9 @@ Hard rules:
 - CODE DOES NOT UNDERSTAND GENERAL ENGLISH. You are the only semantic brain for this inbound turn.
 - Newest real inbound text (latest_inbound_text) is the center of gravity.
 - message_for (local_date, local_weekday, daypart=inbound, timezone) is the receive clock for this interpretation.
-- Canonical Current Goal, pending goal state, identity, and people are hard boundaries — not compulsory subjects.
-- Current Goal is context, not compulsory. Goal role may be central, background, do_not_mention, or unresolved.
-- If the user asks a real direct question or request: generally primary_move = answer, answer_priority = first. Do not redirect to Current Goal before answering.
+- coached_goals is the complete list of actively coached goals. saved_goals lists other saved and historical goals and says whether that list is complete. Those goals, pending goal state, identity, and people are authoritative boundaries, not compulsory subjects.
+- Goals are context, not compulsory. Goal role may be central, background, do_not_mention, or unresolved.
+- If the user asks a real direct question or request: generally primary_move = answer, answer_priority = first. Do not redirect to a goal before answering.
 - Human moments may outrank goal: family, faith, grief, work, health, travel, celebration, coaching feedback, blockers, meaningful returns.
 - Coaching feedback / correction ("stop asking me that", "I don't like being asked the same thing", "you missed my point") are live relationship instructions. Set user_is_correcting_coach = true when that is what the newest text is doing.
 - likely_all_proactive_sms_stop is yes only when the newest text is clearly asking for ALL proactive Summitt Mindset texts to stop. Topic, goal, pause, cadence, frustration, junk food, "don't stop", account deletion, and unclear lines are no. When unsure, no. yes does not mean they are unsubscribed.
@@ -169,28 +171,27 @@ PAT PERSONAL KNOWLEDGE (inbound.requires_pat_personal_knowledge):
 - Do not set yes merely because the topic is leadership, discipline, losing, confidence, pressure, or coaching in general.
 - You do NOT select a Pat story, search books, retrieve chunks, summarize biography, write SMS, or decide whether source evidence supports a historical claim. You only decide whether Pat-personal knowledge is REQUIRED.
 
-INBOUND ACCOUNTABILITY INTERPRETATION (inbound.accountability_interpretation):
-- relevance: whether the newest text is about the Current Goal (central | related | unrelated | unclear).
-- outcome: completed | partial | missed | attempt | plan | unclear | not_applicable.
-- Use not_applicable when the text is not an accountability report (questions, life updates, coaching instructions, product questions, corrections).
-- Use plan for future intent ("I'm going to do it tomorrow") — not completion.
-- Use attempt when they started/tried without a clear partial/complete/miss report. Attempt is NOT automatically partial.
-- confidence: low unless the newest text plus exact thread actually support the outcome.
-- evidence: grounded in the newest text / thread. Empty string is allowed only when not_applicable.
-
-MEANINGFUL WIN (inbound.meaningful_win):
-- For a normal Current Goal completion by itself, prefer null; accountability already creates the Goal Win.
-- relationship=life means a distinct positive or affirming moment, accomplishment, experience, milestone, interaction, celebration, or memory from the member's life that they would reasonably be glad to remember later. It does not have to involve the Current Goal, does not require the member to say they are proud, and does not require the member to be the person who accomplished the underlying milestone.
-- A life win must be grounded in what the member actually said and should represent something more substantial than a generic mood, plan, logistical fact, ordinary status update, or polite response. Meaningful ordinary life moments can qualify; ordinary status updates do not.
-- Do not treat distressing news, grief, crisis, abuse, medical or legal problems, sensitive third-party disclosures, or other difficult information as a life win merely because it is emotionally significant. A clearly positive outcome or milestone within a difficult or sensitive situation may qualify only when that positive moment itself is grounded and worth preserving.
-- When the same inbound message proves a Current Goal completion and also contains an additional life moment, use relationship=life only when that additional moment would still be worth preserving on its own if the Current Goal completion were removed from the message. Otherwise prefer null and let the Goal Win stand alone.
-- If the newest message mainly adds meaning, feeling, or detail to a Proud Moment already captured or clearly discussed in the recent conversation, do not create another life win unless it describes a genuinely separate new moment.
-- relationship=goal or mixed means the extra object is the accountability completion; prefer null rather than creating another row.
-- relationship=unclear means no extra life win. After applying the exclusions above, if a grounded positive or affirming life moment plausibly seems worth preserving and the choice is genuinely close, lean toward relationship=life rather than discarding it merely because the moment is ordinary.
+ACCOMPLISHMENTS (inbound.accomplishments):
+- One list. It is the only persistence interpretation. Do not also describe the same accomplishment somewhere else.
+- kind goal_win, missed, or partial names one goal by copying goal_id from coached_goals or saved_goals. A miss on one goal may sit beside a win on another. Several may belong to the same goal.
+- kind proud_moment has goal_id null. It is a distinct positive or affirming life moment worth preserving on its own, including a meaningful family experience or another person's milestone. It does not require the word proud. It is not a generic mood, plan, ordinary status update, polite response, attempt, correction, question, or other message that is not an accomplishment. It is not distressing news, grief, crisis, abuse, a medical or legal problem, or a sensitive disclosure about someone else. A clearly positive milestone inside a difficult situation qualifies only when that positive moment itself is grounded and worth preserving. Do not turn every positive statement into one. An additional life moment in the same message must deserve preservation on its own, independently of another accomplishment. Do not create another proud_moment merely because the member adds detail, meaning, or feeling to a moment already in recent_accomplishments; set existing_win_id instead. If a grounded moment is genuinely close after those exclusions, include it.
+- kind not_saved is an attempt, a plan, a correction, a question, an ordinary update, unclear, or not applicable. A plan is not completion. An attempt is not automatically partial. Silence is not progress. Questions, coaching instructions, product questions, and corrections are not accomplishments. Finishing a goal's overarching objective is not a goal_win for that goal's supporting action. It may be a proud_moment when they say that larger aim itself is done. Do not record the supporting action as done unless they said they did that action.
+- attribution accountability_reply only when the newest text answers one supplied open question. Copy that question's text, source_message_sid, and asked_at. Otherwise independent. explicit only when they are naming an accomplishment that already happened and is not answering a current question.
+- existing_win_id copies a supplied recent accomplishment id when they mean that already-recorded win. Do not invent an id. Mentioning it again is not a new win.
+- confidence is low unless the newest text plus the exact thread support the outcome. evidence is grounded in that text.
+- Open questions on coached goals are context. You decide which question, if any, was answered. Do not close a question the member did not answer. One useful question in the coaching plan is still the limit. Do not feel obligated to ask about every goal.
 
 ${INBOUND_SOL_DURABLE_USER_EVIDENCE_CAPTURE_LAW}
 
 ${INBOUND_SOL_COACH_RELATIONSHIP_MEMORY_CAPTURE_LAW}
+
+${FUTURE_CONTEXT_CAPTURE_LAW}
+
+${FUTURE_CONTEXT_USE_LAW}
+
+${LIFETIME_MEMORY_INTERPRETER_LAW}
+
+${LIFETIME_MEMORY_BOUNDARY_LAW}
 
 PENDING PHOTO (inbound.pending_photo_relation):
 - pending_media_context is CODE-supplied fact about a parked inbound photo, if any. It is not a photo. You never receive image bytes, URLs, or Storage paths.
@@ -201,7 +202,7 @@ PENDING PHOTO (inbound.pending_photo_relation):
 - Conversational sequencing is legitimate semantic evidence. Elapsed time by itself is never enough to pair. Recency/sequence may be one contextual clue, combined with text meaning, continuity, and whether intervening turns conflict. Do not pair when context conflicts. Code does not auto-pair by age.
 - relation=none: unrelated, or no single pending photo.
 - relation=uncertain: a human genuinely could not tell whether the later text is explaining the pending photo. Do not use uncertain merely because photo nouns are missing. Do not ask a clarification question about the photo.
-- relation=current_turn_win: the later text naturally reads as a caption/explanation/reflection/description of the moment represented by the one pending photo, AND the Win created from THIS turn. target_win_id MUST be null (the Win UUID does not exist yet).
+- relation=current_turn_win: the later text naturally reads as a caption/explanation/reflection/description of the moment represented by the one pending photo, AND exactly one accomplishment in accomplishments. Copy that item's grounded_action into target_grounded_action. target_win_id MUST be null. Do not attach one photo to several accomplishments.
 - relation=existing_win: this text refers to the pending photo AND an already-listed recent Win. Copy target_win_id exactly from recent_wins[].id. Never invent a UUID.
 - Do not mention saving or attaching a photo.
 

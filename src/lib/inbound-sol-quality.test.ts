@@ -35,6 +35,10 @@ function packet(latest: string, threadBodies: string[]): InboundRelationshipPack
     },
     preferred_name: "Robin",
     current_goal: { text: "Lift 30 minutes" },
+    coached_goals: [],
+    goal_capacity: { cap: 3, active_count: 1, at_capacity: false },
+    saved_goals: { complete: true, omitted_count: 0, goals: [] },
+    recent_accomplishments: [],
     current_identity: { text: null },
     personal_context: [],
     hard_state: { pending_goal_change: null, open_coach_question: null },
@@ -65,7 +69,74 @@ function packet(latest: string, threadBodies: string[]): InboundRelationshipPack
   };
 }
 
+function legacyAccomplishments(inbound: Record<string, unknown>): unknown[] {
+  if (Array.isArray(inbound.accomplishments)) return inbound.accomplishments;
+  const items: unknown[] = [];
+  const interpretation = inbound.accountability_interpretation;
+  if (interpretation && typeof interpretation === "object") {
+    const row = interpretation as Record<string, unknown>;
+    const outcome = row.outcome;
+    const relevance = row.relevance;
+    const accountable =
+      relevance !== "unrelated" &&
+      (outcome === "completed" || outcome === "missed" || outcome === "partial");
+    if (accountable || outcome === "not_applicable" || outcome === "unclear" || outcome === "attempt" || outcome === "plan") {
+      items.push({
+        kind: accountable ? (outcome === "completed" ? "goal_win" : outcome) : "not_saved",
+        goal_id: accountable ? "c1" : null,
+        attribution: "independent",
+        outcome,
+        confidence: row.confidence,
+        evidence: row.evidence,
+        grounded_action: typeof row.evidence === "string" ? row.evidence : "",
+        display_title: null,
+        display_body: null,
+        why_meaningful: null,
+        supporting_quote: null,
+        recognition_mode: "user_identified",
+        source_message_sid: null,
+        question_text: null,
+        question_source_message_sid: null,
+        question_asked_at: null,
+        existing_win_id: null,
+      });
+    }
+  }
+  const life = inbound.meaningful_win;
+  if (life && typeof life === "object") {
+    const row = life as Record<string, unknown>;
+    if (row.relationship === "life" || row.present === true) {
+      items.push({
+        kind: "proud_moment",
+        goal_id: null,
+        attribution: "independent",
+        outcome: "completed",
+        confidence: "high",
+        evidence: row.grounded_action ?? "",
+        grounded_action: row.grounded_action ?? "",
+        display_title: row.display_title ?? null,
+        display_body: null,
+        why_meaningful: null,
+        supporting_quote: null,
+        recognition_mode: "coach_recognized",
+        source_message_sid: null,
+        question_text: null,
+        question_source_message_sid: null,
+        question_asked_at: null,
+        existing_win_id: null,
+      });
+    }
+  }
+  return items;
+}
+
 function briefWithInbound(inbound: Record<string, unknown>) {
+  const {
+    accountability_interpretation: _legacyInterpretation,
+    meaningful_win: _legacyWin,
+    accomplishments: _legacyItems,
+    ...inboundRest
+  } = inbound;
   return parseInboundCoachingBriefV1({
     version: MORNING_COACHING_BRIEF_VERSION,
     confidence: "high",
@@ -121,7 +192,29 @@ function briefWithInbound(inbound: Record<string, unknown>) {
       identity_people_boundaries: [],
       coach_history_is_not_style: "History is not style.",
     },
-    inbound,
+    inbound: {
+      requires_pat_personal_knowledge: "unknown",
+      likely_all_proactive_sms_stop: "no",
+      pending_photo_relation: {
+        relation: "none",
+        target_win_id: null,
+        target_grounded_action: null,
+      },
+      durable_user_evidence: null,
+      win_presentation: {
+        accountability_trophy_title: null,
+        life_trophy_title: null,
+        accountability_supporting_quote: null,
+        life_supporting_quote: null,
+        accountability_detail: null,
+        life_detail: null,
+      },
+      coach_relationship_memory_changes: null,
+      future_context_changes: null,
+      memory_boundary: null,
+      ...inboundRest,
+      accomplishments: legacyAccomplishments(inbound),
+    },
   });
 }
 
@@ -139,7 +232,7 @@ describe("inbound Sol contracts", () => {
     expect(INBOUND_SOL_INTERPRETER_SYSTEM_PROMPT).toContain("Never in isolation");
     expect(INBOUND_SOL_INTERPRETER_SYSTEM_PROMPT).toMatch(/family, faith, grief/i);
     expect(INBOUND_SOL_INTERPRETER_SYSTEM_PROMPT).toContain("user_is_correcting_coach");
-    expect(INBOUND_SOL_INTERPRETER_SYSTEM_PROMPT).toContain("Attempt is NOT automatically partial");
+    expect(INBOUND_SOL_INTERPRETER_SYSTEM_PROMPT).toContain("An attempt is not automatically partial.");
     expect(INBOUND_SOL_INTERPRETER_SYSTEM_PROMPT).toContain("hard_state.open_coach_question");
     expect(INBOUND_SOL_INTERPRETER_SYSTEM_PROMPT).toContain("Do not force a stale pending question");
     expect(INBOUND_SOL_INTERPRETER_SYSTEM_PROMPT).toContain(
@@ -186,32 +279,25 @@ describe("inbound Sol contracts", () => {
   it("MEANINGFUL WIN Phase 2A: life capture broadens; Goal Win completion stays null", () => {
     const prompt = INBOUND_SOL_INTERPRETER_SYSTEM_PROMPT;
     expect(prompt).toContain(
-      "relationship=life means a distinct positive or affirming moment, accomplishment, experience, milestone, interaction, celebration, or memory from the member's life that they would reasonably be glad to remember later. It does not have to involve the Current Goal, does not require the member to say they are proud, and does not require the member to be the person who accomplished the underlying milestone."
+      "kind proud_moment has goal_id null. It is a distinct positive or affirming life moment worth preserving on its own"
+    );
+    expect(prompt).toContain("including a meaningful family experience or another person's milestone");
+    expect(prompt).toContain("It does not require the word proud.");
+    expect(prompt).toContain(
+      "It is not a generic mood, plan, ordinary status update, polite response, attempt, correction, question"
     );
     expect(prompt).toContain(
-      "For a normal Current Goal completion by itself, prefer null; accountability already creates the Goal Win."
+      "It is not distressing news, grief, crisis, abuse, a medical or legal problem, or a sensitive disclosure about someone else."
     );
     expect(prompt).toContain(
-      "does not require the member to be the person who accomplished the underlying milestone"
+      "An additional life moment in the same message must deserve preservation on its own, independently of another accomplishment."
     );
     expect(prompt).toContain(
-      "more substantial than a generic mood, plan, logistical fact, ordinary status update, or polite response"
+      "Do not create another proud_moment merely because the member adds detail, meaning, or feeling"
     );
+    expect(prompt).toContain("kind goal_win, missed, or partial names one goal");
     expect(prompt).toContain(
-      "Do not treat distressing news, grief, crisis, abuse, medical or legal problems, sensitive third-party disclosures, or other difficult information as a life win merely because it is emotionally significant"
-    );
-    expect(prompt).toContain(
-      "use relationship=life only when that additional moment would still be worth preserving on its own if the Current Goal completion were removed from the message"
-    );
-    expect(prompt).toContain(
-      "If the newest message mainly adds meaning, feeling, or detail to a Proud Moment already captured or clearly discussed in the recent conversation, do not create another life win unless it describes a genuinely separate new moment."
-    );
-    expect(prompt).toContain(
-      "relationship=goal or mixed means the extra object is the accountability completion; prefer null rather than creating another row."
-    );
-    expect(prompt).toContain("relationship=unclear means no extra life win");
-    expect(prompt).toContain(
-      "After applying the exclusions above, if a grounded positive or affirming life moment plausibly seems worth preserving and the choice is genuinely close, lean toward relationship=life rather than discarding it merely because the moment is ordinary."
+      "If a grounded moment is genuinely close after those exclusions, include it."
     );
     expect(prompt).not.toContain(
       "When unsure whether something is a distinct Proud Moment worth preserving, prefer null."
@@ -250,10 +336,10 @@ describe("inbound Sol contracts", () => {
     );
     expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).toContain("Pending is not applied");
     expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).toContain(
-      "You may ask the member to confirm the pending saved-goal replacement"
+      "Ask the member to confirm that operation for canonical_behavior_statement"
     );
     expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).toContain(
-      'You must NOT say the saved goal already changed, that it is done, that it is locked in, that "your goal is now X", that "we\'ll use X going forward", or imply a successful canonical mutation.'
+      "Do not say a goal was paused, completed, refined, reactivated, saved, or replaced."
     );
     expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).toContain("mutually exclusive coaching states");
     expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).toContain(
@@ -365,7 +451,8 @@ describe("named inbound quality regressions (prompt + brief contract)", () => {
       meaningful_win: null,
     });
     expect(brief?.inbound.answer_priority).toBe("first");
-    expect(brief?.inbound.accountability_interpretation.outcome).toBe("not_applicable");
+    expect(brief?.inbound.accomplishments[0]?.kind).toBe("not_saved");
+    expect(brief?.inbound.accomplishments[0]?.outcome).toBe("not_applicable");
   });
 
   it("ROBIN TEMPORAL SCRAMBLE: newest watch/workout text, not stale team-win", () => {
@@ -408,7 +495,8 @@ describe("named inbound quality regressions (prompt + brief contract)", () => {
       },
       meaningful_win: null,
     });
-    expect(brief?.inbound.accountability_interpretation.outcome).toBe("not_applicable");
+    expect(brief?.inbound.accomplishments[0]?.kind).toBe("not_saved");
+    expect(brief?.inbound.accomplishments[0]?.outcome).toBe("not_applicable");
   });
 
   it("RB PRODUCT QUESTION: answer first, goal not central", () => {
@@ -441,7 +529,8 @@ describe("named inbound quality regressions (prompt + brief contract)", () => {
       },
       meaningful_win: null,
     });
-    expect(brief?.inbound.accountability_interpretation.relevance).toBe("unrelated");
+    expect(brief?.inbound.accomplishments[0]?.kind).toBe("not_saved");
+    expect(brief?.inbound.accomplishments.some((item) => item.kind === "goal_win")).toBe(false);
   });
 
   it("DARA: still struggling stays grounded", () => {
@@ -458,7 +547,8 @@ describe("named inbound quality regressions (prompt + brief contract)", () => {
       },
       meaningful_win: null,
     });
-    expect(brief?.inbound.accountability_interpretation.outcome).toBe("unclear");
+    expect(brief?.inbound.accomplishments[0]?.kind).toBe("not_saved");
+    expect(brief?.inbound.accomplishments[0]?.outcome).toBe("unclear");
   });
 
   it("RB CORRECTION: accept correction", () => {
@@ -649,7 +739,7 @@ describe("writer D1 pending-photo data minimization", () => {
         grounded_action: "Took the kids hiking",
         relationship: "life",
       },
-      pending_photo_relation: { relation: "current_turn_win", target_win_id: null },
+      pending_photo_relation: { relation: "current_turn_win", target_win_id: null, target_grounded_action: null },
     });
     expect(brief?.inbound.pending_photo_relation.relation).toBe("current_turn_win");
     const writerPacket = toWriterFacingInboundRelationshipPacket(p);
@@ -681,7 +771,7 @@ describe("writer D1 pending-photo data minimization", () => {
         evidence: "yes",
       },
       meaningful_win: null,
-      pending_photo_relation: { relation: "none", target_win_id: null },
+      pending_photo_relation: { relation: "none", target_win_id: null, target_grounded_action: null },
       win_presentation: {
         accountability_trophy_title: "Lifted Weights",
         life_trophy_title: "Swam With the Kids",
@@ -830,7 +920,7 @@ describe("writer D1 pending-photo data minimization", () => {
     expect(p).not.toContain("I AM PAT");
     expect(p).toContain("Speak as yourself in first person with authority");
     expect(p).toContain("Relationship first.");
-    expect(p).toContain("Current Goal is context, not compulsory.");
+    expect(p).toContain("Goals are context, not compulsory.");
   });
 
   it("offers Tyler only for an explicit Summitt Mindset support request", () => {
@@ -920,7 +1010,7 @@ describe("writer D1 pending-photo data minimization", () => {
         grounded_action: "Took Lakelyn to her first dance class",
         relationship: "life",
       },
-      pending_photo_relation: { relation: "current_turn_win", target_win_id: null },
+      pending_photo_relation: { relation: "current_turn_win", target_win_id: null, target_grounded_action: null },
     });
     const writerPacket = toWriterFacingInboundRelationshipPacket(p);
     const writerBrief = toWriterFacingInboundCoachingBrief(brief!);

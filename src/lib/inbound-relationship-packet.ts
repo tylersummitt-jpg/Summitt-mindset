@@ -16,9 +16,19 @@ import {
   MORNING_TTO_THREAD_MAX_MESSAGES,
 } from "@/lib/sms-recent-exact-thread-72h";
 import { getDateKeyInTimezone, formatLocalHourMinute, resolveUserTimezone } from "@/lib/timezone";
+import { readStoredObjective } from "@/lib/v2-goal-objective";
 import { weekdayLongFromLocalDayKey } from "@/lib/morning-tto-relationship-packet";
+import { loadActiveFutureContext, type FutureContextView } from "@/lib/future-context";
+import type { LifetimeMemoryBoundaryState, LifetimeMemoryInterpreterView } from "@/lib/lifetime-memory";
 import { getEffectiveCoachingAsk } from "@/lib/v2-adaptive-contract";
-import { type ActiveV2CommitmentRow } from "@/lib/v2-commitment";
+import { buildAuthoritativeActiveOverlaySnapshot } from "@/lib/sol-goal-change-temporary-revert";
+import { loadCommitmentById, type ActiveV2CommitmentRow } from "@/lib/v2-commitment";
+import {
+  readActiveGoals,
+  readAllNonDeletedGoals,
+  readCoachedGoalCap,
+  type MemberGoalRecord,
+} from "@/lib/v2-goal-operations";
 import {
   getPendingResolutionOrNull,
   isPendingResolutionExpired,
@@ -51,6 +61,54 @@ import { fetchCoachRelationshipMemorySnapshot } from "@/lib/coach-relationship-m
 import type { CoachRelationshipMemoryItem } from "@/lib/coach-relationship-memory";
 
 export const INBOUND_RELATIONSHIP_PACKET_VERSION = "inbound_relationship_v1" as const;
+export const INBOUND_SAVED_GOAL_CONTEXT_BUDGET = 40 as const;
+export const INBOUND_RECENT_ACCOMPLISHMENT_LIMIT = 12 as const;
+
+export type InboundOpenCoachQuestion = {
+  text: string;
+  expected_answer_type: string | null;
+  pending: boolean;
+  asked_at: string | null;
+  source_message_sid: string | null;
+};
+
+export type InboundRecentAccomplishment = {
+  win_id: string;
+  goal_id: string | null;
+  occurred_on: string;
+  kind: string | null;
+  grounded: string;
+};
+
+export type InboundCoachedGoal = {
+  goal_id: string;
+  statement: string;
+  effective_ask: string | null;
+  pending_goal_change: {
+    candidate_text: string;
+    status: "awaiting_user_confirmation";
+    operation: string | null;
+  } | null;
+  active_overlay?: {
+    overlay_behavior_statement: string;
+    overlay_expires_at: string;
+    overlay_last_included_local_date: string | null;
+  } | null;
+  open_question: InboundOpenCoachQuestion | null;
+  recent_wins: InboundRecentAccomplishment[];
+  overarching_objective?: string | null;
+  objective_posture?: string | null;
+};
+
+export type InboundSavedGoalRef = {
+  goal_id: string;
+  statement: string;
+  status: string;
+  pending_operation?: string | null;
+  pending_candidate?: string | null;
+  overarching_objective?: string | null;
+  objective_posture?: string | null;
+};
 
 export type InboundRelationshipPacket = {
   version: typeof INBOUND_RELATIONSHIP_PACKET_VERSION;
@@ -66,6 +124,18 @@ export type InboundRelationshipPacket = {
   current_goal: {
     text: string;
   };
+  coached_goals: InboundCoachedGoal[];
+  goal_capacity: {
+    cap: number;
+    active_count: number;
+    at_capacity: boolean;
+  };
+  saved_goals: {
+    complete: boolean;
+    omitted_count: number;
+    goals: InboundSavedGoalRef[];
+  };
+  recent_accomplishments: InboundRecentAccomplishment[];
   current_identity: {
     text: string | null;
   };
@@ -77,12 +147,14 @@ export type InboundRelationshipPacket = {
     pending_goal_change: {
       candidate_text: string;
       status: "awaiting_user_confirmation";
+      operation?: string | null;
     } | null;
     open_coach_question: {
       text: string;
       expected_answer_type: string | null;
       pending: boolean;
       asked_at: string | null;
+      source_message_sid: string | null;
     } | null;
   };
   latest_inbound_text: string;
@@ -105,6 +177,12 @@ export type InboundRelationshipPacket = {
    * value even if F mutations persist later in the turn.
    */
   coach_relationship_memory: string | null;
+  /** Active plans and circumstances as of the inbound receive date. A failed read fails the packet. */
+  future_context?: FutureContextView;
+  /** Historical episodes. The interpreter sees candidates. The writer sees the selection. */
+  lifetime_memory?: LifetimeMemoryInterpreterView | null;
+  /** Present when this turn must not use a lifetime episode. Outranks the Brief. */
+  lifetime_boundary?: LifetimeMemoryBoundaryState | null;
   /**
    * OLD active item rows with opaque IDs. Inbound interpreter/persist only.
    * Writer-facing packet must strip this field.
@@ -192,7 +270,7 @@ function buildPersonalContext(args: {
 function pendingGoalChangeFromCommitment(
   commitment: ActiveV2CommitmentRow,
   nowMs: number
-): InboundRelationshipPacket["hard_state"]["pending_goal_change"] {
+): InboundCoachedGoal["pending_goal_change"] {
   const pending = getPendingResolutionOrNull(commitment);
   if (!pending || isPendingResolutionExpired(commitment, nowMs)) return null;
 
@@ -208,6 +286,7 @@ function pendingGoalChangeFromCommitment(
   return {
     candidate_text: candidate,
     status: "awaiting_user_confirmation",
+    operation: trimOrNull(smsPayload.sol_goal_intent),
   };
 }
 
@@ -221,6 +300,7 @@ function openCoachQuestionFromThreadMemory(
     expected_answer_type: memory?.open_question_expected_answer_type?.trim() || null,
     pending: memory?.open_question_pending === true,
     asked_at: memory?.open_question_asked_at?.trim() || null,
+    source_message_sid: memory?.open_question_source_message_sid?.trim() || null,
   };
 }
 
@@ -304,7 +384,7 @@ export function hashInboundText(text: string): string {
 export async function loadInboundRelationshipPacket(args: {
   clerkUserId: string;
   timezone: string;
-  commitment: ActiveV2CommitmentRow;
+  commitment: ActiveV2CommitmentRow | null;
   latestInboundText: string;
   latestInboundMessageSid: string;
   /** Webhook enqueue time (job.created_at). Authoritative product day. */
@@ -320,9 +400,6 @@ export async function loadInboundRelationshipPacket(args: {
   const latestInboundText = args.latestInboundText.trim();
   const latestInboundMessageSid = args.latestInboundMessageSid.trim();
 
-  if (!args.commitment?.id) {
-    return { ok: false, error: "no_active_commitment" };
-  }
   if (!latestInboundText) {
     return { ok: false, error: "missing_latest_inbound_text" };
   }
@@ -343,16 +420,51 @@ export async function loadInboundRelationshipPacket(args: {
     latestInboundMessageSid,
   ];
 
-  const goalText =
-    getEffectiveCoachingAsk(args.commitment, receivedAtMs).trim() ||
-    (typeof args.commitment.behavior_statement === "string"
-      ? args.commitment.behavior_statement.trim()
-      : "");
+  const [activeGoals, allGoals, capRead] = await Promise.all([
+    readActiveGoals(args.clerkUserId),
+    readAllNonDeletedGoals(args.clerkUserId),
+    readCoachedGoalCap(),
+  ]);
+  if (!activeGoals.ok) return { ok: false, error: activeGoals.error };
+  if (!allGoals.ok) return { ok: false, error: allGoals.error };
+  if (!capRead.ok) return { ok: false, error: capRead.error };
+
+  const activeRows: ActiveV2CommitmentRow[] = [];
+  const questionByGoal = new Map<string, InboundOpenCoachQuestion | null>();
+  for (const goal of activeGoals.goals) {
+    const loaded = await loadCommitmentById({
+      clerkUserId: args.clerkUserId,
+      commitmentId: goal.id,
+    });
+    if (!loaded.ok) return { ok: false, error: loaded.error };
+    if (!loaded.commitment) continue;
+    activeRows.push(loaded.commitment);
+    questionByGoal.set(
+      loaded.commitment.id,
+      openCoachQuestionFromThreadMemory(
+        await loadV2CommitmentSmsThreadMemory({ commitmentId: loaded.commitment.id })
+      )
+    );
+  }
+
+  const { data: recentWinRows, error: recentWinError } = await supabaseServer
+    .from("v2_win")
+    .select("id, commitment_id, occurred_at, action_fact, display_title, win_kind")
+    .eq("clerk_user_id", args.clerkUserId)
+    .eq("status", "active")
+    .order("occurred_at", { ascending: false })
+    .limit(INBOUND_RECENT_ACCOMPLISHMENT_LIMIT);
+  if (recentWinError) return { ok: false, error: "recent_accomplishments_unreadable" };
+
+  const focus =
+    activeRows.find((row) => row.id === args.commitment?.id) ?? activeRows[0] ?? args.commitment;
+  const goalText = focus
+    ? getEffectiveCoachingAsk(focus, receivedAtMs).trim() || focus.behavior_statement.trim()
+    : "";
 
   const [
     { data: profile },
     { data: importantPeopleRows },
-    threadMemory,
     timeline,
     evidenceRows,
     winSource,
@@ -369,10 +481,9 @@ export async function loadInboundRelationshipPacket(args: {
         .eq("clerk_user_id", args.clerkUserId)
         .eq("is_active", true)
         .is("removed_at", null),
-      loadV2CommitmentSmsThreadMemory({ commitmentId: args.commitment.id }),
       buildRecentExactThread72h({
         clerkUserId: args.clerkUserId,
-        commitmentId: args.commitment.id,
+        commitmentId: focus?.id ?? null,
         timezone: tz,
         now: receivedAt,
         windowHours: MORNING_TTO_THREAD_WINDOW_HOURS,
@@ -432,6 +543,90 @@ export async function loadInboundRelationshipPacket(args: {
     pending_media_context = EMPTY_INBOUND_MMS_D1_PENDING_CONTEXT;
   }
 
+  const recentAccomplishments: InboundRecentAccomplishment[] = (recentWinRows ?? []).map((row) => {
+    const grounded =
+      (typeof row.action_fact === "string" && row.action_fact.trim()) ||
+      (typeof row.display_title === "string" && row.display_title.trim()) ||
+      "";
+    const occurred = typeof row.occurred_at === "string" ? row.occurred_at.slice(0, 10) : "";
+    return {
+      win_id: String(row.id),
+      goal_id: typeof row.commitment_id === "string" ? row.commitment_id : null,
+      occurred_on: occurred,
+      kind: typeof row.win_kind === "string" ? row.win_kind : null,
+      grounded: grounded.slice(0, 180),
+    };
+  });
+  const winsByGoal = new Map<string, InboundRecentAccomplishment[]>();
+  for (const win of recentAccomplishments) {
+    if (!win.goal_id) continue;
+    const list = winsByGoal.get(win.goal_id) ?? [];
+    if (list.length < 4) list.push(win);
+    winsByGoal.set(win.goal_id, list);
+  }
+  const coachedGoals: InboundCoachedGoal[] = activeRows.map((row) => {
+    const effective = getEffectiveCoachingAsk(row, receivedAtMs).trim();
+    const statement = row.behavior_statement.trim();
+    const overlay = buildAuthoritativeActiveOverlaySnapshot(row, receivedAtMs, tz);
+    const objective = readStoredObjective(row);
+    return {
+      goal_id: row.id,
+      statement,
+      effective_ask: effective && effective !== statement ? effective : null,
+      pending_goal_change: pendingGoalChangeFromCommitment(row, receivedAtMs),
+      active_overlay: overlay?.active
+        ? {
+            overlay_behavior_statement: overlay.overlay_behavior_statement ?? "",
+            overlay_expires_at: overlay.overlay_expires_at ?? "",
+            overlay_last_included_local_date: overlay.overlay_last_included_local_date,
+          }
+        : null,
+      open_question: questionByGoal.get(row.id) ?? null,
+      recent_wins: winsByGoal.get(row.id) ?? [],
+      overarching_objective: objective.overarchingObjective,
+      objective_posture: objective.objectivePosture,
+    };
+  });
+  const pendingQuestions = coachedGoals
+    .map((goal) => goal.open_question)
+    .filter((question): question is InboundOpenCoachQuestion => question?.pending === true);
+  const savedOnly = allGoals.goals.filter((goal) => goal.status !== "active");
+  const savedComplete = savedOnly.length <= INBOUND_SAVED_GOAL_CONTEXT_BUDGET;
+  const savedSlice = savedOnly.slice(0, INBOUND_SAVED_GOAL_CONTEXT_BUDGET);
+  const savedPendingById = new Map<string, { operation: string; candidate: string }>();
+  if (savedSlice.length > 0) {
+    const { data: savedRows, error: savedPendingError } = await supabaseServer
+      .from("v2_commitment")
+      .select(
+        "id, pending_resolution_kind, pending_resolution_payload, pending_resolution_created_at, pending_resolution_expires_at"
+      )
+      .eq("clerk_user_id", args.clerkUserId)
+      .in(
+        "id",
+        savedSlice.map((goal) => goal.id)
+      );
+    if (savedPendingError) return { ok: false, error: "database_failure" };
+    for (const row of savedRows ?? []) {
+      const pending = pendingGoalChangeFromCommitment(
+        row as ActiveV2CommitmentRow,
+        receivedAtMs
+      );
+      if (!pending?.operation) continue;
+      savedPendingById.set(String(row.id), {
+        operation: pending.operation,
+        candidate: pending.candidate_text,
+      });
+    }
+  }
+
+  const future = await loadActiveFutureContext({
+    clerkUserId: args.clerkUserId,
+    asOfLocalDate: local_date,
+    timezone: tz,
+    presentation: "reactive",
+  });
+  if (!future.ok) return { ok: false, error: future.error };
+
   const packet: InboundRelationshipPacket = {
     version: INBOUND_RELATIONSHIP_PACKET_VERSION,
     message_for: {
@@ -442,20 +637,47 @@ export async function loadInboundRelationshipPacket(args: {
       current_local_time: formatLocalHourMinute(receivedAt, tz),
     },
     preferred_name: trimOrNull(profile?.preferred_name),
-    current_goal: { text: goalText || "(none)" },
+    current_goal: { text: coachedGoals.length === 1 ? goalText || "(none)" : "" },
+    coached_goals: coachedGoals,
+    goal_capacity: {
+      cap: capRead.cap,
+      active_count: activeGoals.goals.length,
+      at_capacity: activeGoals.goals.length >= capRead.cap,
+    },
+    saved_goals: {
+      complete: savedComplete,
+      omitted_count: savedComplete ? 0 : savedOnly.length - savedSlice.length,
+      goals: savedSlice.map((goal: MemberGoalRecord) => {
+        const pending = savedPendingById.get(goal.id);
+        return {
+          goal_id: goal.id,
+          statement: goal.behaviorStatement,
+          status: goal.status,
+          pending_operation: pending?.operation ?? null,
+          pending_candidate: pending?.candidate ?? null,
+          overarching_objective: goal.overarchingObjective ?? null,
+          objective_posture: goal.objectivePosture ?? null,
+        };
+      }),
+    },
+    recent_accomplishments: recentAccomplishments,
     current_identity: { text: identityText },
     personal_context: buildPersonalContext({
       profile: (profile as Record<string, unknown> | null) ?? null,
       importantPeople,
     }),
     hard_state: {
-      pending_goal_change: pendingGoalChangeFromCommitment(args.commitment, receivedAtMs),
-      open_coach_question: openCoachQuestionFromThreadMemory(threadMemory),
+      pending_goal_change: (() => {
+        const pendingGoals = coachedGoals.filter((goal) => goal.pending_goal_change);
+        return pendingGoals.length === 1 ? pendingGoals[0]?.pending_goal_change ?? null : null;
+      })(),
+      open_coach_question: pendingQuestions.length === 1 ? pendingQuestions[0] ?? null : null,
     },
     latest_inbound_text: latestInboundText,
     latest_inbound_message_sid: latestInboundMessageSid,
     pending_media_context,
     coach_relationship_memory: coachRelationshipMemorySnapshot.rendered,
+    future_context: future.view,
     coach_relationship_memory_items: coachRelationshipMemorySnapshot.items,
     historical_evidence: mergeHistoricalEvidenceChronologically(
       projectDurableUserEvidenceCarriers({
@@ -465,11 +687,8 @@ export async function loadInboundRelationshipPacket(args: {
       }),
       projectHistoricalWinEvidenceCarriers({
         currentChapter: {
-          id: args.commitment.id,
-          behavior_statement:
-            typeof args.commitment.behavior_statement === "string"
-              ? args.commitment.behavior_statement
-              : "",
+          id: focus?.id ?? "",
+          behavior_statement: focus?.behavior_statement ?? "",
         },
         priorChapters: winSource.priors,
         wins: winSource.wins,

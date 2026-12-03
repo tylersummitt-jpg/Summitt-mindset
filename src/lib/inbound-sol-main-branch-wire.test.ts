@@ -73,7 +73,8 @@ describe("inbound Sol main-branch wire", () => {
   it("does not call win-recognition or win-equivalence OpenAI", () => {
     expect(wins).not.toContain("recognizeWinsFromInboundV1");
     expect(wins).not.toContain("classifyWinCandidatesEquivalenceV1");
-    expect(turn).toContain("persistSolInboundWins");
+    expect(turn).toContain("recordAccomplishments");
+    expect(turn).not.toContain("persistSolInboundWins");
     expect(turn).not.toContain("recognizeWinsFromInboundV1");
     expect(wins).toContain("persistInboundWinsWithAccountability");
     expect(wins).toContain("persistRecognizedWins(");
@@ -172,7 +173,9 @@ describe("inbound Sol main-branch wire", () => {
     expect(handleStart).toBeGreaterThan(0);
     expect(firstNormal).toBeGreaterThan(handleStart);
     const exclusive = src.slice(handleStart, firstNormal);
-    expect(exclusive).toContain("processV2SmsInboundPendingResolution");
+    const normalStart = src.indexOf("async function processV2NormalInboundOutcome");
+    const normalSol = src.indexOf("await runInboundSolRelationshipTurn", normalStart);
+    expect(src.slice(normalStart, normalSol)).toContain("processV2SmsInboundPendingResolution");
     expect(exclusive).toContain("processV2ContractProposalConsent");
     expect(exclusive).toContain("processV2MemoryConfirmationInbound");
     expect(exclusive).toContain("processV2CoachingRefreshInbound");
@@ -213,12 +216,12 @@ describe("inbound Sol main-branch wire", () => {
     expect(turn).toContain("inboundSolFreshWinInsertProof");
     expect(turn).toContain("goalWinFreshlyInserted");
     expect(turn).toContain("lifeWinFreshlyInserted");
-    const persistWinsIdx = turn.indexOf("await persistSolInboundWins");
-    const proofIdx = turn.indexOf("inboundSolFreshWinInsertProof({");
+    const persistWinsIdx = turn.indexOf("await recordAccomplishments");
     const writerIdx = turn.indexOf("await writeInboundSolBody");
+    const proofIdx = turn.indexOf("goalWinFreshlyInserted", writerIdx);
     expect(persistWinsIdx).toBeGreaterThan(0);
-    expect(proofIdx).toBeGreaterThan(persistWinsIdx);
-    expect(writerIdx).toBeGreaterThan(proofIdx);
+    expect(writerIdx).toBeGreaterThan(persistWinsIdx);
+    expect(proofIdx).toBeGreaterThan(writerIdx);
     expect(turn.split("writeInboundSolBody({").length - 1).toBe(1);
   });
 
@@ -244,7 +247,7 @@ describe("inbound Sol main-branch wire", () => {
 
   it("restores outcome side effects after persist and before writer", () => {
     expect(turn).toContain("applySolInboundOutcomeSideEffects");
-    const persistIdx = turn.indexOf("await persistInboundAccountabilityOutcomeEvent");
+    const persistIdx = turn.indexOf("await recordAccomplishments");
     const sideIdx = turn.indexOf("await applySolInboundOutcomeSideEffects");
     const writerIdx = turn.indexOf("await writeInboundSolBody");
     expect(persistIdx).toBeGreaterThan(0);
@@ -261,12 +264,12 @@ describe("inbound Sol main-branch wire", () => {
     expect(turn).toContain("applySolAnsweredOpenCoachQuestion");
     const interpIdx = turn.indexOf("await runInboundSolBriefInterpreter");
     const applyIdx = turn.indexOf("await applySolAnsweredOpenCoachQuestion");
-    const persistIdx = turn.indexOf("await persistInboundAccountabilityOutcomeEvent");
+    const persistIdx = turn.indexOf("await recordAccomplishments");
     const writerIdx = turn.indexOf("await writeInboundSolBody");
     expect(interpIdx).toBeGreaterThan(0);
-    expect(applyIdx).toBeGreaterThan(interpIdx);
-    expect(persistIdx).toBeGreaterThan(applyIdx);
-    expect(writerIdx).toBeGreaterThan(persistIdx);
+    expect(persistIdx).toBeGreaterThan(interpIdx);
+    expect(applyIdx).toBeGreaterThan(persistIdx);
+    expect(writerIdx).toBeGreaterThan(applyIdx);
     expect(turn).not.toContain("sms_last_outbound_context");
   });
 

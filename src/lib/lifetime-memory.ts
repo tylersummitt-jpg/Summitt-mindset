@@ -1,0 +1,1579 @@
+/**
+ * Member lifetime memory. One index of original inbound SMS.
+ * Embeddings find candidates. The existing interpreters decide meaning.
+ * Retrieval is optional. A failure leaves the Hallway unchanged.
+ */
+
+import { createHash } from "node:crypto";
+import OpenAI from "openai";
+import { supabaseServer } from "@/lib/supabase-server";
+
+export const LIFETIME_MEMORY_EMBEDDING_MODEL = "text-embedding-3-small" as const;
+export const LIFETIME_MEMORY_EMBEDDING_DIMENSIONS = 1536 as const;
+export const LIFETIME_MEMORY_INTERPRETER_TOKEN_BUDGET = 1200 as const;
+export const LIFETIME_MEMORY_WRITER_TOKEN_BUDGET = 500 as const;
+export const LIFETIME_MEMORY_MAX_EPISODES = 4 as const;
+export const LIFETIME_MEMORY_NEIGHBOR_RADIUS = 3 as const;
+export const LIFETIME_MEMORY_INDEX_BATCH = 2 as const;
+export const LIFETIME_MEMORY_RETRIEVAL_DEADLINE_MS = 3500 as const;
+export const LIFETIME_MEMORY_EMBED_TIMEOUT_MS = 2000 as const;
+export const LIFETIME_MEMORY_DISCUSSED_LOOKBACK_DAYS = 180 as const;
+/** Live coaching window. Cron repair stays inside it. Older history waits for the reviewed backfill. */
+export const LIFETIME_MEMORY_RECONCILE_LOOKBACK_DAYS = 21 as const;
+
+/**
+ * Automatic repair may index only messages received at or after this instant.
+ * Null keeps repair closed so the 21-day window cannot index unreviewed history.
+ * Set it at cutover, after that member's historical boundary review, to the
+ * instant new messages become eligible. Reviewed backfill is the only path for older messages.
+ */
+export const LIFETIME_INCREMENTAL_INDEX_NOT_BEFORE: string | null = null;
+
+export const LIFETIME_MEMORY_CONCEPTS = [
+  {
+    id: "dreams_aspirations",
+    text: "A personal dream, aspiration, or something this person has always wanted to do or become.",
+  },
+  {
+    id: "courage_adversity",
+    text: "Courage, fear, adversity, a struggle this person worked through, or perseverance.",
+  },
+  {
+    id: "important_relationships",
+    text: "An important relationship with a person who matters in this member's life.",
+  },
+  {
+    id: "personal_growth",
+    text: "Personal growth, a change in how this person sees themselves, or becoming more capable.",
+  },
+  {
+    id: "interests_passions",
+    text: "A personal interest, passion, hobby, or subject this person cares about.",
+  },
+  {
+    id: "unresolved_commitments",
+    text: "A meaningful commitment, promise, or intention this person has not finished.",
+  },
+  {
+    id: "milestones",
+    text: "A personal milestone, accomplishment, or moment this person was proud of.",
+  },
+] as const;
+
+export const LIFETIME_MEMORY_INTERPRETER_LAW = `LIFETIME MEMORY
+lifetime_memory episodes are optional additional candidates from this member's older texts. They are not the current conversation and not an assignment.
+An empty list, or no lifetime_memory field, means no additional lifetime episode was retrieved. It does not mean Coach Pat lacks memory.
+Standing relationship memory, durable evidence, historical victories, future context, the recent exact conversation, identity, and important people remain usable exactly as their own laws say.
+Ground dates, quotations, and outcomes for a lifetime episode only in that episode's supplied turns. Do not invent a lifetime episode that was not supplied.
+Choose one supplied evidence_id for the SMS. Add another only when that same move cannot be grounded without every selected episode. If you are unsure, choose one. Selecting no evidence is appropriate when nothing useful is available. A memory is an opportunity, not an obligation.
+Do not force nostalgia, a quota of historical references, or a mention merely because a candidate was supplied.
+A direct question, a live human situation, grief, crisis, or a more useful current move outranks every episode.
+Turns are original texts. speaker member is the member. speaker coach is a prior Coach Pat text, not a confirmed member fact. omitted_earlier_count and omitted_later_count mean neighboring texts exist and were not quoted.
+later_member_statements are newer member texts supplied beside the episode. You decide whether they confirm, correct, cancel, or leave the older text uncertain. A newer text is not a contradiction merely because it is newer. A past plan is not proof it happened. An old aspiration is not automatically current. An old struggle is not automatically current. When the supplied text does not settle the current meaning, do not assert it.
+recently_discussed true means a delivered text already used this episode. Do not resurface it unless the member brought it up again.
+future_context_id and future_context_version, when present, address the current version of a remembered plan tied to a message in this episode. Copy them exactly if you update or close it. Do not invent an id. If they are absent, do not guess which plan it is.
+If an episode cannot be used without inventing a date, a quote, a feeling, or an outcome, leave it out.`;
+
+export const LIFETIME_MEMORY_WRITER_LAW = `LIFETIME MEMORY
+Standing relationship memory, durable evidence, historical victories, future context, the recent exact conversation, identity, and important people stay available under their own laws when lifetime_memory is absent or empty.
+lifetime_memory, when present, is the historical evidence for this text. Use only those supplied turns. Do not mention a lifetime episode whose evidence_id is not in that object.
+Do not invent dates, quotations, experiences, feelings, or outcomes for a lifetime episode. Do not add an episode that was not supplied.
+A coach turn is prior Coach Pat wording, not a member fact. omitted counts mean unquoted neighbors, not quoted text. A newer supplied member turn is evidence you judge. It does not automatically erase the older wording.
+used_lifetime_evidence_ids lists the supplied evidence_id values whose episode this SMS actually uses. An empty array means this SMS does not use a lifetime episode. Do not list an id you did not use.
+A supplied memory is still optional. A direct answer or a live human situation comes first.
+If the Brief names a historical episode and lifetime_memory does not contain that episode, do not mention it and do not invent the missing evidence.
+When lifetime_boundary is present, it outranks the Brief's historical move. Do not use a lifetime episode in this SMS. If lifetime_boundary.persistence is failed, do not say the memory was deleted.`;
+
+export const LIFETIME_MEMORY_BOUNDARY_LAW = `MEMORY BOUNDARY
+memory_boundary is null on ordinary turns.
+Set it only when the newest text explicitly asks Coach Pat not to remember or not to discuss a subject.
+action do_not_remember or do_not_discuss. source_ids copies evidence_id or exact-thread source_id values that carry that subject. Do not invent an id.
+Set withhold_historical_retrieval true when the subject may also exist in older messages you were not shown, or when you cannot point at every supplied copy.
+Do not store a retelling of the subject. Listing ids is the whole instruction.`;
+
+export type LifetimeMemoryTurn = {
+  speaker: "member" | "coach";
+  occurred_at: string;
+  body: string;
+  source_id: string;
+};
+
+export type LifetimeMemoryEpisode = {
+  evidence_id: string;
+  occurred_at: string;
+  recently_discussed: boolean;
+  future_context_id: string | null;
+  future_context_version: number | null;
+  turns: LifetimeMemoryTurn[];
+  /** Neighboring texts that exist and were not included. They are not quoted. */
+  omitted_earlier_count: number;
+  omitted_later_count: number;
+  later_member_statements: Array<{
+    evidence_id: string;
+    occurred_at: string;
+    body: string;
+  }>;
+};
+
+export type LifetimeMemoryInterpreterView = {
+  episodes: LifetimeMemoryEpisode[];
+};
+
+export type LifetimeMemoryBoundaryState = {
+  persistence: "applied" | "failed";
+};
+
+export type LifetimeMemoryDiagnostics = {
+  attempted: boolean;
+  skipped_reason: string | null;
+  candidate_count: number;
+  /** Evidence ids chosen before episode packing. Present on a completed retrieval. */
+  candidate_source_ids?: string[];
+  supplied_count: number;
+  estimated_tokens: number;
+  embedding_prompt_tokens: number | null;
+  latency_ms: number;
+  failure: string | null;
+  boundary_excluded: boolean;
+};
+
+export type LifetimeMemoryRetrieval = {
+  status: "supplied" | "empty" | "skipped" | "failed" | "boundary_excluded";
+  diagnostics: LifetimeMemoryDiagnostics;
+  interpreter: LifetimeMemoryInterpreterView | null;
+};
+
+export type LifetimeMemoryBoundaryRequest = {
+  action: "do_not_remember" | "do_not_discuss";
+  source_ids: string[];
+  withhold_historical_retrieval: boolean;
+};
+
+type Hit = {
+  source_id: string;
+  occurred_at: string;
+  distance: number;
+  embedding: number[] | null;
+};
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function estimateTokens(value: string): number {
+  return Math.ceil(value.length / 4);
+}
+
+export function lifetimeEvidenceId(sourceKind: "inbound" | "outbound", sourceId: string): string {
+  return `${sourceKind}:${sourceId}`;
+}
+
+export function parseLifetimeEvidenceId(
+  evidenceId: string
+): { sourceKind: "inbound" | "outbound"; sourceId: string } | null {
+  const raw = evidenceId.trim();
+  const split = raw.indexOf(":");
+  if (split <= 0) return null;
+  const sourceKind = raw.slice(0, split);
+  const sourceId = raw.slice(split + 1).trim();
+  if ((sourceKind !== "inbound" && sourceKind !== "outbound") || !sourceId) return null;
+  return { sourceKind, sourceId };
+}
+
+function missingRelation(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  const message = (error.message ?? "").toLowerCase();
+  return error.code === "42P01" || error.code === "PGRST205" || message.includes("does not exist");
+}
+
+function withSignal<T>(query: T, signal?: AbortSignal): T {
+  if (!signal) return query;
+  const builder = query as T & { abortSignal?: (signal: AbortSignal) => T };
+  return typeof builder.abortSignal === "function" ? builder.abortSignal(signal) : query;
+}
+
+function vectorLiteral(values: number[]): string {
+  return `[${values.join(",")}]`;
+}
+
+function parseVector(value: unknown): number[] | null {
+  if (Array.isArray(value) && value.every((item) => typeof item === "number")) return value;
+  if (typeof value !== "string" || !value.startsWith("[")) return null;
+  const numbers = value
+    .slice(1, -1)
+    .split(",")
+    .map((item) => Number(item));
+  if (numbers.some((item) => !Number.isFinite(item))) return null;
+  return numbers;
+}
+
+function cosineDistance(a: number[], b: number[]): number {
+  let dot = 0;
+  let a2 = 0;
+  let b2 = 0;
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i += 1) {
+    const av = a[i] ?? 0;
+    const bv = b[i] ?? 0;
+    dot += av * bv;
+    a2 += av * av;
+    b2 += bv * bv;
+  }
+  if (a2 === 0 || b2 === 0) return 1;
+  return 1 - dot / (Math.sqrt(a2) * Math.sqrt(b2));
+}
+
+type EmbeddingFailure = "embedding_timeout" | "embedding_unavailable";
+
+export function classifyLifetimeEmbeddingFailure(
+  err: unknown,
+  signal?: AbortSignal
+): EmbeddingFailure {
+  if (signal?.aborted) return "embedding_timeout";
+  const name = err instanceof Error ? err.name : "";
+  if (/timeout|abort/i.test(name)) return "embedding_timeout";
+  return "embedding_unavailable";
+}
+
+async function embedTexts(
+  texts: string[],
+  signal?: AbortSignal
+): Promise<{
+  vectors: number[][] | null;
+  promptTokens: number | null;
+  failure: EmbeddingFailure | null;
+}> {
+  const apiKey = process.env.OPENAI_API_KEY?.trim();
+  if (!apiKey || texts.length === 0) return { vectors: null, promptTokens: null, failure: null };
+  if (signal?.aborted) return { vectors: null, promptTokens: null, failure: "embedding_timeout" };
+  try {
+    const client = new OpenAI({ apiKey, timeout: LIFETIME_MEMORY_EMBED_TIMEOUT_MS, maxRetries: 0 });
+    const response = await client.embeddings.create(
+      {
+        model: LIFETIME_MEMORY_EMBEDDING_MODEL,
+        input: texts,
+      },
+      { signal }
+    );
+    const vectors = response.data
+      .slice()
+      .sort((a, b) => a.index - b.index)
+      .map((item) => item.embedding);
+    if (vectors.length !== texts.length || vectors.some((item) => item.length !== 1536)) {
+      return { vectors: null, promptTokens: null, failure: "embedding_unavailable" };
+    }
+    const promptTokens =
+      typeof response.usage?.prompt_tokens === "number" ? response.usage.prompt_tokens : null;
+    return { vectors, promptTokens, failure: null };
+  } catch (err) {
+    return { vectors: null, promptTokens: null, failure: classifyLifetimeEmbeddingFailure(err, signal) };
+  }
+}
+
+export async function readMemoryBoundaryEpoch(clerkUserId: string, signal?: AbortSignal): Promise<{
+  ok: boolean;
+  epoch: number;
+  withhold: boolean;
+  missing: boolean;
+  lastRequestId: string | null;
+  updatedAt: string | null;
+}> {
+  const clerk = clerkUserId.trim();
+  if (!clerk) return { ok: true, epoch: 0, withhold: false, missing: false, lastRequestId: null, updatedAt: null };
+  const { data, error } = await withSignal(
+    supabaseServer
+      .from("v2_member_memory_boundary")
+      .select("epoch, withhold_retrieval, last_request_id, updated_at")
+      .eq("clerk_user_id", clerk)
+      .maybeSingle(),
+    signal
+  );
+  if (error) {
+    return { ok: false, epoch: 0, withhold: false, missing: missingRelation(error), lastRequestId: null, updatedAt: null };
+  }
+  const epoch = typeof data?.epoch === "number" ? data.epoch : 0;
+  const lastRequestId =
+    data && typeof (data as { last_request_id?: unknown }).last_request_id === "string"
+      ? (data as { last_request_id: string }).last_request_id
+      : null;
+  const updatedAt =
+    data && typeof (data as { updated_at?: unknown }).updated_at === "string"
+      ? (data as { updated_at: string }).updated_at
+      : null;
+  return {
+    ok: true,
+    epoch,
+    withhold: data?.withhold_retrieval === true,
+    missing: false,
+    lastRequestId,
+    updatedAt,
+  };
+}
+
+async function excludedSourceIds(clerkUserId: string, signal?: AbortSignal): Promise<Set<string>> {
+  const { data, error } = await withSignal(
+    supabaseServer
+      .from("v2_member_memory_boundary_source")
+      .select("source_kind, source_id")
+      .eq("clerk_user_id", clerkUserId),
+    signal
+  );
+  if (error || !Array.isArray(data)) return new Set();
+  const ids = new Set<string>();
+  for (const row of data) {
+    const kind = row.source_kind === "outbound" ? "outbound" : row.source_kind === "inbound" ? "inbound" : null;
+    const sourceId = typeof row.source_id === "string" ? row.source_id : "";
+    if (kind && sourceId) ids.add(lifetimeEvidenceId(kind, sourceId));
+  }
+  return ids;
+}
+
+function collectEvidenceIds(value: unknown, into: Set<string>): void {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === "string" && item.trim()) into.add(item.trim());
+    }
+    return;
+  }
+  if (value && typeof value === "object") {
+    collectEvidenceIds((value as { lifetime_evidence_ids?: unknown }).lifetime_evidence_ids, into);
+  }
+}
+
+async function recentDiscussedEvidenceIds(clerkUserId: string, signal?: AbortSignal): Promise<Set<string>> {
+  const ids = new Set<string>();
+  const since = new Date(Date.now() - LIFETIME_MEMORY_DISCUSSED_LOOKBACK_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  const [sends, jobs] = await Promise.all([
+    withSignal(
+      supabaseServer
+        .from("sms_send_events")
+        .select("metadata, created_at")
+        .eq("clerk_user_id", clerkUserId)
+        .eq("status", "sent")
+        .gte("created_at", since)
+        .order("created_at", { ascending: false })
+        .limit(80),
+      signal
+    ),
+    withSignal(
+      supabaseServer
+        .from("sms_inbound_coach_jobs")
+        .select("delivered_lifetime_evidence, sent_at")
+        .eq("clerk_user_id", clerkUserId)
+        .eq("status", "sent")
+        .gte("sent_at", since)
+        .order("sent_at", { ascending: false })
+        .limit(80),
+      signal
+    ),
+  ]);
+  if (!sends.error && Array.isArray(sends.data)) {
+    for (const row of sends.data) collectEvidenceIds(row.metadata, ids);
+  }
+  if (!jobs.error && Array.isArray(jobs.data)) {
+    for (const row of jobs.data) collectEvidenceIds(row.delivered_lifetime_evidence, ids);
+  }
+  return ids;
+}
+
+async function cachedOrEmbed(
+  clerkUserId: string,
+  text: string,
+  signal?: AbortSignal
+): Promise<{
+  vector: number[] | null;
+  promptTokens: number | null;
+  failure: EmbeddingFailure | null;
+}> {
+  const queryHash = sha256(`${LIFETIME_MEMORY_EMBEDDING_MODEL}\n${text}`);
+  const cached = await withSignal(
+    supabaseServer
+      .from("v2_member_memory_query_cache")
+      .select("embedding")
+      .eq("clerk_user_id", clerkUserId)
+      .eq("query_hash", queryHash)
+      .eq("embedding_model", LIFETIME_MEMORY_EMBEDDING_MODEL)
+      .maybeSingle(),
+    signal
+  );
+  if (!cached.error && cached.data?.embedding) {
+    const vector = parseVector(cached.data.embedding);
+    if (vector && vector.length === 1536) return { vector, promptTokens: 0, failure: null };
+  }
+  const embedded = await embedTexts([text], signal);
+  const vector = embedded.vectors?.[0] ?? null;
+  if (!vector) return { vector: null, promptTokens: embedded.promptTokens, failure: embedded.failure };
+  await supabaseServer.rpc("v2_upsert_member_memory_query_cache", {
+    p_clerk_user_id: clerkUserId,
+    p_query_hash: queryHash,
+    p_embedding_model: LIFETIME_MEMORY_EMBEDDING_MODEL,
+    p_embedding: vectorLiteral(vector),
+  });
+  return { vector, promptTokens: embedded.promptTokens, failure: null };
+}
+
+async function searchVectors(args: {
+  clerkUserId: string;
+  vector: number[];
+  limit: number;
+  after?: string | null;
+  before?: string | null;
+  signal?: AbortSignal;
+}): Promise<Hit[]> {
+  const { data, error } = await withSignal(supabaseServer.rpc("v2_search_member_memory_embedding", {
+    p_clerk_user_id: args.clerkUserId,
+    p_query: vectorLiteral(args.vector),
+    p_limit: args.limit,
+    p_after: args.after ?? null,
+    p_before: args.before ?? null,
+  }), args.signal);
+  if (error || !Array.isArray(data)) return [];
+  const hits: Hit[] = [];
+  for (const row of data as Array<Record<string, unknown>>) {
+    const sourceId = typeof row.source_id === "string" ? row.source_id : "";
+    const occurredAt = typeof row.occurred_at === "string" ? row.occurred_at : "";
+    const distance = typeof row.distance === "number" ? row.distance : Number(row.distance);
+    if (!sourceId || !occurredAt || !Number.isFinite(distance)) continue;
+    hits.push({
+      source_id: sourceId,
+      occurred_at: occurredAt,
+      distance,
+      embedding: parseVector(row.embedding),
+    });
+  }
+  return hits;
+}
+
+async function searchText(
+  clerkUserId: string,
+  query: string,
+  after?: string | null,
+  signal?: AbortSignal
+): Promise<Hit[]> {
+  const trimmed = query.trim().slice(0, 200);
+  if (trimmed.length < 3) return [];
+  const { data, error } = await withSignal(supabaseServer.rpc("v2_member_memory_text_hits", {
+    p_clerk_user_id: clerkUserId,
+    p_query: trimmed,
+    p_limit: 4,
+    p_after: after ?? null,
+  }), signal);
+  if (error || !Array.isArray(data)) return [];
+  const hits: Hit[] = [];
+  for (const row of data as Array<Record<string, unknown>>) {
+    const sourceId = typeof row.source_id === "string" ? row.source_id : "";
+    const occurredAt = typeof row.occurred_at === "string" ? row.occurred_at : "";
+    if (!sourceId || !occurredAt) continue;
+    hits.push({ source_id: sourceId, occurred_at: occurredAt, distance: 0.5, embedding: null });
+  }
+  return hits;
+}
+
+async function ensureConceptEmbeddings(signal?: AbortSignal): Promise<Map<string, number[]>> {
+  const out = new Map<string, number[]>();
+  const { data, error } = await withSignal(
+    supabaseServer.from("v2_member_memory_concept_embedding").select("concept_id, content_hash, embedding"),
+    signal
+  );
+  if (error) return out;
+  const have = new Map<string, { hash: string; embedding: number[] }>();
+  if (Array.isArray(data)) {
+    for (const row of data) {
+      const id = typeof row.concept_id === "string" ? row.concept_id : "";
+      const hash = typeof row.content_hash === "string" ? row.content_hash : "";
+      const embedding = parseVector(row.embedding);
+      if (id && embedding) have.set(id, { hash, embedding });
+    }
+  }
+  const missing = LIFETIME_MEMORY_CONCEPTS.filter((concept) => {
+    const row = have.get(concept.id);
+    return !row || row.hash !== sha256(concept.text);
+  });
+  if (missing.length > 0) {
+    const embedded = await embedTexts(missing.map((concept) => concept.text), signal);
+    if (embedded.vectors) {
+      for (let i = 0; i < missing.length; i += 1) {
+        const concept = missing[i]!;
+        const vector = embedded.vectors[i];
+        if (!vector) continue;
+        await supabaseServer.from("v2_member_memory_concept_embedding").upsert({
+          concept_id: concept.id,
+          embedding_model: LIFETIME_MEMORY_EMBEDDING_MODEL,
+          content_hash: sha256(concept.text),
+          embedding: vectorLiteral(vector),
+        });
+        have.set(concept.id, { hash: sha256(concept.text), embedding: vector });
+      }
+    }
+  }
+  for (const concept of LIFETIME_MEMORY_CONCEPTS) {
+    const row = have.get(concept.id);
+    if (row) out.set(concept.id, row.embedding);
+  }
+  return out;
+}
+
+function diversify(hits: Hit[], limit: number): Hit[] {
+  const chosen: Hit[] = [];
+  for (const hit of hits) {
+    if (chosen.length >= limit) break;
+    const near = chosen.some((item) => {
+      if (item.source_id === hit.source_id) return true;
+      if (item.embedding && hit.embedding) return cosineDistance(item.embedding, hit.embedding) < 0.12;
+      return false;
+    });
+    if (near) continue;
+    chosen.push(hit);
+  }
+  return chosen;
+}
+
+async function loadWindow(args: {
+  clerkUserId: string;
+  anchorSourceId: string;
+  occurredAt: string;
+  signal?: AbortSignal;
+}): Promise<LifetimeMemoryTurn[]> {
+  const { data, error } = await withSignal(supabaseServer.rpc("v2_member_memory_window", {
+    p_clerk_user_id: args.clerkUserId,
+    p_anchor_source_id: args.anchorSourceId,
+    p_at: args.occurredAt,
+    p_radius: LIFETIME_MEMORY_NEIGHBOR_RADIUS,
+  }), args.signal);
+  if (error || !Array.isArray(data)) return [];
+  const turns: LifetimeMemoryTurn[] = [];
+  for (const row of data as Array<Record<string, unknown>>) {
+    const speaker = row.speaker === "coach" ? "coach" : row.speaker === "member" ? "member" : null;
+    const body = typeof row.body === "string" ? row.body.trim() : "";
+    const sourceId = typeof row.source_id === "string" ? row.source_id : "";
+    const occurredAt = typeof row.occurred_at === "string" ? row.occurred_at : "";
+    const kind = row.source_kind === "outbound" ? "outbound" : "inbound";
+    if (!speaker || !body || !sourceId || !occurredAt) continue;
+    turns.push({
+      speaker,
+      occurred_at: occurredAt,
+      body: body.slice(0, 480),
+      source_id: lifetimeEvidenceId(kind, sourceId),
+    });
+  }
+  turns.sort((a, b) => a.occurred_at.localeCompare(b.occurred_at) || a.source_id.localeCompare(b.source_id));
+  const seen = new Set<string>();
+  return turns.filter((turn) => {
+    if (seen.has(turn.source_id)) return false;
+    seen.add(turn.source_id);
+    return true;
+  });
+}
+
+async function laterStatements(args: {
+  clerkUserId: string;
+  vector: number[] | null;
+  anchorBody: string;
+  after: string;
+  anchorSourceId: string;
+  signal?: AbortSignal;
+}): Promise<LifetimeMemoryEpisode["later_member_statements"]> {
+  const [semantic, lexical] = await Promise.all([
+    args.vector
+      ? searchVectors({
+          clerkUserId: args.clerkUserId,
+          vector: args.vector,
+          limit: 4,
+          after: args.after,
+          signal: args.signal,
+        })
+      : Promise.resolve([] as Hit[]),
+    searchText(args.clerkUserId, args.anchorBody, args.after, args.signal),
+  ]);
+  const ranked = new Map<string, { at: string; rank: number }>();
+  semantic.forEach((hit, index) => {
+    if (hit.source_id === args.anchorSourceId) return;
+    ranked.set(hit.source_id, { at: hit.occurred_at, rank: index });
+  });
+  lexical.forEach((hit, index) => {
+    if (hit.source_id === args.anchorSourceId) return;
+    const existing = ranked.get(hit.source_id);
+    ranked.set(hit.source_id, { at: hit.occurred_at, rank: Math.min(existing?.rank ?? 9, index) });
+  });
+  const ordered = [...ranked.entries()].sort((a, b) => a[1].rank - b[1].rank || b[1].at.localeCompare(a[1].at));
+  const newest = [...ranked.entries()].sort((a, b) => b[1].at.localeCompare(a[1].at))[0];
+  const chosen: string[] = [];
+  for (const [sourceId] of ordered) {
+    if (!chosen.includes(sourceId)) chosen.push(sourceId);
+    if (chosen.length >= 2) break;
+  }
+  if (newest && !chosen.includes(newest[0]) && chosen.length < 3) chosen.push(newest[0]);
+  const statements: LifetimeMemoryEpisode["later_member_statements"] = [];
+  await Promise.all(
+    chosen.map(async (sourceId) => {
+      const { data, error } = await withSignal(
+        supabaseServer
+          .from("sms_inbound_messages")
+          .select("raw_body, received_at")
+          .eq("clerk_user_id", args.clerkUserId)
+          .eq("message_sid", sourceId)
+          .maybeSingle(),
+        args.signal
+      );
+      if (error || !data) return;
+      const body = typeof data.raw_body === "string" ? data.raw_body.trim() : "";
+      if (!body) return;
+      statements.push({
+        evidence_id: lifetimeEvidenceId("inbound", sourceId),
+        occurred_at: typeof data.received_at === "string" ? data.received_at : ranked.get(sourceId)?.at ?? args.after,
+        body,
+      });
+    })
+  );
+  statements.sort((a, b) => a.occurred_at.localeCompare(b.occurred_at));
+  return statements.slice(0, 3);
+}
+
+function episodeTokens(episode: LifetimeMemoryEpisode): number {
+  return estimateTokens(JSON.stringify(episode));
+}
+
+function shapeEpisode(args: {
+  evidenceId: string;
+  anchor: LifetimeMemoryTurn;
+  turns: LifetimeMemoryTurn[];
+  later: LifetimeMemoryEpisode["later_member_statements"];
+  recentlyDiscussed: boolean;
+  futureContextId: string | null;
+  futureContextVersion: number | null;
+}): LifetimeMemoryEpisode | null {
+  const anchorTokens = estimateTokens(args.anchor.body) + 80;
+  const laterTokens = args.later.reduce((sum, item) => sum + estimateTokens(item.body) + 40, 0);
+  if (anchorTokens + laterTokens > LIFETIME_MEMORY_WRITER_TOKEN_BUDGET) return null;
+  const before = args.turns.filter((turn) => turn.occurred_at < args.anchor.occurred_at || (turn.occurred_at === args.anchor.occurred_at && turn.source_id < args.anchor.source_id));
+  const after = args.turns.filter((turn) => turn.source_id !== args.anchor.source_id && !before.includes(turn));
+  const selected: LifetimeMemoryTurn[] = [args.anchor];
+  let used = anchorTokens + laterTokens;
+  const consider = [...before.slice(-3).reverse(), ...after.slice(0, 3)];
+  const skippedBefore = new Set(before.map((turn) => turn.source_id));
+  const skippedAfter = new Set(after.map((turn) => turn.source_id));
+  for (const turn of consider) {
+    const cost = estimateTokens(turn.body) + 40;
+    if (used + cost > LIFETIME_MEMORY_WRITER_TOKEN_BUDGET) continue;
+    selected.push(turn);
+    used += cost;
+    if (turn.occurred_at <= args.anchor.occurred_at) skippedBefore.delete(turn.source_id);
+    else skippedAfter.delete(turn.source_id);
+  }
+  selected.sort((a, b) => a.occurred_at.localeCompare(b.occurred_at) || a.source_id.localeCompare(b.source_id));
+  return {
+    evidence_id: args.evidenceId,
+    occurred_at: args.anchor.occurred_at,
+    recently_discussed: args.recentlyDiscussed,
+    future_context_id: args.futureContextId,
+    future_context_version: args.futureContextVersion,
+    turns: selected,
+    omitted_earlier_count: skippedBefore.size,
+    omitted_later_count: skippedAfter.size,
+    later_member_statements: args.later,
+  };
+}
+
+function packEpisodes(episodes: LifetimeMemoryEpisode[], budgetTokens: number): {
+  episodes: LifetimeMemoryEpisode[];
+  tokens: number;
+} {
+  const packed: LifetimeMemoryEpisode[] = [];
+  let used = 0;
+  for (const episode of episodes) {
+    if (packed.length >= LIFETIME_MEMORY_MAX_EPISODES) break;
+    const tokens = episodeTokens(episode);
+    if (tokens > LIFETIME_MEMORY_WRITER_TOKEN_BUDGET) continue;
+    if (used + tokens > budgetTokens) continue;
+    packed.push(episode);
+    used += tokens;
+  }
+  return { episodes: packed, tokens: used };
+}
+
+function stableDayRank(clerkUserId: string, localDate: string, sourceId: string): number {
+  return Number.parseInt(sha256(`${clerkUserId}|${localDate}|${sourceId}`).slice(0, 8), 16);
+}
+
+function routineFragment(anchorBody: string, turns: LifetimeMemoryTurn[], anchorId: string): boolean {
+  if (anchorBody.trim().length >= 40) return false;
+  return !turns.some(
+    (turn) => turn.speaker === "member" && turn.source_id !== anchorId && turn.body.trim().length >= 40
+  );
+}
+
+function emptyDiagnostics(started: number): LifetimeMemoryDiagnostics {
+  return {
+    attempted: true,
+    skipped_reason: null,
+    candidate_count: 0,
+    supplied_count: 0,
+    estimated_tokens: 0,
+    embedding_prompt_tokens: null,
+    latency_ms: Date.now() - started,
+    failure: null,
+    boundary_excluded: false,
+  };
+}
+
+async function raceRetrieval(
+  args: {
+    clerkUserId: string;
+    mode: "reactive" | "proactive";
+    queryText: string;
+    excludeEvidenceIds: string[];
+    threadBodies?: string[];
+    beforeIso?: string | null;
+    localDate?: string | null;
+  }
+): Promise<LifetimeMemoryRetrieval> {
+  const started = Date.now();
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<LifetimeMemoryRetrieval>((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      resolve({
+        status: "failed",
+        diagnostics: {
+          ...emptyDiagnostics(started),
+          failure: "deadline",
+          latency_ms: Date.now() - started,
+        },
+        interpreter: null,
+      });
+    }, LIFETIME_MEMORY_RETRIEVAL_DEADLINE_MS);
+  });
+  const work = retrieveLifetimeMemory({ ...args, signal: controller.signal }).catch((err: unknown) => ({
+    status: "failed" as const,
+    diagnostics: {
+      ...emptyDiagnostics(started),
+      failure: err instanceof Error ? err.message.slice(0, 120) : "retrieval_failed",
+      latency_ms: Date.now() - started,
+    },
+    interpreter: null,
+  }));
+  try {
+    return await Promise.race([work, deadline]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function retrieveLifetimeMemory(args: {
+  clerkUserId: string;
+  mode: "reactive" | "proactive";
+  queryText: string;
+  excludeEvidenceIds: string[];
+  threadBodies?: string[];
+  beforeIso?: string | null;
+  /** Member-local date. Stable spontaneous choice for this day. */
+  localDate?: string | null;
+  /** Set only by the deadline wrapper. Callers leave this unset. */
+  signal?: AbortSignal;
+}): Promise<LifetimeMemoryRetrieval> {
+  if (!args.signal) return raceRetrieval(args);
+  const signal = args.signal;
+  const started = Date.now();
+  const clerk = args.clerkUserId.trim();
+  const diagnostics = emptyDiagnostics(started);
+  if (!clerk) {
+    return {
+      status: "skipped",
+      diagnostics: { ...diagnostics, attempted: false, skipped_reason: "missing_member" },
+      interpreter: null,
+    };
+  }
+  try {
+    const boundary = await readLifetimeBoundaryGate(clerk, signal);
+    if (!boundary.ok && !boundary.missing) {
+      return {
+        status: "failed",
+        diagnostics: { ...diagnostics, failure: "boundary_read_failed", latency_ms: Date.now() - started },
+        interpreter: null,
+      };
+    }
+    if (boundary.withhold || boundary.pending || boundary.recentUnreadable) {
+      return {
+        status: "boundary_excluded",
+        diagnostics: {
+          ...diagnostics,
+          boundary_excluded: true,
+          skipped_reason: boundary.withhold ? "withhold_retrieval" : "boundary_pending",
+          latency_ms: Date.now() - started,
+        },
+        interpreter: null,
+      };
+    }
+    const expired = () => signal.aborted || Date.now() - started > LIFETIME_MEMORY_RETRIEVAL_DEADLINE_MS;
+    const [excluded, discussed] = await Promise.all([
+      excludedSourceIds(clerk, signal),
+      recentDiscussedEvidenceIds(clerk, signal),
+    ]);
+    for (const id of args.excludeEvidenceIds) excluded.add(id);
+    const query = args.queryText.trim().slice(0, 1500);
+    let promptTokens: number | null = null;
+    const contextual: Hit[] = [];
+    const spontaneous: Hit[] = [];
+    if (expired()) {
+      return {
+        status: "failed",
+        diagnostics: { ...diagnostics, failure: "deadline", latency_ms: Date.now() - started },
+        interpreter: null,
+      };
+    }
+    const contextualWork = (async () => {
+      if (!query) return;
+      const embedded = await cachedOrEmbed(clerk, query, signal);
+      promptTokens = embedded.promptTokens;
+      if (embedded.failure) diagnostics.failure = embedded.failure;
+      if (!embedded.vector) return;
+      const [vectors, texts] = await Promise.all([
+        searchVectors({
+          clerkUserId: clerk,
+          vector: embedded.vector,
+          limit: 6,
+          before: args.beforeIso ?? null,
+          signal,
+        }),
+        searchText(clerk, query, null, signal),
+      ]);
+      contextual.push(...vectors, ...texts);
+    })();
+    const spontaneousWork = (async () => {
+      if (args.mode !== "proactive") return;
+      const concepts = await ensureConceptEmbeddings(signal);
+      const buckets = await Promise.all(
+        [...concepts.values()].map((vector) =>
+          searchVectors({ clerkUserId: clerk, vector, limit: 3, before: args.beforeIso ?? null, signal })
+        )
+      );
+      const max = Math.max(0, ...buckets.map((bucket) => bucket.length));
+      for (let i = 0; i < max; i += 1) {
+        for (const bucket of buckets) {
+          const hit = bucket[i];
+          if (hit) spontaneous.push(hit);
+        }
+      }
+    })();
+    await Promise.all([contextualWork, spontaneousWork]);
+    const allowDiscussed = (hit: Hit) => {
+      if (!discussed.has(lifetimeEvidenceId("inbound", hit.source_id))) return true;
+      return args.mode === "reactive";
+    };
+    const freshSpontaneous = spontaneous.filter(
+      (hit) => !discussed.has(lifetimeEvidenceId("inbound", hit.source_id))
+    );
+    const day = args.localDate?.trim() || new Date().toISOString().slice(0, 10);
+    const variedSpontaneous = [...freshSpontaneous].sort((a, b) => {
+      const close = Math.abs(a.distance - b.distance) <= 0.05;
+      if (!close) return a.distance - b.distance;
+      return stableDayRank(clerk, day, a.source_id) - stableDayRank(clerk, day, b.source_id);
+    });
+    const picked: Hit[] = [];
+    const take = (pool: Hit[], count: number) => {
+      for (const hit of diversify([...picked, ...pool], picked.length + count)) {
+        if (picked.some((item) => item.source_id === hit.source_id)) continue;
+        if (excluded.has(lifetimeEvidenceId("inbound", hit.source_id))) continue;
+        picked.push(hit);
+        if (picked.filter((item) => pool.includes(item)).length >= count) break;
+      }
+    };
+    take(contextual.filter(allowDiscussed), 2);
+    take(variedSpontaneous, 2);
+    for (const hit of [...contextual.filter(allowDiscussed), ...variedSpontaneous, ...contextual]) {
+      if (picked.length >= 8) break;
+      if (picked.some((item) => item.source_id === hit.source_id)) continue;
+      if (excluded.has(lifetimeEvidenceId("inbound", hit.source_id))) continue;
+      if (picked.some((item) => item.embedding && hit.embedding && cosineDistance(item.embedding, hit.embedding) < 0.12)) {
+        continue;
+      }
+      picked.push(hit);
+    }
+    const unique = picked;
+    diagnostics.candidate_count = unique.length;
+    diagnostics.candidate_source_ids = unique.map((hit) =>
+      lifetimeEvidenceId("inbound", hit.source_id)
+    );
+    diagnostics.embedding_prompt_tokens = promptTokens;
+    const episodes: LifetimeMemoryEpisode[] = [];
+    const futureIds = unique.map((hit) => hit.source_id);
+    const futureBySid = new Map<string, { id: string; version: number }>();
+    if (futureIds.length > 0) {
+      const future = await withSignal(
+        supabaseServer
+          .from("v2_future_context")
+          .select("context_id, version, source_message_sid")
+          .eq("clerk_user_id", clerk)
+          .eq("status", "active")
+          .in("source_message_sid", futureIds),
+        signal
+      );
+      if (!future.error && Array.isArray(future.data)) {
+        for (const row of future.data) {
+          const sid = typeof row.source_message_sid === "string" ? row.source_message_sid : "";
+          const id = typeof row.context_id === "string" ? row.context_id : "";
+          const version = typeof row.version === "number" ? row.version : null;
+          if (sid && id && version != null) futureBySid.set(sid, { id, version });
+        }
+      }
+    }
+    const windows = await Promise.all(
+      unique.map(async (hit) => ({
+        hit,
+        turns: expired()
+          ? []
+          : await loadWindow({
+              clerkUserId: clerk,
+              anchorSourceId: hit.source_id,
+              occurredAt: hit.occurred_at,
+              signal,
+            }),
+      }))
+    );
+    const classified: Array<{ item: (typeof windows)[number]; routine: boolean }> = [];
+    for (const window of windows) {
+      const evidenceId = lifetimeEvidenceId("inbound", window.hit.source_id);
+      if (excluded.has(evidenceId) || window.turns.length === 0) continue;
+      const item = {
+        ...window,
+        turns: window.turns.filter(
+          (turn) => turn.source_id === evidenceId || !excluded.has(turn.source_id)
+        ),
+      };
+      const anchor = item.turns.find((turn) => turn.source_id === evidenceId) ?? item.turns.find((turn) => turn.speaker === "member");
+      if (!anchor) continue;
+      const alreadyVisible = (args.threadBodies ?? []).some((body) => {
+        const text = body.trim();
+        return text.length > 0 && (text === anchor.body || (anchor.body.length >= 24 && text.includes(anchor.body)));
+      });
+      if (alreadyVisible) continue;
+      classified.push({ item, routine: routineFragment(anchor.body, item.turns, evidenceId) });
+    }
+    const hasMeaningful = classified.some((row) => !row.routine);
+    const seenTurns = new Set<string>();
+    const orderedWindows: typeof windows = [];
+    for (const entry of [...classified.filter((row) => !row.routine), ...classified.filter((row) => row.routine)]) {
+      if (entry.routine && hasMeaningful) continue;
+      const anchorId = lifetimeEvidenceId("inbound", entry.item.hit.source_id);
+      if (seenTurns.has(anchorId)) continue;
+      const turns = entry.item.turns.filter(
+        (turn) => turn.source_id === anchorId || !seenTurns.has(turn.source_id)
+      );
+      if (!turns.some((turn) => turn.source_id === anchorId)) continue;
+      for (const turn of turns) seenTurns.add(turn.source_id);
+      orderedWindows.push({ ...entry.item, turns });
+    }
+    const turnSids = [
+      ...new Set(
+        orderedWindows.flatMap((item) =>
+          item.turns.map((turn) => parseLifetimeEvidenceId(turn.source_id)?.sourceId ?? "").filter(Boolean)
+        )
+      ),
+    ];
+    if (turnSids.length > 0) {
+      const future = await withSignal(
+        supabaseServer
+          .from("v2_future_context")
+          .select("context_id, version, source_message_sid")
+          .eq("clerk_user_id", clerk)
+          .eq("status", "active")
+          .in("source_message_sid", turnSids),
+        signal
+      );
+      if (!future.error && Array.isArray(future.data)) {
+        for (const row of future.data) {
+          const sid = typeof row.source_message_sid === "string" ? row.source_message_sid : "";
+          const id = typeof row.context_id === "string" ? row.context_id : "";
+          const version = typeof row.version === "number" ? row.version : null;
+          if (sid && id && version != null && !futureBySid.has(sid)) futureBySid.set(sid, { id, version });
+        }
+      }
+    }
+    for (const item of orderedWindows) {
+      if (episodes.length >= LIFETIME_MEMORY_MAX_EPISODES) break;
+      if (expired()) break;
+      const evidenceId = lifetimeEvidenceId("inbound", item.hit.source_id);
+      const anchor = item.turns.find((turn) => turn.source_id === evidenceId) ?? item.turns.find((turn) => turn.speaker === "member");
+      if (!anchor) continue;
+      let vector = item.hit.embedding;
+      if (!vector) {
+        const embedded = await cachedOrEmbed(clerk, anchor.body, signal);
+        vector = embedded.vector;
+      }
+      const later = (await laterStatements({
+        clerkUserId: clerk,
+        vector,
+        anchorBody: anchor.body,
+        after: item.hit.occurred_at,
+        anchorSourceId: item.hit.source_id,
+        signal,
+      })).filter((statement) => !excluded.has(statement.evidence_id));
+      const turnSids = item.turns.map((turn) => {
+        const parsed = parseLifetimeEvidenceId(turn.source_id);
+        return parsed?.sourceId ?? "";
+      }).filter(Boolean);
+      const linked = futureBySid.get(item.hit.source_id) ?? turnSids.map((sid) => futureBySid.get(sid)).find(Boolean) ?? null;
+      const episode = shapeEpisode({
+        evidenceId,
+        anchor,
+        turns: item.turns,
+        later,
+        recentlyDiscussed: discussed.has(evidenceId) || item.turns.some((turn) => discussed.has(turn.source_id)),
+        futureContextId: linked?.id ?? null,
+        futureContextVersion: linked?.version ?? null,
+      });
+      if (episode) episodes.push(episode);
+    }
+    const packed = packEpisodes(episodes, LIFETIME_MEMORY_INTERPRETER_TOKEN_BUDGET);
+    diagnostics.supplied_count = packed.episodes.length;
+    diagnostics.estimated_tokens = packed.tokens;
+    diagnostics.latency_ms = Date.now() - started;
+    if (packed.episodes.length === 0) {
+      return { status: "empty", diagnostics, interpreter: { episodes: [] } };
+    }
+    return { status: "supplied", diagnostics, interpreter: { episodes: packed.episodes } };
+  } catch (err) {
+    return {
+      status: "failed",
+      diagnostics: {
+        ...diagnostics,
+        failure: err instanceof Error ? err.message.slice(0, 120) : "retrieval_failed",
+        latency_ms: Date.now() - started,
+      },
+      interpreter: null,
+    };
+  }
+}
+
+/** The Brief named historical evidence the writer will not receive. */
+export function writerLifetimeEvidenceUnavailable(args: {
+  requestedIds: string[];
+  supplied: { episodes: { evidence_id: string }[] } | null;
+}): boolean {
+  if (args.requestedIds.length === 0) return false;
+  if (!args.supplied || args.supplied.episodes.length === 0) return true;
+  const got = new Set(args.supplied.episodes.map((episode) => episode.evidence_id));
+  return args.requestedIds.some((id) => !got.has(id));
+}
+
+export function selectLifetimeMemoryForWriter(args: {
+  interpreter: LifetimeMemoryInterpreterView | null;
+  selectedIds: string[];
+}): LifetimeMemoryInterpreterView | null {
+  if (!args.interpreter) return null;
+  const allowed = new Set(args.interpreter.episodes.map((episode) => episode.evidence_id));
+  const chosen = args.selectedIds.filter((id) => allowed.has(id));
+  const episodes = args.interpreter.episodes.filter((episode) => chosen.includes(episode.evidence_id));
+  if (episodes.length === 0) return null;
+  if (episodes.length === 1) return { episodes };
+  const tokens = episodes.reduce((sum, episode) => sum + episodeTokens(episode), 0);
+  if (tokens > LIFETIME_MEMORY_WRITER_TOKEN_BUDGET) return null;
+  return { episodes };
+}
+
+export function parseLifetimeEvidenceIds(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const ids: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const id = item.trim();
+    if (!id || !parseLifetimeEvidenceId(id)) continue;
+    ids.push(id);
+    if (ids.length >= LIFETIME_MEMORY_MAX_EPISODES) break;
+  }
+  return ids;
+}
+
+export function parseMemoryBoundaryRequest(value: unknown): LifetimeMemoryBoundaryRequest | null {
+  if (value == null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) return null;
+  const row = value as Record<string, unknown>;
+  if (row.action !== "do_not_remember" && row.action !== "do_not_discuss") return null;
+  const sourceIds = Array.isArray(row.source_ids)
+    ? row.source_ids.filter((item): item is string => typeof item === "string" && item.trim().length > 0).slice(0, 12)
+    : [];
+  return {
+    action: row.action,
+    source_ids: sourceIds.map((item) => item.trim()),
+    withhold_historical_retrieval: row.withhold_historical_retrieval === true,
+  };
+}
+
+export async function persistMemoryBoundary(args: {
+  clerkUserId: string;
+  request: LifetimeMemoryBoundaryRequest | null;
+  allowedEvidenceIds: string[];
+  /** Same inbound message retries the same id and does not increment the epoch again. */
+  requestId?: string | null;
+  turn?: { messageSid: string; token: string } | null;
+}): Promise<"none" | "applied" | "failed" | "account_deletion_blocked"> {
+  if (!args.request) return "none";
+  const clerk = args.clerkUserId.trim();
+  if (!clerk) return "failed";
+  const allowed = new Set(args.allowedEvidenceIds);
+  const sources = args.request.source_ids
+    .map(parseLifetimeEvidenceId)
+    .filter((item): item is { sourceKind: "inbound" | "outbound"; sourceId: string } => item != null)
+    .filter((item) => allowed.has(lifetimeEvidenceId(item.sourceKind, item.sourceId)));
+  try {
+    const persisted = await supabaseServer.rpc("v2_persist_member_memory_boundary", {
+      p_clerk_user_id: clerk,
+      p_request_id: args.requestId?.trim() || null,
+      p_sources: sources.map((source) => ({
+        source_kind: source.sourceKind,
+        source_id: source.sourceId,
+        reason: args.request?.action,
+      })),
+      ...(args.turn?.token
+        ? { p_turn_message_sid: args.turn.messageSid, p_turn_token: args.turn.token }
+        : {}),
+    });
+    if (persisted.data === "turn_lost") throw new Error("inbound_turn_lost");
+    if (persisted.error) return "failed";
+    if (persisted.data === "account_deletion_blocked") return "account_deletion_blocked";
+    if (persisted.data === "applied") return "applied";
+    return "failed";
+  } catch {
+    return "failed";
+  }
+}
+
+function boundaryRequestFromDecision(raw: unknown): LifetimeMemoryBoundaryRequest | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const brief = (raw as { brief?: unknown }).brief;
+  if (!brief || typeof brief !== "object" || Array.isArray(brief)) return null;
+  const inbound = (brief as { inbound?: unknown }).inbound;
+  if (!inbound || typeof inbound !== "object" || Array.isArray(inbound)) return null;
+  return parseMemoryBoundaryRequest((inbound as { memory_boundary?: unknown }).memory_boundary);
+}
+
+function missingDecisionColumn(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  const message = (error.message ?? "").toLowerCase();
+  return (
+    error.code === "42703" ||
+    error.code === "PGRST204" ||
+    message.includes("accepted_coaching_decision")
+  );
+}
+
+export type LifetimeBoundaryGate = {
+  ok: boolean;
+  missing: boolean;
+  withhold: boolean;
+  /** A recognized boundary is not durably stored yet. Optional lifetime retrieval stays off. */
+  pending: boolean;
+  /** Recent decisions could not be read, so optional lifetime retrieval stays off. */
+  recentUnreadable: boolean;
+  epoch: number;
+  lastRequestId: string | null;
+  updatedAt: string | null;
+  boundaryMessageSid: string | null;
+  boundaryMessageAt: string | null;
+};
+
+/**
+ * Member-level boundary state. A recognized request that has not been stored is pending.
+ * Pending suppresses optional lifetime retrieval. It does not delete other memory sources.
+ * The same request id is used so a retry does not increment the epoch twice.
+ */
+export async function readLifetimeBoundaryGate(
+  clerkUserId: string,
+  signal?: AbortSignal
+): Promise<LifetimeBoundaryGate> {
+  const stored = await readMemoryBoundaryEpoch(clerkUserId, signal);
+  const gate: LifetimeBoundaryGate = {
+    ok: stored.ok,
+    missing: stored.missing,
+    withhold: stored.withhold,
+    pending: false,
+    recentUnreadable: false,
+    epoch: stored.epoch,
+    lastRequestId: stored.lastRequestId,
+    updatedAt: stored.updatedAt,
+    boundaryMessageSid: stored.lastRequestId,
+    boundaryMessageAt: stored.updatedAt,
+  };
+  if (!stored.ok && !stored.missing) return gate;
+  const clerk = clerkUserId.trim();
+  if (!clerk) return gate;
+  const recent = await withSignal(
+    supabaseServer
+      .from("sms_inbound_coach_jobs")
+      .select("message_sid, created_at, accepted_coaching_decision")
+      .eq("clerk_user_id", clerk)
+      .order("created_at", { ascending: false })
+      .limit(8),
+    signal
+  );
+  if (recent.error) {
+    if (!missingDecisionColumn(recent.error) && !missingRelation(recent.error)) gate.recentUnreadable = true;
+    return gate;
+  }
+  const rows = Array.isArray(recent.data) ? recent.data : [];
+  let requestJob: { sid: string; at: string | null; request: LifetimeMemoryBoundaryRequest } | null = null;
+  for (const row of rows) {
+    const request = boundaryRequestFromDecision(row.accepted_coaching_decision);
+    const sid = typeof row.message_sid === "string" ? row.message_sid : "";
+    if (!request || !sid) continue;
+    requestJob = { sid, at: typeof row.created_at === "string" ? row.created_at : null, request };
+    break;
+  }
+  if (!requestJob) return gate;
+  gate.boundaryMessageSid = requestJob.sid;
+  gate.boundaryMessageAt = requestJob.at ?? gate.updatedAt;
+  if (stored.withhold && stored.lastRequestId === requestJob.sid) return gate;
+  const persisted = await persistMemoryBoundary({
+    clerkUserId: clerk,
+    request: requestJob.request,
+    requestId: requestJob.sid,
+    allowedEvidenceIds: requestJob.request.source_ids,
+  });
+  if (persisted === "applied") {
+    const again = await readMemoryBoundaryEpoch(clerk);
+    gate.ok = again.ok;
+    gate.missing = again.missing;
+    gate.withhold = again.withhold;
+    gate.epoch = again.epoch;
+    gate.lastRequestId = again.lastRequestId;
+    gate.updatedAt = again.updatedAt;
+    gate.pending = !(again.withhold && again.lastRequestId === requestJob.sid);
+    return gate;
+  }
+  gate.pending = persisted !== "account_deletion_blocked";
+  return gate;
+}
+
+async function precedingCoachText(clerkUserId: string, beforeIso: string): Promise<string> {
+  const [send, job] = await Promise.all([
+    supabaseServer
+      .from("sms_send_events")
+      .select("sms_body, created_at")
+      .eq("clerk_user_id", clerkUserId)
+      .eq("status", "sent")
+      .lt("created_at", beforeIso)
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle(),
+    supabaseServer
+      .from("sms_inbound_coach_jobs")
+      .select("reply_body, sent_at")
+      .eq("clerk_user_id", clerkUserId)
+      .eq("status", "sent")
+      .not("outbound_message_sid", "is", null)
+      .lt("sent_at", beforeIso)
+      .order("sent_at", { ascending: false })
+      .limit(1)
+      .maybeSingle(),
+  ]);
+  const sendAt = send.data?.created_at ? Date.parse(String(send.data.created_at)) : 0;
+  const jobAt = job.data?.sent_at ? Date.parse(String(job.data.sent_at)) : 0;
+  const sendBody = typeof send.data?.sms_body === "string" ? send.data.sms_body.trim() : "";
+  const jobBody = typeof job.data?.reply_body === "string" ? job.data.reply_body.trim() : "";
+  const body = jobAt > sendAt ? jobBody : sendBody;
+  return body.slice(0, 480);
+}
+
+async function indexOneInbound(
+  clerkUserId: string,
+  sourceId: string,
+  eligibility: string,
+  notBefore: string
+): Promise<"indexed" | "skipped" | "failed" | "blocked"> {
+  const blocked = await supabaseServer.rpc("sms_account_deletion_member_blocked", {
+    p_clerk_user_id: clerkUserId,
+  });
+  if (!blocked.error && blocked.data === true) return "blocked";
+  const message = await supabaseServer
+    .from("sms_inbound_messages")
+    .select("raw_body, received_at, clerk_user_id")
+    .eq("clerk_user_id", clerkUserId)
+    .eq("message_sid", sourceId)
+    .maybeSingle();
+  if (message.error || !message.data) return "failed";
+  if (message.data.clerk_user_id !== clerkUserId) return "failed";
+  const body = typeof message.data.raw_body === "string" ? message.data.raw_body.trim() : "";
+  const occurredAt = typeof message.data.received_at === "string" ? message.data.received_at : "";
+  if (!body || !occurredAt) return "skipped";
+  const exclusion = await supabaseServer
+    .from("v2_member_memory_boundary_source")
+    .select("source_id")
+    .eq("clerk_user_id", clerkUserId)
+    .eq("source_kind", "inbound")
+    .eq("source_id", sourceId)
+    .maybeSingle();
+  if (exclusion.data?.source_id) {
+    const existing = await supabaseServer
+      .from("v2_member_memory_embedding")
+      .select("source_id")
+      .eq("clerk_user_id", clerkUserId)
+      .eq("source_kind", "inbound")
+      .eq("source_id", sourceId)
+      .maybeSingle();
+    if (existing.data?.source_id) {
+      await supabaseServer
+        .from("v2_member_memory_embedding")
+        .update({ status: "excluded", updated_at: new Date().toISOString() })
+        .eq("clerk_user_id", clerkUserId)
+        .eq("source_kind", "inbound")
+        .eq("source_id", sourceId);
+    } else {
+      await supabaseServer.rpc("v2_upsert_member_memory_embedding", {
+        p_clerk_user_id: clerkUserId,
+        p_source_id: sourceId,
+        p_occurred_at: occurredAt,
+        p_content_hash: sha256(body),
+        p_embedding_model: LIFETIME_MEMORY_EMBEDDING_MODEL,
+        p_embedding: vectorLiteral(new Array(1536).fill(0)),
+        p_status: "excluded",
+      });
+    }
+    return "skipped";
+  }
+  const coach = await precedingCoachText(clerkUserId, occurredAt);
+  const embedInput = coach ? `coach: ${coach}\nmember: ${body}` : `member: ${body}`;
+  const contentHash = sha256(embedInput);
+  const existing = await supabaseServer
+    .from("v2_member_memory_embedding")
+    .select("content_hash, status")
+    .eq("clerk_user_id", clerkUserId)
+    .eq("source_kind", "inbound")
+    .eq("source_id", sourceId)
+    .maybeSingle();
+  if (existing.data?.status === "excluded") return "skipped";
+  if (existing.data?.content_hash === contentHash && existing.data.status === "active") return "indexed";
+  const embedded = await embedTexts([embedInput]);
+  const vector = embedded.vectors?.[0];
+  if (embedded.failure || !vector) return "failed";
+  const stored = await supabaseServer.rpc("v2_upsert_member_memory_embedding", {
+    p_clerk_user_id: clerkUserId,
+    p_source_id: sourceId,
+    p_occurred_at: occurredAt,
+    p_content_hash: contentHash,
+    p_embedding_model: LIFETIME_MEMORY_EMBEDDING_MODEL,
+    p_embedding: vectorLiteral(vector),
+    p_status: "active",
+    p_eligibility: eligibility === "reviewed_historical" ? "reviewed_historical" : "incremental",
+    p_not_before: eligibility === "reviewed_historical" ? null : notBefore,
+  });
+  if (stored.error) return "failed";
+  return memberMemoryUpsertDisposition(typeof stored.data === "string" ? stored.data : null);
+}
+
+export function memberMemoryUpsertDisposition(
+  data: string | null
+): "indexed" | "skipped" | "blocked" | "failed" {
+  if (data === "blocked") return "blocked";
+  if (data === "not_eligible" || data === "excluded") return "skipped";
+  return data === "indexed" ? "indexed" : "failed";
+}
+
+export async function enqueueMemberMemoryIndex(
+  clerkUserId: string,
+  sourceId: string,
+  receivedAt?: string | null,
+  /** Test-only cutoff. Production callers omit this and keep the null floor. */
+  notBefore?: string | null
+): Promise<boolean> {
+  const clerk = clerkUserId.trim();
+  const id = sourceId.trim();
+  if (!clerk || !id) return false;
+  const floor = notBefore === undefined ? LIFETIME_INCREMENTAL_INDEX_NOT_BEFORE : notBefore;
+  if (!floor) return false;
+  const received = receivedAt?.trim() || "";
+  if (!received || Number.isNaN(Date.parse(received)) || Date.parse(received) < Date.parse(floor)) {
+    return false;
+  }
+  try {
+    const inserted = await supabaseServer.rpc("v2_enqueue_member_memory_index", {
+      p_clerk_user_id: clerk,
+      p_source_id: id,
+      p_not_before: floor,
+    });
+    return !inserted.error && inserted.data === "enqueued";
+  } catch {
+    return false;
+  }
+}
+
+export async function processMemberMemoryIndexQueue(
+  limit: number,
+  /** Test-only cutoff. Production callers omit this and keep the null floor. */
+  notBefore?: string | null
+): Promise<{ processed: number }> {
+  const cutoff = notBefore === undefined ? LIFETIME_INCREMENTAL_INDEX_NOT_BEFORE : notBefore;
+  if (!cutoff) return { processed: 0 };
+  const cap = Math.max(0, Math.min(limit, LIFETIME_MEMORY_INDEX_BATCH));
+  if (cap === 0) return { processed: 0 };
+  try {
+    const claimed = await supabaseServer.rpc("v2_claim_member_memory_index", {
+      p_limit: cap,
+      p_lease_seconds: 120,
+    });
+    const data = claimed.data;
+    const error = claimed.error;
+    if (error || !Array.isArray(data)) return { processed: 0 };
+    let processed = 0;
+    for (const row of data) {
+      const clerk = typeof row.clerk_user_id === "string" ? row.clerk_user_id : "";
+      const sourceId = typeof row.source_id === "string" ? row.source_id : "";
+      if (!clerk || !sourceId) continue;
+      const eligibility = typeof row.eligibility === "string" ? row.eligibility : "incremental";
+      const result = await indexOneInbound(clerk, sourceId, eligibility, cutoff);
+      if (result === "indexed" || result === "skipped" || result === "blocked") {
+        await supabaseServer
+          .from("v2_member_memory_index_queue")
+          .delete()
+          .eq("clerk_user_id", clerk)
+          .eq("source_kind", "inbound")
+          .eq("source_id", sourceId);
+      } else {
+        await supabaseServer
+          .from("v2_member_memory_index_queue")
+          .update({ attempts: (typeof row.attempts === "number" ? row.attempts : 0) + 1 })
+          .eq("clerk_user_id", clerk)
+          .eq("source_kind", "inbound")
+          .eq("source_id", sourceId);
+      }
+      processed += 1;
+    }
+    return { processed };
+  } catch {
+    return { processed: 0 };
+  }
+}
+
+/**
+ * Idempotent historical backfill. Not called by a cron.
+ * Do not run this against production until Stage 9 verification asks for it.
+ */
+export async function backfillMemberLifetimeMemory(args: {
+  limit: number;
+  clerkUserId?: string;
+  afterReceivedAt?: string | null;
+  afterMessageSid?: string | null;
+  /** Required. Historical rows are indexed only after that member's boundary review is confirmed. */
+  historicalReviewConfirmed?: boolean;
+}): Promise<{
+  enqueued: number;
+  processed: number;
+  nextReceivedAt: string | null;
+  nextMessageSid: string | null;
+  done: boolean;
+}> {
+  const cap = Math.max(0, Math.min(args.limit, 50));
+  const empty = { enqueued: 0, processed: 0, nextReceivedAt: null, nextMessageSid: null, done: true };
+  const clerk = args.clerkUserId?.trim() || "";
+  if (cap === 0 || !clerk || args.historicalReviewConfirmed !== true) return { ...empty, done: false };
+  const review = await supabaseServer
+    .from("v2_member_memory_review")
+    .select("status, confirmed_at")
+    .eq("clerk_user_id", clerk)
+    .maybeSingle();
+  if (
+    review.error ||
+    review.data?.status !== "confirmed" ||
+    typeof review.data.confirmed_at !== "string" ||
+    !review.data.confirmed_at
+  ) {
+    return { ...empty, done: false };
+  }
+  const page = await supabaseServer.rpc("v2_member_memory_backfill_page", {
+    p_clerk_user_id: clerk,
+    p_after: args.afterReceivedAt ?? null,
+    p_after_sid: args.afterMessageSid ?? null,
+    p_limit: cap,
+    p_not_before: null,
+  });
+  if (page.error || !Array.isArray(page.data)) return { ...empty, done: false };
+  let enqueued = 0;
+  let nextReceivedAt: string | null = null;
+  let nextMessageSid: string | null = null;
+  for (const row of page.data as Array<Record<string, unknown>>) {
+    const clerk = typeof row.clerk_user_id === "string" ? row.clerk_user_id : "";
+    const sid = typeof row.message_sid === "string" ? row.message_sid : "";
+    const at = typeof row.received_at === "string" ? row.received_at : "";
+    if (!clerk || !sid) continue;
+    nextReceivedAt = at || nextReceivedAt;
+    nextMessageSid = sid;
+    const inserted = await supabaseServer.rpc("v2_enqueue_reviewed_member_memory_index", {
+      p_clerk_user_id: clerk,
+      p_source_id: sid,
+    });
+    if (!inserted.error && inserted.data === "enqueued") enqueued += 1;
+  }
+  const processed = await processMemberMemoryIndexQueue(Math.min(enqueued, LIFETIME_MEMORY_INDEX_BATCH));
+  return {
+    enqueued,
+    processed: processed.processed,
+    nextReceivedAt,
+    nextMessageSid,
+    done: page.data.length === 0,
+  };
+}
+
+/** Enqueue recent inbound messages missing an index row. Historical messages stay on the reviewed backfill. Does not embed them. */
+export async function reconcileMissingMemberMemoryIndex(limit: number): Promise<{ enqueued: number }> {
+  const cap = Math.max(0, Math.min(limit, 4));
+  const floor = LIFETIME_INCREMENTAL_INDEX_NOT_BEFORE;
+  if (cap === 0 || !floor) return { enqueued: 0 };
+  const lookback = new Date(
+    Date.now() - LIFETIME_MEMORY_RECONCILE_LOOKBACK_DAYS * 24 * 60 * 60 * 1000
+  ).toISOString();
+  const notBefore = Date.parse(floor) > Date.parse(lookback) ? floor : lookback;
+  const page = await supabaseServer.rpc("v2_member_memory_backfill_page", {
+    p_clerk_user_id: null,
+    p_after: null,
+    p_after_sid: null,
+    p_limit: cap,
+    p_not_before: notBefore,
+  });
+  if (page.error || !Array.isArray(page.data)) return { enqueued: 0 };
+  let enqueued = 0;
+  for (const row of page.data as Array<Record<string, unknown>>) {
+    const clerk = typeof row.clerk_user_id === "string" ? row.clerk_user_id : "";
+    const sid = typeof row.message_sid === "string" ? row.message_sid : "";
+    if (!clerk || !sid) continue;
+    const received = typeof row.received_at === "string" ? row.received_at : null;
+    if (await enqueueMemberMemoryIndex(clerk, sid, received)) enqueued += 1;
+  }
+  return { enqueued };
+}
+
+/**
+ * What may be stored on the accepted send. Writer evidence is not copied onto a Tyler edit.
+ * A missing writer field stays unknown. An empty machine list is recorded as none.
+ */
+export function acceptedSendLifetimeEvidencePatch(args: {
+  editedByTyler: boolean;
+  bodySource: string | null;
+  writerEvidenceIds: unknown;
+}): Record<string, unknown> | null {
+  if (args.editedByTyler || args.bodySource === "tyler_edit") {
+    return { lifetime_evidence_association: "tyler_edit" };
+  }
+  if (args.bodySource !== "machine" || !Array.isArray(args.writerEvidenceIds)) return null;
+  const ids = args.writerEvidenceIds
+    .filter((id): id is string => typeof id === "string" && id.includes(":"))
+    .slice(0, LIFETIME_MEMORY_MAX_EPISODES);
+  if (args.writerEvidenceIds.length > 0 && ids.length === 0) return null;
+  if (ids.length === 0) {
+    return { lifetime_evidence_association: "recorded_none", lifetime_evidence_ids: [] };
+  }
+  return { lifetime_evidence_association: "recorded_reference", lifetime_evidence_ids: ids };
+}
+
+export function allowedLifetimeEvidenceIds(args: {
+  episodes: LifetimeMemoryEpisode[] | undefined;
+  threadSourceIds: string[];
+}): string[] {
+  const ids = new Set<string>();
+  for (const id of args.threadSourceIds) if (id.trim()) ids.add(id.trim());
+  for (const episode of args.episodes ?? []) {
+    ids.add(episode.evidence_id);
+    for (const turn of episode.turns) ids.add(turn.source_id);
+    for (const later of episode.later_member_statements) ids.add(later.evidence_id);
+  }
+  return [...ids];
+}

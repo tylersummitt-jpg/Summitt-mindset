@@ -766,7 +766,13 @@ function MorningCoachingBriefObservationPanels({
           </div>
           <div className="space-y-2">
             <p className="text-xs font-semibold uppercase text-gray-500">Goal role today</p>
-            <BriefField label="Canonical goal" value={gr?.canonical_goal} />
+            <BriefField
+              label="Goal named for this text"
+              value={gr?.canonical_goal}
+            />
+            <p className="text-xs text-gray-600">
+              This is the goal Coach Pat named for this text. It is not the member&apos;s only goal.
+            </p>
             <BriefField label="Pending goal" value={gr?.pending_goal} />
             <BriefField label="Goal alignment" value={gr?.goal_alignment} />
             <BriefField label="Role" value={gr?.role} />
@@ -797,6 +803,47 @@ function MorningCoachingBriefObservationPanels({
         </h3>
         <BriefField label="Available identity" value={availableIdentity} />
         <BriefField label="Available important people" value={availablePeople} />
+        <BriefField
+          label="Goals supplied to the interpreter"
+          value={inputObj?.coached_goals ?? "Not recorded on this generation."}
+        />
+        <BriefField
+          label="Saved goals supplied to the interpreter"
+          value={inputObj?.saved_goals ?? "Not recorded on this generation."}
+        />
+        <BriefField
+          label="Future context supplied to the interpreter"
+          value={inputObj?.future_context ?? "Not recorded on this generation."}
+        />
+        <BriefField
+          label="Retrieval diagnostic"
+          value={interpreter?.lifetimeMemoryRetrieval ?? "Not recorded on this generation."}
+        />
+        <BriefField
+          label="Historical candidates retrieved for the interpreter"
+          value={interpreter?.lifetimeMemoryForInterpreter ?? "Not recorded on this generation."}
+        />
+        <BriefField
+          label="Historical evidence supplied to the writer"
+          value={interpreter?.lifetimeMemoryForWriter ?? "Not recorded on this generation."}
+        />
+        <BriefField
+          label="Evidence the writer referenced"
+          value={
+            row.lifetimeEvidenceIdsUsed == null
+              ? "Not recorded on this generation."
+              : row.lifetimeEvidenceIdsUsed.length === 0
+                ? "Recorded as none."
+                : row.lifetimeEvidenceIdsUsed
+          }
+        />
+        <BriefField
+          label="Evidence recorded on the accepted send"
+          value={
+            row.acceptedSendEvidenceNote ??
+            "Accepted-send evidence was not loaded. That is not proof that no memory was used."
+          }
+        />
         <BriefField label="Identity use" value={hs?.identity_use} />
         <BriefField label="Person use" value={hs?.person_use} />
         <BriefField label="Context use" value={hs?.context_use} />
@@ -1032,6 +1079,30 @@ function PersistedRelationshipPacketPanel({ row }: { row: TylerTextOverviewAdmin
           <dd>{formatOptional(threadMessages?.length ?? null)}</dd>
         </div>
       </dl>
+      <div className="space-y-2">
+        <p className="text-xs font-semibold uppercase tracking-wide text-gray-500">
+          Stored on this packet at generation
+        </p>
+        <BriefField
+          label="Goals on the packet"
+          value={
+            "coached_goals" in packet
+              ? packet.coached_goals
+              : "Not recorded on this packet."
+          }
+        />
+        <BriefField
+          label="Future context on the packet"
+          value={
+            "future_context" in packet
+              ? packet.future_context
+              : "Not recorded on this packet."
+          }
+        />
+        <p className="text-xs text-gray-600">
+          The thread below is the stored conversation. It is not the retrieved, selected, or sent evidence.
+        </p>
+      </div>
       <div className="space-y-2">
         <p className="text-xs font-semibold uppercase tracking-wide text-gray-500">
           {TTO_PERSISTED_EXACT_THREAD_HEADING}
@@ -2525,6 +2596,26 @@ export default function TylerTextOverviewDashboard({ sendSlot }: TylerTextOvervi
                       <p className="text-xs font-medium text-gray-500">preferred_name</p>
                       <p className="mt-1 text-sm font-medium text-gray-900">{row.preferredName}</p>
                     </div>
+                  ) : null}
+                  <div>
+                    <p className="text-xs font-medium text-gray-500">Active goals</p>
+                    {row.activeGoals == null ? (
+                      <p className="mt-1 text-sm text-gray-600">Not loaded on this row.</p>
+                    ) : row.activeGoals.length === 0 ? (
+                      <p className="mt-1 text-sm text-gray-900">None. This read found no active goal.</p>
+                    ) : (
+                      <ul className="mt-1 space-y-1 text-sm text-gray-900">
+                        {row.activeGoals.map((goal) => (
+                          <li key={goal.id}>
+                            <span className="font-mono text-xs text-gray-500">{goal.id}</span>
+                            {goal.behaviorStatement ? ` — ${goal.behaviorStatement}` : " — no statement stored"}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                  {row.textingPreferenceNote ? (
+                    <p className="text-sm text-gray-700">{row.textingPreferenceNote}</p>
                   ) : null}
                   <div>
                     <p className="text-xs font-medium text-gray-500">clerk_user_id</p>
