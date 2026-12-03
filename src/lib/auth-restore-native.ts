@@ -22,6 +22,10 @@ const COOKIE_NAMES = new Set([
 const COOKIE_DOMAINS = new Set(["summittmindset.com", "www.summittmindset.com", "clerk.summittmindset.com"]);
 const TRACE_ID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+/** Values the released iOS 1.0.4 reporter actually writes. */
+const OBSERVATION_WINDOWS = new Set([0, 8000, 20000]);
+/** Each native snapshot is capped at 12. A report can carry both snapshots. */
+const COOKIE_SNAPSHOT_LIMIT = 12;
 const TOP_KEYS = [
   "appBuild",
   "appVersion",
@@ -206,15 +210,16 @@ export function parseAuthRestoreNativeReport(value: unknown): AuthRestoreNativeR
   if (
     typeof row.observationWindowMs !== "number" ||
     !Number.isInteger(row.observationWindowMs) ||
-    row.observationWindowMs < 3000 ||
-    row.observationWindowMs > 15000
+    !OBSERVATION_WINDOWS.has(row.observationWindowMs)
   ) {
     return null;
   }
   if (row.handshakeObservedFinished !== false) return null;
   const decisions = locationList(row.decisions, DECISION_KEYS, 8);
   const redirects = locationList(row.redirects, REDIRECT_KEYS, 6);
-  if (!decisions || !redirects || !Array.isArray(row.cookies) || row.cookies.length > 12) return null;
+  if (!decisions || !redirects || !Array.isArray(row.cookies) || row.cookies.length > COOKIE_SNAPSHOT_LIMIT * 2) {
+    return null;
+  }
   const cookies: AuthRestoreNativeReport["cookies"] = [];
   for (const item of row.cookies) {
     const cookie = record(item);
@@ -237,6 +242,9 @@ export function parseAuthRestoreNativeReport(value: unknown): AuthRestoreNativeR
       suffixed: cookie.suffixed,
     });
   }
+  const beforeCount = cookies.filter((cookie) => cookie.when === "before").length;
+  const afterCount = cookies.filter((cookie) => cookie.when === "after").length;
+  if (beforeCount > COOKIE_SNAPSHOT_LIMIT || afterCount > COOKIE_SNAPSHOT_LIMIT) return null;
   return {
     appVersion,
     appBuild,
@@ -309,7 +317,13 @@ function navigationLine(report: AuthRestoreNativeReport): string {
     ? " At least one off-site top-level navigation was cancelled and opened outside the app."
     : "";
   const statuses = report.statusCodes.length > 0 ? ` Main-frame status codes: ${report.statusCodes.join(", ")}.` : "";
-  return `${where}${failure}${outside}${statuses} The after snapshot waited ${report.observationWindowMs} ms after the last main-frame event. That does not prove a Clerk handshake finished.`;
+  const observation =
+    report.observationWindowMs === 0
+      ? " This is a partial report saved before the after snapshot."
+      : report.observationWindowMs === 20000
+        ? " The observation stalled at 20000 ms before the after snapshot finished."
+        : ` The after snapshot waited ${report.observationWindowMs} ms after the last main-frame event.`;
+  return `${where}${failure}${outside}${statuses}${observation} It does not prove a Clerk handshake finished.`;
 }
 
 const OBSERVED_UNKNOWNS = new Set([

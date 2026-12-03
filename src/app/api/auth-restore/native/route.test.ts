@@ -92,6 +92,28 @@ describe("POST /api/auth-restore/native", () => {
     expect(noted).toHaveBeenCalledTimes(1);
   });
 
+  it("stores a partial and a stalled report from the released app", async () => {
+    const partial = await POST(
+      request(JSON.stringify({ ...report, clientAfter: "unreadable", clientChange: "unreadable", observationWindowMs: 0 }))
+    );
+    const stalled = await POST(
+      request(
+        JSON.stringify({ ...report, clientAfter: "unreadable", clientChange: "unreadable", observationWindowMs: 20000 })
+      )
+    );
+    expect(partial.status).toBe(200);
+    expect(await partial.json()).toEqual({ stored: true });
+    expect(stalled.status).toBe(200);
+    expect(await stalled.json()).toEqual({ stored: true });
+    expect(noted).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects an unrecognized window without storing it", async () => {
+    const response = await POST(request(JSON.stringify({ ...report, observationWindowMs: 15000 })));
+    expect(response.status).toBe(204);
+    expect(noted).not.toHaveBeenCalled();
+  });
+
   it("rejects cookie values and still returns 204 when recording throws", async () => {
     const leaked = await POST(
       request(JSON.stringify({ ...report, cookies: [{ ...report.cookies[0], value: "secret-value" }] }))
