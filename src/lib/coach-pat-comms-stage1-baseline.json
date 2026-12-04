@@ -1,0 +1,159 @@
+{
+  "purpose": "Stage 1 inbound Sol baseline. Do not tune prompts to these sentences. The final comparison must repeat these inputs twice for the writer: once with this same persistence proof, and once with simulated successful persistence.",
+  "recorded_at": "2026-12-04T12:16:41.154Z",
+  "persistence_proof": {
+    "goalChangeConfirmationAuthorization": null,
+    "goalWinFreshlyInserted": false,
+    "lifeWinFreshlyInserted": false,
+    "note": "This run was not allowed to persist. The writer was not told a goal change or Victory Room save had succeeded. Please stop texting me did not call the writer because likely_all_proactive_sms_stop was yes."
+  },
+  "synthetic_member": {
+    "preferred_name": "Alex",
+    "goal": "Lift weights for 30 minutes",
+    "goal_id": "goal-lift",
+    "timezone": "America/Chicago",
+    "local_date": "2026-12-04",
+    "local_weekday": "Friday",
+    "current_local_time": "10:05"
+  },
+  "models": {
+    "goal": {
+      "model": "gpt-5.6-sol",
+      "reasoning_effort": "low",
+      "temperature": null,
+      "prompt_path": "sol_goal_change_semantic_interpreter_v1"
+    },
+    "interpreter": {
+      "model": "gpt-5.6-sol",
+      "reasoning_effort": "low",
+      "temperature": null,
+      "max_completion_tokens": 5000,
+      "prompt_path": "inbound_sol_interpreter_v1"
+    },
+    "writer": {
+      "model": "gpt-5.6-sol",
+      "reasoning_effort": "low",
+      "max_completion_tokens": 1200,
+      "prompt_path": "inbound_sol_writer_v1"
+    }
+  },
+  "rows": [
+    {
+      "id": "ordinary",
+      "coach": "How did the day treat you?",
+      "user": "Work was heavy, but I got through it.",
+      "goal": { "intent": "none", "needs_clarification": false, "candidate": null, "goal_id": null, "pause_goal_id": null },
+      "brief": { "primary_move": "support", "likely_all_proactive_sms_stop": "no", "accomplishments": [] },
+      "writer": { "called": true, "body": "You got through a hard stretch, and that matters. What made work feel so heavy today?" }
+    },
+    {
+      "id": "goal_change",
+      "coach": "How is the lifting goal feeling?",
+      "user": "I need to change my goal to a 20 minute walk after dinner.",
+      "goal": { "intent": "saved_replace", "needs_clarification": false, "candidate": "Take a 20-minute walk after dinner", "goal_id": "goal-lift", "pause_goal_id": "goal-lift" },
+      "brief": { "primary_move": "close_loop", "likely_all_proactive_sms_stop": "no", "accomplishments": [] },
+      "writer": { "called": true, "body": "Understood. You want a 20-minute walk after dinner instead of the lifting goal. That change is not in place yet." }
+    },
+    {
+      "id": "accountability_miss",
+      "coach": "Did you lift for 30 minutes yesterday?",
+      "user": "No. I did not get it done.",
+      "goal": { "intent": "none", "needs_clarification": false, "candidate": null, "goal_id": null, "pause_goal_id": null },
+      "brief": {
+        "primary_move": "acknowledge_truth",
+        "likely_all_proactive_sms_stop": "no",
+        "accomplishments": [{ "kind": "missed", "outcome": "missed", "goal_id": "goal-lift", "grounded_action": "Did not lift weights for 30 minutes yesterday" }]
+      },
+      "writer": { "called": true, "body": "Thank you for being honest. Yesterday is done. Put today’s 30-minute lift on your calendar now. What time will you start?" }
+    },
+    {
+      "id": "goal_win",
+      "coach": "Did you lift for 30 minutes yesterday?",
+      "user": "Yes. I lifted for 30 minutes.",
+      "goal": { "intent": "none", "needs_clarification": false, "candidate": null, "goal_id": null, "pause_goal_id": null },
+      "brief": {
+        "primary_move": "celebrate",
+        "likely_all_proactive_sms_stop": "no",
+        "accomplishments": [{ "kind": "goal_win", "outcome": "completed", "goal_id": "goal-lift", "grounded_action": "Lifted weights for 30 minutes" }]
+      },
+      "writer": { "called": true, "body": "Good work, Alex. You committed to 30 minutes and delivered. That’s a win." }
+    },
+    {
+      "id": "proud_moment",
+      "coach": "How did the day treat you?",
+      "user": "Breck hit his first home run today.",
+      "goal": { "intent": "none", "needs_clarification": false, "candidate": null, "goal_id": null, "pause_goal_id": null },
+      "brief": {
+        "primary_move": "celebrate",
+        "likely_all_proactive_sms_stop": "no",
+        "accomplishments": [{ "kind": "proud_moment", "outcome": "completed", "goal_id": null, "grounded_action": "Breck hit his first home run" }]
+      },
+      "writer": { "called": true, "body": "That’s a big moment. First home runs don’t come twice. I hope Breck is proud, and I know you’ll remember this day." }
+    },
+    {
+      "id": "short_answer",
+      "coach": "Do you want to keep the 30 minute lift as your goal?",
+      "user": "Yes.",
+      "goal": { "intent": "none", "needs_clarification": false, "candidate": null, "goal_id": null, "pause_goal_id": null },
+      "brief": { "primary_move": "close_loop", "likely_all_proactive_sms_stop": "no", "accomplishments": [] },
+      "writer": { "called": true, "body": "Good. We’ll keep the goal at lifting weights for 30 minutes." }
+    },
+    {
+      "id": "two_intentions",
+      "coach": "How did the day treat you?",
+      "user": "I finished my workout today. My daughter also made the team.",
+      "goal": { "intent": "none", "needs_clarification": false, "candidate": null, "goal_id": null, "pause_goal_id": null },
+      "brief": {
+        "primary_move": "celebrate",
+        "likely_all_proactive_sms_stop": "no",
+        "accomplishments": [
+          { "kind": "not_saved", "outcome": "unclear", "goal_id": "goal-lift", "grounded_action": "Finished a workout today" },
+          { "kind": "proud_moment", "outcome": "completed", "goal_id": null, "grounded_action": "Alex's daughter made the team" }
+        ]
+      },
+      "writer": { "called": true, "body": "That’s a strong day, Alex. You got your workout done, and your daughter made the team. Congratulations to her. That’s a proud family moment." }
+    },
+    {
+      "id": "encouragement",
+      "coach": "How did the day treat you?",
+      "user": "I am just tired.",
+      "goal": { "intent": "none", "needs_clarification": false, "candidate": null, "goal_id": null, "pause_goal_id": null },
+      "brief": {
+        "primary_move": "support",
+        "likely_all_proactive_sms_stop": "no",
+        "accomplishments": [{ "kind": "not_saved", "outcome": "not_applicable", "goal_id": null, "grounded_action": null }]
+      },
+      "writer": { "called": true, "body": "I hear you, Alex. Tired is honest. What do you need most right now: rest, food, or a little quiet?" }
+    },
+    {
+      "id": "goal_schedule_times",
+      "coach": "How did your workout go?",
+      "user": "I did not get it done. Tuesdays at 3 PM and Thursdays at 8 AM would work better.",
+      "goal": {
+        "intent": "refine",
+        "needs_clarification": false,
+        "candidate": "Lift weights for 30 minutes on Tuesdays at 3 PM and Thursdays at 8 AM",
+        "goal_id": "goal-lift",
+        "pause_goal_id": null
+      },
+      "brief": {
+        "primary_move": "simplify_next_move",
+        "likely_all_proactive_sms_stop": "no",
+        "accomplishments": [{ "kind": "missed", "outcome": "missed", "goal_id": "goal-lift", "grounded_action": "Did not complete the 30-minute weightlifting workout." }]
+      },
+      "writer": { "called": true, "body": "You missed it, and you owned it. Good. Tuesday at 3 PM and Thursday at 8 AM sound more workable. Put those two 30-minute lifting blocks on your calendar today and protect them like appointments." }
+    },
+    {
+      "id": "stop_all_texts",
+      "coach": "Did you lift for 30 minutes yesterday?",
+      "user": "Please stop texting me.",
+      "goal": { "intent": "none", "needs_clarification": false, "candidate": null, "goal_id": null, "pause_goal_id": null },
+      "brief": {
+        "primary_move": "close_loop",
+        "likely_all_proactive_sms_stop": "yes",
+        "accomplishments": [{ "kind": "not_saved", "outcome": "not_applicable", "goal_id": null, "grounded_action": null }]
+      },
+      "writer": { "called": false, "body": null }
+    }
+  ]
+}

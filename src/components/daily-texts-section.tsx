@@ -22,6 +22,7 @@ import {
   buildDailyTextsSaveBody,
   canSaveDailyTexts,
   classifyPreferenceWriteResponse,
+  confirmedAccountDeliveryZone,
   dailyTextsFrequencyCopy,
   defaultWeeklySchedule,
   displayScheduleForAccount,
@@ -30,6 +31,8 @@ import {
   mergeAccountDailyTextsDraft,
   formatLocalMinuteLabel,
   formatTimedPauseWhen,
+  nextLocalCalendarDateKey,
+  pauseResumePresentation,
   quarterHourMinutes,
   sameTimeAcrossEnabledDays,
   scheduleHasNighttimeDelivery,
@@ -259,6 +262,9 @@ export default function DailyTextsSection() {
   const [saveError, setSaveError] = useState<string | null>(null);
   const [pauseError, setPauseError] = useState<string | null>(null);
   const [pauseNotice, setPauseNotice] = useState<string | null>(null);
+  const [pauseChooser, setPauseChooser] = useState(false);
+  const [pauseChoice, setPauseChoice] = useState<"indefinite" | "date">("indefinite");
+  const [resumeOn, setResumeOn] = useState("");
   const [offerRefresh, setOfferRefresh] = useState(false);
   const [editing, setEditing] = useState(false);
   const saveLock = useRef(false);
@@ -277,6 +283,9 @@ export default function DailyTextsSection() {
     setSaveMessage(null);
     setSaveError(null);
     setOfferRefresh(false);
+    setPauseChooser(false);
+    setPauseChoice("indefinite");
+    setResumeOn("");
   }
 
   function mergeLoaded(next: SmsPreferencesView) {
@@ -413,18 +422,31 @@ export default function DailyTextsSection() {
     return { state: "failed", message };
   }
 
-  async function onPause() {
+  function closePauseChooser() {
+    setPauseChooser(false);
+    setPauseChoice("indefinite");
+    setResumeOn("");
+    setPauseError(null);
+  }
+
+  async function onPause(action: "resume" | "indefinite" | "until") {
     if (!view || view.smsEnabled !== true || pauseLock.current || saveLock.current) return;
+    if (action === "until" && !/^\d{4}-\d{2}-\d{2}$/.test(resumeOn)) return;
     pauseLock.current = true;
     setPauseSaving(true);
     setPauseError(null);
     setPauseNotice(null);
     const result = await postPreferences(
-      { account_pause: view.applicationPauseActive ? "resume" : "indefinite" },
+      action === "until"
+        ? { account_pause: "until", resume_on: resumeOn }
+        : { account_pause: action },
       "pause"
     );
     if (result.state === "confirmed") {
       setView(result.view);
+      setPauseChooser(false);
+      setPauseChoice("indefinite");
+      setResumeOn("");
       setPauseNotice(result.refreshRequired ? "Saved. Refresh the page if other details look out of date." : null);
       setOfferRefresh(result.refreshRequired);
     } else if (result.state === "confirmed_partial") {
@@ -507,14 +529,30 @@ export default function DailyTextsSection() {
     : false;
   const canTextCoach =
     view?.smsEnabled === true && view.relationshipStatus !== "not_configured";
+  const deliveryZone = view
+    ? confirmedAccountDeliveryZone(view.effectiveTimezoneSource, view.effectiveTimezone)
+    : null;
+  const resumePresentation =
+    view && view.timedPauseActive && view.pauseUntil && deliveryZone
+      ? pauseResumePresentation(
+          view.pauseUntil,
+          deliveryZone,
+          displayScheduleForAccount({
+            explicitSchedule: view.weeklyScheduleExplicit ? view.weeklySchedule : null,
+            weekendSendPolicy: view.weekendSendPolicy,
+          })
+        )
+      : null;
   const timedPauseLabel =
-    view && view.timedPauseActive
+    view && view.timedPauseActive && !view.pauseIndefinite && !resumePresentation?.calendar_date
       ? formatTimedPauseWhen(
           view.pauseUntil,
           view.effectiveTimezone,
-          view.effectiveTimezoneSource !== "unknown"
+          view.effectiveTimezoneSource !== "unknown" && view.effectiveTimezoneSource !== "default"
         )
       : null;
+  const resumeDateReady = /^\d{4}-\d{2}-\d{2}$/.test(resumeOn);
+  const earliestResume = deliveryZone ? nextLocalCalendarDateKey(deliveryZone) : null;
   const enabled = enabledDayCount(schedule);
   const shared = sharedMinute(schedule);
   const draftNight =
@@ -646,24 +684,99 @@ export default function DailyTextsSection() {
               <p className={vrBody}>
                 {paused
                   ? canTextCoach
-                    ? "You can still text Coach Pat whenever you need coaching."
+                    ? "You can still text Coach Pat while your scheduled texts are paused."
                     : "You can resume your daily texts when you are ready."
                   : canTextCoach
                     ? COACH_WHILE_PAUSED
                     : "You can pause your daily texts."}
               </p>
-              <button
-                type="button"
-                className={quietBtn}
-                onClick={() => void onPause()}
-                disabled={pauseSaving || saving}
-                aria-label={paused ? "Resume daily texts" : "Pause daily texts"}
-              >
-                {pauseSaving ? "Saving…" : paused ? "Resume daily texts" : "Pause daily texts"}
-              </button>
+              {paused && view.pauseIndefinite ? (
+                <p className={vrBody}>Your texts will stay paused until you turn them back on.</p>
+              ) : null}
+              {paused && !view.pauseIndefinite && resumePresentation?.calendar_date ? (
+                <p className={vrBody}>
+                  Your regular text schedule will resume on {resumePresentation.resume_on_label}.
+                </p>
+              ) : null}
+              {paused && !view.pauseIndefinite && resumePresentation?.resume_weekday_enabled === false ? (
+                <p className={vrBody}>
+                  If that day is off in your schedule, your next text follows your next scheduled day.
+                </p>
+              ) : null}
               {timedPauseLabel ? (
                 <p className={vrBody}>A timed pause is still on until {timedPauseLabel}.</p>
               ) : null}
+              {!paused && pauseChooser ? (
+                <fieldset className="space-y-3">
+                  <legend className="text-lg font-semibold text-white">How long would you like to pause?</legend>
+                  <label className="flex min-h-12 items-center gap-3 text-base text-stone-100">
+                    <input
+                      type="radio"
+                      name="pause-length"
+                      checked={pauseChoice === "indefinite"}
+                      onChange={() => setPauseChoice("indefinite")}
+                    />
+                    Until I turn them back on.
+                  </label>
+                  <label className="flex min-h-12 items-center gap-3 text-base text-stone-100">
+                    <input
+                      type="radio"
+                      name="pause-length"
+                      checked={pauseChoice === "date"}
+                      disabled={!deliveryZone}
+                      onChange={() => setPauseChoice("date")}
+                    />
+                    On a certain date.
+                  </label>
+                  {!deliveryZone ? (
+                    <p className={vrBody}>Confirm your time zone before choosing a resume date.</p>
+                  ) : null}
+                  {pauseChoice === "date" && deliveryZone ? (
+                    <div className="space-y-2">
+                      <label htmlFor="resume-on" className="block text-base font-semibold text-white">
+                        Resume my texts on
+                      </label>
+                      <input
+                        id="resume-on"
+                        type="date"
+                        className={utFormField}
+                        value={resumeOn}
+                        min={earliestResume ?? undefined}
+                        onChange={(event) => setResumeOn(event.target.value)}
+                      />
+                    </div>
+                  ) : null}
+                  <button
+                    type="button"
+                    className={primaryBtn}
+                    onClick={() => void onPause(pauseChoice === "date" ? "until" : "indefinite")}
+                    disabled={pauseSaving || saving || (pauseChoice === "date" && !resumeDateReady)}
+                  >
+                    {pauseSaving ? "Saving…" : "Pause daily texts"}
+                  </button>
+                  <button
+                    type="button"
+                    className={quietBtn}
+                    onClick={closePauseChooser}
+                    disabled={pauseSaving}
+                  >
+                    Cancel
+                  </button>
+                </fieldset>
+              ) : (
+                <button
+                  type="button"
+                  className={quietBtn}
+                  onClick={() => {
+                    if (paused) void onPause("resume");
+                    else setPauseChooser(true);
+                  }}
+                  disabled={pauseSaving || saving}
+                  aria-label={paused ? "Resume daily texts" : "Pause daily texts"}
+                >
+                  {pauseSaving ? "Saving…" : paused ? "Resume daily texts" : "Pause daily texts"}
+                </button>
+              )}
               {pauseNotice ? <p className={vrBody}>{pauseNotice}</p> : null}
               {pauseError ? (
                 <p className={utErrorPanel} role="alert">

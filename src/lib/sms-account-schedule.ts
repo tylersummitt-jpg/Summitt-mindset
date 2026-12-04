@@ -295,6 +295,148 @@ export function classifyPreferenceWriteResponse(args: {
   return { state: "confirmed", refreshRequired: false };
 }
 
+/** Whole local calendar days a structured pause may name. A representable span, not a vacation cap. */
+export const REPRESENTABLE_PAUSE_DAYS = 36600;
+
+const WEEKDAY_BY_LONG: Record<string, SmsWeekday> = {
+  Monday: "monday",
+  Tuesday: "tuesday",
+  Wednesday: "wednesday",
+  Thursday: "thursday",
+  Friday: "friday",
+  Saturday: "saturday",
+  Sunday: "sunday",
+};
+
+export type LocalClockParts = {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  weekday: SmsWeekday | null;
+};
+
+/** Local calendar fields for an instant. Returns null when the zone cannot be read. */
+export function localClockParts(iso: string, timeZone: string): LocalClockParts | null {
+  const instant = new Date(iso);
+  if (!Number.isFinite(instant.getTime()) || !isValidIanaTimezone(timeZone)) return null;
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      weekday: "long",
+      hourCycle: "h23",
+    }).formatToParts(instant);
+    const num = (type: string) => Number(parts.find((part) => part.type === type)?.value);
+    let hour = num("hour");
+    if (hour === 24) hour = 0;
+    if (![num("year"), num("month"), num("day"), hour, num("minute")].every(Number.isFinite)) return null;
+    const weekdayName = parts.find((part) => part.type === "weekday")?.value ?? "";
+    return {
+      year: num("year"),
+      month: num("month"),
+      day: num("day"),
+      hour,
+      minute: num("minute"),
+      weekday: WEEKDAY_BY_LONG[weekdayName] ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * UTC instant of local midnight on YYYY-MM-DD.
+ * Null for a nonexistent date, an unreadable zone, or a midnight the zone does not have.
+ */
+export function localCalendarDateStartUtc(ymd: string, timeZone: string): string | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd);
+  if (!match || !isValidIanaTimezone(timeZone)) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  if (probe.getUTCFullYear() !== year || probe.getUTCMonth() !== month - 1 || probe.getUTCDate() !== day) {
+    return null;
+  }
+  for (let utcHour = 0; utcHour < 24; utcHour += 1) {
+    const candidate = new Date(Date.UTC(year, month - 1, day, utcHour, 0, 0));
+    const parts = localClockParts(candidate.toISOString(), timeZone);
+    if (
+      parts &&
+      parts.year === year &&
+      parts.month === month &&
+      parts.day === day &&
+      parts.hour === 0 &&
+      parts.minute === 0
+    ) {
+      return candidate.toISOString();
+    }
+  }
+  return null;
+}
+
+/** The next local calendar date, used only to guide the date picker. */
+export function nextLocalCalendarDateKey(timeZone: string, from: Date = new Date()): string | null {
+  const parts = localClockParts(from.toISOString(), timeZone);
+  if (!parts) return null;
+  const next = new Date(Date.UTC(parts.year, parts.month - 1, parts.day + 1));
+  const month = String(next.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(next.getUTCDate()).padStart(2, "0");
+  return `${next.getUTCFullYear()}-${month}-${day}`;
+}
+
+/** A confirmed delivery zone. Eastern-by-default and unknown are not confirmed. */
+export function confirmedAccountDeliveryZone(source: AccountTimezoneSource, zone: string): string | null {
+  if (source !== "schedule" && source !== "clerk" && source !== "audience") return null;
+  if (!isValidIanaTimezone(zone)) return null;
+  return zone;
+}
+
+export type PauseResumePresentation = {
+  resume_on: string;
+  resume_on_label: string;
+  resume_weekday_enabled: boolean | null;
+  calendar_date: boolean;
+};
+
+/**
+ * How to describe a stored pause.
+ * A local-midnight pause is a calendar date. Any other stored time keeps its clock.
+ */
+export function pauseResumePresentation(
+  iso: string,
+  timeZone: string,
+  week: SmsWeeklySchedule | null
+): PauseResumePresentation | null {
+  const parts = localClockParts(iso, timeZone);
+  if (!parts) return null;
+  const month = String(parts.month).padStart(2, "0");
+  const day = String(parts.day).padStart(2, "0");
+  const resumeOn = `${parts.year}-${month}-${day}`;
+  const midnight = parts.hour === 0 && parts.minute === 0;
+  const label = midnight
+    ? new Intl.DateTimeFormat("en-US", {
+        timeZone,
+        month: "long",
+        day: "numeric",
+        year: "numeric",
+      }).format(new Date(iso))
+    : formatTimedPauseWhen(iso, timeZone, true);
+  if (!label) return null;
+  return {
+    resume_on: resumeOn,
+    resume_on_label: label,
+    resume_weekday_enabled: week && parts.weekday ? week[parts.weekday] != null : null,
+    calendar_date: midnight,
+  };
+}
+
 /** Human-readable timed pause. Unknown zones are labeled UTC, not member-local. */
 export function formatTimedPauseWhen(
   iso: string | null | undefined,

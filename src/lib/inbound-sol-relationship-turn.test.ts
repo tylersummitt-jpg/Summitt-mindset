@@ -48,6 +48,9 @@ vi.mock("@/lib/supabase-server", () => ({
   },
 }));
 
+import { supabaseServer } from "@/lib/supabase-server";
+import { buildTextScheduleNow, EMPTY_TEXT_SCHEDULE } from "@/lib/inbound-text-schedule";
+import type { TextScheduleDecision } from "@/lib/inbound-text-schedule";
 import type { ActiveV2CommitmentRow } from "@/lib/v2-commitment";
 import { defaultGatedDecision } from "@/lib/v2-ai-inbound";
 import { MORNING_COACHING_BRIEF_VERSION } from "@/lib/morning-tto-coaching-brief-v1";
@@ -3858,6 +3861,316 @@ describe("runInboundSolRelationshipTurn", () => {
     const guardrails = writeInboundSolBody.mock.calls[0]?.[0]?.relationshipExitGuardrails;
     expect(String(guardrails)).toContain("do NOT congratulate");
     expect(String(guardrails)).toContain("Do NOT convert non-exact");
+  });
+
+  describe("structured Daily Texts through the relationship turn", () => {
+    const token = "11111111-1111-4111-8111-111111111111";
+
+    function scheduleDecision(overrides: Partial<TextScheduleDecision> = {}): TextScheduleDecision {
+      return { ...EMPTY_TEXT_SCHEDULE, days: [], ...overrides };
+    }
+
+    function chicagoSnapshot() {
+      return buildTextScheduleNow({
+        read: {
+          ok: true,
+          row: {
+            clerk_user_id: "user_1",
+            pause_until: null,
+            pause_reason_category: null,
+            cadence_override: null,
+            weekend_send_policy: null,
+            preferred_send_window: null,
+            preferred_local_hour: null,
+            source_message_sid: null,
+            resume_prompt_sent_at: null,
+            weekly_schedule: {
+              monday: 8 * 60,
+              tuesday: 8 * 60,
+              wednesday: null,
+              thursday: 17 * 60,
+              friday: null,
+              saturday: null,
+              sunday: null,
+            },
+            schedule_timezone: "America/Chicago",
+            pause_indefinite: false,
+            created_at: ANCHOR,
+            updated_at: ANCHOR,
+          },
+        },
+        clerkTimezone: "America/Chicago",
+        audienceUnreadable: false,
+        now: new Date(ANCHOR),
+      });
+    }
+
+    const ANCHOR = "2026-01-15T18:00:00.000Z";
+
+    function savedReceipt(recovered = false, commit?: Record<string, unknown>) {
+      const pauseAction = commit?.pause_action;
+      const pauseUntil = typeof commit?.pause_until === "string" ? commit.pause_until : null;
+      return {
+        inbound_receipt: true,
+        recovered,
+        revision: 4,
+        text_schedule_result: {
+          version: "text_schedule_result_v1",
+          message_sid: "SMsched",
+          anchored_at: ANCHOR,
+          outcomes: {
+            schedule: "saved",
+            pause: pauseAction === "until" || pauseAction === "indefinite" || pauseAction === "resume" ? "saved" : "none",
+            timezone: "none",
+            cadence: "none",
+          },
+          saved: {
+            weekly_schedule: {
+              monday: null,
+              tuesday: 8 * 60,
+              wednesday: null,
+              thursday: 17 * 60,
+              friday: null,
+              saturday: null,
+              sunday: null,
+            },
+            schedule_timezone: "America/Chicago",
+            pause_until: pauseAction === "until" ? pauseUntil : null,
+            pause_indefinite: pauseAction === "indefinite",
+            cadence_override: null,
+            weekend_send_policy: null,
+          },
+        },
+      };
+    }
+
+    function installRpc(mode: "saved" | "lost" | "uncertain") {
+      const upserts: Array<Record<string, unknown>> = [];
+      const saves: Array<Record<string, unknown>> = [];
+      vi.mocked(supabaseServer.rpc).mockImplementation(async (name: string, params?: Record<string, unknown>) => {
+        if (name === "v2_save_inbound_accepted_decision") {
+          saves.push(params ?? {});
+          return { data: saves.length, error: null };
+        }
+        if (name === "v2_upsert_sms_comms_preferences") {
+          upserts.push(params ?? {});
+          if (mode === "uncertain") return { data: null, error: { message: "timeout" } };
+          if (mode === "lost" && upserts.length === 1) return { data: null, error: { message: "fetch failed" } };
+          const commit = (params?.p_patch as { inbound_commit?: Record<string, unknown> } | undefined)?.inbound_commit;
+          return { data: savedReceipt(mode === "lost", commit), error: null };
+        }
+        return { data: true, error: null };
+      });
+      return { upserts, saves };
+    }
+
+    function useChicagoSnapshot() {
+      const snapshot = chicagoSnapshot();
+      const impl = loadInboundRelationshipPacket.getMockImplementation();
+      loadInboundRelationshipPacket.mockImplementation(async (args: unknown) => {
+        const loaded = await impl!(args as never);
+        if (loaded?.ok) loaded.packet.text_schedule_now = snapshot;
+        return loaded;
+      });
+      return snapshot;
+    }
+
+    async function runSchedule(text: string, next: TextScheduleDecision, mode: "saved" | "lost" | "uncertain" = "saved") {
+      useChicagoSnapshot();
+      const rpc = installRpc(mode);
+      runInboundSolBriefInterpreter.mockResolvedValue({
+        ok: true,
+        brief: brief({ text_schedule: next, accomplishments: next === scheduleDecision() ? [] : undefined }),
+        capture: { retry_occurred: false },
+      });
+      const result = await runInboundSolRelationshipTurn({
+        ...turnArgs("SMsched", text),
+        memberTurnToken: token,
+        clerkTimezone: "America/Chicago",
+        receivedAt: new Date(ANCHOR),
+      });
+      return { result, ...rpc };
+    }
+
+    it("persists a structured schedule decision and gives the receipt to the writer", async () => {
+      const { upserts, saves } = await runSchedule("Only Tuesday and Thursday", scheduleDecision({
+        schedule: "replace",
+        time_authority: "keep",
+        days: [
+          { weekday: "tuesday", local_minute: null },
+          { weekday: "thursday", local_minute: null },
+        ],
+      }));
+      expect(upserts).toHaveLength(1);
+      const patch = (upserts[0]?.p_patch as { inbound_commit: { replacement_schedule: { tuesday: number; thursday: number } } }).inbound_commit;
+      expect(patch.replacement_schedule.tuesday).toBe(8 * 60);
+      expect(patch.replacement_schedule.thursday).toBe(17 * 60);
+      const writerFact = writeInboundSolBody.mock.calls.at(-1)?.[0].textSchedule;
+      expect(writerFact.transport).toBe("receipt");
+      expect(writerFact.receipt.saved.weekly_schedule.tuesday).toBe(8 * 60);
+      expect(writerFact.confirmed_schedule.days.find((day: { weekday: string }) => day.weekday === "tuesday").clock_label).toBe(
+        "8 AM CST"
+      );
+      const withReceipt = saves.filter((save) => {
+        const decision = save.p_decision as { text_schedule_result?: { message_sid?: string } };
+        return decision.text_schedule_result?.message_sid === "SMsched";
+      });
+      expect(withReceipt.length).toBeGreaterThan(0);
+      expect((saves.at(-1)?.p_decision as { text_schedule_result?: { message_sid?: string } }).text_schedule_result?.message_sid).toBe(
+        "SMsched"
+      );
+    });
+
+    it("recovers one lost response without a second mutation", async () => {
+      const { upserts } = await runSchedule("Only Tuesday and Thursday", scheduleDecision({
+        schedule: "replace",
+        time_authority: "keep",
+        days: [
+          { weekday: "tuesday", local_minute: null },
+          { weekday: "thursday", local_minute: null },
+        ],
+      }), "lost");
+      expect(upserts).toHaveLength(2);
+      expect(upserts[0]).toEqual(upserts[1]);
+      expect(writeInboundSolBody.mock.calls.at(-1)?.[0].textSchedule.transport).toBe("receipt");
+    });
+
+    it("does not describe an uncertain database result as saved", async () => {
+      await runSchedule("Only Tuesday and Thursday", scheduleDecision({
+        schedule: "replace",
+        time_authority: "keep",
+        days: [
+          { weekday: "tuesday", local_minute: null },
+          { weekday: "thursday", local_minute: null },
+        ],
+      }), "uncertain");
+      const fact = writeInboundSolBody.mock.calls.at(-1)?.[0].textSchedule;
+      expect(fact.transport).toBe("uncertain");
+      expect(fact.receipt).toBeNull();
+      expect(fact.confirmed_schedule).toBeNull();
+    });
+
+    it("lets a short answer carry a schedule decision from the thread", async () => {
+      loadedPacketExactThreadMessages = [
+        { sender: "coach", body: "Which day should I add?" },
+        { sender: "user", body: "Thursday" },
+      ];
+      const { upserts } = await runSchedule("Thursday", scheduleDecision({
+        schedule: "add",
+        time_authority: "stated",
+        days: [{ weekday: "thursday", local_minute: 17 * 60 }],
+      }));
+      expect(upserts).toHaveLength(1);
+      expect((upserts[0]?.p_patch as { inbound_commit: { day_patch: { thursday: number } } }).inbound_commit.day_patch).toEqual({
+        thursday: 17 * 60,
+      });
+    });
+
+    it("persists an ordinary scheduled-text pause and confirms the saved receipt", async () => {
+      const { upserts } = await runSchedule("Pause my daily texts until January 20", scheduleDecision({
+        pause: "until",
+        pause_until_local_date: "2026-01-20",
+      }));
+      expect(upserts).toHaveLength(1);
+      const commit = (upserts[0]?.p_patch as { inbound_commit: Record<string, unknown> }).inbound_commit;
+      expect(commit.pause_action).toBe("until");
+      expect(commit.pause_until).toBe("2026-01-20T06:00:00.000Z");
+      expect(commit.schedule_mode).toBe("none");
+      expect(commit.replacement_schedule).toBeNull();
+      const fact = writeInboundSolBody.mock.calls.at(-1)?.[0].textSchedule;
+      expect(fact.transport).toBe("receipt");
+      expect(fact.receipt.saved.pause_until).toBe("2026-01-20T06:00:00.000Z");
+      expect(fact.confirmed_schedule.resume_on).toBe("2026-01-20");
+      expect(fact.confirmed_schedule.resume_on_label).toBe("January 20, 2026");
+    });
+
+    it("resumes scheduled texts without replacing the saved week", async () => {
+      const { upserts } = await runSchedule("Turn my daily texts back on", scheduleDecision({
+        pause: "resume",
+      }));
+      const commit = (upserts[0]?.p_patch as { inbound_commit: Record<string, unknown> }).inbound_commit;
+      expect(commit.pause_action).toBe("resume");
+      expect(commit.schedule_mode).toBe("none");
+      expect(commit.replacement_schedule).toBeNull();
+      expect(writeInboundSolBody.mock.calls.at(-1)?.[0].textSchedule.transport).toBe("receipt");
+    });
+
+    it("does not present an uncertain pause as saved", async () => {
+      await runSchedule("Pause my daily texts", scheduleDecision({ pause: "indefinite" }), "uncertain");
+      const fact = writeInboundSolBody.mock.calls.at(-1)?.[0].textSchedule;
+      expect(fact.transport).toBe("uncertain");
+      expect(fact.receipt).toBeNull();
+      expect(fact.confirmed_schedule).toBeNull();
+    });
+
+    it("does not execute a resume or schedule change when the turn is a protective stop", async () => {
+      useChicagoSnapshot();
+      const rpc = installRpc("saved");
+      runInboundSolBriefInterpreter.mockResolvedValue({
+        ok: true,
+        brief: brief({
+          likely_all_proactive_sms_stop: "yes",
+          text_schedule: scheduleDecision({
+            pause: "resume",
+            schedule: "every_day",
+            time_authority: "default",
+            days: [{ weekday: "monday", local_minute: 7 * 60 }],
+          }),
+        }),
+        capture: { retry_occurred: false },
+      });
+      const result = await runInboundSolRelationshipTurn({
+        ...turnArgs("SMstop", "Stop all messages and turn the texts back on"),
+        memberTurnToken: token,
+        clerkTimezone: "America/Chicago",
+        receivedAt: new Date(ANCHOR),
+      });
+      expect(result.noSendReason).toBe("sms_opt_out_review");
+      expect(result.shouldSend).toBe(false);
+      expect(rpc.upserts).toHaveLength(0);
+      expect(writeInboundSolBody).not.toHaveBeenCalled();
+    });
+
+    it("does not mutate preferences for ordinary coaching or a goal schedule", async () => {
+      const ordinary = await runSchedule("Got the whole thing finished before lunch.", scheduleDecision());
+      expect(ordinary.upserts).toHaveLength(0);
+
+      const goalTimes = await runSchedule(
+        "Tuesdays at 3 PM and Thursdays at 8 AM would work better",
+        scheduleDecision()
+      );
+      expect(goalTimes.upserts).toHaveLength(0);
+    });
+
+    it("keeps a goal accomplishment and a preference change in the same turn", async () => {
+      useChicagoSnapshot();
+      const rpc = installRpc("saved");
+      runInboundSolBriefInterpreter.mockResolvedValue({
+        ok: true,
+        brief: brief({
+          text_schedule: scheduleDecision({
+            schedule: "replace",
+            time_authority: "keep",
+            days: [
+              { weekday: "tuesday", local_minute: null },
+              { weekday: "thursday", local_minute: null },
+            ],
+          }),
+        }),
+        capture: { retry_occurred: false },
+      });
+      await runInboundSolRelationshipTurn({
+        ...turnArgs("SMsched", "I finished the workout. Also only Tuesday and Thursday."),
+        memberTurnToken: token,
+        clerkTimezone: "America/Chicago",
+        receivedAt: new Date(ANCHOR),
+      });
+      expect(recordAccomplishments).toHaveBeenCalled();
+      expect(rpc.upserts).toHaveLength(1);
+      expect((rpc.saves.at(-1)?.p_decision as { text_schedule_result?: { message_sid?: string } }).text_schedule_result?.message_sid).toBe(
+        "SMsched"
+      );
+    });
   });
 });
 

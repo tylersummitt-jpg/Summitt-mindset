@@ -59,6 +59,9 @@ import {
 } from "@/lib/historical-win-evidence-load";
 import { fetchCoachRelationshipMemorySnapshot } from "@/lib/coach-relationship-memory-load";
 import type { CoachRelationshipMemoryItem } from "@/lib/coach-relationship-memory";
+import { buildTextScheduleNow, type TextScheduleNow } from "@/lib/inbound-text-schedule";
+import { readV2UserSmsCommsPreferences, type V2UserSmsCommsPreferencesRead } from "@/lib/v2-sms-comms-preferences";
+import { isValidIanaTimezone } from "@/lib/timezone";
 
 export const INBOUND_RELATIONSHIP_PACKET_VERSION = "inbound_relationship_v1" as const;
 export const INBOUND_SAVED_GOAL_CONTEXT_BUDGET = 40 as const;
@@ -194,6 +197,8 @@ export type InboundRelationshipPacket = {
     messages: MorningExactThreadMessage[];
     omitted_older_turn_count: number;
   };
+  /** Current Daily Texts facts for this inbound. Absent only on older packet fixtures. */
+  text_schedule_now?: TextScheduleNow;
 };
 
 const PERSONAL_CONTEXT_PROFILE_FIELDS = [
@@ -381,6 +386,55 @@ export function hashInboundText(text: string): string {
   return createHash("sha256").update(text.trim()).digest("hex").slice(0, 16);
 }
 
+async function readPreferenceForPacket(clerkUserId: string): Promise<V2UserSmsCommsPreferencesRead> {
+  try {
+    return await readV2UserSmsCommsPreferences(clerkUserId);
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : "preference_read_failed" };
+  }
+}
+
+/** Same audience read Account uses. A thrown or failed query is unreadable, not Eastern. */
+async function readAudienceTimezoneForPacket(
+  clerkUserId: string
+): Promise<{ timezone: string | null; unreadable: boolean }> {
+  try {
+    const { data, error } = await supabaseServer
+      .from("sms_audience")
+      .select("timezone")
+      .eq("clerk_user_id", clerkUserId)
+      .maybeSingle();
+    if (error) return { timezone: null, unreadable: true };
+    const timezone = (data as { timezone?: unknown } | null)?.timezone;
+    return { timezone: typeof timezone === "string" ? timezone : null, unreadable: false };
+  } catch {
+    return { timezone: null, unreadable: true };
+  }
+}
+
+async function textScheduleNowForPacket(args: {
+  clerkUserId: string;
+  clerkTimezone: unknown;
+  now: Date;
+}): Promise<TextScheduleNow> {
+  const read = await readPreferenceForPacket(args.clerkUserId);
+  const scheduleZone = read.ok ? read.row?.schedule_timezone?.trim() ?? "" : "";
+  const clerkZone = typeof args.clerkTimezone === "string" ? args.clerkTimezone.trim() : "";
+  const scheduleKnown = scheduleZone.length > 0 && isValidIanaTimezone(scheduleZone);
+  const clerkKnown = clerkZone.length > 0 && isValidIanaTimezone(clerkZone);
+  const audience =
+    read.ok && !scheduleKnown && !clerkKnown
+      ? await readAudienceTimezoneForPacket(args.clerkUserId)
+      : { timezone: null, unreadable: false };
+  return buildTextScheduleNow({
+    read,
+    clerkTimezone: args.clerkTimezone,
+    audienceTimezone: audience.timezone,
+    audienceUnreadable: audience.unreadable,
+    now: args.now,
+  });
+}
+
 export async function loadInboundRelationshipPacket(args: {
   clerkUserId: string;
   timezone: string;
@@ -393,6 +447,8 @@ export async function loadInboundRelationshipPacket(args: {
   currentTurnMessageSids?: string[];
   /** Last-resort clock only when receivedAt and inbound-message timestamp are missing. */
   now?: Date;
+  /** Raw Clerk timezone. A missing value is unknown, not Eastern. */
+  clerkTimezone?: unknown;
 }): Promise<
   | { ok: true; packet: InboundRelationshipPacket; receivedAt: Date }
   | { ok: false; error: string }
@@ -702,6 +758,11 @@ export async function loadInboundRelationshipPacket(args: {
       messages: exactThread.messages,
       omitted_older_turn_count: exactThread.omitted_older_turn_count,
     },
+    text_schedule_now: await textScheduleNowForPacket({
+      clerkUserId: args.clerkUserId,
+      clerkTimezone: args.clerkTimezone,
+      now: receivedAt,
+    }),
   };
 
   return { ok: true, packet, receivedAt };

@@ -599,8 +599,9 @@ describe("/api/sms/preferences", () => {
     expect(paused.status).toBe(200);
     expect(upsertPrefsMock.mock.calls[0]?.[0]).toEqual({
       clerkUserId: "user_1",
-      patch: { pause_indefinite: true },
+      patch: { pause_indefinite: true, pause_reason_category: "pause_request" },
       clearPause: undefined,
+      clearTimedPause: true,
       clearCadenceOverride: undefined,
       clearIndefinitePause: undefined,
     });
@@ -622,6 +623,52 @@ describe("/api/sms/preferences", () => {
     const resumeArg = upsertPrefsMock.mock.calls[0]?.[0] as { patch: Record<string, unknown> };
     expect(resumeArg.patch).not.toHaveProperty("weekly_schedule");
     expect(resumeArg.patch).not.toHaveProperty("schedule_timezone");
+  });
+
+  it("PATCH stores a dated pause at local midnight and writes nothing for a bad date", async () => {
+    const { PATCH } = await import("./route");
+    const saved = await PATCH(
+      new Request("http://localhost/api/sms/preferences", {
+        method: "PATCH",
+        body: JSON.stringify({ account_pause: "until", resume_on: "2027-01-15" }),
+      })
+    );
+    expect(saved.status).toBe(200);
+    expect(upsertPrefsMock.mock.calls[0]?.[0]).toMatchObject({
+      patch: {
+        pause_until: "2027-01-15T05:00:00.000Z",
+        pause_indefinite: false,
+        pause_reason_category: "pause_request",
+      },
+    });
+    const savedArg = upsertPrefsMock.mock.calls[0]?.[0] as { patch: Record<string, unknown> };
+    expect(savedArg.patch).not.toHaveProperty("weekly_schedule");
+
+    upsertPrefsMock.mockClear();
+    const impossible = await PATCH(
+      new Request("http://localhost/api/sms/preferences", {
+        method: "PATCH",
+        body: JSON.stringify({ account_pause: "until", resume_on: "2026-02-31" }),
+      })
+    );
+    expect(impossible.status).toBe(400);
+    expect(upsertPrefsMock).not.toHaveBeenCalled();
+  });
+
+  it("PATCH writes nothing when a dated pause has no confirmed time zone", async () => {
+    currentUserMock.mockResolvedValue({
+      ...clerkUser,
+      publicMetadata: { ...clerkUser.publicMetadata, timezone: "" },
+    });
+    const { PATCH } = await import("./route");
+    const res = await PATCH(
+      new Request("http://localhost/api/sms/preferences", {
+        method: "PATCH",
+        body: JSON.stringify({ account_pause: "until", resume_on: "2027-01-15" }),
+      })
+    );
+    expect(res.status).toBe(400);
+    expect(upsertPrefsMock).not.toHaveBeenCalled();
   });
 
   it("PATCH resume cannot restore SMS after STOP", async () => {

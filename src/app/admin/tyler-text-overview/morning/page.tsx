@@ -3,6 +3,7 @@ import { Suspense } from "react";
 import { requireTylerAdmin } from "@/lib/auth/require-tyler-admin";
 import { SMS_DAILY_PRODUCTION_SEND_SLOT } from "@/lib/tyler-text-overview-types";
 
+import InboundManualReviewPanel from "../inbound-manual-review-panel";
 import TylerTextOverviewDashboard from "../tyler-text-overview-dashboard";
 
 export default async function AdminTylerTextOverviewMorningPage() {
@@ -17,6 +18,10 @@ export default async function AdminTylerTextOverviewMorningPage() {
           draft.
         </p>
       </div>
+
+      <Suspense fallback={<p className="text-sm text-gray-500">Loading review jobs…</p>}>
+        <InboundManualReviewPanel />
+      </Suspense>
 
       <Suspense fallback={<p className="text-sm text-gray-500">Loading drafts…</p>}>
         <TylerTextOverviewDashboard sendSlot={SMS_DAILY_PRODUCTION_SEND_SLOT} />

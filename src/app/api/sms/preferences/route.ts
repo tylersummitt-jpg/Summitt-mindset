@@ -176,7 +176,27 @@ export async function PATCH(req: Request) {
       return NextResponse.json({ ok: false, error: "Unknown field: clerk_user_id" }, { status: 400 });
     }
 
-    const validated = validateSmsPreferencesPatch(body);
+    let pauseClock: { zone: string; known: boolean } | null = null;
+    if (body && typeof body === "object" && (body as { account_pause?: unknown }).account_pause === "until") {
+      const read = await readV2UserSmsCommsPreferences(userId);
+      if (!read.ok) {
+        return NextResponse.json({ ok: false, error: "Could not load text preferences." }, { status: 503 });
+      }
+      const built = await buildPreferencesResponse(userId, read.row, clerk, {
+        commitmentMode: "best_effort",
+      });
+      if (!built) return unauthorizedResponse();
+      const zone = built.view.effectiveTimezone;
+      const source = built.view.effectiveTimezoneSource;
+      pauseClock = {
+        zone,
+        known:
+          (source === "schedule" || source === "clerk" || source === "audience") &&
+          isValidIanaTimezone(zone),
+      };
+    }
+
+    const validated = validateSmsPreferencesPatch(body, new Date(), pauseClock);
     if (!validated.ok) {
       return NextResponse.json({ ok: false, error: validated.error }, { status: validated.status });
     }
@@ -209,6 +229,7 @@ export async function PATCH(req: Request) {
         clerkUserId: userId,
         patch: validated.upsert.patch,
         clearPause: validated.upsert.clearPause,
+        clearTimedPause: validated.upsert.clearTimedPause,
         clearIndefinitePause: validated.upsert.clearIndefinitePause,
         clearCadenceOverride: validated.upsert.clearCadenceOverride,
       });

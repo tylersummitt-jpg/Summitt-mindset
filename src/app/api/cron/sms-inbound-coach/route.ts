@@ -448,7 +448,6 @@ import {
   type InboundV3RoutePurpose,
 } from "@/lib/v3-inbound-relationship-lane";
 import {
-  applyInboundSmsCommsPreferencesFromMessage,
   buildInboundCommsPreferenceV3Facts,
   type InboundSmsCommsPreferenceTurnSnapshot,
 } from "@/lib/v2-sms-comms-preferences";
@@ -557,6 +556,12 @@ import {
   sendSmsOptOutReviewAcknowledgment,
   SMS_OPT_OUT_REVIEW_ACK_BODY,
 } from "@/lib/sms-opt-out-review-hold";
+import { loadAcceptedCoachingDecision } from "@/lib/inbound-sol-accepted-decision";
+import {
+  exceptionalPauseConfirmationForJob,
+  protectExceptionalLaneStop,
+  selectExceptionalStopLane,
+} from "@/lib/exceptional-lane-stop-protection";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
@@ -2335,6 +2340,44 @@ function logBlockerGateTransactionalHandlerConsumed(args: {
   });
 }
 
+async function finishExceptionalProtectiveStop(args: {
+  job: JobRow;
+  userId: string;
+  userMessage: string;
+}): Promise<void> {
+  const ack = await sendSmsOptOutReviewAcknowledgment({
+    messageSid: args.job.message_sid,
+    clerkUserId: args.userId,
+    toPhone: args.job.from_phone,
+  });
+  if (ack.ok && ack.outcome === "acknowledged") {
+    try {
+      await notifySmsOptOutReviewNeeded({
+        preferredName: await fetchPreferredNameForInboundLane(args.userId),
+        triggeringText: args.userMessage,
+        messageSid: args.job.message_sid,
+      });
+    } catch (notifyErr) {
+      console.warn("[sms-inbound-coach] exceptional_stop_notification_failed", {
+        message_sid: args.job.message_sid,
+        error: notifyErr instanceof Error ? notifyErr.message : String(notifyErr),
+      });
+    }
+    return;
+  }
+  if (!ack.ok && ack.outcome === "already_open_other") {
+    await markJobFinal({
+      messageSid: args.job.message_sid,
+      status: "cancelled",
+      nextRetry: farFutureIso(),
+      replyBody: null,
+      lastError: JSON.stringify({
+        tag: "exceptional_lane_sms_opt_out_review_already_open",
+      }).slice(0, 1900),
+    });
+  }
+}
+
 async function processV2NormalInboundOutcome(
   job: JobRow,
   userId: string,
@@ -2343,7 +2386,8 @@ async function processV2NormalInboundOutcome(
   timezone: string,
   splitSuppressedMessageSids: string[] = [],
   commsPrefsTurn: InboundSmsCommsPreferenceTurnSnapshot | null = null,
-  normalInboundOptions: BlockerPendingNormalInboundOptions | null = null
+  normalInboundOptions: BlockerPendingNormalInboundOptions | null = null,
+  clerkTimezone?: unknown
 ): Promise<void> {
   // 1) Classification is rule-based at call sites; event_type is server-controlled here.
   const { eventType, normalizedHint } = classification;
@@ -4214,6 +4258,29 @@ async function processV2NormalInboundOutcome(
     relationshipExitDetection.category === "texting_soft_opt_out";
   const relationshipExitSuppressesOrdinaryCoaching =
     relationshipExitLaneActive && !textingSoftOptOutHoldJudgment;
+  const exceptionalStopLane = selectExceptionalStopLane({
+    identityEditLaneActive,
+    relationshipExitSuppressesOrdinaryCoaching,
+    pendingCompletionSelected: false,
+  });
+  if (exceptionalStopLane) {
+    const protection = await protectExceptionalLaneStop({
+      lane: exceptionalStopLane,
+      messageSid: job.message_sid,
+      clerkUserId: userId,
+      timezone,
+      clerkTimezone,
+      commitment,
+      latestInboundText: userMessage,
+      receivedAt: job.created_at ?? null,
+      currentTurnMessageSids: [...splitSuppressedMessageSids, job.message_sid],
+      memberTurnToken: job.member_turn_token ?? null,
+    });
+    if (protection.action === "protective_stop") {
+      await finishExceptionalProtectiveStop({ job, userId, userMessage });
+      return;
+    }
+  }
 
   const inboundSolMainLikely = isLikelyInboundSolMainBeforeHandoff({
     relationshipExitLaneActive: relationshipExitSuppressesOrdinaryCoaching,
@@ -4499,9 +4566,18 @@ async function processV2NormalInboundOutcome(
     conversationBrainControlTurnActive: conversationBrainControlTurn != null,
   });
   if (!solOwnsOrdinaryTurn) {
-    if (await processV2SmsInboundPendingResolution(job, userId, commitment, timezone)) {
+    const pendingResolution = await processV2SmsInboundPendingResolution(
+      job,
+      userId,
+      commitment,
+      timezone,
+      clerkTimezone
+    );
+    if (pendingResolution === "protective_stop") {
+      await finishExceptionalProtectiveStop({ job, userId, userMessage });
       return;
     }
+    if (pendingResolution) return;
   }
 
   const smsBrainControlEnabled = isV2CentralSmsBrainControlEnabled();
@@ -5558,6 +5634,7 @@ async function processV2NormalInboundOutcome(
       const solTurn = await runInboundSolRelationshipTurn({
         clerkUserId: userId,
         timezone,
+        clerkTimezone,
         commitment,
         latestInboundText: userMessage,
         messageSid: job.message_sid,
@@ -5657,6 +5734,56 @@ async function processV2NormalInboundOutcome(
           message_sid: job.message_sid,
           error: ack.error,
         });
+        return;
+      }
+
+      if (solTurn.noSendReason === "exceptional_lane_retained") {
+        const storedLane = await loadAcceptedCoachingDecision(job.message_sid);
+        const lane = storedLane.ok ? storedLane.decision?.exceptional_stop_lane ?? null : null;
+        if (!storedLane.ok || !lane) {
+          await supabaseServer
+            .from("sms_inbound_coach_jobs")
+            .update({
+              status: "needs_manual_review",
+              last_error:
+                "exceptional_lane_retained: the accepted lane could not be read. Automatic retry stopped. This is not an ordinary coaching completion, a Manual Pat answer, or an SMS consent review.",
+              next_retry_at: farFutureIso(),
+              updated_at: new Date().toISOString(),
+            })
+            .eq("message_sid", job.message_sid)
+            .eq("status", "processing");
+          return;
+        }
+        const recovered = await protectExceptionalLaneStop({
+          lane,
+          messageSid: job.message_sid,
+          clerkUserId: userId,
+          timezone,
+          clerkTimezone,
+          commitment,
+          latestInboundText: userMessage,
+          receivedAt: job.created_at ?? null,
+          currentTurnMessageSids: [...splitSuppressedMessageSids, job.message_sid],
+          memberTurnToken: job.member_turn_token ?? null,
+        });
+        if (recovered.action === "protective_stop") {
+          await finishExceptionalProtectiveStop({ job, userId, userMessage });
+          return;
+        }
+        const recoveryDetail =
+          recovered.action === "pause_unconfirmed"
+            ? `${recovered.action}:${recovered.reason}`
+            : recovered.action;
+        await supabaseServer
+          .from("sms_inbound_coach_jobs")
+          .update({
+            status: "needs_manual_review",
+            last_error: `exceptional_lane_retained: lane=${lane} recovery=${recoveryDetail}. The accepted operation was not turned into an ordinary coaching reply. Automatic retry stopped. No reset control is available because resuming this job could send a reply the member has not been shown.`,
+            next_retry_at: farFutureIso(),
+            updated_at: new Date().toISOString(),
+          })
+          .eq("message_sid", job.message_sid)
+          .eq("status", "processing");
         return;
       }
 
@@ -7168,6 +7295,12 @@ async function processV2NormalInboundOutcome(
     return;
   }
   finalReplyBody = finalGuardsMain.body;
+  if (identityEditLaneActive || relationshipExitSuppressesOrdinaryCoaching) {
+    const pauseNotice = await exceptionalPauseConfirmationForJob(job.message_sid);
+    if (pauseNotice && !finalReplyBody.includes(pauseNotice)) {
+      finalReplyBody = `${finalReplyBody.trim()}\n\n${pauseNotice}`.trim();
+    }
+  }
   const finalBodyAfterIntegrityPreview = capInboundStageBodyPreview(finalReplyBody);
 
   const aiTry = resolved.aiTry;
@@ -10499,6 +10632,7 @@ async function sendSolGoalChangeOwnedPendingInboundReply(args: {
   job: JobRow;
   userId: string;
   timezone: string;
+  clerkTimezone?: unknown;
   inboundRaw: string;
   commitment: ActiveV2CommitmentRow;
   authorization: SolGoalChangeConfirmationAuthorization;
@@ -10543,6 +10677,7 @@ async function sendSolGoalChangeOwnedPendingInboundReply(args: {
     const solTurn = await runInboundSolRelationshipTurn({
       clerkUserId: userId,
       timezone,
+      clerkTimezone: args.clerkTimezone,
       commitment,
       latestInboundText: inboundRaw,
       messageSid: job.message_sid,
@@ -10569,6 +10704,11 @@ async function sendSolGoalChangeOwnedPendingInboundReply(args: {
       commitment_id: commitment.id,
       message: e instanceof Error ? e.message : String(e),
     });
+  }
+
+  const pauseNotice = await exceptionalPauseConfirmationForJob(job.message_sid);
+  if (pauseNotice && !body.includes(pauseNotice)) {
+    body = `${body.trim()}\n\n${pauseNotice}`.trim();
   }
 
   const now = new Date().toISOString();
@@ -10627,6 +10767,7 @@ async function sendSolGoalChangePendingConfirmInboundReply(args: {
   job: JobRow;
   userId: string;
   timezone: string;
+  clerkTimezone?: unknown;
   inboundRaw: string;
   slice3: SolGoalChangePendingConfirmResult;
 }): Promise<void> {
@@ -10634,6 +10775,7 @@ async function sendSolGoalChangePendingConfirmInboundReply(args: {
     job: args.job,
     userId: args.userId,
     timezone: args.timezone,
+    clerkTimezone: args.clerkTimezone,
     inboundRaw: args.inboundRaw,
     commitment: args.slice3.commitment,
     authorization: args.slice3.authorization,
@@ -10650,6 +10792,7 @@ async function sendSolGoalChangeAwaitingCandidateInboundReply(args: {
   job: JobRow;
   userId: string;
   timezone: string;
+  clerkTimezone?: unknown;
   inboundRaw: string;
   hallway: SolGoalChangeAwaitingCandidateResult;
 }): Promise<void> {
@@ -10657,6 +10800,7 @@ async function sendSolGoalChangeAwaitingCandidateInboundReply(args: {
     job: args.job,
     userId: args.userId,
     timezone: args.timezone,
+    clerkTimezone: args.clerkTimezone,
     inboundRaw: args.inboundRaw,
     commitment: args.hallway.commitment,
     authorization: args.hallway.authorization,
@@ -10678,6 +10822,7 @@ async function sendSolTemporaryOverlayConfirmInboundReply(args: {
   job: JobRow;
   userId: string;
   timezone: string;
+  clerkTimezone?: unknown;
   inboundRaw: string;
   confirm: SolTemporaryConfirmResult;
 }): Promise<void> {
@@ -10685,6 +10830,7 @@ async function sendSolTemporaryOverlayConfirmInboundReply(args: {
     job: args.job,
     userId: args.userId,
     timezone: args.timezone,
+    clerkTimezone: args.clerkTimezone,
     inboundRaw: args.inboundRaw,
     commitment: args.confirm.commitment,
     authorization: args.confirm.authorization,
@@ -10712,6 +10858,7 @@ async function sendDegenerateSavedReplacePendingSafetyReply(args: {
   job: JobRow;
   userId: string;
   timezone: string;
+  clerkTimezone?: unknown;
   inboundRaw: string;
   commitment: ActiveV2CommitmentRow;
 }): Promise<void> {
@@ -10755,6 +10902,7 @@ async function sendDegenerateSavedReplacePendingSafetyReply(args: {
     job: args.job,
     userId: args.userId,
     timezone: args.timezone,
+    clerkTimezone: args.clerkTimezone,
     inboundRaw: args.inboundRaw,
     commitment: live,
     authorization,
@@ -10779,8 +10927,9 @@ async function processV2SmsInboundPendingResolution(
   job: JobRow,
   userId: string,
   commitment: ActiveV2CommitmentRow,
-  timezone: string
-): Promise<boolean> {
+  timezone: string,
+  clerkTimezone?: unknown
+): Promise<boolean | "protective_stop"> {
   let c = commitment;
   const reloaded = await loadCommitmentById({
     clerkUserId: userId,
@@ -10814,6 +10963,20 @@ async function processV2SmsInboundPendingResolution(
   }
 
   const rawPrEarly = (job.raw_body || "").trim();
+  const pendingStop = await protectExceptionalLaneStop({
+    lane: "pending_completion",
+    messageSid: job.message_sid,
+    clerkUserId: userId,
+    timezone,
+    clerkTimezone,
+    commitment: c,
+    latestInboundText: rawPrEarly,
+    receivedAt: job.created_at ?? null,
+    currentTurnMessageSids: [job.message_sid],
+    memberTurnToken: job.member_turn_token ?? null,
+  });
+  if (pendingStop.action === "protective_stop") return "protective_stop";
+
   const slice3 = await runSolGoalChangePendingConfirmForInbound({
     clerkUserId: userId,
     commitment: c,
@@ -10835,6 +10998,7 @@ async function processV2SmsInboundPendingResolution(
       job,
       userId,
       timezone,
+      clerkTimezone,
       inboundRaw: rawPrEarly,
       slice3,
     });
@@ -10863,6 +11027,7 @@ async function processV2SmsInboundPendingResolution(
       job,
       userId,
       timezone,
+      clerkTimezone,
       inboundRaw: rawPrEarly,
       hallway,
     });
@@ -10880,6 +11045,7 @@ async function processV2SmsInboundPendingResolution(
       job,
       userId,
       timezone,
+      clerkTimezone,
       inboundRaw: rawPrEarly,
       commitment: c,
     });
@@ -10913,6 +11079,7 @@ async function processV2SmsInboundPendingResolution(
       job,
       userId,
       timezone,
+      clerkTimezone,
       inboundRaw: rawPrEarly,
       confirm,
     });
@@ -10936,6 +11103,7 @@ async function processV2SmsInboundPendingResolution(
         job,
         userId,
         timezone,
+        clerkTimezone,
         inboundRaw: rawPrEarly,
         commitment: c,
       });
@@ -12090,7 +12258,8 @@ async function handleV2SmsInboundCoachJob(
   userId: string,
   commitment: ActiveV2CommitmentRow,
   timezone: string,
-  splitSuppressedMessageSids: string[] = []
+  splitSuppressedMessageSids: string[] = [],
+  clerkTimezone?: unknown
 ): Promise<void> {
   let c = commitment;
 
@@ -12159,12 +12328,7 @@ async function handleV2SmsInboundCoachJob(
     return;
   }
 
-  const commsPrefsTurn = await applyInboundSmsCommsPreferencesFromMessage({
-    clerkUserId: userId,
-    messageSid: job.message_sid,
-    body: rawInboundEarly || (job.raw_body || "").trim(),
-    timezone,
-  });
+  const commsPrefsTurn = null;
 
   let deferredBlockerGate: DeferredBlockerGateAfterTransactionalDispatch | null = null;
 
@@ -12357,7 +12521,8 @@ async function handleV2SmsInboundCoachJob(
             deferredBlockerGate.precomputedTurnUnderstandingCtx?.didRun
           ),
         },
-      }
+      },
+      clerkTimezone
     );
     return;
   }
@@ -12369,7 +12534,9 @@ async function handleV2SmsInboundCoachJob(
     inboundClassification,
     timezone,
     splitSuppressedMessageSids,
-    commsPrefsTurn
+    commsPrefsTurn,
+    null,
+    clerkTimezone
   );
 }
 
@@ -12910,12 +13077,6 @@ async function processJob(claimedJob: JobRow): Promise<void> {
     if (await processInboundSmsSafetyShortCircuit(job, userId, null)) {
       return;
     }
-    await applyInboundSmsCommsPreferencesFromMessage({
-      clerkUserId: userId,
-      messageSid: job.message_sid,
-      body: rawZero,
-      timezone: resolveUserTimezone(md.timezone),
-    });
     const v2Timezone = resolveUserTimezone(md.timezone);
     const exitDetection = detectSmsRelationshipExitIntent(rawZero);
     const exitActive = isRelationshipExitLaneActive({
@@ -12934,6 +13095,7 @@ async function processJob(claimedJob: JobRow): Promise<void> {
     const solTurn = await runInboundSolRelationshipTurn({
       clerkUserId: userId,
       timezone: v2Timezone,
+      clerkTimezone: md.timezone,
       commitment: null,
       latestInboundText: job.raw_body,
       messageSid: job.message_sid,
@@ -12989,7 +13151,14 @@ async function processJob(claimedJob: JobRow): Promise<void> {
   if (!primary.ok) throw new Error("primary_goal_read_failed");
   if (primary.commitment) {
     const v2Timezone = resolveUserTimezone(md.timezone);
-    await handleV2SmsInboundCoachJob(job, userId, primary.commitment, v2Timezone, splitSuppressedMessageSids);
+    await handleV2SmsInboundCoachJob(
+      job,
+      userId,
+      primary.commitment,
+      v2Timezone,
+      splitSuppressedMessageSids,
+      md.timezone
+    );
     return;
   }
 

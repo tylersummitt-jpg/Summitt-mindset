@@ -1,4 +1,5 @@
 import {
+  localCalendarDateStartUtc,
   parseAccountScheduleTimezone,
   parseWeeklySchedule,
   resolveAccountSmsTimezone,
@@ -17,7 +18,6 @@ import {
 import {
   isAccountApplicationPauseActive,
   isPauseActive,
-  MAX_PAUSE_DURATION_MS,
   type V2SmsCommsCadenceOverride,
   type V2SmsCommsPauseReasonCategory,
   type V2SmsCommsWeekendPolicy,
@@ -185,8 +185,15 @@ export type SmsPreferencesPatchUpsert = {
     >
   >;
   clearPause?: boolean;
+  /** Clears a timed expiration without clearing an indefinite pause or its reason. */
+  clearTimedPause?: boolean;
   clearIndefinitePause?: boolean;
   clearCadenceOverride?: boolean;
+};
+
+export type AccountDatedPauseClock = {
+  zone: string;
+  known: boolean;
 };
 
 export type SmsPreferencesPatchResult =
@@ -228,19 +235,20 @@ function validatePauseUntil(raw: unknown, now: Date): string | null | "invalid" 
   const t = new Date(raw).getTime();
   if (!Number.isFinite(t)) return "invalid";
   if (t <= now.getTime()) return "invalid";
-  if (t > now.getTime() + MAX_PAUSE_DURATION_MS) return "invalid";
   return new Date(t).toISOString();
 }
 
 export function validateSmsPreferencesPatch(
   body: unknown,
-  now: Date = new Date()
+  now: Date = new Date(),
+  pauseClock: AccountDatedPauseClock | null = null
 ): SmsPreferencesPatchResult {
   if (!isRecord(body)) {
     return { ok: false, error: "Invalid request body", status: 400 };
   }
 
   for (const key of Object.keys(body)) {
+    if (key === "resume_on" && body.account_pause === "until") continue;
     if (!PATCH_ALLOWLIST.has(key)) {
       return { ok: false, error: `Unknown field: ${key}`, status: 400 };
     }
@@ -264,7 +272,7 @@ export function validateSmsPreferencesPatch(
     if (validated === "invalid") {
       return {
         ok: false,
-        error: "pause_until must be a future ISO date within 30 days, or null",
+        error: "pause_until must be a future ISO date, or null",
         status: 400,
       };
     }
@@ -324,12 +332,17 @@ export function validateSmsPreferencesPatch(
   const scheduleKeys = ["weekly_schedule", "schedule_timezone"].filter((key) =>
     Object.prototype.hasOwnProperty.call(body, key)
   );
-  if (body.account_pause !== undefined && Object.keys(body).length !== 1) {
-    return {
-      ok: false,
-      error: "Pause and resume must be sent on their own",
-      status: 400,
-    };
+  if (body.account_pause !== undefined) {
+    const allowed = body.account_pause === "until"
+      ? new Set(["account_pause", "resume_on"])
+      : new Set(["account_pause"]);
+    if (Object.keys(body).some((key) => !allowed.has(key))) {
+      return {
+        ok: false,
+        error: "Pause and resume must be sent on their own",
+        status: 400,
+      };
+    }
   }
   if (scheduleKeys.length > 0) {
     const extra = Object.keys(body).filter((key) => !scheduleKeys.includes(key));
@@ -345,10 +358,25 @@ export function validateSmsPreferencesPatch(
   if (Object.prototype.hasOwnProperty.call(body, "account_pause")) {
     if (body.account_pause === "indefinite") {
       upsert.patch.pause_indefinite = true;
+      upsert.patch.pause_reason_category = "pause_request";
+      upsert.clearTimedPause = true;
       hasMutation = true;
     } else if (body.account_pause === "resume") {
       upsert.clearPause = true;
       upsert.clearIndefinitePause = true;
+      hasMutation = true;
+    } else if (body.account_pause === "until") {
+      const instant =
+        pauseClock?.known === true ? localCalendarDateStartUtc(String(body.resume_on ?? ""), pauseClock.zone) : null;
+      if (!pauseClock?.known) {
+        return { ok: false, error: "Time zone is not confirmed.", status: 400 };
+      }
+      if (!instant || new Date(instant).getTime() <= now.getTime()) {
+        return { ok: false, error: "Choose a future date.", status: 400 };
+      }
+      upsert.patch.pause_until = instant;
+      upsert.patch.pause_indefinite = false;
+      upsert.patch.pause_reason_category = "pause_request";
       hasMutation = true;
     } else {
       return { ok: false, error: "Invalid account_pause", status: 400 };

@@ -3,17 +3,21 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import {
+  STANDARD_SMS_TIME_ZONES,
   buildDailyTextsSaveBody,
   canSaveDailyTexts,
   classifyPreferenceWriteResponse,
+  confirmedAccountDeliveryZone,
   dailyTextsFrequencyCopy,
   defaultWeeklySchedule,
   displayScheduleForAccount,
   explicitTimezoneSelection,
   formatTimedPauseWhen,
   isNighttimeDeliveryMinute,
+  localCalendarDateStartUtc,
   mergeAccountDailyTextsDraft,
   parseWeeklySchedule,
+  pauseResumePresentation,
   scheduleHasNighttimeDelivery,
 } from "@/lib/sms-account-schedule";
 
@@ -344,5 +348,47 @@ describe("account SMS schedule", () => {
     expect(sql).not.toContain("DROP COLUMN");
     expect(sql).not.toContain("CREATE INDEX");
     expect(sql).not.toContain("ENABLE ROW LEVEL SECURITY");
+  });
+
+  it("starts every supported zone at local midnight and keeps a 7 AM pause on the clock", () => {
+    const winter = {
+      "America/New_York": "2026-01-15T05:00:00.000Z",
+      "America/Chicago": "2026-01-15T06:00:00.000Z",
+      "America/Denver": "2026-01-15T07:00:00.000Z",
+      "America/Los_Angeles": "2026-01-15T08:00:00.000Z",
+      "America/Anchorage": "2026-01-15T09:00:00.000Z",
+      "Pacific/Honolulu": "2026-01-15T10:00:00.000Z",
+      "America/Phoenix": "2026-01-15T07:00:00.000Z",
+    } as const;
+    const summer = {
+      "America/New_York": "2026-07-15T04:00:00.000Z",
+      "America/Chicago": "2026-07-15T05:00:00.000Z",
+      "America/Denver": "2026-07-15T06:00:00.000Z",
+      "America/Los_Angeles": "2026-07-15T07:00:00.000Z",
+      "America/Anchorage": "2026-07-15T08:00:00.000Z",
+      "Pacific/Honolulu": "2026-07-15T10:00:00.000Z",
+      "America/Phoenix": "2026-07-15T07:00:00.000Z",
+    } as const;
+    for (const option of STANDARD_SMS_TIME_ZONES) {
+      expect(localCalendarDateStartUtc("2026-01-15", option.zone)).toBe(winter[option.zone as keyof typeof winter]);
+      expect(localCalendarDateStartUtc("2026-07-15", option.zone)).toBe(summer[option.zone as keyof typeof summer]);
+    }
+    expect(localCalendarDateStartUtc("2026-02-31", "America/Chicago")).toBeNull();
+    expect(localCalendarDateStartUtc("2026-12-10", "Not/AZone")).toBeNull();
+    expect(confirmedAccountDeliveryZone("default", "America/New_York")).toBeNull();
+    expect(confirmedAccountDeliveryZone("unknown", "")).toBeNull();
+    const legacy = pauseResumePresentation("2026-12-11T13:00:00.000Z", "America/Chicago", defaultWeeklySchedule());
+    expect(legacy?.calendar_date).toBe(false);
+    expect(legacy?.resume_on_label).toContain("7:00");
+    const midnight = pauseResumePresentation("2026-12-11T06:00:00.000Z", "America/Chicago", defaultWeeklySchedule());
+    expect(midnight?.calendar_date).toBe(true);
+    expect(midnight?.resume_on_label).toBe("December 11, 2026");
+    const migration = readFileSync(
+      "supabase/migrations/20261204140000_v2_sms_comms_preferences_inbound_commit.sql",
+      "utf8"
+    );
+    expect(migration).not.toContain("interval '30 days'");
+    expect(migration).toContain("v_requested_pause <= v_anchor");
+    expect(migration).toContain("v_requested_pause <= clock_timestamp()");
   });
 });

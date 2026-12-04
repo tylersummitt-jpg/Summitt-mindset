@@ -382,6 +382,8 @@ export async function upsertV2UserSmsCommsPreferences(args: {
     >
   >;
   clearPause?: boolean;
+  /** Clears pause_until only. Does not clear pause_indefinite or the pause reason. */
+  clearTimedPause?: boolean;
   /** Account Resume Daily Texts only. Generic clearPause must not set this. */
   clearIndefinitePause?: boolean;
   clearCadenceOverride?: boolean;
@@ -396,16 +398,16 @@ export async function upsertV2UserSmsCommsPreferences(args: {
   // A prior read is not merged in, so a concurrent write to another column is not restored.
   const payload: Record<string, unknown> = { clerk_user_id: args.clerkUserId };
 
+  if (args.clearPause || args.clearTimedPause) payload.pause_until = null;
   if (args.clearPause) {
-    payload.pause_until = null;
     payload.pause_reason_category = null;
   } else {
-    if (args.patch.pause_until != null) payload.pause_until = args.patch.pause_until;
+    if (!args.clearTimedPause && args.patch.pause_until != null) payload.pause_until = args.patch.pause_until;
     if (args.patch.pause_reason_category !== undefined) {
       payload.pause_reason_category = args.patch.pause_reason_category;
     }
-    if (args.patch.pause_indefinite !== undefined) payload.pause_indefinite = args.patch.pause_indefinite;
   }
+  if (args.patch.pause_indefinite !== undefined) payload.pause_indefinite = args.patch.pause_indefinite;
   if (args.clearIndefinitePause) payload.pause_indefinite = false;
 
   if (args.clearCadenceOverride) payload.cadence_override = null;

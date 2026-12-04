@@ -62,7 +62,80 @@ export type AcceptedCoachingDecision = {
     seen_posture: string | null;
     seen_text: string | null;
   } | null;
+  /**
+   * Database-generated Daily Texts execution receipt. Absent on decisions
+   * stored before this field existed. The application carries the receipt
+   * returned by the preference operation. It does not invent one.
+   */
+  text_schedule_result?: TextScheduleExecutionReceipt;
+  /**
+   * Frozen preference operation from the snapshot at accept time.
+   * A retry uses this plan. It does not rebuild the comparison from a later read.
+   */
+  text_schedule_plan?: {
+    version: "text_schedule_plan_v1";
+    inquiry: "none" | "read";
+    commit: Record<string, unknown> | null;
+    withheld: "unreadable" | null;
+  };
+  /**
+   * Set when an exceptional lane accepted this stop or pause judgment.
+   * Absent on ordinary and historical decisions. Not a new database column.
+   */
+  exceptional_stop_lane?: "identity_edit" | "relationship_exit" | "pending_completion";
+  /**
+   * Execution fact for a pause requested on an exceptional lane.
+   * Absent when no pause was requested or the receipt already proves it was saved.
+   */
+  exceptional_pause_disposition?: "failed" | "unconfirmed";
 };
+
+export type TextSchedulePartOutcome =
+  | "none"
+  | "saved"
+  | "already_set"
+  | "failed"
+  | "stale"
+  | "clarify";
+
+/** Authoritative snapshot written by the inbound preference transaction. */
+export type TextScheduleExecutionReceipt = {
+  version: "text_schedule_result_v1";
+  message_sid: string;
+  anchored_at: string;
+  outcomes: {
+    schedule: TextSchedulePartOutcome;
+    pause: TextSchedulePartOutcome;
+    timezone: TextSchedulePartOutcome;
+    cadence: TextSchedulePartOutcome;
+  };
+  saved: {
+    weekly_schedule: Record<string, number | null> | null;
+    schedule_timezone: string | null;
+    pause_until: string | null;
+    pause_indefinite: boolean;
+    cadence_override: string | null;
+    weekend_send_policy: string | null;
+  };
+};
+
+/**
+ * Carry the revision and database receipt onto the next accepted-decision save.
+ * A null execution removes any receipt the caller attached, so an ordinary save
+ * cannot introduce execution proof the database did not generate.
+ */
+export function carryTextScheduleResult<T extends AcceptedCoachingDecision>(
+  decision: T,
+  executed: { revision: number; text_schedule_result: TextScheduleExecutionReceipt } | null
+): T {
+  const { text_schedule_result: _omitted, ...rest } = decision;
+  if (!executed) return rest as T;
+  return {
+    ...rest,
+    revision: executed.revision,
+    text_schedule_result: executed.text_schedule_result,
+  } as T;
+}
 
 export function stableRequestUuid(parts: string): string {
   const hex = createHash("sha256").update(parts).digest("hex").slice(0, 32).split("");

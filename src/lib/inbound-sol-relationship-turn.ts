@@ -66,9 +66,17 @@ import {
   loadAcceptedCoachingDecision,
   saveAcceptedCoachingDecision,
   stableRequestUuid,
+  carryTextScheduleResult,
   ACCEPTED_COACHING_DECISION_VERSION,
   type AcceptedCoachingDecision,
 } from "@/lib/inbound-sol-accepted-decision";
+import {
+  EMPTY_TEXT_SCHEDULE,
+  buildTextSchedulePlan,
+  executeTextSchedulePlan,
+  writerFactFromPlan,
+  type TextScheduleWriterFact,
+} from "@/lib/inbound-text-schedule";
 import { applyAcceptedGoalChange, capturePendingBinding } from "@/lib/inbound-sol-goal-apply";
 import { runSolGoalChangePendingOpenForInbound } from "@/lib/sol-goal-change-pending-open";
 import { loadCommitmentById } from "@/lib/v2-commitment";
@@ -192,6 +200,8 @@ function skippedPersist(skipReason: InboundOutcomePersistSkipReason): InboundOut
 export async function runInboundSolRelationshipTurn(args: {
   clerkUserId: string;
   timezone: string;
+  /** Raw Clerk timezone for Daily Texts. Missing is unknown, not a default zone. */
+  clerkTimezone?: unknown;
   commitment: ActiveV2CommitmentRow | null;
   /** When true, goal changes run after accomplishments and use the stored decision. */
   applyGoalChanges?: boolean;
@@ -261,6 +271,7 @@ export async function runInboundSolRelationshipTurn(args: {
     latestInboundMessageSid: args.messageSid,
     receivedAt: args.receivedAt,
     currentTurnMessageSids: args.currentTurnMessageSids,
+    clerkTimezone: args.clerkTimezone,
   });
 
   if (!loaded.ok) {
@@ -299,7 +310,13 @@ export async function runInboundSolRelationshipTurn(args: {
     persistedRevision = saved.revision;
     return { ...next, revision: saved.revision };
   };
-  if (args.applyGoalChanges === true && decision.goal_change == null) {
+  if (decision.exceptional_stop_lane && !args.exclusiveLaneOwnsTurn) {
+    return noSend("exceptional_lane_retained", {
+      packet,
+      persistResult: skippedPersist("sol_not_applicable"),
+    });
+  }
+  if (args.applyGoalChanges === true && decision.goal_change == null && decision.exceptional_stop_lane == null) {
     const goalInput = buildSolGoalChangeSemanticInputFromPacket({
       packet,
       canonicalBehaviorStatement:
@@ -422,6 +439,86 @@ export async function runInboundSolRelationshipTurn(args: {
       brief,
       forensics: { inbound_sol_sms_opt_out_review: true },
     });
+  }
+
+  let textScheduleFact: TextScheduleWriterFact = writerFactFromPlan({
+    plan: null,
+    current: packet.text_schedule_now ?? null,
+    receipt: decision.text_schedule_result ?? null,
+    at: loaded.receivedAt,
+  });
+  if (!decision.text_schedule_result && args.memberTurnToken) {
+    const scheduleDecision = brief.inbound.text_schedule ?? EMPTY_TEXT_SCHEDULE;
+    const storedPlan = decision.text_schedule_plan?.version === "text_schedule_plan_v1"
+      ? decision.text_schedule_plan
+      : null;
+    const plan = storedPlan ?? buildTextSchedulePlan({
+      decision: scheduleDecision,
+      now: packet.text_schedule_now ?? {
+        readable: false,
+        explicit: false,
+        timezone: null,
+        timezone_known: false,
+        timezone_source: "unreadable",
+        days: [],
+        paused: "no",
+        pause_until: null,
+        legacy_cadence: null,
+        weekend_restriction: null,
+        seen: null,
+        local_date: null,
+        zone_local_dates: {},
+      },
+      messageSid: args.messageSid,
+      turnToken: args.memberTurnToken,
+      expectedRevision: persistedRevision ?? 0,
+      anchoredAt: loaded.receivedAt.toISOString(),
+    });
+    if (!storedPlan && (plan.commit || plan.withheld)) {
+      decision = await commitDecision({ ...decision, text_schedule_plan: plan });
+    }
+    if (plan.commit) {
+      const commit = {
+        ...plan.commit,
+        expected_revision: persistedRevision ?? 0,
+      };
+      const executed = await executeTextSchedulePlan({
+        clerkUserId: args.clerkUserId,
+        plan: { ...plan, commit },
+      });
+      if (!executed.ok && executed.error.includes("inbound_turn_not_owned")) {
+        throw new Error("inbound_turn_lost");
+      }
+      if (executed.ok) {
+        persistedRevision = executed.revision;
+        decision = carryTextScheduleResult(
+          { ...decision, text_schedule_plan: plan },
+          { revision: executed.revision, text_schedule_result: executed.receipt }
+        );
+        textScheduleFact = writerFactFromPlan({
+          plan,
+          current: packet.text_schedule_now ?? null,
+          receipt: executed.receipt,
+          at: loaded.receivedAt,
+        });
+      } else {
+        textScheduleFact = writerFactFromPlan({
+          plan,
+          current: packet.text_schedule_now ?? null,
+          receipt: null,
+          transport: executed.transport,
+          confirmedError: executed.error,
+          at: loaded.receivedAt,
+        });
+      }
+    } else {
+      textScheduleFact = writerFactFromPlan({
+        plan,
+        current: packet.text_schedule_now ?? null,
+        receipt: null,
+        at: loaded.receivedAt,
+      });
+    }
   }
 
   const commitment = args.commitment;
@@ -1101,6 +1198,7 @@ export async function runInboundSolRelationshipTurn(args: {
     relationshipExitGuardrails: relationshipBoundaryTurn
       ? buildRelationshipExitLaneGuardrails()
       : null,
+    textSchedule: textScheduleFact,
   });
   baseForensics.inbound_sol_retry_writer = written.capture.retry_occurred;
   baseForensics.writer_model = INBOUND_SOL_WRITER_MODEL;

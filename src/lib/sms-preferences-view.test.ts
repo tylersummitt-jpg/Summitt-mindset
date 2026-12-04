@@ -12,7 +12,7 @@ import {
   isClearOnlySmsPreferencesPatch,
   validateSmsPreferencesPatch,
 } from "@/lib/sms-preferences-view";
-import { MAX_PAUSE_DURATION_MS } from "@/lib/v2-sms-comms-preferences";
+import { localCalendarDateStartUtc } from "@/lib/sms-account-schedule";
 import type { V2UserSmsCommsPreferencesRow } from "@/lib/v2-sms-comms-preferences";
 
 const baseRow = (over: Partial<V2UserSmsCommsPreferencesRow>): V2UserSmsCommsPreferencesRow => ({
@@ -102,11 +102,62 @@ describe("sms-preferences-view", () => {
     expect(view.weekendLabel).toBe("All days");
   });
 
-  it("validates pause max duration", () => {
-    const tooFar = new Date(now.getTime() + MAX_PAUSE_DURATION_MS + 86400000).toISOString();
-    const result = validateSmsPreferencesPatch({ pause_until: tooFar }, now);
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.status).toBe(400);
+  it("accepts a long future pause and rejects a past one", () => {
+    const long = new Date(now.getTime() + 400 * 86400000).toISOString();
+    const result = validateSmsPreferencesPatch({ pause_until: long }, now);
+    expect(result.ok).toBe(true);
+    const past = validateSmsPreferencesPatch({ pause_until: "2020-01-01T00:00:00.000Z" }, now);
+    expect(past.ok).toBe(false);
+    if (!past.ok) expect(past.status).toBe(400);
+  });
+
+  it("saves a dated account pause at local midnight and rejects a bad date", () => {
+    const clock = { zone: "America/Chicago", known: true };
+    const saved = validateSmsPreferencesPatch(
+      { account_pause: "until", resume_on: "2026-12-10" },
+      now,
+      clock
+    );
+    expect(saved.ok).toBe(true);
+    if (saved.ok) {
+      expect(saved.upsert.patch.pause_until).toBe(localCalendarDateStartUtc("2026-12-10", "America/Chicago"));
+      expect(saved.upsert.patch.pause_until).toBe("2026-12-10T06:00:00.000Z");
+      expect(saved.upsert.patch.pause_indefinite).toBe(false);
+      expect(saved.upsert.patch.pause_reason_category).toBe("pause_request");
+    }
+    const missing = validateSmsPreferencesPatch({ account_pause: "until" }, now, clock);
+    const impossible = validateSmsPreferencesPatch(
+      { account_pause: "until", resume_on: "2026-02-31" },
+      now,
+      clock
+    );
+    const past = validateSmsPreferencesPatch(
+      { account_pause: "until", resume_on: "2020-01-02" },
+      now,
+      clock
+    );
+    const unknown = validateSmsPreferencesPatch(
+      { account_pause: "until", resume_on: "2026-12-10" },
+      now,
+      { zone: "", known: false }
+    );
+    for (const result of [missing, impossible, past, unknown]) {
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.status).toBe(400);
+    }
+    expect(unknown.ok).toBe(false);
+    if (!unknown.ok) expect(unknown.error).toBe("Time zone is not confirmed.");
+  });
+
+  it("an indefinite account pause clears the previous timed expiration", () => {
+    const result = validateSmsPreferencesPatch({ account_pause: "indefinite" });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.upsert.patch.pause_indefinite).toBe(true);
+      expect(result.upsert.clearTimedPause).toBe(true);
+      expect(result.upsert.patch.pause_reason_category).toBe("pause_request");
+      expect(result.upsert.patch).not.toHaveProperty("weekly_schedule");
+    }
   });
 
   it("rejects preferred_send_window from app PATCH", () => {

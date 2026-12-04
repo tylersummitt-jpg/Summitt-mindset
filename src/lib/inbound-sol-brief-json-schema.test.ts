@@ -478,6 +478,20 @@ describe("inbound.requires_pat_personal_knowledge", () => {
   });
 });
 
+describe("temporary pause instructions", () => {
+  it("asks for a local resume date and does not cap a pause at 60 days", () => {
+    const appendix = buildInboundSolBriefExactContractPromptAppendix();
+    expect(appendix).toContain(
+      "text_schedule_now.local_date is this message's calendar date in the current delivery zone."
+    );
+    expect(appendix).toContain("Do not use message_for.local_date for a pause date.");
+    expect(appendix).toContain("measured from message_for.local_date");
+    expect(appendix).not.toContain("Resume is 7:00");
+    expect(JSON.stringify(INBOUND_COACHING_BRIEF_OPENAI_JSON_SCHEMA_V1)).toContain('"maximum":36600');
+    expect(JSON.stringify(INBOUND_COACHING_BRIEF_OPENAI_JSON_SCHEMA_V1)).not.toContain('"maximum":60');
+  });
+});
+
 describe("normalizeSolTrophyTitle", () => {
   it("accepts short trophy phrases and rejects empty, control, and >80", () => {
     expect(normalizeSolTrophyTitle("  Lifted Weights  ")).toBe("Lifted Weights");

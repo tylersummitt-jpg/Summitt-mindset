@@ -889,6 +889,47 @@ describe("inbound relationship packet", () => {
     expect(loaded.packet.message_for.local_date).toBe("2026-08-18");
   });
 
+  it("keeps the coaching date and supplies the delivery-zone date near midnight", async () => {
+    const previous = supabaseFrom.getMockImplementation();
+    supabaseFrom.mockImplementation((table: string) => {
+      if (table === "v2_user_sms_comms_preferences") {
+        return thenable({
+          clerk_user_id: "user_1",
+          schedule_timezone: "America/Los_Angeles",
+          weekly_schedule: {
+            monday: 480,
+            tuesday: 480,
+            wednesday: 480,
+            thursday: 480,
+            friday: 480,
+            saturday: null,
+            sunday: null,
+          },
+          pause_indefinite: false,
+        });
+      }
+      return previous?.(table);
+    });
+    const receivedAt = new Date("2026-12-05T07:30:00.000Z");
+    const loaded = await loadInboundRelationshipPacket({
+      clerkUserId: "user_1",
+      timezone: "America/Chicago",
+      clerkTimezone: "America/Chicago",
+      commitment,
+      latestInboundText: "Pause until tomorrow",
+      latestInboundMessageSid: "SMzone",
+      receivedAt,
+    });
+    expect(loaded.ok).toBe(true);
+    if (!loaded.ok) return;
+    expect(loaded.packet.message_for.local_date).toBe("2026-12-05");
+    expect(loaded.packet.message_for.timezone).toBe("America/Chicago");
+    expect(loaded.packet.text_schedule_now.timezone).toBe("America/Los_Angeles");
+    expect(loaded.packet.text_schedule_now.local_date).toBe("2026-12-04");
+    expect(loaded.packet.text_schedule_now.zone_local_dates["America/Los_Angeles"]).toBe("2026-12-04");
+    expect(loaded.packet.text_schedule_now.zone_local_dates["America/Chicago"]).toBe("2026-12-05");
+  });
+
   it("merges Win history into historical_evidence with user evidence", async () => {
     const evidenceResult = {
       data: [

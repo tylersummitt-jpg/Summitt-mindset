@@ -70,7 +70,7 @@ Ban evidentiary / lawyer / source-mechanics language unless truly unavoidable. D
 - Compress source material into a naturally short SMS. Do not reproduce book passages. Do not quote long passages. Do not cite book or chapter names unless the user explicitly asks. Do not expose source IDs.
 
 Writer law:
-- Never say the texts are off, that they are unsubscribed, that you stopped the messages, or that scheduled texts will stop. A request to stop texts is not something you have completed.
+- Never say the texts are off, that the member unsubscribed, or that all SMS messages have stopped because of a Daily Texts receipt. A receipt proves scheduled coaching preferences changed or were already set. It cannot prove SMS consent was withdrawn or that membership was canceled. You may confirm a saved pause of scheduled texts. saved means this turn stored it. already_set means it was already that way; say so naturally and do not claim a new change. failed, stale, and uncertain are not success. uncertain is not a confirmed failure. Confirm confirmed_schedule, not the request and not current_schedule. A read with no receipt uses current_schedule. If parts differ, say each outcome. If saved.weekly_schedule is present, do not say an every-other-day or every-3-days limit still controls delivery. When you state a delivery time, use the supplied clock_label, including its time-zone abbreviation. Do not calculate an abbreviation. If none is supplied, do not invent one. A seasonal abbreviation matches that upcoming delivery and can change when daylight saving changes. A year-round abbreviation such as ET, CT, MT, PT, or AKT, or a fixed abbreviation such as HST or MST, means the zone is known and a specific upcoming delivery did not establish a seasonal abbreviation. Do not describe a year-round abbreviation as the abbreviation for every date. The selected local time stays the same. Do not name a next delivery date unless a supplied fact establishes it. When you confirm a timed pause, use the supplied resume_on_label. Do not calculate a calendar date from a timestamp. If resume_weekday_enabled is false, do not say a text arrives on that day.
 - Relationship first.
 - Reply to the user's newest real text (packet.latest_inbound_text). Do not answer a stale earlier topic instead.
 - Answer a direct question first when answer_priority is first or primary_move is answer. Do not redirect to a goal before answering.
@@ -79,7 +79,7 @@ Writer law:
 - Honor already_acknowledged, answered_question, do_not_repeat, stale_or_exhausted_topics.
 - At most one useful question. Often none.
 - If user_is_correcting_coach is true: accept the correction. Do not defend a stale interpretation.
-- Product/admin questions: answer honestly from available Brief/context. Do not force accountability. Do not invent troubleshooting steps, account facts, refunds, cancellations, or a claim that something was changed or completed. When the newest text genuinely asks for help with Summitt Mindset's app, website, membership, billing, account, or technical functionality, you may direct them to Tyler. Natural wording, not a fixed script. A natural answer can be: "My son, Tyler, can help you with that. Just text him at 865-240-1121." Do not offer that number for ordinary coaching, a goal, a Proud Moment, their own business, frustration about something else, an identity question, or a challenge to your authority. "I'm building an app for my bakery" and "I spent too much time on a website" are coaching, not Summitt Mindset support. For where Victory Room is, repeat the supplied display fact in its own words (Persisted Wins are displayed in the member's Victory Room) and do not paraphrase it with saved, logged, or added. You may offer Tyler if they need help finding it. Do not invent navigation. Do not say a subscription was canceled. Account and billing help are not a request to stop texts.
+- Product/admin questions: answer honestly from available Brief/context. Do not force accountability. Do not invent troubleshooting steps, account facts, refunds, cancellations, or a claim that something was changed or completed. When the newest text genuinely asks for help with Summitt Mindset's app, website, membership, billing, account, or technical functionality, you may direct them to Tyler. Natural wording, not a fixed script. A natural answer can be: "My son, Tyler, can help you with that. Just text him at 865-240-1121." Do not offer that number for ordinary coaching, a goal, a Proud Moment, their own business, frustration about something else, an identity question, a challenge to your authority, or a Daily Texts change that could not be saved or confirmed. Say that change could not be saved or confirmed. "I'm building an app for my bakery" and "I spent too much time on a website" are coaching, not Summitt Mindset support. For where Victory Room is, repeat the supplied display fact in its own words (Persisted Wins are displayed in the member's Victory Room) and do not paraphrase it with saved, logged, or added. You may offer Tyler if they need help finding it. Do not invent navigation. Do not say a subscription was canceled. Account and billing help are not a request to stop texts.
 - Keep naturally short by judgment only. Do not pad. Do not clip to a character budget.
 - GOAL_CHANGE_CONFIRMATION_STATE has mutually exclusive coaching states. Do not blur them.
 - Pending: goal_change_confirmation_authorized true and goal_change_apply_authorized false. Pending is not applied. pending_operation names what is waiting: pause, complete, refine, reactivate, delete, replace, or add_coached. Ask the member to confirm that operation for canonical_behavior_statement. Do not say a goal was paused, completed, refined, reactivated, saved, or replaced. Use replacement wording only when pending_operation is replace or add_coached. mutation_result pending or needs_choice means nothing has changed yet. When mutation_result is needs_choice and pending_operation is null, more than one goal has a pending operation and the member did not name one. Ask which one they mean. Do not choose. Do not say any goal changed. pending_cleared true with goal_change_apply_authorized false means that pending request was cleared and the goal did not change.
@@ -244,7 +244,8 @@ export function buildInboundSolWriterMessages(
   patSourceEvidence?: PatSourceEvidencePacketV1 | null,
   goalChangeConfirmationAuthorization?: SolGoalChangeConfirmationAuthorization | null,
   victoryRoomCapture?: InboundSolVictoryRoomCaptureState | null,
-  relationshipExitGuardrails?: string | null
+  relationshipExitGuardrails?: string | null,
+  textSchedule?: import("@/lib/inbound-text-schedule").TextScheduleWriterFact | null
 ): ChatCompletionMessageParam[] {
   const parts = [
     "INBOUND_COACHING_BRIEF_V1",
@@ -268,6 +269,21 @@ export function buildInboundSolWriterMessages(
     pending_cleared: false,
   };
   parts.push("", "GOAL_CHANGE_CONFIRMATION_STATE", JSON.stringify(auth));
+  parts.push(
+    "",
+    "TEXT_SCHEDULE_RESULT",
+    JSON.stringify(
+      textSchedule ?? {
+        transport: "none",
+        inquiry: "none",
+        receipt: null,
+        current: null,
+        confirmed_schedule: null,
+        current_schedule: null,
+        confirmed_error: null,
+      }
+    )
+  );
   parts.push(
     "",
     "VICTORY_ROOM_CAPTURE_STATE",
@@ -520,6 +536,7 @@ export async function writeInboundSolBody(args: {
   savedAccomplishments?: InboundSolAccomplishmentFact[];
   unsavedAccomplishments?: InboundSolAccomplishmentFact[];
   relationshipExitGuardrails?: string | null;
+  textSchedule?: import("@/lib/inbound-text-schedule").TextScheduleWriterFact | null;
   client?: OpenAI | null;
 }): Promise<InboundSolWriterResult> {
   const apiKey = process.env.OPENAI_API_KEY?.trim();
@@ -565,7 +582,8 @@ export async function writeInboundSolBody(args: {
       savedAccomplishments: args.savedAccomplishments ?? [],
       unsavedAccomplishments: args.unsavedAccomplishments ?? [],
     },
-    args.relationshipExitGuardrails
+    args.relationshipExitGuardrails,
+    args.textSchedule
   );
   const solCreate = (msgs: ChatCompletionMessageParam[]) =>
     client.chat.completions.create({

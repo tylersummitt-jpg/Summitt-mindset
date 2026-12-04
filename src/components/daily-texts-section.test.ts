@@ -93,10 +93,25 @@ describe("Daily Texts account section", () => {
       section.indexOf("async function onPause"),
       section.indexOf("async function onSave")
     );
-    expect(pauseFn).toContain('account_pause: view.applicationPauseActive ? "resume" : "indefinite"');
+    expect(pauseFn).toContain('account_pause: "until"');
+    expect(pauseFn).toContain("resume_on: resumeOn");
+    expect(pauseFn).toContain("account_pause: action");
     expect(pauseFn).toContain("setView(result.view)");
     expect(pauseFn).not.toContain("applyLoaded");
     expect(pauseFn).not.toContain("setSchedule");
+    expect(section).toContain("How long would you like to pause?");
+    expect(section).toContain("Until I turn them back on.");
+    expect(section).toContain("On a certain date.");
+    expect(section).toContain("Resume my texts on");
+    expect(section).toContain("Your texts will stay paused until you turn them back on.");
+    expect(section).toContain("Your regular text schedule will resume on");
+    const closeFn = section.slice(
+      section.indexOf("function closePauseChooser"),
+      section.indexOf("async function onPause")
+    );
+    expect(closeFn).toContain("setPauseChooser(false)");
+    expect(closeFn).not.toContain("fetch");
+    expect(closeFn).not.toContain("postPreferences");
 
     const openFn = section.slice(section.indexOf("function openEditor"), section.indexOf("function onCancelEdit"));
     expect(openFn).toContain("setEditing(true)");

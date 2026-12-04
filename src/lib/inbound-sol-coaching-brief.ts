@@ -21,6 +21,7 @@ import {
   parseMorningCoachingBriefV1,
   type MorningCoachingBriefV1,
 } from "@/lib/morning-tto-coaching-brief-v1";
+import { parseTextScheduleDecision, type TextScheduleDecision } from "@/lib/inbound-text-schedule";
 
 export const INBOUND_SOL_ANSWER_PRIORITY = ["first", "normal", "unknown"] as const;
 export type InboundSolAnswerPriority = (typeof INBOUND_SOL_ANSWER_PRIORITY)[number];
@@ -224,6 +225,11 @@ export type InboundSolBriefExtras = {
    * proactive texts. Missing or anything other than "yes" is no.
    */
   likely_all_proactive_sms_stop: "yes" | "no";
+  /**
+   * Daily Texts decision. Missing on decisions stored before this field
+   * means no communication-preference action.
+   */
+  text_schedule?: TextScheduleDecision;
 };
 
 export type InboundCoachingBriefV1 = MorningCoachingBriefV1 & {
@@ -327,6 +333,12 @@ export function parseInboundSolBriefExtras(raw: unknown): InboundSolBriefExtras 
 
   const accomplishments = parseAccomplishments(o.accomplishments);
   if (!accomplishments) return null;
+  let text_schedule: TextScheduleDecision | undefined;
+  if (Object.prototype.hasOwnProperty.call(o, "text_schedule")) {
+    const parsed = parseTextScheduleDecision(o.text_schedule);
+    if (!parsed) return null;
+    text_schedule = parsed;
+  }
 
   return {
     answer_priority: o.answer_priority,
@@ -344,6 +356,7 @@ export function parseInboundSolBriefExtras(raw: unknown): InboundSolBriefExtras 
     memory_boundary: parseMemoryBoundaryRequest(o.memory_boundary),
     likely_all_proactive_sms_stop:
       o.likely_all_proactive_sms_stop === "yes" ? "yes" : "no",
+    text_schedule,
   };
 }
 

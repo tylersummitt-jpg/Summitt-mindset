@@ -343,6 +343,24 @@ function resolveLocalDelivery(
 }
 
 /**
+ * UTC instant of an exact local minute on YYYY-MM-DD.
+ * Null when the zone cannot express that minute, including a spring-forward gap.
+ * Does not move the clock to a later minute.
+ */
+export function utcInstantForLocalMinute(
+  ymd: string,
+  localMinute: number,
+  timeZone: string
+): string | null {
+  const date = parseMemberLocalDate(ymd);
+  if (!date || !Number.isInteger(localMinute) || localMinute < 0 || localMinute > 1439) return null;
+  const resolved = resolveLocalDelivery(date, localMinute, timeZone);
+  if (resolved == null || resolved === "invalid-zone") return null;
+  if (resolved.effectiveLocalMinute !== localMinute) return null;
+  return new Date(resolved.utcMs).toISOString();
+}
+
+/**
  * Exact local minute when it exists (earlier UTC if it exists twice).
  * A spring-forward gap moves to the next valid local minute on the same date.
  */

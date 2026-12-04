@@ -323,6 +323,49 @@ function easternOffsetMs(instant: Date): number | null {
   return sign * ((Number(match[2]) * 60 + Number(match[3] ?? "0")) * 60 * 1000);
 }
 
+/**
+ * Same member-local closure the no-occurrence recovery and the daily
+ * reservation share: a provider SID, a sent status, or a provider attempt.
+ * A proven pre-provider failure has none of those and stays recoverable.
+ * This check avoids a needless replacement. The reservation remains the
+ * authority against a concurrent or duplicate send.
+ */
+export function scheduledMemberLocalDeliveryIsClosed(
+  event: {
+    status?: unknown;
+    message_sid?: unknown;
+    day_key?: unknown;
+    metadata?: unknown;
+  },
+  memberLocalDate: string
+): boolean {
+  const metadata =
+    event.metadata && typeof event.metadata === "object"
+      ? (event.metadata as Record<string, unknown>)
+      : {};
+  const applies =
+    event.day_key === memberLocalDate || metadata.member_local_date === memberLocalDate;
+  const attempted =
+    metadata.twilio_send_attempted === true || metadata.twilio_send_attempted === "true";
+  const sid = typeof event.message_sid === "string" && event.message_sid.trim().length > 0;
+  return applies && (sid || event.status === "sent" || attempted);
+}
+
+async function memberLocalDeliveryClosed(
+  clerkUserId: string,
+  memberLocalDate: string
+): Promise<boolean | null> {
+  const blockingDelivery = await supabaseServer
+    .from("sms_send_events")
+    .select("status, message_sid, metadata, day_key")
+    .eq("clerk_user_id", clerkUserId)
+    .in("send_slot", [SMS_DAILY_PRODUCTION_SEND_SLOT, SMS_DAILY_EVENING_PREVIEW_SEND_SLOT]);
+  if (blockingDelivery.error) return null;
+  return (blockingDelivery.data ?? []).some((event) =>
+    scheduledMemberLocalDeliveryIsClosed(event, memberLocalDate)
+  );
+}
+
 /** First instant the authorized window is closed. Evening 10:00, Morning 21:00 Eastern. */
 export function scheduledBatchWindowEndsAt(
   batchDate: string,
@@ -1391,7 +1434,7 @@ function parseRpcBatch(data: unknown): ScheduledBatchRecord {
   return batch;
 }
 
-type LoadedScheduleSnapshot = {
+export type LoadedScheduleSnapshot = {
   preferenceRead: V2UserSmsCommsPreferencesRead;
   commitmentRead: Awaited<ReturnType<typeof readActiveCommitmentForCadence>>;
   clerkTimezone: unknown;
@@ -1402,7 +1445,7 @@ type LoadedScheduleSnapshot = {
   sms?: Awaited<ReturnType<typeof readMemberSmsSendability>>;
 };
 
-async function revalidatePendingOccurrence(args: {
+export async function revalidatePendingOccurrence(args: {
   occurrence: ScheduledOccurrence;
   owner: ProactiveTtoOwner;
   batchDate: string;
@@ -5637,29 +5680,80 @@ async function recoverAuthoritativeOccurrences(args: {
     for (const occurrence of batch.occurrences) members.add(occurrence.clerkUserId);
   }
   let recovered = 0;
-  for (const clerkUserId of members) {
+  const memberIds = [...members];
+  const audienceByUser = new Map<string, string | null>();
+  let audienceUnreadable = false;
+  if (memberIds.length > 0) {
+    const audience = await supabaseServer
+      .from("sms_audience")
+      .select("clerk_user_id, timezone")
+      .in("clerk_user_id", memberIds);
+    if (audience.error || !Array.isArray(audience.data)) {
+      audienceUnreadable = true;
+    } else {
+      for (const row of audience.data) {
+        const id = typeof row.clerk_user_id === "string" ? row.clerk_user_id : "";
+        if (!id) continue;
+        audienceByUser.set(id, typeof row.timezone === "string" ? row.timezone : null);
+      }
+    }
+  }
+  const prefs = memberIds.length > 0
+    ? await readSchedulingPreferencesByClerkIds(memberIds)
+    : { ok: true as const, rows: new Map<string, Record<string, unknown>>() };
+  const preferenceByUser = new Map<string, Awaited<ReturnType<typeof readV2UserSmsCommsPreferences>>>();
+  if (prefs.ok) {
+    for (const clerkUserId of memberIds) {
+      preferenceByUser.set(clerkUserId, bulkPreferenceRead(prefs.rows.get(clerkUserId)));
+    }
+  }
+  const clerkTimezoneByUser = new Map<string, unknown>();
+  const clerkReadFailed = new Set<string>();
+  const clerkNeeded = prefs.ok
+    ? memberIds.filter((clerkUserId) => {
+        const read = preferenceByUser.get(clerkUserId);
+        const scheduleZone = read?.ok ? read.row?.schedule_timezone?.trim() ?? "" : "";
+        return scheduleZone.length === 0;
+      })
+    : [];
+  for (let index = 0; index < clerkNeeded.length; index += 100) {
+    const chunk = clerkNeeded.slice(index, index + 100);
+    try {
+      const users = await listClerkUsersByIds(chunk);
+      const returned = new Set(users.map((user) => user.id));
+      for (const user of users) {
+        clerkTimezoneByUser.set(user.id, user.public_metadata?.timezone);
+      }
+      for (const clerkUserId of chunk) {
+        if (!returned.has(clerkUserId)) clerkReadFailed.add(clerkUserId);
+      }
+    } catch {
+      for (const clerkUserId of chunk) clerkReadFailed.add(clerkUserId);
+    }
+  }
+  for (const clerkUserId of memberIds) {
     if (Date.now() >= args.deadlineMs || recovered >= (args.cap ?? TTO_GENERATE_ALL_CHUNK_USER_CAP)) break;
+    if (!prefs.ok) break;
+    const read = preferenceByUser.get(clerkUserId);
+    if (!read?.ok) continue;
     const datesForMember = new Set<string>();
     for (const batch of batches) {
       for (const occurrence of batch.occurrences) {
         if (occurrence.clerkUserId === clerkUserId) datesForMember.add(occurrence.memberLocalDate);
       }
     }
+    const explicitZone = read.row?.schedule_timezone?.trim() ?? "";
+    const authoritative = authoritativeSchedulingTimezone({
+      scheduleTimezone: explicitZone || null,
+      clerkTimezone: clerkTimezoneByUser.get(clerkUserId),
+      clerkReadOk: explicitZone.length > 0 || !clerkReadFailed.has(clerkUserId),
+      audienceTimezone: audienceByUser.get(clerkUserId) ?? null,
+      audienceUnreadable,
+    });
+    if (!authoritative) continue;
+    const preference = preferenceReadFromRow(read);
     for (const memberLocalDate of datesForMember) {
       if (recovered >= (args.cap ?? TTO_GENERATE_ALL_CHUNK_USER_CAP)) break;
-      const read = await readV2UserSmsCommsPreferences(clerkUserId);
-      if (!read.ok) continue;
-      const preference = preferenceReadFromRow(read);
-      let clerkTimezone: unknown = null;
-      const explicitZone = read.row?.schedule_timezone?.trim() ?? "";
-      if (!explicitZone) {
-        try {
-          const user = await getClerkUser(clerkUserId);
-          clerkTimezone = (user.public_metadata ?? {} as Record<string, unknown>).timezone;
-        } catch {
-          continue;
-        }
-      }
       const cadence = await cadenceDecisionForMemberDate({
         clerkUserId,
         read,
@@ -5670,8 +5764,9 @@ async function recoverAuthoritativeOccurrences(args: {
       if (cadence === "unresolved") continue;
       const resolved = resolveProactiveSchedule({
         preferenceRead: preference,
-        clerkTimezone,
-        audienceTimezone: null,
+        clerkTimezone: explicitZone ? null : clerkTimezoneByUser.get(clerkUserId),
+        audienceTimezone: audienceUnreadable ? null : audienceByUser.get(clerkUserId) ?? null,
+        audienceUnreadable,
         memberLocalDate,
         proactiveDeliveryAllowed: true,
         ...(cadence === "eligible"
@@ -5697,6 +5792,8 @@ async function recoverAuthoritativeOccurrences(args: {
         && occurrence.memberLocalDate === memberLocalDate
         && occurrence.state === "ineligible"
       );
+      const deliveryClosed = await memberLocalDeliveryClosed(clerkUserId, memberLocalDate);
+      if (deliveryClosed !== false) continue;
       if (ineligibleBatch && ineligibleOccurrence) {
         const { error: reopenError } = await supabaseServer.rpc("tto_generation_batch_patch", {
           p_batch_date: resolved.batchDate,
@@ -5743,6 +5840,14 @@ async function recoverAuthoritativeOccurrences(args: {
         return Number.isFinite(ends) && ends <= args.now.getTime();
       });
       if (!movedOrClosed) continue;
+      let windowClosed = false;
+      try {
+        windowClosed =
+          args.now.getTime() >= Date.parse(scheduledBatchWindowEndsAt(resolved.batchDate, resolved.owner));
+      } catch {
+        continue;
+      }
+      if (!windowClosed) continue;
       const ran = await runScheduledTtoGeneration({
         now: args.now,
         owner: resolved.owner,
@@ -5753,7 +5858,27 @@ async function recoverAuthoritativeOccurrences(args: {
         recoverSingleMember: true,
         timeBudgetMs: Math.max(0, args.deadlineMs - Date.now()),
       });
-      if (ran.ok) recovered += 1;
+      if (ran.ok) {
+        recovered += 1;
+        const slot = proactiveSendSlotForOwner(resolved.owner);
+        const destination = batches.find(
+          (batch) => batch.sendSlot === slot && batch.batchDate === resolved.batchDate
+        );
+        const created = ran.batch.occurrences.find(
+          (occurrence) =>
+            occurrence.clerkUserId === clerkUserId && occurrence.memberLocalDate === memberLocalDate
+        );
+        if (!destination) batches.push(ran.batch);
+        else if (
+          created &&
+          !destination.occurrences.some(
+            (occurrence) =>
+              occurrence.clerkUserId === clerkUserId && occurrence.memberLocalDate === memberLocalDate
+          )
+        ) {
+          destination.occurrences.push(created);
+        }
+      }
     }
   }
   recovered += await recoverMembersWithoutOccurrences({
@@ -5884,20 +6009,8 @@ async function recoverMembersWithoutOccurrences(args: {
       continue;
     }
     if (!windowClosed) continue;
-    const blockingDelivery = await supabaseServer
-      .from("sms_send_events")
-      .select("status, message_sid, metadata, day_key")
-      .eq("clerk_user_id", clerkUserId)
-      .in("send_slot", [SMS_DAILY_PRODUCTION_SEND_SLOT, SMS_DAILY_EVENING_PREVIEW_SEND_SLOT]);
-    if (blockingDelivery.error) continue;
-    const blocked = (blockingDelivery.data ?? []).some((event) => {
-      const metadata = event.metadata && typeof event.metadata === "object" ? event.metadata as Record<string, unknown> : {};
-      const applies = event.day_key === dateKey || metadata.member_local_date === dateKey;
-      const attempted = metadata.twilio_send_attempted === true || metadata.twilio_send_attempted === "true";
-      const sid = typeof event.message_sid === "string" && event.message_sid.trim().length > 0;
-      return applies && (sid || event.status === "sent" || attempted);
-    });
-    if (blocked) continue;
+    const deliveryClosed = await memberLocalDeliveryClosed(clerkUserId, dateKey);
+    if (deliveryClosed !== false) continue;
     const ran = await runScheduledTtoGeneration({
       now: args.now,
       owner: resolved.owner,

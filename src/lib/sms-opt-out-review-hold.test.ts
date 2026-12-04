@@ -34,12 +34,16 @@ const YES_EXAMPLES = [
   "I need to stop getting these messages.",
   "Please stop texting me.",
   "I don't want these messages anymore.",
-  "Don't send me these coaching texts anymore.",
+  "Stop all messages.",
+  "Unsubscribe me.",
 ];
 
 const NO_EXAMPLES = [
   "Stop asking me about workouts.",
   "Pause texts until Monday.",
+  "Pause my daily texts.",
+  "Don't send me these coaching texts anymore.",
+  "These texts are too much. Pause them until Monday.",
   "These texts are too much.",
   "Leave me alone.",
   "I need to stop eating junk food.",
@@ -52,7 +56,17 @@ describe("likely_all_proactive_sms_stop contract", () => {
   it("asks Sol the narrow question and lists the yes and no examples", () => {
     expect(appendix).toContain("likely_all_proactive_sms_stop: yes | no");
     expect(INBOUND_SOL_INTERPRETER_SYSTEM_PROMPT).toContain("likely_all_proactive_sms_stop");
-    expect(INBOUND_SOL_INTERPRETER_SYSTEM_PROMPT).toContain("When unsure, no");
+    expect(INBOUND_SOL_INTERPRETER_SYSTEM_PROMPT).toContain(
+      "If the request may withdraw SMS consent and it is unclear whether they mean scheduled texts or all SMS, yes."
+    );
+    expect(INBOUND_SOL_INTERPRETER_SYSTEM_PROMPT).toContain(
+      "A clear break from scheduled coaching texts is no, and text_schedule pause carries the indefinite or dated pause."
+    );
+    expect(INBOUND_SOL_INTERPRETER_SYSTEM_PROMPT).not.toContain("When unsure, no");
+    expect(appendix).toContain("Ordinary travel is not a time-zone change.");
+    expect(appendix).toContain("text_schedule_now.local_date");
+    expect(appendix).toContain("occurrence_local_date");
+    expect(appendix).toContain("measured from message_for.local_date");
     for (const sentence of YES_EXAMPLES) {
       expect(appendix).toContain(sentence);
     }

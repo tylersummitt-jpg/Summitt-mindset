@@ -156,6 +156,7 @@ DUAL MEANING (required capability):
 → goal_change.intent = saved_replace
 → candidate for 10:30
 These meanings MUST be allowed together. Do not drop saved replace because travel is present. Do not drop travel because a durable revise is present.
+A request about when scheduled texts arrive, pausing those texts, resuming them, or the time zone of those texts is not a Goal Change. Leave intent none unless the same message also changes a goal.
 
 EXISTING PENDING:
 If exactly one goal has a pending_operation, authoritative_pending names it.

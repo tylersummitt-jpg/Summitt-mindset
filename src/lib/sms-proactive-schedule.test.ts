@@ -921,6 +921,62 @@ describe("proactive schedule resolver", () => {
       expect(expiresAtDelivery.utcInstant).toBe("2026-01-14T12:00:00.000Z");
     });
 
+    it("treats local midnight as the start of the resume date, including a delivery before 7 AM", () => {
+      const early = scheduled(
+        base({
+          preferenceRead: {
+            ok: true,
+            row: row({
+              weekly_schedule: week(6 * 60),
+              schedule_timezone: "America/New_York",
+              pause_until: "2026-01-14T05:00:00.000Z",
+            }),
+          },
+        })
+      );
+      expect(early.utcInstant).toBe("2026-01-14T11:00:00.000Z");
+      const stillPaused = resolveProactiveSchedule(
+        base({
+          preferenceRead: {
+            ok: true,
+            row: row({
+              weekly_schedule: week(6 * 60),
+              schedule_timezone: "America/New_York",
+              pause_until: "2026-01-14T12:00:00.000Z",
+            }),
+          },
+        })
+      );
+      expect(stillPaused).toEqual({
+        kind: "unscheduled",
+        reason: "pause_until",
+        memberLocalDate: "2026-01-14",
+      });
+    });
+
+    it("does not deliver on a resume date whose weekday is off", () => {
+      const off = week(7 * 60);
+      off.wednesday = null;
+      expect(
+        resolveProactiveSchedule(
+          base({
+            preferenceRead: {
+              ok: true,
+              row: row({
+                weekly_schedule: off,
+                schedule_timezone: "America/New_York",
+                pause_until: "2026-01-14T05:00:00.000Z",
+              }),
+            },
+          })
+        )
+      ).toEqual({
+        kind: "unscheduled",
+        reason: "weekday_disabled",
+        memberLocalDate: "2026-01-14",
+      });
+    });
+
     it("evaluates a timed pause at the daylight-saving-adjusted instant", () => {
       const input = {
         memberLocalDate: "2026-03-08",

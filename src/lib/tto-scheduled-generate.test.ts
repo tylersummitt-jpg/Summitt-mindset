@@ -83,6 +83,7 @@ import {
   effectiveCoachingAskForDiscovery,
   MEMBER_CONVERSATION_READ_LIMIT,
   occurrenceRevalidationDisposition,
+  revalidatePendingOccurrence,
   orderReconsiderationWork,
   conversationHasUnconsideredMessage,
   reconsiderationInputsChanged,
@@ -6830,5 +6831,327 @@ describe("scheduled batch non_scheduled serialization", () => {
       machineNoSendReason: "intentional_space",
       metadata: machineMetadata,
     })).toEqual({ action: "silence", reason: "intentional_space" });
+  });
+});
+
+describe("pending occurrence revalidation", () => {
+  const now = new Date("2026-01-15T12:00:00.000Z");
+  const thursdayOnly = {
+    monday: null,
+    tuesday: null,
+    wednesday: null,
+    thursday: 480,
+    friday: null,
+    saturday: null,
+    sunday: null,
+  };
+
+  function preference(overrides: Record<string, unknown> = {}) {
+    return {
+      clerk_user_id: "user_a",
+      pause_until: null,
+      pause_reason_category: null,
+      cadence_override: null,
+      weekend_send_policy: null,
+      preferred_send_window: null,
+      preferred_local_hour: null,
+      source_message_sid: null,
+      resume_prompt_sent_at: null,
+      weekly_schedule: thursdayOnly,
+      schedule_timezone: "America/New_York",
+      pause_indefinite: false,
+      created_at: now.toISOString(),
+      updated_at: now.toISOString(),
+      ...overrides,
+    };
+  }
+
+  function loaded(row: ReturnType<typeof preference>) {
+    return {
+      preferenceRead: { ok: true as const, row },
+      commitmentRead: { ok: true as const, commitment: null },
+      clerkTimezone: "America/New_York",
+      clerkReadOk: true,
+      audienceTimezone: null,
+      audienceUnreadable: false,
+      historyByUser: new Map(),
+      sms: { ok: true as const, sendable: true as const, timezone: "America/New_York" },
+    };
+  }
+
+  function thursday(): ScheduledOccurrence {
+    return occurrence({
+      memberLocalDate: "2026-01-15",
+      utcInstant: "2026-01-15T13:00:00.000Z",
+      selectedLocalMinute: 480,
+      effectiveLocalMinute: 480,
+      timeZone: "America/New_York",
+    });
+  }
+
+  async function check(row: ReturnType<typeof preference>) {
+    return revalidatePendingOccurrence({
+      occurrence: thursday(),
+      owner: "morning",
+      batchDate: "2026-01-15",
+      now,
+      loaded: loaded(row),
+    });
+  }
+
+  it("keeps a pending text when the pause expires at local midnight", async () => {
+    await expect(check(preference({
+      pause_until: "2026-01-15T05:00:00.000Z",
+    }))).resolves.toEqual({ action: "ready" });
+  });
+
+  it("drops a 6 AM delivery when an older pause still expires at 7 AM", async () => {
+    const early = occurrence({
+      memberLocalDate: "2026-01-15",
+      utcInstant: "2026-01-15T11:00:00.000Z",
+      selectedLocalMinute: 360,
+      effectiveLocalMinute: 360,
+      timeZone: "America/New_York",
+    });
+    const sixAm = { ...thursdayOnly, thursday: 360 };
+    await expect(revalidatePendingOccurrence({
+      occurrence: early,
+      owner: "morning",
+      batchDate: "2026-01-15",
+      now: new Date("2026-01-15T10:30:00.000Z"),
+      loaded: loaded(preference({ weekly_schedule: sixAm, pause_until: "2026-01-15T12:00:00.000Z" })),
+    })).resolves.toEqual({ action: "ineligible", reason: "pause_until" });
+    await expect(revalidatePendingOccurrence({
+      occurrence: early,
+      owner: "morning",
+      batchDate: "2026-01-15",
+      now: new Date("2026-01-15T10:30:00.000Z"),
+      loaded: loaded(preference({ weekly_schedule: sixAm, pause_until: "2026-01-15T05:00:00.000Z" })),
+    })).resolves.toEqual({ action: "ready" });
+  });
+
+  it("stops an already pending Thursday when the member pauses", async () => {
+    await expect(check(preference({ pause_indefinite: true }))).resolves.toEqual({
+      action: "ineligible",
+      reason: "pause_indefinite",
+    });
+  });
+
+  it("stops delivery when Thursday is removed", async () => {
+    await expect(check(preference({
+      weekly_schedule: { ...thursdayOnly, thursday: null },
+    }))).resolves.toEqual({
+      action: "ineligible",
+      reason: "weekday_disabled",
+    });
+  });
+
+  it("moves the pending text to the saved delivery time", async () => {
+    await expect(check(preference({
+      weekly_schedule: { ...thursdayOnly, thursday: 540 },
+    }))).resolves.toMatchObject({
+      action: "rescheduled",
+      selectedLocalMinute: 540,
+      effectiveLocalMinute: 540,
+      timeZone: "America/New_York",
+      utcInstant: "2026-01-15T14:00:00.000Z",
+    });
+  });
+
+  it("moves the pending text when the saved time zone changes", async () => {
+    await expect(check(preference({ schedule_timezone: "America/Chicago" }))).resolves.toMatchObject({
+      action: "rescheduled",
+      selectedLocalMinute: 480,
+      timeZone: "America/Chicago",
+      utcInstant: "2026-01-15T14:00:00.000Z",
+    });
+  });
+
+  it("does not generate a paused pending occurrence", async () => {
+    let generated = false;
+    let stored: ScheduledBatchRecord | null = null;
+    const pending = thursday();
+    await executeScheduledBatch({
+      now,
+      batchDate: "2026-01-15",
+      owner: "morning",
+      trigger: "manual_schedule",
+      onlyClerkUserIds: ["user_a"],
+      onlyMemberLocalDate: "2026-01-15",
+      relevantMemberCount: 1,
+      discovered: [pending],
+      nonScheduled: [],
+      nowMs: () => now.getTime(),
+      deps: {
+        readBatch: async () => stored,
+        openBatch: async (proposed) => {
+          stored = { ...proposed, id: "opened", startedAt: now.toISOString() };
+          return stored;
+        },
+        patchBatch: async (patches) => {
+          if (stored == null) throw new Error("batch was not opened");
+          stored = {
+            ...stored,
+            occurrences: stored.occurrences.map((item) => {
+              const patch = patches.find(
+                (candidate) =>
+                  candidate.clerkUserId === item.clerkUserId &&
+                  candidate.memberLocalDate === item.memberLocalDate
+              );
+              return patch ? { ...item, ...patch } : item;
+            }),
+          };
+          return stored;
+        },
+        claim: async () => {
+          throw new Error("paused occurrence was claimed");
+        },
+        generate: async () => {
+          generated = true;
+          throw new Error("paused occurrence was generated");
+        },
+        revalidate: (item) =>
+          revalidatePendingOccurrence({
+            occurrence: item,
+            owner: "morning",
+            batchDate: "2026-01-15",
+            now,
+            loaded: loaded(preference({ pause_indefinite: true })),
+          }),
+      },
+    });
+    expect(generated).toBe(false);
+    expect(stored?.occurrences[0]?.state).toBe("ineligible");
+    expect(stored?.occurrences[0]?.detail).toBe("pause_indefinite");
+  });
+
+  async function countModelCalls(args: {
+    row: ReturnType<typeof preference>;
+    owner?: "morning" | "evening";
+    trigger?: "automatic_schedule" | "manual_schedule";
+    now?: Date;
+  }) {
+    let calls = 0;
+    const at = args.now ?? now;
+    const pending = thursday();
+    let stored: ScheduledBatchRecord | null = null;
+    await executeScheduledBatch({
+      now: at,
+      batchDate: "2026-01-15",
+      owner: args.owner ?? "morning",
+      trigger: args.trigger ?? "automatic_schedule",
+      onlyClerkUserIds: ["user_a"],
+      onlyMemberLocalDate: "2026-01-15",
+      relevantMemberCount: 1,
+      discovered: [pending],
+      nonScheduled: [],
+      nowMs: () => at.getTime(),
+      deps: {
+        readBatch: async () => stored,
+        openBatch: async (proposed) => {
+          stored = { ...proposed, id: "opened", startedAt: at.toISOString() };
+          return stored;
+        },
+        patchBatch: async (patches) => {
+          if (stored == null) throw new Error("batch was not opened");
+          stored = {
+            ...stored,
+            occurrences: stored.occurrences.map((item) => {
+              const patch = patches.find(
+                (candidate) =>
+                  candidate.clerkUserId === item.clerkUserId &&
+                  candidate.memberLocalDate === item.memberLocalDate
+              );
+              return patch ? { ...item, ...patch } : item;
+            }),
+          };
+          return stored;
+        },
+        claim: async () => ({ outcome: "claimed", generationId: "claim-1", reason: "new_claim" }),
+        generate: async () => {
+          calls += 1;
+          return {
+            outcome: "generated",
+            body: "Scheduled text",
+            generationId: "gen-1",
+            machineShouldSend: true,
+            machineNoSendReason: null,
+            error: null,
+          };
+        },
+        revalidate: (item) =>
+          revalidatePendingOccurrence({
+            occurrence: item,
+            owner: args.owner ?? "morning",
+            batchDate: "2026-01-15",
+            now: at,
+            loaded: loaded(args.row),
+          }),
+      },
+    });
+    return { calls, state: stored?.occurrences[0]?.state ?? null, detail: stored?.occurrences[0]?.detail ?? null };
+  }
+
+  it("makes no proactive model call for an indefinite pause, a covering dated pause, or a disabled day", async () => {
+    const off = {
+      monday: null, tuesday: null, wednesday: null, thursday: null,
+      friday: null, saturday: null, sunday: null,
+    };
+    const cases = [
+      preference({ pause_indefinite: true }),
+      preference({ pause_until: "2026-01-15T18:00:00.000Z" }),
+      preference({ weekly_schedule: { ...thursdayOnly, thursday: null } }),
+      preference({ weekly_schedule: off }),
+    ];
+    for (const row of cases) {
+      const morning = await countModelCalls({ row, owner: "morning" });
+      const evening = await countModelCalls({ row, owner: "evening", trigger: "manual_schedule" });
+      expect(morning.calls).toBe(0);
+      expect(evening.calls).toBe(0);
+      expect(morning.state).toBe("ineligible");
+    }
+    expect(occurrenceRevalidationDisposition({
+      action: "ineligible",
+      reason: "pause_indefinite",
+    })).toBe("skip_recoverable");
+    expect(occurrenceRevalidationDisposition({
+      action: "ineligible",
+      reason: "pause_until",
+    })).toBe("skip_recoverable");
+    expect(occurrenceRevalidationDisposition({
+      action: "ineligible",
+      reason: "weekday_disabled",
+    })).toBe("skip_recoverable");
+    const recovery = (row: ReturnType<typeof preference>) =>
+      resolveProactiveSchedule({
+        preferenceRead: { ok: true, row },
+        clerkTimezone: "America/New_York",
+        audienceTimezone: "America/New_York",
+        memberLocalDate: "2026-01-15",
+        proactiveDeliveryAllowed: true,
+      });
+    expect(recovery(preference({ pause_indefinite: true }))).toMatchObject({
+      kind: "unscheduled",
+      reason: "pause_indefinite",
+    });
+    expect(recovery(preference({ pause_until: "2026-01-15T18:00:00.000Z" }))).toMatchObject({
+      kind: "unscheduled",
+      reason: "pause_until",
+    });
+    expect(recovery(preference({
+      weekly_schedule: {
+        monday: null, tuesday: null, wednesday: null, thursday: null,
+        friday: null, saturday: null, sunday: null,
+      },
+    }))).toMatchObject({ kind: "unscheduled", reason: "weekday_disabled" });
+    expect(recovery(preference({ pause_until: "2026-01-15T12:30:00.000Z" })).kind).toBe("scheduled");
+  });
+
+  it("still generates when a dated pause ends before the delivery instant", async () => {
+    const result = await countModelCalls({
+      row: preference({ pause_until: "2026-01-15T12:30:00.000Z" }),
+    });
+    expect(result.calls).toBe(1);
+    expect(result.state).toBe("generated");
   });
 });
