@@ -65,7 +65,7 @@ export default function SupportPage() {
         <h2 className="text-xl font-semibold">Account deletion</h2>
         <p className="text-base leading-7 text-[var(--muted)]">
           Signed-in members can delete their account in the app from Account →
-          Danger zone → Delete account. Members without an active membership can
+          Membership → Danger zone → Delete account. Members without an active membership can
           start the same flow from the Membership required screen. Canceling
           membership alone is different from deleting your account. For full
           details, see our{" "}

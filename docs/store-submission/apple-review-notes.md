@@ -37,7 +37,7 @@ Open Film Room. Open a lesson and play the video (authorized Vimeo content).
 
 ACCOUNT DELETION
 Account deletion is available in-app:
-• Account (/user) → Danger zone → Delete account
+• Account (/user) → Membership → Danger zone → Delete account
 • Also discoverable on the Membership required screen for inactive accounts
 Public instructions: https://summittmindset.com/data-deletion
 Please do not complete deletion on the shared reviewer account. Deletion does not require an active paid subscription.

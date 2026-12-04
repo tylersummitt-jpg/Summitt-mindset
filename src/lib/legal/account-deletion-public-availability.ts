@@ -39,10 +39,10 @@ export function getAccountDeletionPublicAvailability(
       inAppAvailable: true,
       statusHeading: "How to delete your account in the app",
       statusBody:
-        "Signed-in members can open Account, select Delete account in the Danger zone, confirm by typing DELETE, and re-verify their identity. Inactive or new app users without an active membership can start the same deletion flow directly from the Membership required screen. Deletion is permanent and is processed after you submit the request — it may take time to finish. Support remains available if you need help.",
+        "Signed-in members can open Account, open Membership, and select Delete account in the Danger zone, confirm by typing DELETE, and re-verify their identity. Inactive or new app users without an active membership can start the same deletion flow directly from the Membership required screen. Deletion is permanent and is processed after you submit the request — it may take time to finish. Support remains available if you need help.",
       howToDeleteHeading: "In-app deletion",
       howToDeleteBody:
-        "While signed in: use Account → Danger zone → Delete account, or Delete account on the Membership required screen if you do not have an active membership. Canceling membership alone is different from deleting your account. Limited legally required records may remain after deletion. Email Support@SummittMindset.com if you need assistance.",
+        "While signed in: use Account → Membership → Danger zone → Delete account, or Delete account on the Membership required screen if you do not have an active membership. Canceling membership alone is different from deleting your account. Limited legally required records may remain after deletion. Email Support@SummittMindset.com if you need assistance.",
     };
   }
 
@@ -53,6 +53,6 @@ export function getAccountDeletionPublicAvailability(
       "In-app account deletion is being finalized for public availability. The Delete account control is not shown to every member yet. If you need your account deleted before in-app activation is complete, email Support@SummittMindset.com and we will help you.",
     howToDeleteHeading: "How to request deletion today",
     howToDeleteBody:
-      "Email Support@SummittMindset.com from the address on your account. When public in-app deletion is activated, signed-in members will also be able to start deletion from Account → Danger zone → Delete account, and inactive app users from the Membership required screen.",
+      "Email Support@SummittMindset.com from the address on your account. When public in-app deletion is activated, signed-in members will also be able to start deletion from Account → Membership → Danger zone → Delete account, and inactive app users from the Membership required screen.",
   };
 }

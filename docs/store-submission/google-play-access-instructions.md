@@ -39,7 +39,7 @@ HOW TO REACH CORE FUNCTIONALITY
 5. Account — open Account (/user) for settings and legal links.
 
 ACCOUNT DELETION
-• In-app: Account → Danger zone → Delete account
+• In-app: Account → Membership → Danger zone → Delete account
 • Also discoverable on the Membership required screen for inactive accounts
 • Public URL: https://summittmindset.com/data-deletion
 Please do not complete deletion on the shared reviewer account.

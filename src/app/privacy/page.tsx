@@ -460,7 +460,7 @@ export default function PrivacyPage() {
           canceled through Apple.
         </p>
         <p className="text-base leading-7 text-[var(--muted)]">
-          Signed-in members can open Account, select Delete account in the
+          Signed-in members can open Account, open Membership, and select Delete account in the
           Danger zone, confirm by typing DELETE, and re-verify their identity.
           Inactive or new app users without an active membership can start the
           same deletion flow from the Membership required screen. Deletion is

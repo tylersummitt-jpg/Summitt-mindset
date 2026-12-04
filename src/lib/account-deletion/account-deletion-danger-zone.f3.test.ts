@@ -235,12 +235,17 @@ describe("APP-041F3 placement / reachability source proofs", () => {
     const zone = readFileSync(ZONE, "utf8");
     const helpers = readFileSync(HELPERS, "utf8");
 
-    const membershipIdx = client.indexOf("ManageMembershipButton");
+    const membershipIdx = client.indexOf("<ManageMembershipButton");
     const profileIdx = client.indexOf("<UserProfile");
     const slotIdx = client.indexOf("account-danger-zone-slot");
+    const membershipHeading = client.indexOf('title="Membership"');
     expect(membershipIdx).toBeGreaterThan(-1);
-    expect(profileIdx).toBeGreaterThan(membershipIdx);
-    expect(slotIdx).toBeGreaterThan(profileIdx);
+    expect(profileIdx).toBeGreaterThan(-1);
+    expect(membershipHeading).toBeGreaterThan(profileIdx);
+    expect(membershipIdx).toBeGreaterThan(membershipHeading);
+    expect(slotIdx).toBeGreaterThan(membershipIdx);
+    expect(client).toContain("Manage your membership, billing, or delete your account.");
+    expect(client).toContain("Manage your Summitt Mindset membership.");
 
     expect(helpers).toContain(ACCOUNT_DELETION_DANGER_ZONE_HEADING);
     expect(helpers).toContain(ACCOUNT_DELETION_DANGER_ZONE_SUPPORT);
