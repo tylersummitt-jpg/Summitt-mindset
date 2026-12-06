@@ -88,97 +88,51 @@ export async function POST(req: Request) {
     }
 
     const { title, behavior, success } = parsed;
-    const nowIso = new Date().toISOString();
 
-    const { data: activeRow, error: activeErr } = await supabaseServer
-      .from("v2_commitment")
-      .select("id, behavior_statement, source")
-      .eq("clerk_user_id", userId)
-      .eq("status", "active")
-      .maybeSingle();
-
-    if (activeErr) {
-      console.error("[v2/cutover/commitment] active select failed", activeErr);
-      return NextResponse.json({ ok: false, error: "Database error" }, { status: 500 });
-    }
-
-    let commitmentId: string;
-
-    if (activeRow?.id) {
-      const existingBeh =
-        typeof activeRow.behavior_statement === "string" ? activeRow.behavior_statement.trim() : "";
-      if (existingBeh.length > 0) {
-        return NextResponse.json({ ok: false, error: "already_fully_on_v2" }, { status: 409 });
-      }
-
-      const { error: updErr } = await supabaseServer
-        .from("v2_commitment")
-        .update({
-          title,
-          behavior_statement: behavior,
-          success_criteria: success,
-          updated_at: nowIso,
-          source: "cutover_v1",
-        })
-        .eq("id", activeRow.id)
-        .eq("clerk_user_id", userId)
-        .eq("status", "active");
-
-      if (updErr) {
-        console.error("[v2/cutover/commitment] active update failed", updErr);
-        return NextResponse.json({ ok: false, error: "Failed to update commitment" }, { status: 500 });
-      }
-
-      commitmentId = String(activeRow.id);
-    } else {
-      const { data: inserted, error: insErr } = await supabaseServer
-        .from("v2_commitment")
-        .insert({
-          clerk_user_id: userId,
-          status: "active",
-          title,
-          commitment_type: "accountability",
-          behavior_statement: behavior,
-          success_criteria: success,
-          cadence_kind: "daily",
-          tone_preference: null,
-          reachability_window: {},
-          source: "cutover_v1",
-          accountability_phase: "active_accountability",
-        })
-        .select("id")
-        .maybeSingle();
-
-      if (insErr || !inserted?.id) {
-        console.error("[v2/cutover/commitment] insert failed", insErr);
-        return NextResponse.json({ ok: false, error: "Failed to create commitment" }, { status: 500 });
-      }
-
-      commitmentId = String(inserted.id);
-    }
-
-    const idempotencyKey = `cutover_commitment_activated:${commitmentId}`;
-    const { error: evErr } = await supabaseServer.from("v2_commitment_event").insert({
-      commitment_id: commitmentId,
-      clerk_user_id: userId,
-      event_type: "activated",
-      source: "cutover_v1",
-      payload_json: {
-        source: "legacy_cutover",
-        action: "commitment_created_or_repaired",
-      },
-      idempotency_key: idempotencyKey,
+    const { data, error } = await supabaseServer.rpc("v2_write_initial_cutover_goal", {
+      p_operation: "cutover_establish",
+      p_clerk_user_id: userId,
+      p_title: title,
+      p_behavior_statement: behavior,
+      p_success_criteria: success,
     });
 
-    if (evErr) {
-      const code = (evErr as { code?: string }).code;
-      if (code !== "23505") {
-        console.error("[v2/cutover/commitment] event insert failed", evErr);
-        return NextResponse.json({ ok: false, error: "Failed to record commitment event" }, { status: 500 });
-      }
+    if (error) {
+      console.error("[v2/cutover/commitment] initial goal write failed", error);
+      return NextResponse.json({ ok: false, error: "Failed to create commitment" }, { status: 500 });
     }
 
-    return NextResponse.json({ ok: true, commitmentId });
+    const row = (Array.isArray(data) ? data[0] : data) as
+      | { outcome?: string; commitment_id?: string | null }
+      | null;
+    const outcome = typeof row?.outcome === "string" ? row.outcome : "";
+    const commitmentId =
+      typeof row?.commitment_id === "string" && row.commitment_id.length > 0
+        ? row.commitment_id
+        : "";
+
+    if ((outcome === "inserted" || outcome === "repaired") && commitmentId) {
+      return NextResponse.json({ ok: true, commitmentId });
+    }
+
+    if (outcome === "already_active") {
+      return NextResponse.json({ ok: false, error: "already_fully_on_v2" }, { status: 409 });
+    }
+
+    if (outcome === "ambiguous_active") {
+      return NextResponse.json({ ok: false, error: "ambiguous_active_goals" }, { status: 409 });
+    }
+
+    if (outcome === "account_deletion_blocked") {
+      return NextResponse.json({ ok: false, error: "account_deletion_blocked" }, { status: 409 });
+    }
+
+    if (outcome === "invalid_input") {
+      return NextResponse.json({ ok: false, error: "Invalid commitment" }, { status: 400 });
+    }
+
+    console.error("[v2/cutover/commitment] unexpected initial goal outcome", outcome);
+    return NextResponse.json({ ok: false, error: "Failed to create commitment" }, { status: 500 });
   } catch (err) {
     console.error("[v2/cutover/commitment]", err);
     return NextResponse.json({ ok: false, error: "Server error" }, { status: 500 });

@@ -9,7 +9,50 @@ import { readActiveGoals } from "@/lib/v2-goal-operations";
 import { resolveUserFullyOnV2ForCutoverMessaging } from "@/lib/v2-cutover-gates";
 
 const MIN_BEHAVIOR_CHARS = 10;
-const BACKFILL_SOURCE = "cutover_backfill_v1";
+
+type InitialGoalWriteRow = {
+  outcome?: string;
+  commitment_id?: string | null;
+};
+
+async function writeInitialCutoverGoal(args: {
+  operation:
+    | "backfill_activate_proposed"
+    | "backfill_insert"
+    | "backfill_repair_empty";
+  clerkUserId: string;
+  commitmentId?: string | null;
+  title?: string | null;
+  behavior?: string | null;
+  successCriteria?: string | null;
+  supersedesCommitmentId?: string | null;
+  evolutionKind?: string | null;
+  evolutionReasonCode?: string | null;
+  evolutionNotes?: string | null;
+}): Promise<{ ok: true; outcome: string; commitmentId: string | null } | { ok: false; error: string }> {
+  const { data, error } = await supabaseServer.rpc("v2_write_initial_cutover_goal", {
+    p_operation: args.operation,
+    p_clerk_user_id: args.clerkUserId,
+    p_commitment_id: args.commitmentId ?? null,
+    p_title: args.title ?? null,
+    p_behavior_statement: args.behavior ?? null,
+    p_success_criteria: args.successCriteria ?? null,
+    p_supersedes_commitment_id: args.supersedesCommitmentId ?? null,
+    p_evolution_kind: args.evolutionKind ?? null,
+    p_evolution_reason_code: args.evolutionReasonCode ?? null,
+    p_evolution_notes: args.evolutionNotes ?? null,
+  });
+  if (error) return { ok: false, error: error.message };
+  const row = (Array.isArray(data) ? data[0] : data) as InitialGoalWriteRow | null;
+  if (!row || typeof row.outcome !== "string" || row.outcome.length === 0) {
+    return { ok: false, error: "initial_goal_write_failed" };
+  }
+  const commitmentId =
+    typeof row.commitment_id === "string" && row.commitment_id.length > 0
+      ? row.commitment_id
+      : null;
+  return { ok: true, outcome: row.outcome, commitmentId };
+}
 
 export type CutoverReadinessPrimary =
   | "fully_on_v2"
@@ -54,8 +97,34 @@ export type CutoverBackfillAction =
   | "repaired_active_behavior"
   | "inserted_active_from_prior_v2"
   | "inserted_active_from_profile"
+  | "already_active_noop"
   | "skipped_already_fully_on_v2"
   | "manual_no_action";
+
+export type InitialGoalWriteIntent =
+  | "activated_proposed"
+  | "inserted_active_from_prior_v2"
+  | "inserted_active_from_profile";
+
+/** Map an initial-goal RPC outcome onto the existing operator action. */
+export function reportInitialGoalWrite(
+  intended: InitialGoalWriteIntent,
+  outcome: string
+): { action: CutoverBackfillAction; wrote: boolean } {
+  if (outcome === "already_active") {
+    return { action: "already_active_noop", wrote: false };
+  }
+  if (outcome === "dry_run") {
+    return { action: intended, wrote: false };
+  }
+  if (intended === "activated_proposed" && outcome === "activated") {
+    return { action: intended, wrote: true };
+  }
+  if (intended !== "activated_proposed" && outcome === "inserted") {
+    return { action: intended, wrote: true };
+  }
+  return { action: "manual_no_action", wrote: false };
+}
 
 export type CutoverBackfillResultRow = CutoverReadinessRow & {
   action: CutoverBackfillAction;
@@ -318,53 +387,30 @@ async function activateProposedCommitment(
   clerkUserId: string,
   proposedId: string,
   dryRun: boolean
-): Promise<{ ok: boolean; error?: string }> {
-  if (dryRun) return { ok: true };
+): Promise<
+  | { ok: true; outcome: "activated" | "already_active" | "dry_run"; commitmentId: string | null }
+  | { ok: false; error: string }
+> {
+  if (dryRun) return { ok: true, outcome: "dry_run", commitmentId: proposedId };
 
-  const existing = await readActiveGoals(clerkUserId);
-  if (!existing.ok) return { ok: false, error: "goal_read_failed" };
-  if (existing.goals.length > 1) return { ok: false, error: "multiple_active_goals" };
-  if (existing.goals.length === 1) return { ok: true };
-
-  const nowIso = new Date().toISOString();
-  const { data: activatedRow, error: actErr } = await supabaseServer
-    .from("v2_commitment")
-    .update({
-      status: "active",
-      started_at: nowIso,
-      updated_at: nowIso,
-    })
-    .eq("id", proposedId)
-    .eq("status", "proposed")
-    .eq("clerk_user_id", clerkUserId)
-    .select("id")
-    .maybeSingle();
-
-  if (actErr) {
-    return { ok: false, error: actErr.message };
-  }
-  if (!activatedRow?.id) {
-    const recovered = await getActiveCommitment(clerkUserId);
-    if (recovered?.behavior_statement?.trim()) {
-      return { ok: true };
-    }
-    return { ok: false, error: "activate_no_proposed_row_matched" };
-  }
-
-  const { error: evErr } = await supabaseServer.from("v2_commitment_event").insert({
-    commitment_id: proposedId,
-    clerk_user_id: clerkUserId,
-    event_type: "activated",
-    source: BACKFILL_SOURCE,
-    payload_json: {},
-    idempotency_key: `cutover_backfill_activated:${proposedId}`,
+  const wrote = await writeInitialCutoverGoal({
+    operation: "backfill_activate_proposed",
+    clerkUserId,
+    commitmentId: proposedId,
   });
-
-  if (evErr && (evErr as { code?: string }).code !== "23505") {
-    return { ok: false, error: evErr.message };
+  if (!wrote.ok) return wrote;
+  if (wrote.outcome === "activated" && wrote.commitmentId) {
+    return { ok: true, outcome: "activated", commitmentId: wrote.commitmentId };
   }
-
-  return { ok: true };
+  if (wrote.outcome === "already_active" && wrote.commitmentId) {
+    return { ok: true, outcome: "already_active", commitmentId: wrote.commitmentId };
+  }
+  if (wrote.outcome === "ambiguous_active") return { ok: false, error: "multiple_active_goals" };
+  if (wrote.outcome === "not_found") return { ok: false, error: "activate_no_proposed_row_matched" };
+  if (wrote.outcome === "account_deletion_blocked") {
+    return { ok: false, error: "account_deletion_blocked" };
+  }
+  return { ok: false, error: wrote.outcome };
 }
 
 async function repairActiveBehavior(
@@ -375,30 +421,20 @@ async function repairActiveBehavior(
 ): Promise<{ ok: boolean; error?: string }> {
   if (dryRun) return { ok: true };
 
-  const { data: row, error: selErr } = await supabaseServer
-    .from("v2_commitment")
-    .select("id, behavior_statement")
-    .eq("id", commitmentId)
-    .eq("clerk_user_id", clerkUserId)
-    .eq("status", "active")
-    .maybeSingle();
-
-  if (selErr || !row?.id) return { ok: false, error: selErr?.message ?? "active_row_missing" };
-  const cur = typeof row.behavior_statement === "string" ? row.behavior_statement.trim() : "";
-  if (cur.length > 0) return { ok: true };
-
-  const { error: upErr } = await supabaseServer
-    .from("v2_commitment")
-    .update({
-      behavior_statement: newBehavior.trim().slice(0, 4000),
-      updated_at: new Date().toISOString(),
-    })
-    .eq("id", commitmentId)
-    .eq("clerk_user_id", clerkUserId)
-    .eq("status", "active");
-
-  if (upErr) return { ok: false, error: upErr.message };
-  return { ok: true };
+  const wrote = await writeInitialCutoverGoal({
+    operation: "backfill_repair_empty",
+    clerkUserId,
+    commitmentId,
+    behavior: newBehavior,
+  });
+  if (!wrote.ok) return wrote;
+  if (wrote.outcome === "repaired" || wrote.outcome === "already_filled") return { ok: true };
+  if (wrote.outcome === "not_found") return { ok: false, error: "active_row_missing" };
+  if (wrote.outcome === "ambiguous_active") return { ok: false, error: "multiple_active_goals" };
+  if (wrote.outcome === "account_deletion_blocked") {
+    return { ok: false, error: "account_deletion_blocked" };
+  }
+  return { ok: false, error: wrote.outcome };
 }
 
 async function insertActiveFromTexts(args: {
@@ -411,68 +447,37 @@ async function insertActiveFromTexts(args: {
   evolution_reason_code?: string | null;
   evolution_notes?: string | null;
   dryRun: boolean;
-}): Promise<{ ok: boolean; commitmentId?: string; error?: string }> {
+}): Promise<
+  | { ok: true; outcome: "inserted" | "already_active" | "dry_run"; commitmentId: string | null }
+  | { ok: false; error: string }
+> {
   if (args.dryRun) {
-    return { ok: true, commitmentId: undefined };
+    return { ok: true, outcome: "dry_run", commitmentId: null };
   }
 
-  const still = await readActiveGoals(args.clerkUserId);
-  if (!still.ok) return { ok: false, error: "goal_read_failed" };
-  if (still.goals.length > 1) return { ok: false, error: "multiple_active_goals" };
-  if (still.goals.length === 1) {
-    return { ok: true, commitmentId: still.goals[0]!.id };
-  }
-
-  const nowIso = new Date().toISOString();
-  const { data: ins, error: insErr } = await supabaseServer
-    .from("v2_commitment")
-    .insert({
-      clerk_user_id: args.clerkUserId,
-      status: "active",
-      title: args.title.slice(0, 200),
-      commitment_type: "accountability",
-      behavior_statement: args.behavior.trim().slice(0, 4000),
-      success_criteria: args.success_criteria,
-      cadence_kind: "daily",
-      tone_preference: null,
-      reachability_window: {},
-      source: BACKFILL_SOURCE,
-      supersedes_commitment_id: args.supersedes_commitment_id ?? null,
-      evolution_kind: args.evolution_kind ?? null,
-      evolution_reason_code: args.evolution_reason_code ?? null,
-      evolution_notes: args.evolution_notes ?? null,
-      started_at: nowIso,
-      updated_at: nowIso,
-    })
-    .select("id")
-    .maybeSingle();
-
-  if (insErr || !ins?.id) {
-    return { ok: false, error: insErr?.message ?? "insert_failed" };
-  }
-
-  const id = String(ins.id);
-  const baseKey = `cutover_backfill:${id}`;
-
-  await supabaseServer.from("v2_commitment_event").insert({
-    commitment_id: id,
-    clerk_user_id: args.clerkUserId,
-    event_type: "created",
-    source: BACKFILL_SOURCE,
-    payload_json: {},
-    idempotency_key: `${baseKey}:created`,
+  const wrote = await writeInitialCutoverGoal({
+    operation: "backfill_insert",
+    clerkUserId: args.clerkUserId,
+    title: args.title,
+    behavior: args.behavior,
+    successCriteria: args.success_criteria,
+    supersedesCommitmentId: args.supersedes_commitment_id,
+    evolutionKind: args.evolution_kind,
+    evolutionReasonCode: args.evolution_reason_code,
+    evolutionNotes: args.evolution_notes,
   });
-
-  await supabaseServer.from("v2_commitment_event").insert({
-    commitment_id: id,
-    clerk_user_id: args.clerkUserId,
-    event_type: "activated",
-    source: BACKFILL_SOURCE,
-    payload_json: {},
-    idempotency_key: `${baseKey}:activated`,
-  });
-
-  return { ok: true, commitmentId: id };
+  if (!wrote.ok) return { ok: false, error: wrote.error };
+  if (wrote.outcome === "inserted" && wrote.commitmentId) {
+    return { ok: true, outcome: "inserted", commitmentId: wrote.commitmentId };
+  }
+  if (wrote.outcome === "already_active" && wrote.commitmentId) {
+    return { ok: true, outcome: "already_active", commitmentId: wrote.commitmentId };
+  }
+  if (wrote.outcome === "ambiguous_active") return { ok: false, error: "multiple_active_goals" };
+  if (wrote.outcome === "account_deletion_blocked") {
+    return { ok: false, error: "account_deletion_blocked" };
+  }
+  return { ok: false, error: wrote.outcome || "insert_failed" };
 }
 
 export async function runCutoverBackfillPass(args: {
@@ -533,8 +538,13 @@ export async function runCutoverBackfillPass(args: {
           args.dryRun
         );
         if (r.ok) {
-          action = "activated_proposed";
-          commitment_id_touched = readiness.proposed_commitment_id;
+          const report = reportInitialGoalWrite("activated_proposed", r.outcome);
+          action = report.action;
+          if (report.action === "already_active_noop") {
+            commitment_id_touched = r.commitmentId;
+          } else if (report.wrote || args.dryRun) {
+            commitment_id_touched = r.commitmentId ?? readiness.proposed_commitment_id;
+          }
         } else {
           error_message = r.error ?? "activate_failed";
         }
@@ -552,8 +562,11 @@ export async function runCutoverBackfillPass(args: {
             dryRun: args.dryRun,
           });
           if (ins.ok) {
-            action = "inserted_active_from_prior_v2";
-            commitment_id_touched = ins.commitmentId ?? null;
+            const report = reportInitialGoalWrite("inserted_active_from_prior_v2", ins.outcome);
+            action = report.action;
+            if (report.action === "already_active_noop" || report.wrote) {
+              commitment_id_touched = ins.commitmentId;
+            }
           } else {
             error_message = ins.error ?? "insert_failed";
           }
@@ -573,8 +586,11 @@ export async function runCutoverBackfillPass(args: {
             dryRun: args.dryRun,
           });
           if (ins.ok) {
-            action = "inserted_active_from_profile";
-            commitment_id_touched = ins.commitmentId ?? null;
+            const report = reportInitialGoalWrite("inserted_active_from_profile", ins.outcome);
+            action = report.action;
+            if (report.action === "already_active_noop" || report.wrote) {
+              commitment_id_touched = ins.commitmentId;
+            }
           } else {
             error_message = ins.error ?? "insert_failed";
           }
