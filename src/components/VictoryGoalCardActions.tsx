@@ -65,6 +65,7 @@ export function VictoryGoalCardActions({
   atCap?: boolean;
 }) {
   const reportIds = useRef<Record<string, string>>({});
+  const reportOccurredAt = useRef<Record<string, string>>({});
   const manageId = useRef(newRequestId());
   const [busy, setBusy] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
@@ -72,9 +73,15 @@ export function VictoryGoalCardActions({
   const [chooser, setChooser] = useState(false);
   const [outgoingId, setOutgoingId] = useState("");
 
-  function reportId(kind: string): string {
-    if (!reportIds.current[kind]) reportIds.current[kind] = newRequestId();
-    return reportIds.current[kind];
+  function reportOperation(kind: string): { id: string; occurredAt: string } {
+    if (!reportIds.current[kind]) {
+      reportIds.current[kind] = newRequestId();
+      reportOccurredAt.current[kind] = new Date().toISOString();
+    }
+    return {
+      id: reportIds.current[kind],
+      occurredAt: reportOccurredAt.current[kind],
+    };
   }
 
   async function report(kind: "goal_win" | "missed" | "partial") {
@@ -82,6 +89,7 @@ export function VictoryGoalCardActions({
     setBusy(kind);
     setNote(null);
     try {
+      const operation = reportOperation(kind);
       const res = await fetch("/api/v2/goals/report", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -89,7 +97,8 @@ export function VictoryGoalCardActions({
         body: JSON.stringify({
           kind,
           commitmentId: goal.id,
-          accomplishmentId: reportId(kind),
+          accomplishmentId: operation.id,
+          operationOccurredAt: operation.occurredAt,
         }),
       });
       const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string; result?: string };
@@ -99,6 +108,7 @@ export function VictoryGoalCardActions({
         return;
       }
       delete reportIds.current[kind];
+      delete reportOccurredAt.current[kind];
       setNoteOk(true);
       setNote(
         data.result === "goal_win"

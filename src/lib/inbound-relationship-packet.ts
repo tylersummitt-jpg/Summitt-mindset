@@ -16,6 +16,7 @@ import {
   MORNING_TTO_THREAD_MAX_MESSAGES,
 } from "@/lib/sms-recent-exact-thread-72h";
 import { getDateKeyInTimezone, formatLocalHourMinute, resolveUserTimezone } from "@/lib/timezone";
+import { accomplishmentCalendarDay } from "@/lib/v2-victory-room-progress";
 import { readStoredObjective } from "@/lib/v2-goal-objective";
 import { weekdayLongFromLocalDayKey } from "@/lib/morning-tto-relationship-packet";
 import { loadActiveFutureContext, type FutureContextView } from "@/lib/future-context";
@@ -505,7 +506,7 @@ export async function loadInboundRelationshipPacket(args: {
 
   const { data: recentWinRows, error: recentWinError } = await supabaseServer
     .from("v2_win")
-    .select("id, commitment_id, occurred_at, action_fact, display_title, win_kind")
+    .select("id, commitment_id, occurred_at, occurred_local_date, occurred_time_known, action_fact, display_title, win_kind")
     .eq("clerk_user_id", args.clerkUserId)
     .eq("status", "active")
     .order("occurred_at", { ascending: false })
@@ -604,7 +605,14 @@ export async function loadInboundRelationshipPacket(args: {
       (typeof row.action_fact === "string" && row.action_fact.trim()) ||
       (typeof row.display_title === "string" && row.display_title.trim()) ||
       "";
-    const occurred = typeof row.occurred_at === "string" ? row.occurred_at.slice(0, 10) : "";
+    const occurred =
+      accomplishmentCalendarDay({
+        occurredAt: typeof row.occurred_at === "string" ? row.occurred_at : null,
+        occurredLocalDate: row.occurred_local_date,
+        occurredTimeKnown: row.occurred_time_known !== false,
+        timeZone: tz,
+        timestampFallback: "known_time_only",
+      }) ?? "";
     return {
       win_id: String(row.id),
       goal_id: typeof row.commitment_id === "string" ? row.commitment_id : null,

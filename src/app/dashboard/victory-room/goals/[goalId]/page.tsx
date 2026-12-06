@@ -18,6 +18,7 @@ import { buildEditWinHref } from "@/lib/v2-win-edit-origin";
 import {
   countActiveGoalWinsForCommitments,
   loadPublicGoalWinsForCommitment,
+  victoryCardDateInstant,
 } from "@/lib/v2-win-public-read";
 import { resolveUserTimezone } from "@/lib/timezone";
 
@@ -85,7 +86,7 @@ export default async function GoalWinsPage({ params }: PageProps) {
                 key={win.id}
                 displayTitle={win.displayTitle}
                 displayBody={win.displayBody}
-                dateLabel={formatVictoryRoomDate(win.occurredAt, timeZone)}
+                dateLabel={formatVictoryRoomDate(victoryCardDateInstant(win), timeZone)}
                 supportingQuote={win.supportingQuote}
                 celebrationAppropriate={win.celebrationAppropriate}
                 winKind={win.winKind}

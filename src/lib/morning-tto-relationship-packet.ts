@@ -12,6 +12,7 @@ import {
 } from "@/lib/sms-recent-exact-thread-72h";
 import { requireTylerTextOverviewDraftDayKey } from "@/lib/tyler-text-overview-draft-day-key";
 import { getDateKeyInTimezone, resolveUserTimezone } from "@/lib/timezone";
+import { accomplishmentCalendarDay } from "@/lib/v2-victory-room-progress";
 import { hashSmsSnippet } from "@/lib/v2-human-visible-sms/validate-human-visible-sms";
 import { formatLaneWindowStartHhMm } from "@/lib/daily-sms-scheduling";
 import { buildAuthoritativeActiveOverlaySnapshot } from "@/lib/sol-goal-change-temporary-revert";
@@ -571,11 +572,12 @@ function pendingGoalChangeFromCommitment(
 
 async function recentAccomplishmentsForGoal(
   clerkUserId: string,
-  goalId: string
+  goalId: string,
+  timeZone: string
 ): Promise<{ ok: true; wins: ProactiveGoalAccomplishment[] } | { ok: false; error: string }> {
   const { data, error } = await supabaseServer
     .from("v2_win")
-    .select("id, occurred_at, action_fact, display_title")
+    .select("id, occurred_at, occurred_local_date, occurred_time_known, action_fact, display_title")
     .eq("clerk_user_id", clerkUserId)
     .eq("commitment_id", goalId)
     .eq("status", "active")
@@ -591,7 +593,14 @@ async function recentAccomplishmentsForGoal(
       (typeof row.action_fact === "string" && row.action_fact.trim()) ||
       (typeof row.display_title === "string" && row.display_title.trim()) ||
       "";
-    const occurred = typeof row.occurred_at === "string" ? row.occurred_at.slice(0, 10) : "";
+    const occurred =
+      accomplishmentCalendarDay({
+        occurredAt: typeof row.occurred_at === "string" ? row.occurred_at : null,
+        occurredLocalDate: row.occurred_local_date,
+        occurredTimeKnown: row.occurred_time_known !== false,
+        timeZone,
+        timestampFallback: "known_time_only",
+      }) ?? "";
     wins.push({ win_id: winId, occurred_on: occurred, grounded: grounded.slice(0, 180) });
   }
   return { ok: true, wins };
@@ -653,7 +662,7 @@ async function proactiveGoalFromCommitment(args: {
   timezone: string;
 }): Promise<{ ok: true; goal: ProactiveCoachedGoal } | { ok: false; error: string }> {
   const [wins, outcomes, question] = await Promise.all([
-    recentAccomplishmentsForGoal(args.clerkUserId, args.commitment.id),
+    recentAccomplishmentsForGoal(args.clerkUserId, args.commitment.id, args.timezone),
     recentOutcomesForGoal(args.commitment.id),
     outstandingQuestionForGoal(args.commitment.id),
   ]);

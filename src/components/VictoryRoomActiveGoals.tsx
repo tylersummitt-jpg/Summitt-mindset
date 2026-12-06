@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { refreshVictorySurfaces } from "@/app/dashboard/victory-room/refresh-action";
 import { GoalObjectiveLine } from "@/components/VictoryGoalCardActions";
 import { goalWinCountLabel } from "@/components/victory-goal-copy";
@@ -15,6 +15,8 @@ export type VictoryRoomGoalRow = {
   goalWinCount: number | null;
   completedToday: boolean;
   completionId: string;
+  /** Member-local day this checkbox was rendered for. */
+  renderedLocalDay?: string;
 };
 
 type VictoryRoomActiveGoalsProps = {
@@ -92,6 +94,15 @@ export function VictoryRoomActiveGoals({
   const [celebratingId, setCelebratingId] = useState<string | null>(null);
   const completedIds = useRef(new Set(goals.filter((goal) => goal.completedToday).map((goal) => goal.id)));
   const locks = useRef(new Set<string>());
+
+  useEffect(() => {
+    setRows(goals);
+    setDoneCount(completedCount);
+    completedIds.current = new Set(goals.filter((goal) => goal.completedToday).map((goal) => goal.id));
+    setCelebratingId((current) =>
+      current && goals.some((goal) => goal.id === current && goal.completedToday) ? current : null
+    );
+  }, [goals, completedCount]);
   const total = rows.length;
   const won = progressKnown && total > 0 && doneCount >= total;
 
@@ -108,10 +119,12 @@ export function VictoryRoomActiveGoals({
           kind: "goal_win",
           commitmentId: goal.id,
           accomplishmentId: goal.completionId,
+          goalDayCompletion: true,
+          renderedLocalDay: goal.renderedLocalDay,
         }),
       });
       const body = (await res.json().catch(() => null)) as { ok?: boolean; result?: string } | null;
-      if (!res.ok || !body?.ok) {
+      if (!res.ok || !body?.ok || (body.result !== "goal_win" && body.result !== "already_complete")) {
         setError("That win could not be saved.");
         return;
       }

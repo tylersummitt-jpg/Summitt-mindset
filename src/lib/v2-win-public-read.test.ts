@@ -9,6 +9,9 @@ const { fromMock, state } = vi.hoisted(() => {
     goalCountResult: { count: 0, error: null } as MockCountResult,
     proudCountResult: { count: 0, error: null } as MockCountResult,
     pageResult: { data: [] as unknown[], error: null as { message: string } | null },
+    datedPageResult: null as { data: unknown[]; error: { message: string } | null } | null,
+    explicitDayResult: null as { data: unknown[]; error: { message: string } | null } | null,
+    timedPageResult: null as { data: unknown[]; error: { message: string } | null } | null,
     lastEqCalls: [] as Array<[string, string]>,
     countEqByKind: {} as Record<string, Array<[string, string]>>,
     lastSelects: [] as string[],
@@ -85,6 +88,9 @@ function installFromMock() {
       __isCount?: boolean;
       __winKind?: string;
       __eqCalls?: Array<[string, string]>;
+      __localDateNull?: boolean;
+      __localDateRange?: boolean;
+      __localDateEq?: boolean;
     } = {};
     chain.__eqCalls = [];
 
@@ -97,6 +103,7 @@ function installFromMock() {
       state.lastEqCalls.push([col, val]);
       chain.__eqCalls?.push([col, val]);
       if (col === "win_kind") chain.__winKind = val;
+      if (col === "occurred_local_date") chain.__localDateEq = true;
       return chain;
     });
     chain.order = vi.fn((col: string, opts?: { ascending?: boolean }) => {
@@ -111,8 +118,13 @@ function installFromMock() {
       state.lastOr = filter;
       return chain;
     });
+    chain.is = vi.fn((col: string, val: null) => {
+      if (col === "occurred_local_date" && val === null) chain.__localDateNull = true;
+      return chain;
+    });
     chain.gte = vi.fn((col: string, val: string) => {
       state.lastGte = { col, val };
+      if (col === "occurred_local_date") chain.__localDateRange = true;
       return chain;
     });
     chain.lt = vi.fn((col: string, val: string) => {
@@ -131,6 +143,15 @@ function installFromMock() {
               ? state.proudCountResult
               : { count: null, error: { message: "count query missing win_kind" } };
         return Promise.resolve(result).then(resolve, reject);
+      }
+      if (chain.__localDateRange) {
+        return Promise.resolve(state.datedPageResult ?? { data: [], error: null }).then(resolve, reject);
+      }
+      if (chain.__localDateEq) {
+        return Promise.resolve(state.explicitDayResult ?? { data: [], error: null }).then(resolve, reject);
+      }
+      if (chain.__localDateNull) {
+        return Promise.resolve(state.timedPageResult ?? state.pageResult).then(resolve, reject);
       }
       return Promise.resolve(state.pageResult).then(resolve, reject);
     };
@@ -190,6 +211,7 @@ describe("mapV2WinRowToPublicDto", () => {
       celebrationAppropriate: true,
       commitmentId: null,
       updatedAt: "2026-08-01T12:05:00.000Z",
+      occurredOn: null,
       sourceType: "sms_inbound",
       userEditedAt: null,
       winKind: null,
@@ -914,6 +936,9 @@ function resetPublicReadQueryCapture() {
   state.lastGte = null;
   state.lastLt = null;
   state.pageResult = { data: [], error: null };
+  state.datedPageResult = null;
+  state.explicitDayResult = null;
+  state.timedPageResult = null;
 }
 
 describe("loadVictoryWinMonthMarkersForUser", () => {
@@ -940,9 +965,16 @@ describe("loadVictoryWinMonthMarkersForUser", () => {
     });
 
     expect(fromMock).toHaveBeenCalledWith("v2_win");
-    expect(state.lastSelects).toEqual([PUBLIC_WIN_MONTH_MARKER_SELECT_COLUMNS]);
-    expect(PUBLIC_WIN_MONTH_MARKER_SELECT_COLUMNS).toBe("id, occurred_at, win_kind");
+    expect(state.lastSelects).toEqual([
+      PUBLIC_WIN_MONTH_MARKER_SELECT_COLUMNS,
+      PUBLIC_WIN_MONTH_MARKER_SELECT_COLUMNS,
+    ]);
+    expect(PUBLIC_WIN_MONTH_MARKER_SELECT_COLUMNS).toBe(
+      "id, occurred_at, occurred_local_date, win_kind"
+    );
     expect(state.lastEqCalls).toEqual([
+      ["clerk_user_id", "user_1"],
+      ["status", "active"],
       ["clerk_user_id", "user_1"],
       ["status", "active"],
     ]);
@@ -956,6 +988,30 @@ describe("loadVictoryWinMonthMarkersForUser", () => {
       hasProudMoment: true,
     });
     expect(Object.keys(result.markers)).toEqual(["2026-09-14"]);
+  });
+
+  it("counts an explicit local date on that day and not on the occurred_at day", async () => {
+    state.pageResult = { data: [], error: null };
+    state.datedPageResult = {
+      data: [
+        {
+          id: "dated",
+          occurred_at: "2026-09-14T16:00:00.000Z",
+          occurred_local_date: "2026-09-16",
+          win_kind: "goal_win",
+        },
+      ],
+      error: null,
+    };
+    const result = await loadVictoryWinMonthMarkersForUser({
+      clerkUserId: "user_1",
+      timeZone: "America/New_York",
+      monthKey: "2026-09",
+    });
+    expect(result.markers).toEqual({
+      "2026-09-16": { count: 1, hasGoalWin: true, hasProudMoment: false },
+    });
+    expect(result.markers["2026-09-14"]).toBeUndefined();
   });
 
   it("returns no markers when the query returns no rows", async () => {
@@ -1267,14 +1323,19 @@ describe("loadPublicVictoryWinsForUserLocalDay", () => {
       dayKey: "2026-09-14",
     });
 
-    expect(state.lastSelects).toEqual([PUBLIC_WIN_SELECT_COLUMNS]);
+    expect(state.lastSelects).toEqual([PUBLIC_WIN_SELECT_COLUMNS, PUBLIC_WIN_SELECT_COLUMNS]);
     expect(state.lastEqCalls).toEqual([
+      ["clerk_user_id", "user_1"],
+      ["status", "active"],
+      ["occurred_local_date", "2026-09-14"],
       ["clerk_user_id", "user_1"],
       ["status", "active"],
     ]);
     expect(state.lastGte).toEqual({ col: "occurred_at", val: range.startUtcIso });
     expect(state.lastLt).toEqual({ col: "occurred_at", val: range.endUtcIso });
     expect(state.lastOrders).toEqual([
+      { col: "occurred_at", ascending: false },
+      { col: "id", ascending: false },
       { col: "occurred_at", ascending: false },
       { col: "id", ascending: false },
     ]);
@@ -1294,6 +1355,53 @@ describe("loadPublicVictoryWinsForUserLocalDay", () => {
     expect(wins[0]).not.toHaveProperty("source_message");
     expect(PUBLIC_WIN_SELECT_COLUMNS).not.toContain("action_fact");
     expect(PUBLIC_WIN_SELECT_COLUMNS).not.toContain("source_message");
+  });
+
+  it("uses an explicit local date for that day and occurred_at only when the local date is absent", async () => {
+    const shared = winRow({
+      id: "shared",
+      occurred_at: "2026-09-14T18:00:00.000Z",
+      occurred_local_date: "2026-09-14",
+      display_title: "Shared",
+      display_body: "Member wrote this.",
+      source_type: "manual",
+    });
+    state.explicitDayResult = {
+      data: [
+        shared,
+        winRow({
+          id: "dated-only",
+          occurred_at: "2026-09-15T03:00:00.000Z",
+          occurred_local_date: "2026-09-14",
+          display_title: "Stored day",
+          display_body: "Member wrote the stored day.",
+          source_type: "manual",
+        }),
+      ],
+      error: null,
+    };
+    state.timedPageResult = {
+      data: [
+        shared,
+        winRow({
+          id: "timed-only",
+          occurred_at: "2026-09-14T16:00:00.000Z",
+          occurred_local_date: null,
+          display_title: "Timestamp day",
+          display_body: "Member wrote the timestamp day.",
+          source_type: "manual",
+        }),
+      ],
+      error: null,
+    };
+
+    const wins = await loadPublicVictoryWinsForUserLocalDay({
+      clerkUserId: "user_1",
+      timeZone: "America/New_York",
+      dayKey: "2026-09-14",
+    });
+
+    expect(wins.map((win) => win.id)).toEqual(["dated-only", "shared", "timed-only"]);
   });
 
   it("fail-closed: invalid day does not query or enrich", async () => {
@@ -1334,5 +1442,9 @@ describe("Victory Calendar public-read source policy", () => {
     expect(PUBLIC_READ_SRC).toContain("PUBLIC_WINS_RECENT_LIMIT = 7");
     expect(PUBLIC_READ_SRC).toContain('eq("clerk_user_id"');
     expect(PUBLIC_READ_SRC).toContain('eq("status", "active")');
+    expect(PUBLIC_READ_SRC).toContain('eq("occurred_local_date", args.dayKey)');
+    expect(PUBLIC_READ_SRC).toContain('.is("occurred_local_date", null)');
+    expect(PUBLIC_READ_SRC).toContain('gte("occurred_local_date"');
+    expect(PUBLIC_READ_SRC).toContain("loadGoalWinCommitmentIdsOnLocalDay");
   });
 });

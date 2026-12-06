@@ -5,7 +5,7 @@ import { vrAccentLink, vrBodyMuted } from "@/components/victory-room-visual";
 import { formatVictoryCalendarDayHeading } from "@/lib/v2-victory-calendar";
 import { formatVictoryRoomDate } from "@/lib/v2-victory-room-view";
 import { buildCalendarAddWinHref } from "@/lib/v2-win-edit-origin";
-import type { PublicWinDto, VictoryWinMonthDayMarker } from "@/lib/v2-win-public-read";
+import { victoryCardDateInstant, type PublicWinDto, type VictoryWinMonthDayMarker } from "@/lib/v2-win-public-read";
 
 type VictoryCalendarSectionProps = {
   monthKey: string;
@@ -58,7 +58,7 @@ export function VictoryCalendarSection({
                   <VictoryWinCard
                     displayTitle={w.displayTitle}
                     displayBody={w.displayBody}
-                    dateLabel={formatVictoryRoomDate(w.occurredAt, timeZone)}
+                    dateLabel={formatVictoryRoomDate(victoryCardDateInstant(w), timeZone)}
                     supportingQuote={w.supportingQuote}
                     celebrationAppropriate={w.celebrationAppropriate}
                     winKind={w.winKind}

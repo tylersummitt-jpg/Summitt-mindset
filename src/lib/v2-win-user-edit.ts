@@ -8,6 +8,7 @@ import "server-only";
 import { supabaseServer } from "@/lib/supabase-server";
 import { evaluateTextSafetyTier } from "@/lib/onboarding-input-safety";
 import { getDateKeyInTimezone, resolveUserTimezone } from "@/lib/timezone";
+import { explicitAccomplishmentLocalDate } from "@/lib/v2-victory-room-progress";
 import {
   isValidOccurredOnDateKey,
   MANUAL_WIN_DETAILS_MAX,
@@ -47,6 +48,8 @@ export type OwnedWinForEdit = {
   status: string;
   updatedAt: string;
   userEditedAt: string | null;
+  occurredLocalDate: string | null;
+  occurredTimeKnown: boolean;
   /** Season id when commitment maps to an owned Season; null for Overall or orphan commitment. */
   matchedSeasonId: string | null;
   /** True when commitment_id is set but no owned Season matches (preserve until user picks). */
@@ -68,6 +71,8 @@ type WinEditRow = {
   status: string;
   updated_at: string;
   user_edited_at: string | null;
+  occurred_local_date?: string | null;
+  occurred_time_known?: boolean | null;
   source_message_sid: string | null;
   source_message_id: string | null;
   source_event_id: string | null;
@@ -79,7 +84,7 @@ type WinEditRow = {
 };
 
 const WIN_EDIT_SELECT =
-  "id, clerk_user_id, source_type, display_title, display_body, occurred_at, commitment_id, supporting_quote, action_fact, why_meaningful, relationship_type, status, updated_at, user_edited_at, source_message_sid, source_message_id, source_event_id, candidate_ordinal, idempotency_key, recognition_mode, schema_version, model_confidence" as const;
+  "id, clerk_user_id, source_type, display_title, display_body, occurred_at, occurred_local_date, occurred_time_known, commitment_id, supporting_quote, action_fact, why_meaningful, relationship_type, status, updated_at, user_edited_at, source_message_sid, source_message_id, source_event_id, candidate_ordinal, idempotency_key, recognition_mode, schema_version, model_confidence" as const;
 
 function isWinEditRow(raw: unknown): raw is WinEditRow {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
@@ -168,9 +173,21 @@ export async function loadOwnedActiveWinForEdit(args: {
     updatedAt: data.updated_at,
     userEditedAt:
       typeof data.user_edited_at === "string" ? data.user_edited_at : null,
+    occurredLocalDate: explicitAccomplishmentLocalDate(data.occurred_local_date),
+    occurredTimeKnown: data.occurred_time_known !== false,
     matchedSeasonId,
     orphanCommitment,
   };
+}
+
+export function authoritativeOccurredOn(
+  win: { occurredAt: string; occurredLocalDate?: string | null },
+  timeZoneRaw: unknown
+): string {
+  return (
+    explicitAccomplishmentLocalDate(win.occurredLocalDate) ??
+    occurredOnFromWinOccurredAt(win.occurredAt, timeZoneRaw)
+  );
 }
 
 export function occurredOnFromWinOccurredAt(
@@ -316,8 +333,7 @@ export async function applyUserVictoryWinEdit(args: {
     nextCommitmentId = owned.commitment_id.trim();
   }
 
-  const occurredAtIso = occurredAtIsoFromLocalDateKey(occurredOn, args.timeZone);
-  if (!occurredAtIso) {
+  if (!occurredAtIsoFromLocalDateKey(occurredOn, args.timeZone)) {
     return { ok: false, error: "Choose a valid date.", code: "validation" };
   }
 
@@ -347,8 +363,17 @@ export async function applyUserVictoryWinEdit(args: {
     !valuesEqualTrimmed(nextTitle, current.displayTitle) ||
     !valuesEqualTrimmed(nextBody, current.displayBody);
 
-  const currentOccurredOn = occurredOnFromWinOccurredAt(current.occurredAt, args.timeZone);
+  const currentOccurredOn = authoritativeOccurredOn(current, args.timeZone);
   const dateChanged = occurredOn !== currentOccurredOn;
+  // A date change sends the new calendar day. Wording and association edits send
+  // the stored instant and omit the date. An older caller that changes the
+  // instant without the date is rejected until this application is deployed.
+  const occurredAtIso = dateChanged
+    ? occurredAtIsoFromLocalDateKey(occurredOn, args.timeZone)
+    : current.occurredAt;
+  if (!occurredAtIso) {
+    return { ok: false, error: "Choose a valid date.", code: "validation" };
+  }
   // Compare commitment membership by resolved next vs current
   const seasonChanged = (nextCommitmentId ?? null) !== (current.commitmentId ?? null);
 
@@ -375,6 +400,7 @@ export async function applyUserVictoryWinEdit(args: {
     p_display_body: nextBody,
     p_occurred_at: occurredAtIso,
     p_commitment_id: nextCommitmentId,
+    p_occurred_local_date: dateChanged ? occurredOn : null,
     p_supporting_quote: nextSupportingQuote,
     p_action_fact: nextActionFact,
   });

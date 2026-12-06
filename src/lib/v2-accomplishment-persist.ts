@@ -62,6 +62,14 @@ export type AccomplishmentInput = {
   questionAskedAt?: string | null;
   /** Read an existing win by id. Does not assign this request's id to that win. */
   existingWinId?: string | null;
+  /**
+   * Server-authorized "mark this goal accomplished on this local day."
+   * Not a feature flag. Absent for explicit additional reports.
+   */
+  goalDayCompletion?: boolean | null;
+  /** Inclusive UTC start and exclusive UTC end of that member-local day. */
+  dayRangeStart?: string | null;
+  dayRangeEnd?: string | null;
 };
 
 export type AccomplishmentRejection =
@@ -181,6 +189,9 @@ function payloadItem(item: AccomplishmentInput): Record<string, unknown> {
     question_source_message_sid: item.questionSourceMessageSid ?? null,
     question_asked_at: item.questionAskedAt ?? null,
     existing_win_id: item.existingWinId ?? null,
+    goal_day_completion: item.goalDayCompletion === true,
+    day_range_start: item.dayRangeStart ?? null,
+    day_range_end: item.dayRangeEnd ?? null,
   };
 }
 
@@ -272,10 +283,20 @@ function savedItemMatchesRequest(item: SavedAccomplishment, request: Accomplishm
       request.existingWinId === item.winId &&
       request.attribution !== "explicit" &&
       item.eventId !== null &&
-      item.winStatus !== null
+      item.winStatus !== null &&
+      item.commitmentId === request.commitmentId
     );
   }
   if (item.outcome === "recognized") {
+    if (request.goalDayCompletion === true) {
+      return (
+        item.winId !== null &&
+        item.eventId === null &&
+        item.winStatus === "active" &&
+        item.winKind === "goal_win" &&
+        item.commitmentId === request.commitmentId
+      );
+    }
     return request.existingWinId === item.winId && item.eventId === null && item.winStatus !== null;
   }
   if (item.status === "hidden") return item.outcome === "replayed" && item.winStatus === "hidden";

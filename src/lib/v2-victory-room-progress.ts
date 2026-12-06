@@ -1,6 +1,38 @@
 import { createHash } from "crypto";
+import { getDateKeyInTimezone } from "@/lib/timezone";
 
 const DAILY_COMPLETION_PREFIX = "summitt-victory-room-complete:v1";
+
+const EXPLICIT_LOCAL_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Stored calendar day. Null when the victory has no explicit local date. */
+export function explicitAccomplishmentLocalDate(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const day = value.trim();
+  return EXPLICIT_LOCAL_DATE.test(day) ? day : null;
+}
+
+/**
+ * The calendar day a victory belongs to.
+ * An explicit local date is authoritative and is never overridden by occurred_at.
+ * Without one, a timestamp fallback preserves older rows. Coaching context uses
+ * known_time_only so an unknown clock time does not become an established day.
+ */
+export function accomplishmentCalendarDay(args: {
+  occurredAt: string | null | undefined;
+  occurredLocalDate: unknown;
+  occurredTimeKnown?: boolean | null;
+  timeZone: string;
+  timestampFallback: "always" | "known_time_only";
+}): string | null {
+  const explicit = explicitAccomplishmentLocalDate(args.occurredLocalDate);
+  if (explicit) return explicit;
+  if (args.timestampFallback === "known_time_only" && args.occurredTimeKnown === false) return null;
+  if (!args.occurredAt) return null;
+  const parsed = new Date(args.occurredAt);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return getDateKeyInTimezone(parsed, args.timeZone);
+}
 
 /** Stable accomplishment id for one goal on one member-local day. Repeats replay; they do not insert another win. */
 export function dailyGoalCompletionId(goalId: string, dayKey: string): string {

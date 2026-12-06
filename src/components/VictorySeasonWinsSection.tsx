@@ -1,7 +1,7 @@
 import { VictoryProudMomentsEditChrome } from "@/components/VictoryProudMomentsEditChrome";
 import { formatVictoryRoomDate } from "@/lib/v2-victory-room-view";
 import { buildEditWinHref } from "@/lib/v2-win-edit-origin";
-import type { PublicWinDto } from "@/lib/v2-win-public-read";
+import { victoryCardDateInstant, type PublicWinDto } from "@/lib/v2-win-public-read";
 
 type VictorySeasonWinsSectionProps = {
   wins: PublicWinDto[];
@@ -33,7 +33,7 @@ export function VictorySeasonWinsSection({
                 cards: wins.map((w) => ({
                   displayTitle: w.displayTitle,
                   displayBody: w.displayBody,
-                  dateLabel: formatVictoryRoomDate(w.occurredAt, timeZone),
+                  dateLabel: formatVictoryRoomDate(victoryCardDateInstant(w), timeZone),
                   supportingQuote: w.supportingQuote,
                   celebrationAppropriate: w.celebrationAppropriate,
                   winKind: w.winKind,

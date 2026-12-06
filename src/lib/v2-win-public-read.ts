@@ -8,7 +8,11 @@ import "server-only";
 
 import { supabaseServer } from "@/lib/supabase-server";
 import { getDateKeyInTimezone, localDayUtcRange, localMonthUtcRange } from "@/lib/timezone";
-import { coachedGoalIdsCompletedOnDay } from "@/lib/v2-victory-room-progress";
+import {
+  accomplishmentCalendarDay,
+  coachedGoalIdsCompletedOnDay,
+  explicitAccomplishmentLocalDate,
+} from "@/lib/v2-victory-room-progress";
 import { enrichPublicWinsWithMedia } from "@/lib/victory-media/enrich-public-wins-with-media";
 
 /** Home "Your Wins" recent card cap. */
@@ -26,7 +30,7 @@ export type PublicWinKind = "goal_win" | "proud_moment";
 
 /** Month-marker query only — no card fields, quotes, or media. */
 export const PUBLIC_WIN_MONTH_MARKER_SELECT_COLUMNS =
-  "id, occurred_at, win_kind" as const;
+  "id, occurred_at, occurred_local_date, win_kind" as const;
 
 /** Optional Victory Media card presentation — never includes Storage paths. */
 export type PublicWinMediaDto = {
@@ -55,6 +59,8 @@ export type PublicWinDto = {
   userEditedAt?: string | null;
   /** Canonical type for card presentation. Null when missing or unexpected. */
   winKind?: PublicWinKind | null;
+  /** Explicit calendar day when the victory stored one. Display prefers this over occurredAt. */
+  occurredOn?: string | null;
   /** Optional signed card photo; omitted when absent or enrichment failed. */
   media?: PublicWinMediaDto;
 };
@@ -179,10 +185,7 @@ export function mapV2WinRowToPublicDto(row: WinRow): PublicWinDto {
   const sourceType = normalizeWinSourceType(row.source_type);
   const userEditedAt = normalizeWinUserEditedAt(row.user_edited_at);
   const occurrenceKnown = row.occurred_time_known !== false;
-  const occurredOn =
-    typeof row.occurred_local_date === "string" && row.occurred_local_date.trim()
-      ? row.occurred_local_date.trim()
-      : null;
+  const occurredOn = explicitAccomplishmentLocalDate(row.occurred_local_date);
   return {
     id: row.id,
     occurredAt: !occurrenceKnown && !occurredOn ? "" : row.occurred_at,
@@ -201,6 +204,7 @@ export function mapV2WinRowToPublicDto(row: WinRow): PublicWinDto {
     celebrationAppropriate: row.celebration_appropriate !== false,
     commitmentId: row.commitment_id,
     updatedAt: row.updated_at,
+    occurredOn,
     sourceType,
     userEditedAt,
     winKind: publicWinKindFromUnknown(row.win_kind),
@@ -416,8 +420,47 @@ export type VictoryWinMonthMarkerResult = {
 type MonthMarkerRow = {
   id: string;
   occurred_at: string;
+  occurred_local_date?: string | null;
   win_kind?: unknown;
 };
+
+function nextMonthKey(monthKey: string): string | null {
+  const match = /^(\d{4})-(\d{2})$/.exec(monthKey);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  if (!year || month < 1 || month > 12) return null;
+  return month === 12 ? `${year + 1}-01` : `${year}-${String(month + 1).padStart(2, "0")}`;
+}
+
+function addMonthMarker(
+  markers: Record<string, VictoryWinMonthDayMarker>,
+  dayKey: string,
+  monthKey: string,
+  kind: ReturnType<typeof publicWinKindFromUnknown>
+): void {
+  if (!dayKey.startsWith(`${monthKey}-`)) return;
+  const existing = markers[dayKey];
+  if (!existing) {
+    markers[dayKey] = {
+      count: 1,
+      hasGoalWin: kind === "goal_win",
+      hasProudMoment: kind === "proud_moment",
+    };
+    return;
+  }
+  existing.count += 1;
+  if (kind === "goal_win") existing.hasGoalWin = true;
+  if (kind === "proud_moment") existing.hasProudMoment = true;
+}
+
+/** Instant whose calendar day is the stored local date in US timezones. Ordering still uses occurredAt. */
+export function victoryCardDateInstant(win: { occurredAt: string; occurredOn?: string | null }): string {
+  if (win.occurredOn && /^\d{4}-\d{2}-\d{2}$/.test(win.occurredOn)) {
+    return `${win.occurredOn}T12:00:00.000Z`;
+  }
+  return win.occurredAt;
+}
 
 function isMonthMarkerRow(raw: unknown): raw is MonthMarkerRow {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
@@ -441,41 +484,38 @@ export async function loadVictoryWinMonthMarkersForUser(args: {
     return { markers: {} };
   }
 
-  const { data, error } = await supabaseServer
-    .from("v2_win")
-    .select(PUBLIC_WIN_MONTH_MARKER_SELECT_COLUMNS)
-    .eq("clerk_user_id", clerkUserId)
-    .eq("status", "active")
-    .gte("occurred_at", range.startUtcIso)
-    .lt("occurred_at", range.endUtcIso);
+  const nextMonth = nextMonthKey(args.monthKey);
+  if (!nextMonth) return { markers: {} };
+  const scoped = () =>
+    supabaseServer
+      .from("v2_win")
+      .select(PUBLIC_WIN_MONTH_MARKER_SELECT_COLUMNS)
+      .eq("clerk_user_id", clerkUserId)
+      .eq("status", "active");
+  const [dated, timed] = await Promise.all([
+    scoped().gte("occurred_local_date", `${args.monthKey}-01`).lt("occurred_local_date", `${nextMonth}-01`),
+    scoped().is("occurred_local_date", null).gte("occurred_at", range.startUtcIso).lt("occurred_at", range.endUtcIso),
+  ]);
 
-  if (error) {
+  if (dated.error || timed.error) {
     console.error("[v2-win-public-read] month markers failed", {
       clerk_user_id: clerkUserId,
-      message: error.message,
+      message: dated.error?.message ?? timed.error?.message,
     });
     return { markers: {} };
   }
 
   const markers: Record<string, VictoryWinMonthDayMarker> = {};
-  for (const row of data ?? []) {
+  for (const row of [...(dated.data ?? []), ...(timed.data ?? [])]) {
     if (!isMonthMarkerRow(row)) continue;
-    const occurred = new Date(row.occurred_at);
-    if (Number.isNaN(occurred.getTime())) continue;
-    const dayKey = getDateKeyInTimezone(occurred, args.timeZone);
-    const kind = publicWinKindFromUnknown(row.win_kind);
-    const existing = markers[dayKey];
-    if (!existing) {
-      markers[dayKey] = {
-        count: 1,
-        hasGoalWin: kind === "goal_win",
-        hasProudMoment: kind === "proud_moment",
-      };
-      continue;
-    }
-    existing.count += 1;
-    if (kind === "goal_win") existing.hasGoalWin = true;
-    if (kind === "proud_moment") existing.hasProudMoment = true;
+    const dayKey = accomplishmentCalendarDay({
+      occurredAt: row.occurred_at,
+      occurredLocalDate: row.occurred_local_date,
+      timeZone: args.timeZone,
+      timestampFallback: "always",
+    });
+    if (!dayKey) continue;
+    addMonthMarker(markers, dayKey, args.monthKey, publicWinKindFromUnknown(row.win_kind));
   }
 
   return { markers };
@@ -483,7 +523,9 @@ export async function loadVictoryWinMonthMarkersForUser(args: {
 
 /**
  * Full public DTOs for one member-local day, with existing media enrichment.
- * Fail closed to [] when the local-day range cannot be resolved.
+ * An explicit occurred_local_date selects the calendar day. A win without one
+ * belongs to the day only when occurred_at is inside the member-local UTC range.
+ * The two sets are merged by id. Fail closed to [] when the range cannot be resolved.
  */
 export async function loadPublicVictoryWinsForUserLocalDay(args: {
   clerkUserId: string;
@@ -496,26 +538,48 @@ export async function loadPublicVictoryWinsForUserLocalDay(args: {
     return [];
   }
 
-  const { data, error } = await supabaseServer
-    .from("v2_win")
-    .select(PUBLIC_WIN_SELECT_COLUMNS)
-    .eq("clerk_user_id", clerkUserId)
-    .eq("status", "active")
-    .gte("occurred_at", range.startUtcIso)
-    .lt("occurred_at", range.endUtcIso)
-    .order("occurred_at", { ascending: false })
-    .order("id", { ascending: false })
-    .limit(PUBLIC_WINS_PAGE_LIMIT);
+  const scoped = () =>
+    supabaseServer
+      .from("v2_win")
+      .select(PUBLIC_WIN_SELECT_COLUMNS)
+      .eq("clerk_user_id", clerkUserId)
+      .eq("status", "active");
+  const [dated, timed] = await Promise.all([
+    scoped()
+      .eq("occurred_local_date", args.dayKey)
+      .order("occurred_at", { ascending: false })
+      .order("id", { ascending: false })
+      .limit(PUBLIC_WINS_PAGE_LIMIT),
+    scoped()
+      .is("occurred_local_date", null)
+      .gte("occurred_at", range.startUtcIso)
+      .lt("occurred_at", range.endUtcIso)
+      .order("occurred_at", { ascending: false })
+      .order("id", { ascending: false })
+      .limit(PUBLIC_WINS_PAGE_LIMIT),
+  ]);
 
-  if (error) {
+  if (dated.error || timed.error) {
     console.error("[v2-win-public-read] local-day wins failed", {
       clerk_user_id: clerkUserId,
-      message: error.message,
+      message: dated.error?.message ?? timed.error?.message,
     });
     return [];
   }
 
-  const dtos = (data ?? []).filter(isWinRow).map(mapV2WinRowToPublicDto);
+  const byId = new Map<string, WinRow>();
+  for (const row of [...(dated.data ?? []), ...(timed.data ?? [])]) {
+    if (!isWinRow(row) || byId.has(row.id)) continue;
+    byId.set(row.id, row);
+  }
+  const ordered = [...byId.values()]
+    .sort((a, b) => {
+      if (a.occurred_at !== b.occurred_at) return a.occurred_at < b.occurred_at ? 1 : -1;
+      if (a.id !== b.id) return a.id < b.id ? 1 : -1;
+      return 0;
+    })
+    .slice(0, PUBLIC_WINS_PAGE_LIMIT);
+  const dtos = ordered.map(mapV2WinRowToPublicDto);
   return enrichPublicWinsWithMedia({
     clerkUserId,
     wins: dtos,
@@ -548,7 +612,10 @@ export async function loadGoalWinCommitmentIdsOnLocalDay(args: {
       .in("commitment_id", ids);
 
   const [byTime, byDate] = await Promise.all([
-    scoped().gte("occurred_at", range.startUtcIso).lt("occurred_at", range.endUtcIso),
+    scoped()
+      .is("occurred_local_date", null)
+      .gte("occurred_at", range.startUtcIso)
+      .lt("occurred_at", range.endUtcIso),
     scoped().eq("occurred_local_date", args.dayKey),
   ]);
   if (byTime.error || byDate.error) {

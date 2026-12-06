@@ -1,7 +1,11 @@
-import { auth } from "@clerk/nextjs/server";
+import { auth, currentUser } from "@clerk/nextjs/server";
 import { NextResponse } from "next/server";
 import { recordAccomplishments } from "@/lib/v2-accomplishment-persist";
 import { readGoalForMember } from "@/lib/v2-goal-operations";
+import { getDateKeyInTimezone, localDayUtcRange, resolveUserTimezone } from "@/lib/timezone";
+import { dailyGoalCompletionId } from "@/lib/v2-victory-room-progress";
+import { occurredAtIsoFromLocalDateKey } from "@/lib/v2-win-manual-persist";
+import { loadGoalWinCommitmentIdsOnLocalDay } from "@/lib/v2-win-public-read";
 
 export const dynamic = "force-dynamic";
 
@@ -9,6 +13,9 @@ const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 const KINDS = new Set(["goal_win", "missed", "partial"]);
+const LOCAL_DAY = /^\d{4}-\d{2}-\d{2}$/;
+const EXPLICIT_REPORT_PAST_MS = 48 * 60 * 60 * 1000;
+const EXPLICIT_REPORT_FUTURE_MS = 2 * 60 * 1000;
 
 function collapse(value: string): string {
   return value.replace(/\s+/g, " ").trim();
@@ -44,6 +51,60 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: false, error: "That goal has no statement to record." }, { status: 400 });
   }
 
+  const goalDayCompletion = body?.goalDayCompletion === true;
+  const renderedLocalDay =
+    typeof body?.renderedLocalDay === "string" ? body.renderedLocalDay.trim() : "";
+  const operationOccurredAt =
+    typeof body?.operationOccurredAt === "string" ? body.operationOccurredAt.trim() : "";
+  let occurredAt = new Date().toISOString();
+  let timeZone = "UTC";
+  let goalDay: {
+    occurrenceLocalDate: string;
+    dayRangeStart: string;
+    dayRangeEnd: string;
+  } | null = null;
+
+  if (goalDayCompletion || renderedLocalDay) {
+    if (kind !== "goal_win" || !goalDayCompletion || !LOCAL_DAY.test(renderedLocalDay)) {
+      return NextResponse.json({ ok: false, error: "That report could not be saved." }, { status: 409 });
+    }
+    const user = await currentUser();
+    timeZone = resolveUserTimezone(
+      user && typeof user.publicMetadata === "object" && user.publicMetadata
+        ? (user.publicMetadata as { timezone?: unknown }).timezone
+        : null
+    );
+    const today = getDateKeyInTimezone(new Date(), timeZone);
+    if (renderedLocalDay !== today || accomplishmentId !== dailyGoalCompletionId(commitmentId, today)) {
+      return NextResponse.json(
+        { ok: false, error: "That day has passed. Refresh Victory Room and try again." },
+        { status: 409 }
+      );
+    }
+    const range = localDayUtcRange(today, timeZone);
+    const noon = occurredAtIsoFromLocalDateKey(today, timeZone);
+    if (!range || !noon) {
+      return NextResponse.json({ ok: false, error: "That report could not be saved." }, { status: 500 });
+    }
+    occurredAt = noon;
+    goalDay = {
+      occurrenceLocalDate: today,
+      dayRangeStart: range.startUtcIso,
+      dayRangeEnd: range.endUtcIso,
+    };
+  } else if (operationOccurredAt) {
+    const parsed = Date.parse(operationOccurredAt);
+    const now = Date.now();
+    if (
+      !Number.isFinite(parsed) ||
+      parsed > now + EXPLICIT_REPORT_FUTURE_MS ||
+      parsed < now - EXPLICIT_REPORT_PAST_MS
+    ) {
+      return NextResponse.json({ ok: false, error: "That report could not be saved." }, { status: 400 });
+    }
+    occurredAt = new Date(parsed).toISOString();
+  }
+
   const saved = await recordAccomplishments({
     clerkUserId: userId,
     items: [
@@ -52,7 +113,12 @@ export async function POST(req: Request) {
         accomplishmentId,
         attribution: "independent",
         commitmentId,
-        occurredAt: new Date().toISOString(),
+        occurredAt,
+        occurrenceLocalDate: goalDay?.occurrenceLocalDate ?? null,
+        occurredTimeKnown: goalDay ? false : null,
+        goalDayCompletion: goalDay != null,
+        dayRangeStart: goalDay?.dayRangeStart ?? null,
+        dayRangeEnd: goalDay?.dayRangeEnd ?? null,
         sourceType: "manual",
         recognitionMode: kind === "goal_win" ? "user_identified" : null,
         actionFact: kind === "goal_win" ? statement : null,
@@ -80,6 +146,35 @@ export async function POST(req: Request) {
         ? "That goal is no longer available."
         : "That report could not be saved.";
     return NextResponse.json({ ok: false, error }, { status: 409 });
+  }
+
+  if (goalDay && item.status === "hidden") {
+    return NextResponse.json({ ok: false, error: "That report could not be saved." }, { status: 409 });
+  }
+
+  if (goalDay && item.status === "replayed") {
+    const covered = await loadGoalWinCommitmentIdsOnLocalDay({
+      clerkUserId: userId,
+      commitmentIds: [commitmentId],
+      timeZone,
+      dayKey: goalDay.occurrenceLocalDate,
+    });
+    if (!covered?.has(commitmentId)) {
+      return NextResponse.json({ ok: false, error: "That report could not be saved." }, { status: 409 });
+    }
+    return NextResponse.json({
+      ok: true,
+      result: "already_complete",
+      winId: item.winId,
+    });
+  }
+
+  if (kind === "goal_win" && item.status === "recognized" && item.outcome === "recognized") {
+    return NextResponse.json({
+      ok: true,
+      result: "already_complete",
+      winId: item.winId,
+    });
   }
 
   if (kind === "goal_win") {

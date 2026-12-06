@@ -124,6 +124,7 @@ export default async function VictoryRoomPage({ searchParams }: PageProps) {
     goalWinCount: winCounts.get(goal.id) ?? null,
     completedToday: completedToday?.has(goal.id) ?? false,
     completionId: dailyGoalCompletionId(goal.id, todayKey),
+    renderedLocalDay: todayKey,
   }));
   const futureCards = futureGoals.map((goal) => ({
     id: goal.id,

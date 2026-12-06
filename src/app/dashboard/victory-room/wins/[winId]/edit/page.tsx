@@ -7,10 +7,10 @@ import {
   parseEditWinOrigin,
 } from "@/lib/v2-win-edit-origin";
 import {
+  authoritativeOccurredOn,
   detailsFieldFromWin,
   loadManualWinSeasonOptionsForUser,
   loadOwnedActiveWinForEdit,
-  occurredOnFromWinOccurredAt,
 } from "@/lib/v2-win-user-edit";
 import { enrichPublicWinsWithMedia } from "@/lib/victory-media/enrich-public-wins-with-media";
 import type { PublicWinDto } from "@/lib/v2-win-public-read";
@@ -58,7 +58,7 @@ export default async function VictoryRoomEditWinPage({ params, searchParams }: P
   });
 
   const today = getDateKeyInTimezone(new Date(), timeZone);
-  const occurredOn = occurredOnFromWinOccurredAt(win.occurredAt, timeZone);
+  const occurredOn = authoritativeOccurredOn(win, timeZone);
 
   // Fail-soft: enricher returns the stub unchanged when media/signing fails.
   const stub: PublicWinDto = {
