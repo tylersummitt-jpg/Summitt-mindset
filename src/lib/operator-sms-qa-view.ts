@@ -11,6 +11,7 @@ import { isQuotableIdentitySource } from "@/lib/v2-identity-anchor";
 import { LIFETIME_INCREMENTAL_INDEX_NOT_BEFORE } from "@/lib/lifetime-memory";
 import { supabaseServer } from "@/lib/supabase-server";
 import { lookupTwilioMessageAcceptance } from "@/lib/twilio";
+import { recordReactiveAccountabilityQuestionIfAttributed } from "@/lib/v2-outbound-accountability-question";
 
 const RECENT_SCAN = 180;
 const SPINE_LIMIT = 80;
@@ -546,6 +547,15 @@ export type SmsOperationsFacts = {
   retrievalSample: string;
 };
 
+/** Statuses that can already hold an outbound SID and still need provider acceptance. */
+export const INBOUND_PROVIDER_ACCEPTANCE_STATUSES = [
+  "provider_uncertain",
+  "sending",
+  "pending",
+  "failed",
+  "reply_ready",
+] as const;
+
 export async function reconcileConfirmedOutboundAcceptance(args: {
   messageSid: string;
   clerkUserId: string;
@@ -565,11 +575,38 @@ export async function reconcileConfirmedOutboundAcceptance(args: {
     .eq("message_sid", args.messageSid)
     .eq("clerk_user_id", args.clerkUserId)
     .eq("outbound_message_sid", args.outboundMessageSid)
-    .in("status", ["provider_uncertain", "sending"])
+    .in("status", [...INBOUND_PROVIDER_ACCEPTANCE_STATUSES])
     .is("sent_at", null)
     .select("message_sid");
   if (error || !data || data.length !== 1) return "unchanged";
+  await recordReactiveAccountabilityQuestionIfAttributed({
+    messageSid: args.messageSid,
+    clerkUserId: args.clerkUserId,
+  });
   return "reconciled";
+}
+
+/**
+ * Finalizes one known outbound SID from Twilio's acceptance time.
+ * A missing or unverified provider result writes nothing.
+ */
+export async function reconcileKnownOutboundAcceptanceFromProvider(args: {
+  messageSid: string;
+  clerkUserId: string;
+  outboundMessageSid: string;
+}): Promise<"reconciled" | "unchanged"> {
+  const messageSid = args.messageSid.trim();
+  const clerkUserId = args.clerkUserId.trim();
+  const outboundSid = args.outboundMessageSid.trim();
+  if (!messageSid || !clerkUserId || !outboundSid) return "unchanged";
+  const lookup = await lookupTwilioMessageAcceptance(outboundSid);
+  if (lookup.result !== "accepted" || !lookup.acceptedAt) return "unchanged";
+  return reconcileConfirmedOutboundAcceptance({
+    messageSid,
+    clerkUserId,
+    outboundMessageSid: outboundSid,
+    acceptedAt: lookup.acceptedAt,
+  });
 }
 
 export async function loadSmsOperationsFacts(): Promise<SmsOperationsFacts> {

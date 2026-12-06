@@ -8,6 +8,15 @@ const rpcMock = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/v2-commitment-sms-thread-memory", () => ({
   planCommitmentSmsThreadMemoryFromOutbound: planThreadMemoryMock,
+  omitAccountabilityQuestionOps: (ops: Array<{ op: string; patch?: Record<string, unknown>; row?: Record<string, unknown> }>) =>
+    ops.map((op) => {
+      const source = op.op === "update" ? op.patch ?? {} : op.row ?? {};
+      const next: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(source)) {
+        if (!key.startsWith("open_question_")) next[key] = value;
+      }
+      return op.op === "update" ? { ...op, patch: next } : { ...op, row: next };
+    }),
 }));
 
 vi.mock("@/lib/supabase-server", () => ({
@@ -84,7 +93,8 @@ describe("runMorningTtoPostSendBookkeeping", () => {
         sentBody: body,
         messageSid: "SM1",
         source: "daily_sms",
-        clearBindingOpenQuestion: true,
+        clearBindingOpenQuestion: false,
+        recordOpenQuestion: false,
         sentAt: new Date("2026-07-31T12:00:00.000Z"),
       })
     );
@@ -102,6 +112,36 @@ describe("runMorningTtoPostSendBookkeeping", () => {
         p_body_preview: body.slice(0, 160),
       })
     );
+  });
+
+  it("strips question identity before the old scheduled bookkeeping function", async () => {
+    planThreadMemoryMock.mockResolvedValue({
+      ok: true,
+      ops: [
+        {
+          op: "update",
+          patch: {
+            last_outbound_full_body: "Did you walk?",
+            open_question_pending: true,
+            open_question_text: "Did you walk?",
+          },
+          cas: null,
+        },
+      ],
+    });
+    await runMorningTtoPostSendBookkeeping({
+      commitmentId: "c1",
+      clerkUserId: "u1",
+      dayKey: "2026-07-31",
+      sentBody: "Did you walk?",
+      messageSid: "SM1",
+      recordOpenQuestion: true,
+    });
+    const payload = rpcMock.mock.calls[0]?.[1] as {
+      p_thread_memory: { ops: Array<{ patch: Record<string, unknown> }> };
+    };
+    expect(JSON.stringify(payload.p_thread_memory)).not.toContain("open_question_");
+    expect(payload.p_thread_memory.ops[0]?.patch.last_outbound_full_body).toBe("Did you walk?");
   });
 
   it("does not invent yes_no_partial for statement, open question, or encouragement bodies", async () => {

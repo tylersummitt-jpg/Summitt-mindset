@@ -1150,8 +1150,8 @@ export async function sendEveningTtoAuthoritativeCronSend(args: {
         sentAt: now,
         messageSid,
         source: "daily_sms",
-        clearBindingOpenQuestion: true,
-        recordOpenQuestion: true,
+        clearBindingOpenQuestion: false,
+        recordOpenQuestion: false,
       });
     } catch (err) {
       console.warn("[evening-sms] thread_memory best-effort failed", {

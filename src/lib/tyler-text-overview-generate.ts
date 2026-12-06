@@ -31,6 +31,7 @@ import {
   OBJECTIVE_INQUIRY_BODY_SHA256_KEY,
   OBJECTIVE_INQUIRY_GOAL_ID_KEY,
   PROACTIVE_QUESTION_BODY_SHA256_KEY,
+  PROACTIVE_QUESTION_BODY_SHA256_FULL_KEY,
   PROACTIVE_QUESTION_GOAL_ID_KEY,
   sundayContextEvidenceFromCoaching,
   type MorningRelationshipPacket,
@@ -66,6 +67,7 @@ import { scheduledDeliveryTupleIsCoherent } from "@/lib/sms-proactive-schedule";
 import { getDateKeyInTimezone, isValidIanaTimezone, resolveSmsUserTimezone } from "@/lib/timezone";
 import { staleTylerConversationReplacementMetadata } from "@/lib/tto-stale-tyler-replacement";
 import { hashSmsSnippet } from "@/lib/v2-human-visible-sms/validate-human-visible-sms";
+import { sha256Utf8 } from "@/lib/v2-outbound-accountability-question";
 import { resolveUserFullyOnV2ForCutoverMessaging } from "@/lib/v2-cutover-gates";
 import {
   fetchV2UserSmsCommsPreferences,
@@ -550,13 +552,15 @@ function proactiveQuestionMetadata(args: {
   objectiveInquiryGoalId?: string | null;
   goals?: MorningRelationshipPacket["coached_goals"];
 }): Record<string, unknown> {
-  const sameBody = args.writerBody.trim() === args.smsBody.trim();
+  const attributedBody = args.smsBody.trim();
+  const sameBody = args.writerBody.trim() === attributedBody;
   const objectiveId = sameBody ? args.objectiveInquiryGoalId?.trim() || null : null;
   const goalId = sameBody && !objectiveId ? args.questionGoalId : null;
   const hash = objectiveId || goalId ? hashSmsSnippet(args.smsBody) : null;
   return {
     [PROACTIVE_QUESTION_GOAL_ID_KEY]: goalId,
     [PROACTIVE_QUESTION_BODY_SHA256_KEY]: goalId ? hash : null,
+    [PROACTIVE_QUESTION_BODY_SHA256_FULL_KEY]: goalId ? sha256Utf8(attributedBody) : null,
     [OBJECTIVE_INQUIRY_GOAL_ID_KEY]: objectiveId,
     [OBJECTIVE_INQUIRY_BODY_SHA256_KEY]: objectiveId ? hash : null,
     goal_objectives: (args.goals ?? []).map((goal) => ({

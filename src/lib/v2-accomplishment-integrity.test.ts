@@ -1797,4 +1797,103 @@ describe.skipIf(!databaseUrl)("A2 isolated PostgreSQL accomplishment integrity",
     expect(String(grants.rows[0]?.acl)).toContain("service_role");
     expect(String(grants.rows[0]?.acl)).not.toMatch(/(^|\{|,)=X\//);
   });
+
+  it("closes a question through the deployed A2 function and does not let A3 reopen it", async () => {
+    const definition = await pool.query(
+      `SELECT md5(pg_get_functiondef('public.v2_record_accomplishments(text,jsonb,text,uuid)'::regprocedure)) AS record_md5`
+    );
+    expect(definition.rows[0]?.record_md5).toBe("f8ceaa918ebba2994b268fbe2220006a");
+
+    await pool.query(`
+      CREATE SCHEMA IF NOT EXISTS extensions;
+      CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
+      ALTER TABLE public.v2_commitment_sms_thread_memory
+        ADD COLUMN IF NOT EXISTS open_question_text text,
+        ADD COLUMN IF NOT EXISTS open_question_expected_answer_type text,
+        ADD COLUMN IF NOT EXISTS open_question_answer_text text,
+        ADD COLUMN IF NOT EXISTS open_question_answered_at timestamptz;
+      ALTER TABLE public.sms_inbound_coach_jobs
+        ADD COLUMN IF NOT EXISTS reply_body text,
+        ADD COLUMN IF NOT EXISTS accepted_coaching_decision jsonb;
+      CREATE TABLE IF NOT EXISTS public.sms_send_events (
+        id uuid PRIMARY KEY,
+        clerk_user_id text,
+        day_key text,
+        message_sid text,
+        status text,
+        metadata jsonb,
+        sms_body text,
+        send_slot text
+      );
+    `);
+    await pool.query(
+      readFileSync(
+        join(ROOT, "supabase/migrations/20261206180000_v2_record_outbound_accountability_question.sql"),
+        "utf8"
+      )
+    );
+
+    const clerk = "user_a2_a3";
+    const commitmentId = await goal(clerk);
+    const eventId = randomUUID();
+    const body = "Did you walk?";
+    await pool.query(
+      `INSERT INTO public.sms_send_events
+         (id, clerk_user_id, day_key, message_sid, status, sms_body, send_slot, metadata)
+       VALUES (
+         $1, $2, '2026-12-06', 'SMq', 'sent', $3, 'morning',
+         jsonb_build_object(
+           'final_body_sent', $3::text,
+           'acceptance_recorded_at', '2026-12-06T15:00:00.000Z',
+           'question_goal_id', $4::text,
+           'question_body_sha256', encode(extensions.digest(convert_to($3::text, 'UTF8'), 'sha256'), 'hex')
+         )
+       )`,
+      [eventId, clerk, body, commitmentId]
+    );
+    const opened = await pool.query(
+      `SELECT outcome, reason FROM public.v2_record_outbound_accountability_question($1, 'scheduled_send_event', $2)`,
+      [clerk, eventId]
+    );
+    expect(opened.rows[0]).toMatchObject({ outcome: "recorded", reason: "created" });
+
+    const messageId = randomUUID();
+    await pool.query(
+      `INSERT INTO public.sms_inbound_messages (id, clerk_user_id, message_sid) VALUES ($1, $2, 'SMreply')`,
+      [messageId, clerk]
+    );
+    const closed = await record(clerk, [
+      winItem({
+        attribution: "accountability_reply",
+        commitment_id: commitmentId,
+        question_source_message_sid: "SMq",
+        question_asked_at: "2026-12-06T15:00:00.000Z",
+        source_type: "sms_inbound",
+        source_message_sid: "SMreply",
+        source_message_id: messageId,
+      }),
+    ]);
+    expect(closed[0]?.outcome).toBe("recorded");
+    const afterClose = await pool.query(
+      `SELECT open_question_pending, open_question_source_message_sid
+       FROM public.v2_commitment_sms_thread_memory WHERE commitment_id = $1`,
+      [commitmentId]
+    );
+    expect(afterClose.rows[0]?.open_question_pending).toBe(false);
+    expect(afterClose.rows[0]?.open_question_source_message_sid).toBe("SMq");
+
+    const repeated = await pool.query(
+      `SELECT outcome, reason FROM public.v2_record_outbound_accountability_question($1, 'scheduled_send_event', $2)`,
+      [clerk, eventId]
+    );
+    expect(repeated.rows[0]).toMatchObject({ outcome: "already_recorded", reason: "same_sid" });
+    const stillClosed = await pool.query(
+      `SELECT open_question_pending, open_question_source_message_sid, open_question_text
+       FROM public.v2_commitment_sms_thread_memory WHERE commitment_id = $1`,
+      [commitmentId]
+    );
+    expect(stillClosed.rows[0]?.open_question_pending).toBe(false);
+    expect(stillClosed.rows[0]?.open_question_source_message_sid).toBe("SMq");
+    expect(stillClosed.rows[0]?.open_question_text).toBe(body);
+  });
 });

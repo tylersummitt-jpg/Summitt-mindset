@@ -31,7 +31,7 @@ import {
 import {
   readProactiveCoachedGoals,
   objectiveInquiryGoalIdForAcceptedBody,
-  readStoredProactiveQuestionGoal,
+  readStoredProactiveQuestionFullBody,
   weekdayLongFromLocalDayKey,
 } from "@/lib/morning-tto-relationship-packet";
 import { classifyTwilioSendFailure, isTwilioReady, sendSMS } from "@/lib/twilio";
@@ -40,6 +40,12 @@ import { acceptedSendLifetimeEvidencePatch, readLifetimeBoundaryGate } from "@/l
 import { isAccountDeletionOutboundSmsError } from "@/lib/account-deletion/deletion-guards";
 import { runMorningTtoPostSendBookkeeping } from "@/lib/morning-tto-post-send-bookkeeping";
 import { upsertCommitmentSmsThreadMemoryFromOutbound } from "@/lib/v2-commitment-sms-thread-memory";
+import {
+  nextProviderAcceptanceSnapshot,
+  recordScheduledAccountabilityQuestionIfAttributed,
+  scheduledQuestionGoalForAcceptedBody,
+  sha256Utf8,
+} from "@/lib/v2-outbound-accountability-question";
 import { readV2UserSmsCommsPreferences } from "@/lib/v2-sms-comms-preferences";
 import {
   TWILIO_SMS_BODY_MAX_CHARS,
@@ -1919,7 +1925,7 @@ async function prepareScheduledDailyDelivery(args: {
   const generationRes = generationId
     ? await supabaseServer
         .from(SMS_DAILY_DRAFT_GENERATIONS_TABLE)
-        .select("machine_should_send, machine_no_send_reason, generation_metadata")
+        .select("machine_should_send, machine_no_send_reason, generation_metadata, machine_draft_body")
         .eq("id", generationId)
         .maybeSingle()
     : { data: null, error: null };
@@ -1938,14 +1944,18 @@ async function prepareScheduledDailyDelivery(args: {
   if (!goalFacts.ok) return { outcome: "unresolved", reason: "goal_unresolved" };
   const goal = goalFacts.fingerprint;
   const sentBody = typeof draftRes.data.current_body_to_send === "string" ? draftRes.data.current_body_to_send : "";
-  const storedQuestion = readStoredProactiveQuestionGoal(metadata);
-  const questionGoalId =
-    storedQuestion.goalId &&
-    storedQuestion.bodySha256 &&
-    storedQuestion.bodySha256 === hashSmsSnippet(sentBody) &&
-    goalFacts.goals.some((item) => item.goal_id === storedQuestion.goalId)
-      ? storedQuestion.goalId
+  const storedQuestion = readStoredProactiveQuestionFullBody(metadata);
+  const machineDraftBody =
+    typeof generationRes.data.machine_draft_body === "string"
+      ? generationRes.data.machine_draft_body
       : null;
+  const questionGoalId = scheduledQuestionGoalForAcceptedBody({
+    goalId: storedQuestion.goalId,
+    machineDraftBody,
+    fullBodySha256: storedQuestion.bodySha256Full,
+    acceptedBody: sentBody,
+    activeGoalIds: goalFacts.goals.map((item) => item.goal_id),
+  });
   const objectiveInquiryGoalId = objectiveInquiryGoalIdForAcceptedBody({
     metadata,
     acceptedBody: sentBody,
@@ -2032,6 +2042,13 @@ async function prepareScheduledDailyDelivery(args: {
       || decision.reason === "occurrence_expired"
       || decision.reason === "grace_elapsed"
     ) {
+      if (decision.reason === "occurrence_sent") {
+        await repairSentOccurrenceQuestion({
+          clerkUserId,
+          dayKey: resolved.memberLocalDate,
+          sendSlot: args.sendSlot,
+        });
+      }
       await note(decision.reason);
       return { outcome: "missed", reason: decision.reason };
     }
@@ -2182,10 +2199,11 @@ async function persistProviderAcceptance(args: {
   ownerId: string;
   messageSid: string;
   body: string;
+  question: { goalId: string; bodySha256: string } | null;
 }): Promise<boolean> {
   const existing = await supabaseServer
     .from("sms_send_events")
-    .select("metadata, message_sid")
+    .select("metadata, message_sid, sms_body")
     .eq("id", args.eventId)
     .maybeSingle();
   if (existing.error || !existing.data) return false;
@@ -2195,23 +2213,48 @@ async function persistProviderAcceptance(args: {
       : {};
   if (metadata.reservation_owner_id !== args.ownerId) return false;
   const priorSid = typeof existing.data.message_sid === "string" ? existing.data.message_sid.trim() : "";
-  if (priorSid && priorSid !== args.messageSid) return false;
+  const priorSmsBody = typeof existing.data.sms_body === "string" ? existing.data.sms_body : "";
+  const snapshot = nextProviderAcceptanceSnapshot({
+    metadata,
+    priorMessageSid: priorSid,
+    priorSmsBody,
+    messageSid: args.messageSid,
+    body: args.body,
+    nowIso: new Date().toISOString(),
+    question: args.question,
+  });
+  if (!snapshot) return false;
   const saved = await supabaseServer
     .from("sms_send_events")
     .update({
       message_sid: args.messageSid,
-      sms_body: args.body,
-      metadata: {
-        ...metadata,
-        twilio_send_attempted: true,
-        provider_message_sid: args.messageSid,
-        final_body_sent: args.body,
-        acceptance_recorded_at: new Date().toISOString(),
-        note: "provider_accepted_unfinalized",
-      },
+      sms_body: snapshot.smsBody,
+      metadata: snapshot.metadata,
     })
     .eq("id", args.eventId);
   return !saved.error;
+}
+
+async function repairSentOccurrenceQuestion(args: {
+  clerkUserId: string;
+  dayKey: string;
+  sendSlot: string;
+}): Promise<void> {
+  const existing = await supabaseServer
+    .from("sms_send_events")
+    .select("id, metadata")
+    .eq("clerk_user_id", args.clerkUserId)
+    .eq("day_key", args.dayKey)
+    .eq("send_slot", args.sendSlot)
+    .eq("status", "sent")
+    .limit(1);
+  const row = existing.data?.[0] as { id?: string; metadata?: Record<string, unknown> } | undefined;
+  if (existing.error || !row?.id) return;
+  await recordScheduledAccountabilityQuestionIfAttributed({
+    clerkUserId: args.clerkUserId,
+    eventId: row.id,
+    metadata: row.metadata ?? null,
+  });
 }
 
 async function recoverUnfinalizedAcceptance(
@@ -2268,6 +2311,11 @@ async function recoverUnfinalizedAcceptance(
       });
     }
   }
+  await recordScheduledAccountabilityQuestionIfAttributed({
+    clerkUserId: ready.clerkUserId,
+    eventId: row.id,
+    metadata: row.metadata ?? null,
+  });
   return { outcome: "sent", reason: sid };
 }
 
@@ -2459,6 +2507,9 @@ async function submitScheduledDailyDelivery(
     ownerId,
     messageSid,
     body: ready.body,
+    question: ready.questionGoalId
+      ? { goalId: ready.questionGoalId, bodySha256: sha256Utf8(ready.body) }
+      : null,
   });
   if (!acceptanceDurable) {
     return { outcome: "uncertain", reason: "acceptance_not_durable" };
@@ -2514,9 +2565,22 @@ async function submitScheduledDailyDelivery(
       sentBody: ready.body,
       messageSid,
       sentAt: acceptedAt,
-      recordOpenQuestion: true,
+      recordOpenQuestion: false,
     });
   }
+  const acceptedEvent = await supabaseServer
+    .from("sms_send_events")
+    .select("metadata")
+    .eq("id", eventId)
+    .maybeSingle();
+  await recordScheduledAccountabilityQuestionIfAttributed({
+    clerkUserId: ready.clerkUserId,
+    eventId,
+    metadata:
+      acceptedEvent.data?.metadata && typeof acceptedEvent.data.metadata === "object"
+        ? (acceptedEvent.data.metadata as Record<string, unknown>)
+        : null,
+  });
   return { outcome: "sent", reason: messageSid };
 }
 
@@ -2562,8 +2626,8 @@ async function recordScheduledPostSendBookkeeping(args: {
           sentAt: args.sentAt,
           messageSid: args.messageSid,
           source: "daily_sms",
-          clearBindingOpenQuestion: args.recordOpenQuestion === true,
-          recordOpenQuestion: args.recordOpenQuestion === true,
+          clearBindingOpenQuestion: false,
+          recordOpenQuestion: false,
         });
       } catch (err) {
         console.warn("[scheduled-daily] evening thread memory failed", {

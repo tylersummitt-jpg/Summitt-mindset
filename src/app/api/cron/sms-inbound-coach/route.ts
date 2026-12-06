@@ -1,6 +1,10 @@
 import crypto from "crypto";
 import { NextResponse } from "next/server";
-import { reconcileConfirmedOutboundAcceptance } from "@/lib/operator-sms-qa-view";
+import {
+  INBOUND_PROVIDER_ACCEPTANCE_STATUSES,
+  reconcileKnownOutboundAcceptanceFromProvider,
+} from "@/lib/operator-sms-qa-view";
+import { recordReactiveAccountabilityQuestionIfAttributed } from "@/lib/v2-outbound-accountability-question";
 import { supabaseServer } from "@/lib/supabase-server";
 import { getClerkPublicMetadata } from "@/lib/clerk-rest";
 import { checkInboundCoachSmsEligibility } from "@/lib/account-deletion/inbound-coach-send-eligibility";
@@ -48,7 +52,7 @@ import {
   V2_SMS_CONVERSATION_BRAIN_PROMPT_VERSION,
 } from "@/lib/v2-sms-conversation-brain";
 import { getDateKeyInTimezone, resolveUserTimezone } from "@/lib/timezone";
-import { sendSMSChunked, isTwilioReady, classifyTwilioSendFailure, lookupTwilioMessageAcceptance } from "@/lib/twilio";
+import { sendSMSChunked, isTwilioReady, classifyTwilioSendFailure } from "@/lib/twilio";
 import {
   buildInboundSmsSafetyReplyBody,
   classifyInboundSmsSafetyTier,
@@ -1910,13 +1914,13 @@ function finalVoiceSkipLastError(
   }
 }
 
-async function repairOutboundSidWithoutSentAt(): Promise<number> {
+export async function repairOutboundSidWithoutSentAt(): Promise<number> {
   const { data: rows, error } = await supabaseServer
     .from("sms_inbound_coach_jobs")
     .select("message_sid, clerk_user_id, outbound_message_sid, status")
     .not("outbound_message_sid", "is", null)
     .is("sent_at", null)
-    .in("status", ["provider_uncertain", "sending"])
+    .in("status", [...INBOUND_PROVIDER_ACCEPTANCE_STATUSES])
     .limit(25);
 
   if (error || !rows?.length) return 0;
@@ -1927,13 +1931,10 @@ async function repairOutboundSidWithoutSentAt(): Promise<number> {
     const clerkUserId = typeof r.clerk_user_id === "string" ? r.clerk_user_id : "";
     const outboundSid = typeof r.outbound_message_sid === "string" ? r.outbound_message_sid.trim() : "";
     if (!messageSid || !clerkUserId || !outboundSid) continue;
-    const lookup = await lookupTwilioMessageAcceptance(outboundSid);
-    if (lookup.result !== "accepted" || !lookup.acceptedAt) continue;
-    const reconciled = await reconcileConfirmedOutboundAcceptance({
+    const reconciled = await reconcileKnownOutboundAcceptanceFromProvider({
       messageSid,
       clerkUserId,
       outboundMessageSid: outboundSid,
-      acceptedAt: lookup.acceptedAt,
     });
     if (reconciled === "reconciled") n += 1;
   }
@@ -12569,7 +12570,7 @@ async function commitAndSendInboundRelationshipCoachReply(
 }
 
 /** Finalize job: reply_ready → Twilio send → sent (shared by legacy coach path + V2). */
-async function commitAndSendInboundCoachReply(
+export async function commitAndSendInboundCoachReply(
   job: JobRow,
   userId: string,
   threadMemory?: InboundCoachReplyThreadMemoryContext | null
@@ -12580,17 +12581,6 @@ async function commitAndSendInboundCoachReply(
   }
 
   if (job.sent_at || job.outbound_message_sid) {
-    if (job.outbound_message_sid && !job.sent_at) {
-      await supabaseServer
-        .from("sms_inbound_coach_jobs")
-        .update({
-          status: "sent",
-          sent_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-          last_error: null,
-        })
-        .eq("message_sid", job.message_sid);
-    }
     return;
   }
 
@@ -12612,18 +12602,17 @@ async function commitAndSendInboundCoachReply(
     if (j.status === "cancelled") {
       return;
     }
-    if (j.status === "sending" && j.outbound_message_sid) {
-      await supabaseServer
-        .from("sms_inbound_coach_jobs")
-        .update({
-          status: "sent",
-          sent_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-        })
-        .eq("message_sid", j.message_sid);
+    if (j.sent_at) return;
+    const knownOutboundSid =
+      typeof j.outbound_message_sid === "string" ? j.outbound_message_sid.trim() : "";
+    if (knownOutboundSid) {
+      await reconcileKnownOutboundAcceptanceFromProvider({
+        messageSid: j.message_sid,
+        clerkUserId: userId,
+        outboundMessageSid: knownOutboundSid,
+      });
       return;
     }
-    if (j.sent_at) return;
     throw new Error("send_claim_lost: could not move reply_ready → sending");
   }
 
@@ -12815,16 +12804,18 @@ async function commitAndSendInboundCoachReply(
     });
   }
 
+  const acceptedAt = new Date().toISOString();
   const { error: finalErr } = await supabaseServer
     .from("sms_inbound_coach_jobs")
     .update({
       status: "sent",
-      sent_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
+      sent_at: acceptedAt,
+      updated_at: acceptedAt,
       last_error: null,
     })
     .eq("message_sid", job.message_sid)
-    .eq("status", "sending");
+    .eq("status", "sending")
+    .is("sent_at", null);
 
   if (finalErr) {
     await supabaseServer
@@ -12839,6 +12830,11 @@ async function commitAndSendInboundCoachReply(
       .eq("status", "sending");
     return;
   }
+
+  await recordReactiveAccountabilityQuestionIfAttributed({
+    messageSid: job.message_sid,
+    clerkUserId: userId,
+  });
 
   try {
     const stored = await supabaseServer
@@ -12878,11 +12874,12 @@ async function commitAndSendInboundCoachReply(
       commitmentId: threadMemory.commitmentId,
       clerkUserId: userId,
       sentBody: bodyToSend,
-      sentAt: new Date(),
+      sentAt: new Date(acceptedAt),
       messageSid: sid,
       source: "inbound_coach_reply",
-      expectedAnswerType: threadMemory.expectedAnswerType ?? null,
-      clearBindingOpenQuestion: threadMemory.clearBindingOpenQuestion === true,
+      expectedAnswerType: null,
+      clearBindingOpenQuestion: false,
+      recordOpenQuestion: false,
     });
     if (!mem.ok) {
       console.warn("[sms-inbound-coach] v2_sms_thread_memory_outbound_upsert_failed", {
@@ -12919,7 +12916,7 @@ async function commitAndSendInboundCoachReply(
   }
 }
 
-async function processJob(claimedJob: JobRow): Promise<void> {
+export async function processJob(claimedJob: JobRow): Promise<void> {
   const fresh = await loadJob(claimedJob.message_sid);
   if (!fresh) {
     throw new Error("job_missing");
@@ -12961,16 +12958,14 @@ async function processJob(claimedJob: JobRow): Promise<void> {
   }
 
   if (job.outbound_message_sid && !job.sent_at) {
-    console.log("[sms-inbound-coach] repair sent_at from outbound sid", job.message_sid);
-    await supabaseServer
-      .from("sms_inbound_coach_jobs")
-      .update({
-        status: "sent",
-        sent_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-        last_error: null,
-      })
-      .eq("message_sid", job.message_sid);
+    const knownOutboundSid = job.outbound_message_sid.trim();
+    if (knownOutboundSid) {
+      await reconcileKnownOutboundAcceptanceFromProvider({
+        messageSid: job.message_sid,
+        clerkUserId: job.clerk_user_id,
+        outboundMessageSid: knownOutboundSid,
+      });
+    }
     return;
   }
 

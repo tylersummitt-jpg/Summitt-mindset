@@ -9,6 +9,9 @@ const getActiveCommitmentMock = vi.hoisted(() =>
 );
 const exactThreadMock = vi.hoisted(() => vi.fn());
 const clerkMetaMock = vi.hoisted(() => vi.fn(async () => ({ timezone: "America/New_York" })));
+const rpcMock = vi.hoisted(() =>
+  vi.fn(async (_name?: string, _args?: unknown) => ({ data: null, error: null }))
+);
 
 type Job = {
   message_sid: string;
@@ -149,6 +152,7 @@ vi.mock("@/lib/clerk-rest", () => ({
 vi.mock("@/lib/supabase-server", () => ({
   supabaseServer: {
     from: (table: string) => makeBuilder(table),
+    rpc: (name: string, args?: unknown) => rpcMock(name, args),
   },
 }));
 
@@ -208,6 +212,7 @@ describe("admin manual Pat answers", () => {
       ],
     });
     clerkMetaMock.mockClear();
+    rpcMock.mockClear();
   });
 
   afterEach(() => {
@@ -342,8 +347,11 @@ describe("admin manual Pat answers", () => {
       expect.objectContaining({
         sentBody: "Yes. Early, every night.",
         source: "inbound_coach_reply",
+        recordOpenQuestion: false,
+        clearBindingOpenQuestion: false,
       })
     );
+    expect(rpcMock).not.toHaveBeenCalled();
   });
 
   it("16: sequential double Send is one Twilio", async () => {

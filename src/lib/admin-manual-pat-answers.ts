@@ -394,6 +394,8 @@ export async function sendManualPatCoachReply(messageSid: string): Promise<
         sentAt: new Date(sentAt),
         messageSid: firstSid,
         source: "inbound_coach_reply",
+        recordOpenQuestion: false,
+        clearBindingOpenQuestion: false,
       });
       if (!mem.ok) {
         console.warn("[admin-manual-pat-answers] thread_memory_upsert_failed", {

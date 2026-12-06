@@ -58,6 +58,8 @@ export const PROACTIVE_QUESTION_GOAL_ID_KEY = "proactive_question_goal_id";
 export const OBJECTIVE_INQUIRY_GOAL_ID_KEY = "objective_inquiry_goal_id";
 export const OBJECTIVE_INQUIRY_BODY_SHA256_KEY = "objective_inquiry_body_sha256";
 export const PROACTIVE_QUESTION_BODY_SHA256_KEY = "proactive_question_body_sha256";
+/** Full UTF-8 SHA-256 of the attributed body. The snippet key above stays a 200-unit hash. */
+export const PROACTIVE_QUESTION_BODY_SHA256_FULL_KEY = "proactive_question_body_sha256_full";
 
 export type ProactiveGoalAccomplishment = {
   win_id: string;
@@ -122,6 +124,20 @@ export function readStoredProactiveQuestionGoal(
       ? metadata[PROACTIVE_QUESTION_BODY_SHA256_KEY]
       : "";
   return { goalId: goalId || null, bodySha256: bodySha256 || null };
+}
+
+export function readStoredProactiveQuestionFullBody(
+  metadata: Record<string, unknown> | null | undefined
+): { goalId: string | null; bodySha256Full: string | null } {
+  const goalId =
+    typeof metadata?.[PROACTIVE_QUESTION_GOAL_ID_KEY] === "string"
+      ? metadata[PROACTIVE_QUESTION_GOAL_ID_KEY].trim()
+      : "";
+  const bodySha256Full =
+    typeof metadata?.[PROACTIVE_QUESTION_BODY_SHA256_FULL_KEY] === "string"
+      ? metadata[PROACTIVE_QUESTION_BODY_SHA256_FULL_KEY].trim()
+      : "";
+  return { goalId: goalId || null, bodySha256Full: bodySha256Full || null };
 }
 
 export function readStoredObjectiveInquiry(

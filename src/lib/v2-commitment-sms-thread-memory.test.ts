@@ -15,10 +15,9 @@ import {
   isSubstantiveInboundForThreadMemory,
   loadV2CommitmentSmsThreadMemory,
   openCoachQuestionTextsMatch,
-  OUTBOUND_THREAD_MEMORY_CLEAR_UPDATE_KEYS,
   OUTBOUND_THREAD_MEMORY_NEW_QUESTION_UPDATE_KEYS,
-  OUTBOUND_THREAD_MEMORY_STATEMENT_UPDATE_KEYS,
   SOL_ANSWERED_OPEN_QUESTION_SOURCE,
+  omitAccountabilityQuestionOps,
   upsertCommitmentSmsThreadMemoryFromInbound,
   upsertCommitmentSmsThreadMemoryFromOutbound,
 } from "@/lib/v2-commitment-sms-thread-memory";
@@ -106,6 +105,51 @@ function installSupabaseMock() {
   });
 }
 
+describe("omitAccountabilityQuestionOps", () => {
+  it("removes question identity and keeps history updates and inserts", () => {
+    const ops = omitAccountabilityQuestionOps([
+      {
+        op: "update",
+        patch: {
+          last_outbound_full_body: "Did you walk?",
+          last_5_coach_questions: [{ text: "Did you walk?" }],
+          open_question_pending: true,
+          open_question_text: "Did you walk?",
+          open_question_source_message_sid: "SM1",
+        },
+        cas: null,
+      },
+      {
+        op: "insert",
+        row: {
+          commitment_id: "goal",
+          last_outbound_full_body: "Hello",
+          open_question_pending: true,
+        },
+      },
+      {
+        op: "update",
+        patch: { open_question_pending: false, open_question_answer_text: "Yes" },
+        cas: { text: "Did you walk?", asked_at: "2026-12-06T15:00:00.000Z" },
+      },
+    ]);
+    expect(ops[0]).toEqual({
+      op: "update",
+      patch: {
+        last_outbound_full_body: "Did you walk?",
+        last_5_coach_questions: [{ text: "Did you walk?" }],
+      },
+      cas: null,
+    });
+    expect(ops[1]).toEqual({
+      op: "insert",
+      row: { commitment_id: "goal", last_outbound_full_body: "Hello" },
+    });
+    expect(ops).toHaveLength(2);
+    expect(JSON.stringify(ops)).not.toContain("open_question_");
+  });
+});
+
 describe("extractCoachQuestionFromOutboundBody", () => {
   it("prefers last question sentence", () => {
     const q = extractCoachQuestionFromOutboundBody({
@@ -157,8 +201,8 @@ describe("upsertCommitmentSmsThreadMemoryFromOutbound", () => {
 
     expect(result).toEqual({ ok: true });
     expect(state.insertPayload).not.toBeNull();
-    expect(state.insertPayload?.open_question_pending).toBe(true);
-    expect(state.insertPayload?.open_question_text).toMatch(/dictate today/i);
+    expect(state.insertPayload).not.toHaveProperty("open_question_pending");
+    expect(state.insertPayload).not.toHaveProperty("open_question_text");
     expect(state.insertPayload?.last_outbound_source).toBe("daily_sms");
     const questions = state.insertPayload?.last_5_coach_questions as { text: string }[];
     expect(questions.some((q) => /dictate today/i.test(q.text))).toBe(true);
@@ -198,7 +242,7 @@ describe("upsertCommitmentSmsThreadMemoryFromOutbound", () => {
     });
 
     expect(result).toEqual({ ok: true });
-    expect(sortedKeys(state.updatePayload)).toEqual([...OUTBOUND_THREAD_MEMORY_STATEMENT_UPDATE_KEYS].sort());
+    expect(sortedKeys(state.updatePayload)).toEqual([...OUTBOUND_THREAD_MEMORY_NEW_QUESTION_UPDATE_KEYS].sort());
     expect(state.updatePayload).not.toHaveProperty("open_question_text");
     expect(state.updatePayload).not.toHaveProperty("open_question_pending");
     expect(state.updatePayload).not.toHaveProperty("last_5_user_answers");
@@ -235,10 +279,11 @@ describe("upsertCommitmentSmsThreadMemoryFromOutbound", () => {
     expect(sortedKeys(state.updatePayload)).toEqual(
       [...OUTBOUND_THREAD_MEMORY_NEW_QUESTION_UPDATE_KEYS].sort()
     );
-    expect(state.updatePayload?.open_question_text).toMatch(/deep work tomorrow/i);
-    expect(state.updatePayload?.open_question_pending).toBe(true);
-    expect(state.updatePayload?.open_question_answer_text).toBeNull();
-    expect(state.updatePayload?.open_question_answered_at).toBeNull();
+    expect(state.updatePayload).not.toHaveProperty("open_question_text");
+    expect(state.updatePayload).not.toHaveProperty("open_question_pending");
+    expect(state.row?.open_question_text).toBe("What story will you dictate today?");
+    expect(state.row?.open_question_pending).toBe(true);
+    expect(state.row?.open_question_answer_text).toBe("Sunday School");
     expect(state.updatePayload).not.toHaveProperty("last_5_user_answers");
   });
 
@@ -271,29 +316,17 @@ describe("upsertCommitmentSmsThreadMemoryFromOutbound", () => {
       clearBindingOpenQuestion: true,
     });
 
-    expect(state.updateCalls).toHaveLength(2);
+    expect(state.updateCalls).toHaveLength(1);
     expect(sortedKeys(state.updateCalls[0]?.payload)).toEqual(
-      [...OUTBOUND_THREAD_MEMORY_STATEMENT_UPDATE_KEYS].sort()
+      [...OUTBOUND_THREAD_MEMORY_NEW_QUESTION_UPDATE_KEYS].sort()
     );
-    expect(sortedKeys(state.updateCalls[1]?.payload)).toEqual(
-      [...OUTBOUND_THREAD_MEMORY_CLEAR_UPDATE_KEYS].sort()
-    );
-    expect(state.updateCalls[1]?.filters).toEqual(
-      expect.arrayContaining([
-        ["commitment_id", "cmt_ack"],
-        ["open_question_pending", true],
-        ["open_question_text", "Reply YES to accept this overlay?"],
-        ["open_question_asked_at", "2026-05-17T12:00:00.000Z"],
-      ])
-    );
-    expect(state.updateCalls[1]?.payload.open_question_pending).toBe(false);
-    expect(state.updateCalls[1]?.payload.open_question_expected_answer_type).toBeNull();
-    expect(state.updateCalls[1]?.payload.open_question_text).toBeNull();
+    expect(state.updateCalls[0]?.payload).not.toHaveProperty("open_question_pending");
     expect(state.updateCalls[0]?.payload.last_outbound_source).toBe("inbound_coach_reply");
     expect(state.updateCalls[0]?.payload).not.toHaveProperty("last_inbound_full_body");
     expect(state.updateCalls[0]?.payload).not.toHaveProperty("last_5_user_answers");
     expect(state.row?.last_inbound_full_body).toBe("yes");
-    expect(state.row?.open_question_pending).toBe(false);
+    expect(state.row?.open_question_pending).toBe(true);
+    expect(state.row?.open_question_text).toBe("Reply YES to accept this overlay?");
   });
 
   it("clearBindingOpenQuestion clears stale contract_yes_no pending", async () => {
@@ -323,11 +356,10 @@ describe("upsertCommitmentSmsThreadMemoryFromOutbound", () => {
       clearBindingOpenQuestion: true,
     });
 
-    expect(state.updateCalls).toHaveLength(2);
-    expect(state.updateCalls[1]?.applied).toBe(true);
-    expect(state.updateCalls[1]?.payload.open_question_pending).toBe(false);
-    expect(state.updateCalls[1]?.payload.open_question_expected_answer_type).toBeNull();
-    expect(state.row?.open_question_pending).toBe(false);
+    expect(state.updateCalls).toHaveLength(1);
+    expect(state.updateCalls[0]?.payload).not.toHaveProperty("open_question_pending");
+    expect(state.row?.open_question_pending).toBe(true);
+    expect(state.row?.open_question_expected_answer_type).toBe("contract_yes_no");
   });
 
   it("clearBindingOpenQuestion can set new non-binding question with expectedAnswerType null", async () => {
@@ -360,9 +392,11 @@ describe("upsertCommitmentSmsThreadMemoryFromOutbound", () => {
     expect(sortedKeys(state.updatePayload)).toEqual(
       [...OUTBOUND_THREAD_MEMORY_NEW_QUESTION_UPDATE_KEYS].sort()
     );
-    expect(state.updatePayload?.open_question_pending).toBe(true);
-    expect(state.updatePayload?.open_question_expected_answer_type).toBeNull();
-    expect(state.updatePayload?.open_question_text).toMatch(/got in the way/i);
+    expect(state.updatePayload).not.toHaveProperty("open_question_pending");
+    expect(state.row?.open_question_pending).toBe(true);
+    expect(state.updatePayload).not.toHaveProperty("open_question_expected_answer_type");
+    expect(state.updatePayload).not.toHaveProperty("open_question_text");
+    expect(state.row?.open_question_text).toBe("Reply YES to accept this overlay?");
     expect(state.updatePayload).not.toHaveProperty("last_5_user_answers");
   });
 
@@ -391,7 +425,7 @@ describe("upsertCommitmentSmsThreadMemoryFromOutbound", () => {
       expectedAnswerType: null,
     });
 
-    expect(sortedKeys(state.updatePayload)).toEqual([...OUTBOUND_THREAD_MEMORY_STATEMENT_UPDATE_KEYS].sort());
+    expect(sortedKeys(state.updatePayload)).toEqual([...OUTBOUND_THREAD_MEMORY_NEW_QUESTION_UPDATE_KEYS].sort());
     expect(state.updatePayload).not.toHaveProperty("open_question_pending");
     expect(state.row?.open_question_pending).toBe(true);
     expect(state.row?.open_question_expected_answer_type).toBe("proposal_yes_no");
@@ -438,8 +472,8 @@ describe("upsertCommitmentSmsThreadMemoryFromOutbound", () => {
       expectedAnswerType: null,
     });
 
-    expect(state.insertPayload?.open_question_pending).toBe(true);
-    expect(state.insertPayload?.open_question_text).toMatch(/back on track/i);
+    expect(state.insertPayload).not.toHaveProperty("open_question_pending");
+    expect(state.insertPayload).not.toHaveProperty("open_question_text");
     const questions = state.insertPayload?.last_5_coach_questions as { text: string; source: string }[];
     expect(questions.some((q) => /back on track/i.test(q.text) && q.source === "weekly_sms")).toBe(true);
     const dnr = state.insertPayload?.do_not_repeat_phrases as string[];
@@ -479,7 +513,7 @@ describe("upsertCommitmentSmsThreadMemoryFromOutbound", () => {
     });
 
     expect(state.updatePayload?.last_outbound_full_body).toContain("noisy week");
-    expect(sortedKeys(state.updatePayload)).toEqual([...OUTBOUND_THREAD_MEMORY_STATEMENT_UPDATE_KEYS].sort());
+    expect(sortedKeys(state.updatePayload)).toEqual([...OUTBOUND_THREAD_MEMORY_NEW_QUESTION_UPDATE_KEYS].sort());
     expect(state.updatePayload).not.toHaveProperty("open_question_pending");
     expect(state.updatePayload).not.toHaveProperty("open_question_text");
     expect(state.row?.open_question_pending).toBe(true);
@@ -497,8 +531,8 @@ describe("upsertCommitmentSmsThreadMemoryFromOutbound", () => {
       expectedAnswerType: null,
     });
 
-    expect(state.insertPayload?.open_question_pending).toBe(false);
-    expect(state.insertPayload?.open_question_text).toBeNull();
+    expect(state.insertPayload).not.toHaveProperty("open_question_pending");
+    expect(state.insertPayload).not.toHaveProperty("open_question_text");
   });
 
   it("statement outbound does not resurrect a concurrent last-ask close", async () => {
@@ -546,7 +580,7 @@ describe("upsertCommitmentSmsThreadMemoryFromOutbound", () => {
     expect(result).toEqual({ ok: true });
     expect(state.updateCalls).toHaveLength(1);
     expect(sortedKeys(state.updateCalls[0]?.payload)).toEqual(
-      [...OUTBOUND_THREAD_MEMORY_STATEMENT_UPDATE_KEYS].sort()
+      [...OUTBOUND_THREAD_MEMORY_NEW_QUESTION_UPDATE_KEYS].sort()
     );
     expect(state.updateCalls[0]?.payload).not.toHaveProperty("last_5_user_answers");
     expect(state.updateCalls[0]?.payload).not.toHaveProperty("open_question_pending");
@@ -604,10 +638,10 @@ describe("upsertCommitmentSmsThreadMemoryFromOutbound", () => {
       [...OUTBOUND_THREAD_MEMORY_NEW_QUESTION_UPDATE_KEYS].sort()
     );
     expect(state.updatePayload).not.toHaveProperty("last_5_user_answers");
-    expect(state.row?.open_question_text).toMatch(/protect tomorrow/i);
-    expect(state.row?.open_question_pending).toBe(true);
-    expect(state.row?.open_question_source_message_sid).toBe("SMQ2");
-    expect(state.row?.open_question_answer_text).toBeNull();
+    expect(state.row?.open_question_text).toBe("How did the meeting go?");
+    expect(state.updatePayload).not.toHaveProperty("open_question_pending");
+    expect(state.row?.open_question_pending).toBe(false);
+    expect(state.row?.open_question_answer_text).toBe("Yeah it went really well");
     expect(state.row?.last_5_user_answers).toEqual(newAnswers);
   });
 
@@ -652,16 +686,10 @@ describe("upsertCommitmentSmsThreadMemoryFromOutbound", () => {
 
     expect(state.updateCalls[0]?.applied).toBe(true);
     expect(sortedKeys(state.updateCalls[0]?.payload)).toEqual(
-      [...OUTBOUND_THREAD_MEMORY_STATEMENT_UPDATE_KEYS].sort()
+      [...OUTBOUND_THREAD_MEMORY_NEW_QUESTION_UPDATE_KEYS].sort()
     );
-    expect(state.updateCalls[1]?.applied).toBe(false);
-    expect(state.updateCalls[1]?.filters).toEqual(
-      expect.arrayContaining([
-        ["open_question_pending", true],
-        ["open_question_text", "How did the meeting go?"],
-        ["open_question_asked_at", "2026-08-22T15:00:00.000Z"],
-      ])
-    );
+    expect(state.updateCalls).toHaveLength(1);
+    expect(state.updateCalls[0]?.payload).not.toHaveProperty("open_question_text");
     expect(state.row?.open_question_text).toBe("What will you protect tomorrow?");
     expect(state.row?.open_question_pending).toBe(true);
     expect(state.row?.open_question_asked_at).toBe("2026-08-22T16:22:00.000Z");
@@ -699,7 +727,7 @@ describe("upsertCommitmentSmsThreadMemoryFromOutbound", () => {
 
     expect(state.updateCalls).toHaveLength(1);
     expect(sortedKeys(state.updateCalls[0]?.payload)).toEqual(
-      [...OUTBOUND_THREAD_MEMORY_STATEMENT_UPDATE_KEYS].sort()
+      [...OUTBOUND_THREAD_MEMORY_NEW_QUESTION_UPDATE_KEYS].sort()
     );
     expect(state.row?.open_question_pending).toBe(true);
     expect(state.row?.open_question_text).toBe("Reply YES to accept this overlay?");
@@ -731,8 +759,9 @@ describe("upsertCommitmentSmsThreadMemoryFromOutbound", () => {
       clearBindingOpenQuestion: true,
     });
 
-    expect(state.row?.open_question_pending).toBe(false);
-    expect(state.row?.open_question_text).toBeNull();
+    expect(state.row?.open_question_pending).toBe(true);
+    expect(state.row?.open_question_text).toBe("How did the meeting go?");
+    expect(state.updatePayload).not.toHaveProperty("open_question_pending");
     expect(state.row?.last_5_user_answers).toEqual([
       { text: "keep this", answered_at: "2026-08-22T14:00:00.000Z", source: "inbound_sms", message_sid: "SMx" },
     ]);
@@ -765,9 +794,10 @@ describe("upsertCommitmentSmsThreadMemoryFromOutbound", () => {
       clearBindingOpenQuestion: true,
     });
 
-    expect(state.updateCalls).toHaveLength(2);
-    expect(state.row?.open_question_pending).toBe(false);
-    expect(state.row?.open_question_text).toBeNull();
+    expect(state.updateCalls).toHaveLength(1);
+    expect(state.row?.open_question_pending).toBe(true);
+    expect(state.row?.open_question_text).toBe("How did the meeting go?");
+    expect(state.updatePayload).not.toHaveProperty("open_question_pending");
     expect(state.row?.last_5_user_answers).toEqual([
       { text: "keep this", answered_at: "2026-08-22T14:00:00.000Z", source: "inbound_sms", message_sid: "SMx" },
     ]);
@@ -803,7 +833,8 @@ describe("upsertCommitmentSmsThreadMemoryFromOutbound", () => {
     expect(sortedKeys(state.updatePayload)).toEqual(
       [...OUTBOUND_THREAD_MEMORY_NEW_QUESTION_UPDATE_KEYS].sort()
     );
-    expect(state.row?.open_question_text).toMatch(/protect today/i);
+    expect(state.row?.open_question_text).toBe("How did the meeting go?");
+    expect(state.updatePayload).not.toHaveProperty("open_question_text");
     expect(state.row?.open_question_pending).toBe(true);
     expect(state.row?.last_5_user_answers).toEqual([
       { text: "keep this", answered_at: "2026-08-22T14:00:00.000Z", source: "inbound_sms", message_sid: "SMx" },
@@ -839,7 +870,8 @@ describe("upsertCommitmentSmsThreadMemoryFromOutbound", () => {
     expect(sortedKeys(state.updatePayload)).toEqual(
       [...OUTBOUND_THREAD_MEMORY_NEW_QUESTION_UPDATE_KEYS].sort()
     );
-    expect(state.row?.open_question_text).toMatch(/got in the way/i);
+    expect(state.row?.open_question_text).toBe("How did the meeting go?");
+    expect(state.updatePayload).not.toHaveProperty("open_question_text");
     expect(state.row?.open_question_pending).toBe(true);
     expect(state.row?.last_5_user_answers).toEqual([
       { text: "keep this", answered_at: "2026-08-22T14:00:00.000Z", source: "inbound_sms", message_sid: "SMx" },
@@ -857,8 +889,8 @@ describe("upsertCommitmentSmsThreadMemoryFromOutbound", () => {
     });
 
     expect(result).toEqual({ ok: true });
-    expect(state.insertPayload?.open_question_pending).toBe(false);
-    expect(state.insertPayload?.open_question_text).toBeNull();
+    expect(state.insertPayload).not.toHaveProperty("open_question_pending");
+    expect(state.insertPayload).not.toHaveProperty("open_question_text");
     expect(state.insertPayload?.last_5_user_answers).toEqual([]);
     expect(state.insertPayload?.last_5_coach_questions).toEqual([]);
     expect(state.insertPayload?.do_not_repeat_phrases).toEqual([]);
@@ -909,7 +941,7 @@ describe("upsertCommitmentSmsThreadMemoryFromOutbound", () => {
       expectedAnswerType: null,
     });
 
-    expect(sortedKeys(state.updatePayload)).toEqual([...OUTBOUND_THREAD_MEMORY_STATEMENT_UPDATE_KEYS].sort());
+    expect(sortedKeys(state.updatePayload)).toEqual([...OUTBOUND_THREAD_MEMORY_NEW_QUESTION_UPDATE_KEYS].sort());
     expect(state.updatePayload).not.toHaveProperty("last_5_user_answers");
     expect(state.updatePayload).not.toHaveProperty("open_question_pending");
     expect(state.row?.last_5_user_answers).toEqual(newAnswers);
@@ -963,9 +995,11 @@ describe("upsertCommitmentSmsThreadMemoryFromInbound", () => {
     });
 
     expect(result).toEqual({ ok: true });
-    expect(state.updatePayload?.open_question_pending).toBe(true);
-    expect(state.updatePayload?.open_question_answer_text).toBeNull();
-    expect(state.updatePayload?.open_question_answered_at).toBeNull();
+    expect(state.updatePayload).not.toHaveProperty("open_question_pending");
+    expect(state.row?.open_question_pending).toBe(true);
+    expect(state.updatePayload).not.toHaveProperty("open_question_answer_text");
+    expect(state.row?.open_question_answer_text ?? null).toBeNull();
+    expect(state.updatePayload).not.toHaveProperty("open_question_answered_at");
     expect(state.updatePayload?.last_inbound_full_body).toContain("Sunday School");
     expect(state.updatePayload?.do_not_repeat_phrases).toEqual([
       "What story will you dictate today?",
@@ -996,9 +1030,12 @@ describe("upsertCommitmentSmsThreadMemoryFromInbound", () => {
       routePurpose: "normal_inbound_reply",
     });
 
-    expect(state.updatePayload?.open_question_pending).toBe(true);
-    expect(state.updatePayload?.open_question_answer_text).toBeNull();
-    expect(state.updatePayload?.open_question_text).toBe("How did the meeting go?");
+    expect(state.updatePayload).not.toHaveProperty("open_question_pending");
+    expect(state.row?.open_question_pending).toBe(true);
+    expect(state.updatePayload).not.toHaveProperty("open_question_answer_text");
+    expect(state.row?.open_question_answer_text ?? null).toBeNull();
+    expect(state.updatePayload).not.toHaveProperty("open_question_text");
+    expect(state.row?.open_question_text).toBe("How did the meeting go?");
     expect(state.updatePayload?.do_not_repeat_phrases).toEqual(["How did the meeting go?"]);
   });
 
@@ -1026,8 +1063,10 @@ describe("upsertCommitmentSmsThreadMemoryFromInbound", () => {
       routePurpose: "normal_inbound_reply",
     });
 
-    expect(state.updatePayload?.open_question_pending).toBe(true);
-    expect(state.updatePayload?.open_question_answer_text).toBeNull();
+    expect(state.updatePayload).not.toHaveProperty("open_question_pending");
+    expect(state.row?.open_question_pending).toBe(true);
+    expect(state.updatePayload).not.toHaveProperty("open_question_answer_text");
+    expect(state.row?.open_question_answer_text ?? null).toBeNull();
   });
 
   it("goal-change heuristic text does not close an unrelated non-binding open question", async () => {
@@ -1054,8 +1093,10 @@ describe("upsertCommitmentSmsThreadMemoryFromInbound", () => {
       routePurpose: "normal_inbound_reply",
     });
 
-    expect(state.updatePayload?.open_question_pending).toBe(true);
-    expect(state.updatePayload?.open_question_answer_text).toBeNull();
+    expect(state.updatePayload).not.toHaveProperty("open_question_pending");
+    expect(state.row?.open_question_pending).toBe(true);
+    expect(state.updatePayload).not.toHaveProperty("open_question_answer_text");
+    expect(state.row?.open_question_answer_text ?? null).toBeNull();
   });
 
   it("appends frustration correction without using it as open question answer", async () => {
@@ -1088,8 +1129,10 @@ describe("upsertCommitmentSmsThreadMemoryFromInbound", () => {
       messageSid: "SM_IN_3",
     });
 
-    expect(state.updatePayload?.open_question_answer_text).toBeNull();
-    expect(state.updatePayload?.open_question_pending).toBe(true);
+    expect(state.updatePayload).not.toHaveProperty("open_question_answer_text");
+    expect(state.row?.open_question_answer_text ?? null).toBeNull();
+    expect(state.updatePayload).not.toHaveProperty("open_question_pending");
+    expect(state.row?.open_question_pending).toBe(true);
     const corrections = state.updatePayload?.recent_frustration_corrections as { text: string }[];
     expect(corrections.some((c) => /already told you/i.test(c.text))).toBe(true);
   });
@@ -1118,8 +1161,10 @@ describe("upsertCommitmentSmsThreadMemoryFromInbound", () => {
       routePurpose: "normal_inbound_reply",
     });
 
-    expect(state.updatePayload?.open_question_pending).toBe(true);
-    expect(state.updatePayload?.open_question_answer_text).toBeNull();
+    expect(state.updatePayload).not.toHaveProperty("open_question_pending");
+    expect(state.row?.open_question_pending).toBe(true);
+    expect(state.updatePayload).not.toHaveProperty("open_question_answer_text");
+    expect(state.row?.open_question_answer_text ?? null).toBeNull();
   });
 
   function resetNormalOpenQuestionPendingRow() {
@@ -1148,8 +1193,10 @@ describe("upsertCommitmentSmsThreadMemoryFromInbound", () => {
       messageSid: "SM_SHORT_1",
       routePurpose: "normal_inbound_reply",
     });
-    expect(state.updatePayload?.open_question_pending).toBe(true);
-    expect(state.updatePayload?.open_question_answer_text).toBeNull();
+    expect(state.updatePayload).not.toHaveProperty("open_question_pending");
+    expect(state.row?.open_question_pending).toBe(true);
+    expect(state.updatePayload).not.toHaveProperty("open_question_answer_text");
+    expect(state.row?.open_question_answer_text ?? null).toBeNull();
   });
 
   it("normal coaching two-word answer stays pending until Sol-authored apply", async () => {
@@ -1162,8 +1209,10 @@ describe("upsertCommitmentSmsThreadMemoryFromInbound", () => {
       messageSid: "SM_SHORT_2",
       routePurpose: "normal_inbound_reply",
     });
-    expect(state.updatePayload?.open_question_pending).toBe(true);
-    expect(state.updatePayload?.open_question_answer_text).toBeNull();
+    expect(state.updatePayload).not.toHaveProperty("open_question_pending");
+    expect(state.row?.open_question_pending).toBe(true);
+    expect(state.updatePayload).not.toHaveProperty("open_question_answer_text");
+    expect(state.row?.open_question_answer_text ?? null).toBeNull();
   });
 
   it('normal coaching "done" stays pending until Sol-authored apply', async () => {
@@ -1175,8 +1224,10 @@ describe("upsertCommitmentSmsThreadMemoryFromInbound", () => {
       inboundAt: new Date("2026-05-19T10:02:00.000Z"),
       messageSid: "SM_SHORT_3",
     });
-    expect(state.updatePayload?.open_question_pending).toBe(true);
-    expect(state.updatePayload?.open_question_answer_text).toBeNull();
+    expect(state.updatePayload).not.toHaveProperty("open_question_pending");
+    expect(state.row?.open_question_pending).toBe(true);
+    expect(state.updatePayload).not.toHaveProperty("open_question_answer_text");
+    expect(state.row?.open_question_answer_text ?? null).toBeNull();
   });
 
   it('normal coaching "not today" stays pending until Sol-authored apply', async () => {
@@ -1188,8 +1239,10 @@ describe("upsertCommitmentSmsThreadMemoryFromInbound", () => {
       inboundAt: new Date("2026-05-19T10:03:00.000Z"),
       messageSid: "SM_SHORT_4",
     });
-    expect(state.updatePayload?.open_question_pending).toBe(true);
-    expect(state.updatePayload?.open_question_answer_text).toBeNull();
+    expect(state.updatePayload).not.toHaveProperty("open_question_pending");
+    expect(state.row?.open_question_pending).toBe(true);
+    expect(state.updatePayload).not.toHaveProperty("open_question_answer_text");
+    expect(state.row?.open_question_answer_text ?? null).toBeNull();
   });
 
   it("short acknowledgments do not clear pending open question", async () => {
@@ -1263,8 +1316,10 @@ describe("upsertCommitmentSmsThreadMemoryFromInbound", () => {
         messageSid: `SM_BIND_P_${body}`,
         routePurpose: "normal_inbound_reply",
       });
-      expect(state.updatePayload?.open_question_pending).toBe(true);
-      expect(state.updatePayload?.open_question_answer_text).toBeNull();
+      expect(state.updatePayload).not.toHaveProperty("open_question_pending");
+    expect(state.row?.open_question_pending).toBe(true);
+      expect(state.updatePayload).not.toHaveProperty("open_question_answer_text");
+    expect(state.row?.open_question_answer_text ?? null).toBeNull();
     }
   });
 
@@ -1291,8 +1346,10 @@ describe("upsertCommitmentSmsThreadMemoryFromInbound", () => {
         messageSid: `SM_BIND_C_${body}`,
         routePurpose: "normal_inbound_reply",
       });
-      expect(state.updatePayload?.open_question_pending).toBe(true);
-      expect(state.updatePayload?.open_question_answer_text).toBeNull();
+      expect(state.updatePayload).not.toHaveProperty("open_question_pending");
+    expect(state.row?.open_question_pending).toBe(true);
+      expect(state.updatePayload).not.toHaveProperty("open_question_answer_text");
+    expect(state.row?.open_question_answer_text ?? null).toBeNull();
     }
   });
 
@@ -1317,8 +1374,10 @@ describe("upsertCommitmentSmsThreadMemoryFromInbound", () => {
       inboundAt: new Date("2026-05-19T10:09:00.000Z"),
       messageSid: "SM_ATY_1",
     });
-    expect(state.updatePayload?.open_question_answer_text).toBeNull();
-    expect(state.updatePayload?.open_question_pending).toBe(true);
+    expect(state.updatePayload).not.toHaveProperty("open_question_answer_text");
+    expect(state.row?.open_question_answer_text ?? null).toBeNull();
+    expect(state.updatePayload).not.toHaveProperty("open_question_pending");
+    expect(state.row?.open_question_pending).toBe(true);
     const corrections = state.updatePayload?.recent_frustration_corrections as { text: string }[];
     expect(corrections.some((c) => /already told you/i.test(c.text))).toBe(true);
   });
@@ -1330,6 +1389,8 @@ describe("upsertCommitmentSmsThreadMemoryFromInbound", () => {
       projection_version: 1,
       open_question_text: "What story will you dictate today?",
       open_question_pending: true,
+      open_question_asked_at: "2026-05-18T12:00:00.000Z",
+      open_question_source_message_sid: "SMquestion",
       open_question_expected_answer_type: "future_plan_story_title",
       last_5_coach_questions: [],
       last_5_user_answers: [],
@@ -1359,6 +1420,8 @@ describe("upsertCommitmentSmsThreadMemoryFromInbound", () => {
       projection_version: 1,
       open_question_text: "Reply YES to accept this overlay?",
       open_question_pending: true,
+      open_question_asked_at: "2026-05-18T12:00:00.000Z",
+      open_question_source_message_sid: "SMquestion",
       open_question_expected_answer_type: "proposal_yes_no",
       last_5_coach_questions: [],
       last_5_user_answers: [],
@@ -1379,6 +1442,92 @@ describe("upsertCommitmentSmsThreadMemoryFromInbound", () => {
 
     expect(state.updatePayload?.open_question_pending).toBe(false);
     expect(state.updatePayload?.open_question_answer_text).toBe("Yes I accept this overlay");
+    expect(state.updateCalls[1]?.filters).toEqual(
+      expect.arrayContaining([
+        ["open_question_source_message_sid", "SMquestion"],
+        ["open_question_asked_at", "2026-05-18T12:00:00.000Z"],
+        ["open_question_pending", true],
+      ])
+    );
+  });
+
+  it("does not copy a stale pending true back onto an answered question", async () => {
+    resetState({
+      commitment_id: "cmt_stale",
+      clerk_user_id: "user_1",
+      projection_version: 1,
+      open_question_text: "Did you walk?",
+      open_question_pending: true,
+      open_question_asked_at: "2026-12-06T15:00:00.000Z",
+      open_question_source_message_sid: "SMold",
+      last_5_coach_questions: [],
+      last_5_user_answers: [],
+      do_not_repeat_phrases: [],
+      recent_frustration_corrections: [],
+    });
+    installSupabaseMock();
+    state.onBeforeUpdate = () => {
+      state.row = {
+        ...(state.row ?? {}),
+        open_question_pending: false,
+        open_question_answer_text: "Yes",
+        open_question_answered_at: "2026-12-06T16:00:00.000Z",
+      };
+    };
+    await upsertCommitmentSmsThreadMemoryFromInbound({
+      commitmentId: "cmt_stale",
+      clerkUserId: "user_1",
+      inboundBody: "Sunday School lesson on patience",
+      inboundAt: new Date("2026-12-06T16:05:00.000Z"),
+      messageSid: "SMin",
+      routePurpose: "normal_inbound_reply",
+    });
+    expect(state.updateCalls[0]?.payload).not.toHaveProperty("open_question_pending");
+    expect(state.row?.open_question_pending).toBe(false);
+    expect(state.row?.open_question_answer_text).toBe("Yes");
+    expect(state.row?.open_question_source_message_sid).toBe("SMold");
+  });
+
+  it("does not let a stale close overwrite a newer question", async () => {
+    resetState({
+      commitment_id: "cmt_newer",
+      clerk_user_id: "user_1",
+      projection_version: 1,
+      open_question_text: "Old question?",
+      open_question_pending: true,
+      open_question_asked_at: "2026-12-06T15:00:00.000Z",
+      open_question_source_message_sid: "SMold",
+      open_question_expected_answer_type: "future_plan_story_title",
+      last_5_coach_questions: [],
+      last_5_user_answers: [],
+      do_not_repeat_phrases: [],
+      recent_frustration_corrections: [],
+    });
+    installSupabaseMock();
+    state.onBeforeUpdate = () => {
+      state.row = {
+        ...(state.row ?? {}),
+        open_question_text: "Newer question?",
+        open_question_pending: true,
+        open_question_asked_at: "2026-12-06T18:00:00.000Z",
+        open_question_source_message_sid: "SMnew",
+      };
+    };
+    await upsertCommitmentSmsThreadMemoryFromInbound({
+      commitmentId: "cmt_newer",
+      clerkUserId: "user_1",
+      inboundBody: "Sunday School lesson on patience",
+      inboundAt: new Date("2026-12-06T16:05:00.000Z"),
+      messageSid: "SMin",
+      classification: "user_yes",
+      routePurpose: "open_question_answer",
+    });
+    expect(state.row?.open_question_source_message_sid).toBe("SMnew");
+    expect(state.row?.open_question_text).toBe("Newer question?");
+    expect(state.row?.open_question_pending).toBe(true);
+    expect(state.updateCalls.some((call) => call.applied && call.payload.open_question_pending === false)).toBe(
+      false
+    );
   });
 });
 
@@ -1458,6 +1607,7 @@ function meetingQuestionRow(overrides: Record<string, unknown> = {}) {
     open_question_pending: true,
     open_question_expected_answer_type: null,
     open_question_asked_at: "2026-08-22T15:00:00.000Z",
+    open_question_source_message_sid: "SMquestion",
     last_5_coach_questions: [],
     last_5_user_answers: [],
     do_not_repeat_phrases: ["How did the meeting go?"],

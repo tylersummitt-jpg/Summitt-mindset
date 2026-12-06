@@ -3,7 +3,10 @@
  * No model calls. No coaching-memory recompute. No invented answer/template semantics.
  */
 
-import { planCommitmentSmsThreadMemoryFromOutbound } from "@/lib/v2-commitment-sms-thread-memory";
+import {
+  omitAccountabilityQuestionOps,
+  planCommitmentSmsThreadMemoryFromOutbound,
+} from "@/lib/v2-commitment-sms-thread-memory";
 import {
   hasCheckSentForCommitmentDaySlot,
   reconcileCheckSentPostSendBookkeepingForCommitment,
@@ -69,8 +72,8 @@ export async function runMorningTtoPostSendBookkeeping(args: {
   }
 
   const sentAt = args.sentAt ?? new Date();
-  // Exact sent body only. Do not invent expected-answer types.
-  const recordOpenQuestion = args.recordOpenQuestion !== false;
+  // Last-outbound and phrase memory only. Question identity is recorded by
+  // v2_record_outbound_accountability_question after acceptance commits.
   const threadPlan = await planCommitmentSmsThreadMemoryFromOutbound({
     commitmentId,
     clerkUserId,
@@ -78,9 +81,10 @@ export async function runMorningTtoPostSendBookkeeping(args: {
     sentAt,
     messageSid,
     source: "daily_sms",
-    clearBindingOpenQuestion: recordOpenQuestion,
-    recordOpenQuestion,
+    clearBindingOpenQuestion: false,
+    recordOpenQuestion: false,
   });
+  const threadOps = threadPlan.ok ? omitAccountabilityQuestionOps(threadPlan.ops) : null;
   let recordCheckSent = true;
   try {
     recordCheckSent = !(await hasCheckSentForCommitmentDaySlot({
@@ -107,7 +111,7 @@ export async function runMorningTtoPostSendBookkeeping(args: {
         p_body_preview: sentBody.slice(0, 160),
         p_sent_at: sentAt.toISOString(),
         p_record_check_sent: recordCheckSent,
-        p_thread_memory: threadPlan.ok ? { ops: threadPlan.ops } : null,
+        p_thread_memory: threadOps ? { ops: threadOps } : null,
         p_replay: null,
       });
       if (persisted.error) {

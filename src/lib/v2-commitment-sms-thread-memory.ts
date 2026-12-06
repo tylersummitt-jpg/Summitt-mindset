@@ -459,13 +459,6 @@ export const OUTBOUND_THREAD_MEMORY_NEW_QUESTION_UPDATE_KEYS = [
   ...OUTBOUND_THREAD_MEMORY_STATEMENT_UPDATE_KEYS,
   "last_5_coach_questions",
   "do_not_repeat_phrases",
-  "open_question_text",
-  "open_question_pending",
-  "open_question_asked_at",
-  "open_question_source_message_sid",
-  "open_question_expected_answer_type",
-  "open_question_answer_text",
-  "open_question_answered_at",
 ] as const;
 
 export const OUTBOUND_THREAD_MEMORY_CLEAR_UPDATE_KEYS = [
@@ -478,9 +471,26 @@ export const OUTBOUND_THREAD_MEMORY_CLEAR_UPDATE_KEYS = [
   "open_question_answered_at",
 ] as const;
 
-function snapshotEligibleForOpenQuestionClear(existing: V2CommitmentSmsThreadMemory): boolean {
-  const priorExpected = existing.open_question_expected_answer_type?.trim().toLowerCase() ?? "";
-  return BINDING_EXPECTED_ANSWER_TYPES.has(priorExpected) || existing.open_question_pending === true;
+function withoutAccountabilityQuestionFields(
+  record: Record<string, unknown>
+): Record<string, unknown> {
+  const next: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (!key.startsWith("open_question_")) next[key] = value;
+  }
+  return next;
+}
+
+export function omitAccountabilityQuestionOps(
+  ops: ScheduledThreadMemoryOp[]
+): ScheduledThreadMemoryOp[] {
+  const stripped = ops.map((op) => {
+    if (op.op === "update") {
+      return { ...op, patch: withoutAccountabilityQuestionFields(op.patch) };
+    }
+    return { ...op, row: withoutAccountabilityQuestionFields(op.row) };
+  });
+  return stripped.filter((op) => op.op === "insert" || Object.keys(op.patch).length > 0);
 }
 
 async function updateV2CommitmentSmsThreadMemory(
@@ -548,7 +558,6 @@ export async function planCommitmentSmsThreadMemoryFromOutbound(args: {
     sentBody,
     expectedAnswerType: args.expectedAnswerType ?? null,
   });
-  const bindQuestion = args.recordOpenQuestion === false ? null : extractedQuestion;
 
   let last5 = existing?.last_5_coach_questions ?? [];
   if (extractedQuestion) {
@@ -573,55 +582,17 @@ export async function planCommitmentSmsThreadMemoryFromOutbound(args: {
     last_outbound_message_sid: messageSid,
     updated_at: sentAtIso,
   };
-
-  const clearedOpenQuestionPatch: Record<string, unknown> = {
-    open_question_text: null,
-    open_question_pending: false,
-    open_question_asked_at: null,
-    open_question_source_message_sid: null,
-    open_question_expected_answer_type: null,
-    open_question_answer_text: null,
-    open_question_answered_at: null,
+  const memoryPatch: Record<string, unknown> = {
+    ...statementPatch,
+    last_5_coach_questions: last5,
+    do_not_repeat_phrases: dnr,
   };
 
   if (existing) {
-    if (bindQuestion) {
-      return {
-        ok: true,
-        ops: [
-          {
-            op: "update",
-            patch: {
-              ...statementPatch,
-              last_5_coach_questions: last5,
-              do_not_repeat_phrases: dnr,
-              open_question_text: bindQuestion,
-              open_question_pending: true,
-              open_question_asked_at: sentAtIso,
-              open_question_source_message_sid: messageSid,
-              open_question_expected_answer_type: args.expectedAnswerType?.trim() || null,
-              open_question_answer_text: null,
-              open_question_answered_at: null,
-            },
-            cas: null,
-          },
-        ],
-      };
-    }
-
-    const ops: ScheduledThreadMemoryOp[] = [{ op: "update", patch: statementPatch, cas: null }];
-    const wantsClear =
-      args.clearBindingOpenQuestion === true && snapshotEligibleForOpenQuestionClear(existing);
-    const snapshotText = existing.open_question_text?.trim() ?? "";
-    const snapshotAskedAt = existing.open_question_asked_at?.trim() ?? "";
-    if (wantsClear && snapshotText && snapshotAskedAt && existing.open_question_pending === true) {
-      ops.push({
-        op: "update",
-        patch: clearedOpenQuestionPatch,
-        cas: { text: existing.open_question_text!, asked_at: existing.open_question_asked_at! },
-      });
-    }
-    return { ok: true, ops };
+    return {
+      ok: true,
+      ops: [{ op: "update", patch: memoryPatch, cas: null }],
+    };
   }
 
   return {
@@ -633,28 +604,15 @@ export async function planCommitmentSmsThreadMemoryFromOutbound(args: {
           commitment_id: commitmentId,
           clerk_user_id: clerkUserId,
           projection_version: V2_SMS_THREAD_MEMORY_PROJECTION_VERSION,
-          ...statementPatch,
+          ...memoryPatch,
           last_inbound_full_body: null,
           last_inbound_at: null,
           last_inbound_message_sid: null,
-          last_5_coach_questions: last5,
           last_5_user_answers: [],
           recent_frustration_corrections: [],
-          do_not_repeat_phrases: extractedQuestion ? dnr : [],
           current_live_thread_summary: null,
           last_recomputed_from_spine_at: null,
           created_at: sentAtIso,
-          ...(bindQuestion
-            ? {
-                open_question_text: bindQuestion,
-                open_question_pending: true,
-                open_question_asked_at: sentAtIso,
-                open_question_source_message_sid: messageSid,
-                open_question_expected_answer_type: args.expectedAnswerType?.trim() || null,
-                open_question_answer_text: null,
-                open_question_answered_at: null,
-              }
-            : clearedOpenQuestionPatch),
         },
       },
     ],
@@ -701,7 +659,10 @@ export async function upsertCommitmentSmsThreadMemoryFromOutbound(args: {
 }): Promise<{ ok: true } | { ok: false; error: string }> {
   const plan = await planCommitmentSmsThreadMemoryFromOutbound(args);
   if (!plan.ok) return plan;
-  return applyOutboundThreadMemoryOps(args.commitmentId.trim(), plan.ops);
+  return applyOutboundThreadMemoryOps(
+    args.commitmentId.trim(),
+    omitAccountabilityQuestionOps(plan.ops)
+  );
 }
 
 export async function upsertCommitmentSmsThreadMemoryFromInbound(args: {
@@ -802,7 +763,7 @@ export async function upsertCommitmentSmsThreadMemoryFromInbound(args: {
     });
   }
 
-  const row: Record<string, unknown> = {
+  const historyRow: Record<string, unknown> = {
     commitment_id: commitmentId,
     clerk_user_id: clerkUserId,
     projection_version: V2_SMS_THREAD_MEMORY_PROJECTION_VERSION,
@@ -811,13 +772,6 @@ export async function upsertCommitmentSmsThreadMemoryFromInbound(args: {
     last_inbound_message_sid: messageSid,
     last_5_user_answers: last5Answers,
     recent_frustration_corrections: frustrationCorrections,
-    open_question_text: openQuestionText,
-    open_question_asked_at: openQuestionAskedAt,
-    open_question_expected_answer_type: openQuestionExpectedType,
-    open_question_source_message_sid: openQuestionSourceSid,
-    open_question_answer_text: openQuestionAnswerText,
-    open_question_answered_at: openQuestionAnsweredAt,
-    open_question_pending: openQuestionPending,
     updated_at: inboundAtIso,
     last_outbound_full_body: existing?.last_outbound_full_body ?? null,
     last_outbound_sent_at: existing?.last_outbound_sent_at ?? null,
@@ -832,7 +786,7 @@ export async function upsertCommitmentSmsThreadMemoryFromInbound(args: {
   if (existing) {
     const { error } = await supabaseServer
       .from("v2_commitment_sms_thread_memory")
-      .update(row)
+      .update(historyRow)
       .eq("commitment_id", commitmentId);
 
     if (error) {
@@ -842,8 +796,36 @@ export async function upsertCommitmentSmsThreadMemoryFromInbound(args: {
       });
       return { ok: false, error: error.message };
     }
+
+    const questionSid = openQuestionSourceSid?.trim() ?? "";
+    const questionAskedAt = openQuestionAskedAt?.trim() ?? "";
+    const questionText = openQuestionText ?? "";
+    if (mayRecordOpenAnswer && questionSid && questionAskedAt && questionText.trim()) {
+      const closed = await supabaseServer
+        .from("v2_commitment_sms_thread_memory")
+        .update({
+          open_question_pending: false,
+          open_question_answer_text: openQuestionAnswerText,
+          open_question_answered_at: openQuestionAnsweredAt,
+          updated_at: inboundAtIso,
+        })
+        .eq("commitment_id", commitmentId)
+        .eq("clerk_user_id", clerkUserId)
+        .eq("open_question_pending", true)
+        .eq("open_question_source_message_sid", questionSid)
+        .eq("open_question_asked_at", questionAskedAt)
+        .eq("open_question_text", questionText);
+      if (closed.error) {
+        console.warn("[v2-commitment-sms-thread-memory] inbound question close missed", {
+          commitment_id: commitmentId,
+          message: closed.error.message,
+        });
+      }
+    }
     return { ok: true };
   }
+
+  const row = historyRow;
 
   const insertRow = {
     ...row,
@@ -877,6 +859,8 @@ export type ServerOwnedOpenCoachQuestionSnapshot = {
   expected_answer_type?: string | null;
   /** Packet snapshot asked_at. CAS identity only; never written by this helper. */
   asked_at?: string | null;
+  /** Packet snapshot outbound SID. CAS identity only; never written by this helper. */
+  source_message_sid?: string | null;
 };
 
 export type ApplySolAnsweredOpenCoachQuestionResult =
@@ -974,6 +958,14 @@ export async function applySolAnsweredOpenCoachQuestion(args: {
   if (existing.open_question_asked_at !== expectedAskedAt) {
     return { ok: true, applied: false, reason: "generation_mismatch" };
   }
+  const sourceSid = existing.open_question_source_message_sid?.trim() ?? "";
+  if (!sourceSid) {
+    return { ok: true, applied: false, reason: "missing_question_sid" };
+  }
+  const expectedSid = expected.source_message_sid?.trim() ?? "";
+  if (expectedSid && expectedSid !== sourceSid) {
+    return { ok: true, applied: false, reason: "sid_mismatch" };
+  }
 
   const answeredAtIso = (args.answeredAt ?? new Date()).toISOString();
   const storedQuestionText = existing.open_question_text;
@@ -1000,6 +992,7 @@ export async function applySolAnsweredOpenCoachQuestion(args: {
     .eq("open_question_pending", true)
     .eq("open_question_text", storedQuestionText)
     .eq("open_question_asked_at", expectedAskedAt)
+    .eq("open_question_source_message_sid", sourceSid)
     .select("commitment_id");
 
   if (error) {
