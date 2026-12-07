@@ -14,6 +14,7 @@ type Props = {
   goalId: string;
   expectedUpdatedAt: string;
   currentBehaviorStatement: string;
+  currentTitle: string;
   identityAnchor: string;
   personalizationContext: GoalPersonalizationInput;
   effectiveCoachingAsk: string | null;
@@ -78,7 +79,7 @@ export default function EditGoalClient(props: Props) {
 
   const pageShellClass = "mx-auto max-w-2xl min-w-0 px-6 py-8 pb-10 md:py-10";
   const cardClass =
-    "rounded-2xl border border-[var(--border)] bg-white p-6 shadow-md shadow-gray-900/[0.05] ring-1 ring-black/[0.04] sm:p-8";
+    "goal-form-card rounded-2xl border border-[var(--border)] bg-white p-6 text-gray-900 shadow-md shadow-gray-900/[0.05] ring-1 ring-black/[0.04] sm:p-8";
 
   const handleBuilderDraftChange = useCallback((draft: GoalBuilderAppEditDraft) => {
     setBuilderDraft(draft);
@@ -183,6 +184,7 @@ export default function EditGoalClient(props: Props) {
             personalizationContext={props.personalizationContext}
             generateEndpoint="/api/v2/commitment/generate-goal-options"
             initialLiveBehaviorStatement={props.currentBehaviorStatement}
+            currentTitle={props.currentTitle}
             effectiveCoachingAsk={props.effectiveCoachingAsk}
             appEditDraft={builderDraft}
             onAppEditDraftChange={handleBuilderDraftChange}

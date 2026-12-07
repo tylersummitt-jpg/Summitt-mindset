@@ -23,20 +23,19 @@ import {
   type MemberGoalRecord,
   type SavedGoalCursor,
 } from "@/lib/v2-goal-operations";
+import { savedGoalPresentation } from "@/components/victory-goal-copy";
 import { countActiveGoalWinsForCommitments } from "@/lib/v2-win-public-read";
 
 export const dynamic = "force-dynamic";
 
 type PageProps = { searchParams?: Promise<{ createdAt?: string; id?: string }> };
 
-function plainLabel(goal: MemberGoalRecord): string {
-  if (goal.status === "active") return "Active";
-  if (goal.status === "completed") return "Completed";
-  if (goal.status === "paused") return "Saved";
-  return "Earlier";
-}
-
 function toCard(goal: MemberGoalRecord, counts: Map<string, number | null>): VictoryGoalCardModel {
+  const presentation = savedGoalPresentation({
+    status: goal.status,
+    endedAt: goal.endedAt,
+    goalWinCount: counts.get(goal.id) ?? null,
+  });
   return {
     id: goal.id,
     behaviorStatement: goal.behaviorStatement,
@@ -45,7 +44,16 @@ function toCard(goal: MemberGoalRecord, counts: Map<string, number | null>): Vic
     updatedAt: goal.updatedAt,
     status: goal.status === "proposed" ? "paused" : goal.status,
     goalWinCount: counts.get(goal.id) ?? null,
+    coachingAction: presentation.action === "" ? undefined : presentation.action,
   };
+}
+
+function rowLabel(goal: MemberGoalRecord, counts: Map<string, number | null>): string {
+  return savedGoalPresentation({
+    status: goal.status,
+    endedAt: goal.endedAt,
+    goalWinCount: counts.get(goal.id) ?? null,
+  }).label;
 }
 
 export default async function AllGoalsPage({ searchParams }: PageProps) {
@@ -159,7 +167,7 @@ export default async function AllGoalsPage({ searchParams }: PageProps) {
             <ul className="mt-2 divide-y divide-white/10">
               {earlier.map((goal) => (
                 <li key={goal.id} className="py-4">
-                  <p className="text-xs font-semibold text-stone-400">{plainLabel(goal)}</p>
+                  <p className="text-xs font-semibold text-stone-400">{rowLabel(goal, counts)}</p>
                   <GoalObjectiveLine
                     posture={goal.objectivePosture}
                     text={goal.overarchingObjective}

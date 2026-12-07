@@ -69,6 +69,7 @@ export default async function EditGoalPage({ params }: PageProps) {
       goalId={goalResult.goal.id}
       expectedUpdatedAt={goalResult.goal.updatedAt}
       currentBehaviorStatement={goalResult.goal.behaviorStatement}
+      currentTitle={goalResult.goal.title}
       identityAnchor={identityDraft.identityAnchorText?.trim() ?? ""}
       personalizationContext={{
         ingredientIds: identityDraft.ingredientIds,

@@ -8,7 +8,9 @@ vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
 }));
 
-import GoalBuilderClient from "@/components/GoalBuilderClient";
+import GoalBuilderClient, {
+  shortNameWhenStartingFromCurrentGoal,
+} from "@/components/GoalBuilderClient";
 
 const IDENTITY =
   "I am a disciplined dad, steady husband, and consistent business leader.";
@@ -109,6 +111,39 @@ describe("GoalBuilderClient app_edit", () => {
     expect(refine).toContain('operation: "refine"');
     expect(refine).toContain("commitmentId: props.goalId");
     expect(refine).not.toContain("selected_area_id");
+    expect(src).toContain("shortNameWhenStartingFromCurrentGoal");
+    expect(src).not.toContain('setTitle("Keep current goal")');
+    const editPage = fs.readFileSync(
+      path.join(process.cwd(), "src/app/dashboard/victory-room/goals/[goalId]/edit/page.tsx"),
+      "utf8"
+    );
+    expect(editPage).toContain("currentTitle={goalResult.goal.title}");
+  });
+
+  it("keeps the stored short name and a name the member already typed", () => {
+    expect(shortNameWhenStartingFromCurrentGoal("", "Be present")).toBe("Be present");
+    expect(shortNameWhenStartingFromCurrentGoal("Keep current goal", "Be present")).toBe("Be present");
+    expect(shortNameWhenStartingFromCurrentGoal("  ", "  Be present  ")).toBe("Be present");
+    expect(shortNameWhenStartingFromCurrentGoal("My own name", "Be present")).toBe("My own name");
+    expect(shortNameWhenStartingFromCurrentGoal("", "   ")).toBe("");
+  });
+
+  it("uses dark text on the white goal form", () => {
+    const html = renderBuilder({
+      mode: "app_edit",
+      identityAnchor: IDENTITY,
+      initialLiveBehaviorStatement: LIVE_BAR,
+      currentTitle: "Be present",
+      backHref: "/dashboard/victory-room",
+      copy: { backLabel: "Cancel" },
+      onGoalReady: vi.fn(),
+    });
+    expect(html).toContain("text-gray-900");
+    expect(html).toContain("placeholder:text-gray-500");
+    expect(html).toContain("bg-white");
+    expect(html).toContain("goal-form-link");
+    expect(html).toContain(">Cancel<");
+    expect(html).toContain("aria-label=\"Short name for this goal\"");
   });
 
   it("syncs draft to parent before onGoalReady", () => {

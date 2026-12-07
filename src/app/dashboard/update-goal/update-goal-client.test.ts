@@ -23,6 +23,7 @@ function renderUpdateGoal(
       goals: [
         {
           id: "goal-1",
+          title: "Present start",
           behaviorStatement: LIVE_BAR,
           updatedAt: "2026-08-01T00:00:00.000Z",
         },

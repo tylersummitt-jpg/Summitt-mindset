@@ -61,6 +61,24 @@ a {
   text-decoration: none;
 }
 
+/* White goal cards sit on the dark Victory Room canvas. The canvas color is
+   inherited by form controls and, because this link rule is unlayered, by
+   every link. The card resets that text. Brand buttons keep white text. */
+.goal-form-card {
+  color: var(--text);
+}
+
+a.goal-form-link {
+  color: var(--text);
+}
+
+.goal-form-card a.member-primary-cta,
+.goal-form-card a.member-primary-cta-lg,
+.goal-form-card a.member-attention-cta,
+.goal-form-card a.member-attention-cta-compact {
+  color: #ffffff;
+}
+
 button {
   font-family: inherit;
 }

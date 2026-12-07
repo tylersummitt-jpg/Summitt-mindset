@@ -42,6 +42,19 @@ function strFromSaved(v: string | null | undefined): string {
   return typeof v === "string" ? v : "";
 }
 
+const fieldClass =
+  "w-full rounded-lg border border-gray-300 bg-white p-4 text-sm text-gray-900 placeholder:text-gray-500";
+
+/** Keeps a short name the member already typed. Otherwise uses the stored name. */
+export function shortNameWhenStartingFromCurrentGoal(
+  typedTitle: string,
+  storedTitle: string | null | undefined
+): string {
+  const typed = typedTitle.trim();
+  if (typed && typed !== "Keep current goal") return typedTitle;
+  return strFromSaved(storedTitle).trim();
+}
+
 export type GoalBuilderCopy = {
   focusAreaPrompt?: string;
   recommendedGoalsTitle?: string;
@@ -78,6 +91,8 @@ export type GoalBuilderClientProps = {
   initialWeakAccept?: boolean;
   /** App edit: live active bar — display only, not preloaded into editor. */
   initialLiveBehaviorStatement?: string | null;
+  /** App edit: stored short name, used only by Start from current goal. */
+  currentTitle?: string | null;
   effectiveCoachingAsk?: string | null;
   backHref: string;
   copy?: GoalBuilderCopy;
@@ -100,6 +115,7 @@ export default function GoalBuilderClient({
   initialWarnMessage = null,
   initialWeakAccept = false,
   initialLiveBehaviorStatement,
+  currentTitle = null,
   effectiveCoachingAsk,
   backHref,
   copy = {},
@@ -306,7 +322,7 @@ export default function GoalBuilderClient({
 
   function startFromCurrentGoal() {
     if (!liveBar) return;
-    setTitle("Keep current goal");
+    setTitle((current) => shortNameWhenStartingFromCurrentGoal(current, currentTitle));
     setBehaviorStatement(liveBar);
     setIntakeOrigin("user_written");
     setSelectedTemplateId(null);
@@ -427,7 +443,7 @@ export default function GoalBuilderClient({
     !(Boolean(warnMessage) && !weakAccept);
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-8 text-gray-900">
       {isAppEdit && liveBar ? (
         <div className="rounded-lg border border-gray-100 bg-gray-50/80 p-4 text-sm">
           <p className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
@@ -466,7 +482,7 @@ export default function GoalBuilderClient({
                 "rounded-lg border px-3 py-2 text-sm",
                 selectedAreaId === area.id
                   ? "border-[var(--brand)] bg-[var(--brand)] text-white"
-                  : "border-gray-300 bg-white",
+                  : "border-gray-300 bg-white text-gray-900",
               ].join(" ")}
             >
               {area.label}
@@ -476,7 +492,7 @@ export default function GoalBuilderClient({
             <button
               type="button"
               onClick={() => setShowAllFocusAreas(true)}
-              className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-700"
+              className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900"
             >
               Show more
             </button>
@@ -511,7 +527,7 @@ export default function GoalBuilderClient({
                       )
                     }
                     className={[
-                      "w-full rounded-lg border p-4 text-left hover:bg-gray-50",
+                      "w-full rounded-lg border border-gray-300 bg-white p-4 text-left text-gray-900 hover:bg-gray-50",
                       title === g.title && behaviorStatement === g.behaviorStatement
                         ? "border-2 border-[var(--brand)]"
                         : "",
@@ -529,7 +545,7 @@ export default function GoalBuilderClient({
               type="button"
               onClick={handleGenerateMore}
               disabled={generating}
-              className="mt-3 text-sm font-medium underline disabled:opacity-50"
+              className="mt-3 text-sm font-medium text-gray-900 underline disabled:opacity-50"
             >
               {generating ? "Generating…" : "Generate more options"}
             </button>
@@ -552,7 +568,7 @@ export default function GoalBuilderClient({
             setIntakeOrigin("user_written");
             setSelectedTemplateId(null);
           }}
-          className="w-full rounded-lg border p-4 text-sm"
+          className={fieldClass}
           placeholder={WRITE_OWN_TITLE_PLACEHOLDER}
           aria-label="Short name for this goal"
         />
@@ -563,7 +579,7 @@ export default function GoalBuilderClient({
             setIntakeOrigin("user_written");
           }}
           rows={4}
-          className="w-full rounded-lg border p-4 text-sm"
+          className={fieldClass}
           placeholder={WRITE_OWN_BEHAVIOR_PLACEHOLDER}
           aria-label="Daily behavior Coach Pat should check on"
         />
@@ -580,7 +596,7 @@ export default function GoalBuilderClient({
       {error ? <p className="text-sm text-red-600">{error}</p> : null}
 
       <div className="flex gap-4">
-        <Link href={backHref} className="text-sm text-gray-600 underline">
+        <Link href={backHref} className="goal-form-link text-sm font-medium text-gray-900 underline">
           {backLabel}
         </Link>
         <button

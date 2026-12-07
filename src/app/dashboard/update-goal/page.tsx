@@ -75,6 +75,7 @@ export default async function UpdateGoalPage() {
       }}
       goals={activeResult.goals.map((goal) => ({
         id: goal.id,
+        title: goal.title,
         behaviorStatement: goal.behaviorStatement,
         updatedAt: goal.updatedAt,
       }))}

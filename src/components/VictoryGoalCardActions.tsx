@@ -21,6 +21,8 @@ export type VictoryGoalCardModel = {
   goalWinCount: number | null;
   overarchingObjective?: string | null;
   objectivePosture?: string | null;
+  /** Set for a saved or paused goal. Completed and earlier goals omit it. */
+  coachingAction?: "Resume Coaching" | "Start Coaching" | "Coach this again";
 };
 
 export function GoalObjectiveLine(props: {
@@ -72,6 +74,7 @@ export function VictoryGoalCardActions({
   const [noteOk, setNoteOk] = useState(false);
   const [chooser, setChooser] = useState(false);
   const [outgoingId, setOutgoingId] = useState("");
+  const inFlight = useRef(false);
 
   function reportOperation(kind: string): { id: string; occurredAt: string } {
     if (!reportIds.current[kind]) {
@@ -127,7 +130,8 @@ export function VictoryGoalCardActions({
   }
 
   async function operate(body: Record<string, string>) {
-    if (busy) return;
+    if (busy || inFlight.current) return;
+    inFlight.current = true;
     setBusy(body.operation);
     setNote(null);
     try {
@@ -154,6 +158,7 @@ export function VictoryGoalCardActions({
       setNoteOk(false);
       setNote("That goal could not be saved.");
     } finally {
+      inFlight.current = false;
       setBusy(null);
     }
   }
@@ -172,26 +177,10 @@ export function VictoryGoalCardActions({
   }
 
   function onReactivate() {
-    if (atCap || chooser) {
-      if (!outgoingId) {
-        setChooser(true);
-        setNoteOk(false);
-        setNote(
-          atCap
-            ? "You are at the coached goal limit. Choose which goal to pause."
-            : "Choose which goal to pause."
-        );
-        return;
-      }
-      const outgoing = pauseChoices.find((choice) => choice.id === outgoingId);
-      if (!outgoing) return;
-      void operate({
-        operation: "replace_with_existing",
-        outgoingCommitmentId: outgoing.id,
-        outgoingExpectedUpdatedAt: outgoing.updatedAt,
-        incomingCommitmentId: goal.id,
-        incomingExpectedUpdatedAt: goal.updatedAt,
-      });
+    if (busy || inFlight.current) return;
+    if (atCap) {
+      setChooser(true);
+      setNote(null);
       return;
     }
     void operate({
@@ -199,6 +188,26 @@ export function VictoryGoalCardActions({
       commitmentId: goal.id,
       expectedUpdatedAt: goal.updatedAt,
     });
+  }
+
+  function confirmReplacement() {
+    if (busy || inFlight.current || !outgoingId) return;
+    const outgoing = pauseChoices.find((choice) => choice.id === outgoingId);
+    if (!outgoing) return;
+    void operate({
+      operation: "replace_with_existing",
+      outgoingCommitmentId: outgoing.id,
+      outgoingExpectedUpdatedAt: outgoing.updatedAt,
+      incomingCommitmentId: goal.id,
+      incomingExpectedUpdatedAt: goal.updatedAt,
+    });
+  }
+
+  function cancelReplacement() {
+    if (busy || inFlight.current) return;
+    setOutgoingId("");
+    setChooser(false);
+    setNote(null);
   }
 
   const canEdit = goal.status === "active" || goal.status === "paused";
@@ -264,9 +273,9 @@ export function VictoryGoalCardActions({
               </button>
             </>
           ) : null}
-          {canReactivate ? (
+          {canReactivate && !chooser ? (
             <button type="button" className={menuButtonClass} disabled={busy !== null} onClick={onReactivate}>
-              Coach this again
+              {goal.coachingAction ?? "Coach this again"}
             </button>
           ) : null}
           <Link href={`/dashboard/victory-room/goals/${goal.id}`} className={menuButtonClass}>
@@ -278,21 +287,45 @@ export function VictoryGoalCardActions({
         </div>
       </details>
 
-      {chooser && pauseChoices.length > 0 ? (
-        <fieldset className="mt-3 space-y-2">
-          <legend className="text-sm text-stone-300">Pause one coached goal</legend>
-          {pauseChoices.map((choice) => (
-            <label key={choice.id} className="flex items-start gap-2 text-sm text-stone-200">
-              <input
-                type="radio"
-                name={`pause-${goal.id}`}
-                value={choice.id}
-                checked={outgoingId === choice.id}
-                onChange={() => setOutgoingId(choice.id)}
-              />
-              <span>{choice.behaviorStatement}</span>
-            </label>
-          ))}
+      {chooser ? (
+        <fieldset className="mt-3 space-y-3">
+          <legend className="text-sm font-semibold text-white">Confirm replacement</legend>
+          <p className="text-sm text-stone-200">
+            <span className="font-semibold text-white">Incoming goal: </span>
+            {goal.behaviorStatement}
+          </p>
+          {pauseChoices.length > 0 ? (
+            <div className="space-y-2">
+              <p className="text-sm text-stone-300">Choose the coached goal to pause.</p>
+              {pauseChoices.map((choice) => (
+                <label key={choice.id} className="flex items-start gap-2 text-sm text-stone-200">
+                  <input
+                    type="radio"
+                    name={`pause-${goal.id}`}
+                    value={choice.id}
+                    checked={outgoingId === choice.id}
+                    onChange={() => setOutgoingId(choice.id)}
+                  />
+                  <span>{choice.behaviorStatement}</span>
+                </label>
+              ))}
+            </div>
+          ) : (
+            <p className="text-sm text-stone-300">A coached goal to pause could not be loaded.</p>
+          )}
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              className={buttonClass}
+              disabled={busy !== null || outgoingId === ""}
+              onClick={confirmReplacement}
+            >
+              Confirm Replacement
+            </button>
+            <button type="button" className={buttonClass} disabled={busy !== null} onClick={cancelReplacement}>
+              Cancel
+            </button>
+          </div>
         </fieldset>
       ) : null}
 
