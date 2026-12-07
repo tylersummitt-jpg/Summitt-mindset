@@ -66,6 +66,121 @@ const commitment = {
   title: "Lift",
 } as ActiveV2CommitmentRow;
 
+function filteredRows(rows: Array<Record<string, unknown>>) {
+  const filters: Array<(row: Record<string, unknown>) => boolean> = [];
+  let cap: number | null = null;
+  const api = {
+    select() {
+      return api;
+    },
+    eq(column: string, value: unknown) {
+      filters.push((row) => row[column] === value);
+      return api;
+    },
+    is(column: string, value: unknown) {
+      filters.push((row) => (value == null ? row[column] == null : row[column] === value));
+      return api;
+    },
+    in(column: string, values: readonly unknown[]) {
+      filters.push((row) => values.includes(row[column]));
+      return api;
+    },
+    or() {
+      return api;
+    },
+    gte() {
+      return api;
+    },
+    lte() {
+      return api;
+    },
+    lt() {
+      return api;
+    },
+    gt() {
+      return api;
+    },
+    range() {
+      return api;
+    },
+    not() {
+      return api;
+    },
+    order() {
+      return api;
+    },
+    limit(count: number) {
+      cap = count;
+      return api;
+    },
+    maybeSingle() {
+      const hits = rows.filter((row) => filters.every((filter) => filter(row)));
+      return Promise.resolve({ data: hits[0] ?? null, error: null });
+    },
+    then(resolve: (value: { data: unknown; error: null; count: number }) => void) {
+      const hits = rows.filter((row) => filters.every((filter) => filter(row)));
+      resolve({
+        data: cap == null ? hits : hits.slice(0, cap),
+        error: null,
+        count: hits.length,
+      });
+    },
+  };
+  return api;
+}
+
+function commitmentRow(id: string, statement: string, createdAt: string): ActiveV2CommitmentRow {
+  return {
+    id,
+    clerk_user_id: "user_1",
+    status: "active",
+    title: statement,
+    behavior_statement: statement,
+    cadence_kind: "unspecified",
+    created_at: createdAt,
+    updated_at: createdAt,
+    started_at: createdAt,
+    member_deleted_at: null,
+    overarching_objective: null,
+    objective_posture: null,
+  } as unknown as ActiveV2CommitmentRow;
+}
+
+function winRow(
+  id: string,
+  commitmentId: string | null,
+  fact: string,
+  occurredAt: string
+): Record<string, unknown> {
+  return {
+    id,
+    clerk_user_id: "user_1",
+    commitment_id: commitmentId,
+    status: "active",
+    occurred_at: occurredAt,
+    occurred_local_date: occurredAt.slice(0, 10),
+    occurred_time_known: true,
+    action_fact: fact,
+    display_title: fact,
+    win_kind: commitmentId ? "goal_win" : "proud_moment",
+  };
+}
+
+function eventRow(
+  id: string,
+  commitmentId: string,
+  eventType: string,
+  payload: Record<string, unknown>
+): Record<string, unknown> {
+  return {
+    id,
+    commitment_id: commitmentId,
+    event_type: eventType,
+    occurred_at: "2026-12-06T15:00:00.000Z",
+    payload_json: payload,
+  };
+}
+
 function thenable(data: unknown, error: { message: string } | null = null) {
   const rows = Array.isArray(data) ? data : data == null ? [] : [data];
   const result = {
@@ -1393,6 +1508,179 @@ describe("inbound relationship packet", () => {
     if (!loaded.ok) return;
     expect(loaded.packet.coach_relationship_memory).toBeNull();
     expect(loaded.packet.coach_relationship_memory_items).toEqual([]);
+  });
+
+  it("keeps each active goal's wins, outcomes, and question when one goal is busier", async () => {
+    const newest = commitmentRow("goal-run", "Run three times a week", "2026-12-06T00:00:00.000Z");
+    const quiet = commitmentRow("goal-guitar", "Practice guitar", "2026-11-01T00:00:00.000Z");
+    quiet.adaptive_ask_text = "Play guitar for ten minutes";
+    quiet.adaptive_ask_expires_at = "2099-01-01T00:00:00.000Z";
+    quiet.overarching_objective = "Play a song I wrote";
+    quiet.objective_posture = "established";
+    newest.overarching_objective = "Finish a 5K";
+    newest.objective_posture = "established";
+    const wins = [
+      ...[6, 5, 4, 3, 2, 1].map((day) =>
+        winRow(`run-${day}`, "goal-run", `Ran day ${day}`, `2026-12-0${day}T15:00:00.000Z`)
+      ),
+      winRow("guitar-2", "goal-guitar", "Practiced the chorus", "2026-12-05T15:00:00.000Z"),
+      winRow("guitar-1", "goal-guitar", "Practiced the verse", "2026-12-03T15:00:00.000Z"),
+      winRow("proud-1", null, "Helped my sister move", "2026-12-04T15:00:00.000Z"),
+    ];
+    const events = [
+      eventRow("ask-run", "goal-run", "check_sent", { marker: "run" }),
+      eventRow("ask-guitar", "goal-guitar", "check_sent", { marker: "guitar" }),
+      eventRow("miss-guitar", "goal-guitar", "user_no", { marker: "guitar-miss" }),
+    ];
+    const memory = [
+      {
+        commitment_id: "goal-guitar",
+        clerk_user_id: "user_1",
+        open_question_text: "Did you practice guitar?",
+        open_question_pending: true,
+        open_question_asked_at: "2026-12-06T12:00:00.000Z",
+        open_question_source_message_sid: "SMguitar",
+        last_5_coach_questions: [],
+        last_5_user_answers: [],
+        do_not_repeat_phrases: [],
+        recent_frustration_corrections: [],
+      },
+    ];
+    const original = supabaseFrom.getMockImplementation();
+    supabaseFrom.mockImplementation((table: string) => {
+      if (table === "v2_commitment") return filteredRows([newest, quiet]);
+      if (table === "v2_win") return filteredRows(wins);
+      if (table === "v2_commitment_event") return filteredRows(events);
+      if (table === "v2_commitment_sms_thread_memory") return filteredRows(memory);
+      return original?.(table);
+    });
+
+    const loaded = await loadInboundRelationshipPacket({
+      clerkUserId: "user_1",
+      timezone: "America/Chicago",
+      commitment: null,
+      latestInboundText: "How are both goals going?",
+      latestInboundMessageSid: "SMboth",
+      receivedAt: new Date("2026-12-07T16:00:00.000Z"),
+    });
+    expect(loaded.ok).toBe(true);
+    if (!loaded.ok) return;
+    expect(loaded.packet.current_goal.text).toBe("");
+    expect(loaded.packet.preferred_name).toBe("Angel");
+    expect(loaded.packet.current_identity).toEqual({ text: null });
+    expect(loaded.packet.personal_context).toEqual([]);
+    const run = loaded.packet.coached_goals.find((goal) => goal.goal_id === "goal-run");
+    const guitar = loaded.packet.coached_goals.find((goal) => goal.goal_id === "goal-guitar");
+    expect(run?.recent_wins.map((win) => win.grounded)).toEqual([
+      "Ran day 6",
+      "Ran day 5",
+      "Ran day 4",
+      "Ran day 3",
+    ]);
+    expect(run?.recent_outcomes).toEqual([]);
+    expect(run?.open_question).toBeNull();
+    expect(run?.overarching_objective).toBe("Finish a 5K");
+    expect(guitar?.recent_wins.map((win) => win.grounded)).toEqual([
+      "Practiced the chorus",
+      "Practiced the verse",
+    ]);
+    expect(guitar?.recent_outcomes?.map((outcome) => outcome.event_type)).toEqual(["user_no"]);
+    expect(guitar?.open_question?.text).toBe("Did you practice guitar?");
+    expect(guitar?.effective_ask).toBe("Play guitar for ten minutes");
+    expect(guitar?.overarching_objective).toBe("Play a song I wrote");
+    expect(loaded.packet.recent_accomplishments.some((win) => win.goal_id == null && win.grounded.includes("sister"))).toBe(true);
+    const thread = buildRecentExactThread72h.mock.calls.at(-1)?.[0];
+    expect(thread.commitmentId).toBeNull();
+    expect(thread.preloadedCheckSentEvents).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ payload_json: { marker: "run" } }),
+        expect.objectContaining({ payload_json: { marker: "guitar" } }),
+      ])
+    );
+  });
+
+  it("keeps one active goal as the compatibility hint and still loads its outcomes", async () => {
+    const only = commitmentRow("goal-only", "Walk twenty minutes", "2026-12-01T00:00:00.000Z");
+    const wins = [
+      ...[4, 3, 2, 1].map((day) =>
+        winRow(`walk-${day}`, "goal-only", `Walked day ${day}`, `2026-12-0${day}T15:00:00.000Z`)
+      ),
+      winRow("proud-only", null, "Called my dad", "2026-12-02T15:00:00.000Z"),
+    ];
+    const original = supabaseFrom.getMockImplementation();
+    supabaseFrom.mockImplementation((table: string) => {
+      if (table === "v2_commitment") return filteredRows([only]);
+      if (table === "v2_win") return filteredRows(wins);
+      if (table === "v2_commitment_event") {
+        return filteredRows([eventRow("yes-only", "goal-only", "user_yes", { marker: "only" })]);
+      }
+      return original?.(table);
+    });
+    const loaded = await loadInboundRelationshipPacket({
+      clerkUserId: "user_1",
+      timezone: "America/Chicago",
+      commitment: only as ActiveV2CommitmentRow,
+      latestInboundText: "I walked.",
+      latestInboundMessageSid: "SMone",
+      receivedAt: new Date("2026-12-07T16:00:00.000Z"),
+    });
+    expect(loaded.ok).toBe(true);
+    if (!loaded.ok) return;
+    expect(loaded.packet.current_goal.text).toBe("Walk twenty minutes");
+    expect(loaded.packet.coached_goals[0]?.recent_wins).toHaveLength(4);
+    expect(loaded.packet.coached_goals[0]?.recent_outcomes?.map((outcome) => outcome.event_type)).toEqual([
+      "user_yes",
+    ]);
+    expect(loaded.packet.recent_accomplishments.some((win) => win.grounded.includes("dad"))).toBe(true);
+    const thread = buildRecentExactThread72h.mock.calls.at(-1)?.[0];
+    expect(thread.commitmentId).toBe("goal-only");
+    expect(thread.preloadedCheckSentEvents).toBeUndefined();
+  });
+
+  it("keeps one goal's wins when newer proud moments would fill a shared pool", async () => {
+    const only = commitmentRow("goal-only", "Walk twenty minutes", "2026-12-01T00:00:00.000Z");
+    const wins = [
+      ...Array.from({ length: 12 }, (_, index) =>
+        winRow(
+          `proud-${index + 1}`,
+          null,
+          `Proud moment ${index + 1}`,
+          `2026-12-06T${String(index).padStart(2, "0")}:00:00.000Z`
+        )
+      ),
+      winRow("walk-new", "goal-only", "Walked Tuesday", "2026-11-20T15:00:00.000Z"),
+      winRow("walk-old", "goal-only", "Walked Monday", "2026-11-18T15:00:00.000Z"),
+      winRow("goal-proud", "goal-only", "Finished the first month", "2026-11-19T15:00:00.000Z"),
+    ];
+    const original = supabaseFrom.getMockImplementation();
+    supabaseFrom.mockImplementation((table: string) => {
+      if (table === "v2_commitment") return filteredRows([only]);
+      if (table === "v2_win") return filteredRows(wins);
+      if (table === "v2_commitment_event") return filteredRows([]);
+      return original?.(table);
+    });
+    const loaded = await loadInboundRelationshipPacket({
+      clerkUserId: "user_1",
+      timezone: "America/Chicago",
+      commitment: only,
+      latestInboundText: "Checking in.",
+      latestInboundMessageSid: "SMcrowd",
+      receivedAt: new Date("2026-12-07T16:00:00.000Z"),
+    });
+    expect(loaded.ok).toBe(true);
+    if (!loaded.ok) return;
+    expect(loaded.packet.current_goal.text).toBe("Walk twenty minutes");
+    expect(loaded.packet.coached_goals[0]?.recent_wins.map((win) => win.grounded)).toEqual([
+      "Walked Tuesday",
+      "Walked Monday",
+      "Finished the first month",
+    ]);
+    expect(loaded.packet.recent_accomplishments.filter((win) => win.goal_id == null)).toHaveLength(12);
+    expect(loaded.packet.recent_accomplishments.some((win) => win.grounded === "Finished the first month")).toBe(
+      true
+    );
+    const ids = loaded.packet.recent_accomplishments.map((win) => win.win_id);
+    expect(new Set(ids).size).toBe(ids.length);
   });
 });
 

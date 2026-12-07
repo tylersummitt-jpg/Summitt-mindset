@@ -51,8 +51,8 @@ import type { LifetimeMemoryBoundaryState, LifetimeMemoryInterpreterView } from 
 export type TtoMessageDaypart = "morning" | "evening";
 
 const PROACTIVE_SAVED_GOAL_BUDGET = 12;
-const PROACTIVE_ACCOMPLISHMENTS_PER_GOAL = 4;
-const PROACTIVE_OUTCOMES_PER_GOAL = 5;
+export const PROACTIVE_ACCOMPLISHMENTS_PER_GOAL = 4;
+export const PROACTIVE_OUTCOMES_PER_GOAL = 5;
 
 export const PROACTIVE_QUESTION_GOAL_ID_KEY = "proactive_question_goal_id";
 export const OBJECTIVE_INQUIRY_GOAL_ID_KEY = "objective_inquiry_goal_id";
@@ -586,7 +586,7 @@ function pendingGoalChangeFromCommitment(
   };
 }
 
-async function recentAccomplishmentsForGoal(
+export async function recentAccomplishmentsForGoal(
   clerkUserId: string,
   goalId: string,
   timeZone: string
@@ -622,7 +622,7 @@ async function recentAccomplishmentsForGoal(
   return { ok: true, wins };
 }
 
-async function recentOutcomesForGoal(
+export async function recentOutcomesForGoal(
   goalId: string
 ): Promise<{ ok: true; outcomes: ProactiveGoalOutcome[] } | { ok: false; error: string }> {
   const { data, error } = await supabaseServer

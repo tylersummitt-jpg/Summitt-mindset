@@ -59,6 +59,19 @@ export type SolGoalChangeConfirmationAuthorization = {
     | null;
   /** applied, pending, needs_choice, or unchanged. The writer must follow this, not the prose of the request. */
   mutation_result?: "applied" | "pending" | "needs_choice" | "unchanged" | null;
+  /**
+   * Proof for this turn's larger aim. Absent when the turn did not request one.
+   * applied and replayed are the only outcomes that authorize saying it was saved.
+   */
+  objective_outcome?: "applied" | "replayed" | "stale" | "skipped" | "unsuccessful" | null;
+  objective_goal_id?: string | null;
+  objective_posture?: string | null;
+  objective_text?: string | null;
+  /**
+   * Present when this turn asked for clarification and no goal operation was staged.
+   * The writer uses it to name the requests. It is not itself a saved change.
+   */
+  goal_change_clarification_summary?: string | null;
 };
 
 export const SOL_GOAL_CHANGE_CONFIRMATION_UNAUTHORIZED: SolGoalChangeConfirmationAuthorization =

@@ -523,4 +523,129 @@ describe("writer prompt contract (semantic fixtures, not live GPT)", () => {
     expect(allowed).toContain('"photo_request_allowed":true');
     expect(allowed).not.toContain("cccccccc-3333-4333-8333-333333333333");
   });
+
+  it("keeps a miss, another goal's win, a schedule receipt, and an unsaved aim as separate facts", () => {
+    const prompt = INBOUND_SOL_WRITER_SYSTEM_PROMPT;
+    expect(prompt).toContain("objective_outcome is the only proof a larger aim was saved");
+    expect(prompt).toContain('Never use the phrase "big goal"');
+    expect(prompt).toContain("ask which to handle first");
+    expect(prompt).toContain("no goal is primary");
+    const relationship = packet("I missed my run, practiced guitar, and text me at 8.");
+    relationship.current_goal = { text: "" };
+    relationship.coached_goals = [
+      {
+        goal_id: "goal-run",
+        statement: "Run three times a week",
+        effective_ask: null,
+        pending_goal_change: null,
+        open_question: null,
+        recent_wins: [],
+        overarching_objective: "Finish a 5K",
+        objective_posture: "established",
+      },
+      {
+        goal_id: "goal-guitar",
+        statement: "Practice guitar",
+        effective_ask: null,
+        pending_goal_change: null,
+        open_question: null,
+        recent_wins: [],
+      },
+    ];
+    const user = String(
+      buildInboundSolWriterMessages(
+        relationship,
+        brief(),
+        null,
+        {
+          goal_change_confirmation_authorized: false,
+          goal_change_apply_authorized: false,
+          candidate_behavior_statement: null,
+          canonical_behavior_statement: "",
+          pending_state: null,
+          previous_behavior_statement: null,
+          active_commitment_id: null,
+          previous_commitment_id: null,
+          pending_cleared: false,
+          applied_operation: null,
+          pending_operation: null,
+          mutation_result: "unchanged",
+          objective_outcome: "stale",
+          objective_goal_id: "goal-run",
+          objective_posture: "established",
+          objective_text: "Lose 30 pounds",
+          goal_change_clarification_summary: "Pause running and change guitar to fifteen minutes",
+        },
+        {
+          goalWinFreshlyInserted: true,
+          lifeWinFreshlyInserted: false,
+          photoRequestAllowed: false,
+          savedAccomplishments: [{ kind: "goal_win", goal_id: "goal-guitar" }],
+          unsavedAccomplishments: [{ kind: "miss", goal_id: "goal-run" }],
+        },
+        null,
+        {
+          transport: "receipt",
+          inquiry: "none",
+          receipt: null,
+          current: null,
+          confirmed_schedule: null,
+          current_schedule: null,
+          confirmed_error: null,
+        }
+      )[1]?.content ?? ""
+    );
+    expect(user).toContain("VICTORY_ROOM_CAPTURE_STATE");
+    expect(user).toContain('"kind":"miss"');
+    expect(user).toContain('"goal_id":"goal-guitar"');
+    expect(user).toContain("TEXT_SCHEDULE_RESULT");
+    expect(user).toContain('"transport":"receipt"');
+    expect(user).toContain('"objective_outcome":"stale"');
+    expect(user).toContain("Pause running and change guitar to fifteen minutes");
+    expect(user).toContain('"text":""');
+    expect(user).not.toContain("big goal");
+  });
+
+  it("carries two saved accomplishments beside one applied new goal", () => {
+    const user = String(
+      buildInboundSolWriterMessages(
+        packet("I walked, practiced guitar, and I want to start reading."),
+        brief(),
+        null,
+        {
+          goal_change_confirmation_authorized: false,
+          goal_change_apply_authorized: true,
+          candidate_behavior_statement: null,
+          canonical_behavior_statement: "Read ten pages",
+          pending_state: null,
+          previous_behavior_statement: null,
+          active_commitment_id: "goal-read",
+          previous_commitment_id: null,
+          pending_cleared: true,
+          applied_operation: "create_active",
+          pending_operation: null,
+          mutation_result: "applied",
+          objective_outcome: "applied",
+          objective_goal_id: "goal-read",
+          objective_posture: "established",
+          objective_text: "Finish the book",
+        },
+        {
+          goalWinFreshlyInserted: true,
+          lifeWinFreshlyInserted: false,
+          photoRequestAllowed: false,
+          savedAccomplishments: [
+            { kind: "goal_win", goal_id: "goal-walk" },
+            { kind: "goal_win", goal_id: "goal-guitar" },
+          ],
+        }
+      )[1]?.content ?? ""
+    );
+    expect(user).toContain('"goal_id":"goal-walk"');
+    expect(user).toContain('"goal_id":"goal-guitar"');
+    expect(user).toContain('"applied_operation":"create_active"');
+    expect(user).toContain('"active_commitment_id":"goal-read"');
+    expect(user).toContain('"objective_outcome":"applied"');
+    expect(user).toContain('"objective_goal_id":"goal-read"');
+  });
 });

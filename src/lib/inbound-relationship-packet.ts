@@ -18,12 +18,22 @@ import {
 import { getDateKeyInTimezone, formatLocalHourMinute, resolveUserTimezone } from "@/lib/timezone";
 import { accomplishmentCalendarDay } from "@/lib/v2-victory-room-progress";
 import { readStoredObjective } from "@/lib/v2-goal-objective";
-import { weekdayLongFromLocalDayKey } from "@/lib/morning-tto-relationship-packet";
+import {
+  recentAccomplishmentsForGoal,
+  recentOutcomesForGoal,
+  weekdayLongFromLocalDayKey,
+  type ProactiveGoalAccomplishment,
+  type ProactiveGoalOutcome,
+} from "@/lib/morning-tto-relationship-packet";
 import { loadActiveFutureContext, type FutureContextView } from "@/lib/future-context";
 import type { LifetimeMemoryBoundaryState, LifetimeMemoryInterpreterView } from "@/lib/lifetime-memory";
 import { getEffectiveCoachingAsk } from "@/lib/v2-adaptive-contract";
 import { buildAuthoritativeActiveOverlaySnapshot } from "@/lib/sol-goal-change-temporary-revert";
-import { loadCommitmentById, type ActiveV2CommitmentRow } from "@/lib/v2-commitment";
+import {
+  getRecentV2EventsForAi,
+  loadCommitmentById,
+  type ActiveV2CommitmentRow,
+} from "@/lib/v2-commitment";
 import {
   readActiveGoals,
   readAllNonDeletedGoals,
@@ -100,6 +110,7 @@ export type InboundCoachedGoal = {
   } | null;
   open_question: InboundOpenCoachQuestion | null;
   recent_wins: InboundRecentAccomplishment[];
+  recent_outcomes?: ProactiveGoalOutcome[];
   overarching_objective?: string | null;
   objective_posture?: string | null;
 };
@@ -436,6 +447,68 @@ async function textScheduleNowForPacket(args: {
   });
 }
 
+function inboundAccomplishmentFromRow(
+  row: Record<string, unknown>,
+  timeZone: string
+): InboundRecentAccomplishment {
+  const grounded =
+    (typeof row.action_fact === "string" && row.action_fact.trim()) ||
+    (typeof row.display_title === "string" && row.display_title.trim()) ||
+    "";
+  const occurred =
+    accomplishmentCalendarDay({
+      occurredAt: typeof row.occurred_at === "string" ? row.occurred_at : null,
+      occurredLocalDate: row.occurred_local_date,
+      occurredTimeKnown: row.occurred_time_known !== false,
+      timeZone,
+      timestampFallback: "known_time_only",
+    }) ?? "";
+  return {
+    win_id: String(row.id),
+    goal_id: typeof row.commitment_id === "string" ? row.commitment_id : null,
+    occurred_on: occurred,
+    kind: typeof row.win_kind === "string" ? row.win_kind : null,
+    grounded: grounded.slice(0, 180),
+  };
+}
+
+function inboundAccomplishmentFromProactive(
+  goalId: string,
+  win: ProactiveGoalAccomplishment
+): InboundRecentAccomplishment {
+  return {
+    win_id: win.win_id,
+    goal_id: goalId,
+    occurred_on: win.occurred_on,
+    kind: "goal_win",
+    grounded: win.grounded,
+  };
+}
+
+async function loadIndependentInboundAccomplishments(args: {
+  clerkUserId: string;
+  timeZone: string;
+}): Promise<
+  | { ok: true; wins: InboundRecentAccomplishment[] }
+  | { ok: false; error: "recent_accomplishments_unreadable" }
+> {
+  const { data, error } = await supabaseServer
+    .from("v2_win")
+    .select("id, commitment_id, occurred_at, occurred_local_date, occurred_time_known, action_fact, display_title, win_kind")
+    .eq("clerk_user_id", args.clerkUserId)
+    .eq("status", "active")
+    .is("commitment_id", null)
+    .order("occurred_at", { ascending: false })
+    .limit(INBOUND_RECENT_ACCOMPLISHMENT_LIMIT);
+  if (error) return { ok: false, error: "recent_accomplishments_unreadable" };
+  return {
+    ok: true,
+    wins: ((data ?? []) as Array<Record<string, unknown>>).map((row) =>
+      inboundAccomplishmentFromRow(row, args.timeZone)
+    ),
+  };
+}
+
 export async function loadInboundRelationshipPacket(args: {
   clerkUserId: string;
   timezone: string;
@@ -504,19 +577,17 @@ export async function loadInboundRelationshipPacket(args: {
     );
   }
 
-  const { data: recentWinRows, error: recentWinError } = await supabaseServer
-    .from("v2_win")
-    .select("id, commitment_id, occurred_at, occurred_local_date, occurred_time_known, action_fact, display_title, win_kind")
-    .eq("clerk_user_id", args.clerkUserId)
-    .eq("status", "active")
-    .order("occurred_at", { ascending: false })
-    .limit(INBOUND_RECENT_ACCOMPLISHMENT_LIMIT);
-  if (recentWinError) return { ok: false, error: "recent_accomplishments_unreadable" };
-
-  const focus =
-    activeRows.find((row) => row.id === args.commitment?.id) ?? activeRows[0] ?? args.commitment;
-  const goalText = focus
-    ? getEffectiveCoachingAsk(focus, receivedAtMs).trim() || focus.behavior_statement.trim()
+  const severalActiveGoals = activeRows.length > 1;
+  const contextGoal = severalActiveGoals
+    ? null
+    : activeRows.length === 1
+      ? activeRows[0]!
+      : args.commitment;
+  const threadEvents = severalActiveGoals
+    ? (await Promise.all(activeRows.map((row) => getRecentV2EventsForAi(row.id)))).flat()
+    : null;
+  const goalText = contextGoal
+    ? getEffectiveCoachingAsk(contextGoal, receivedAtMs).trim() || contextGoal.behavior_statement.trim()
     : "";
 
   const [
@@ -540,7 +611,8 @@ export async function loadInboundRelationshipPacket(args: {
         .is("removed_at", null),
       buildRecentExactThread72h({
         clerkUserId: args.clerkUserId,
-        commitmentId: focus?.id ?? null,
+        commitmentId: severalActiveGoals ? null : contextGoal?.id ?? null,
+        ...(threadEvents ? { preloadedCheckSentEvents: threadEvents } : {}),
         timezone: tz,
         now: receivedAt,
         windowHours: MORNING_TTO_THREAD_WINDOW_HOURS,
@@ -600,33 +672,35 @@ export async function loadInboundRelationshipPacket(args: {
     pending_media_context = EMPTY_INBOUND_MMS_D1_PENDING_CONTEXT;
   }
 
-  const recentAccomplishments: InboundRecentAccomplishment[] = (recentWinRows ?? []).map((row) => {
-    const grounded =
-      (typeof row.action_fact === "string" && row.action_fact.trim()) ||
-      (typeof row.display_title === "string" && row.display_title.trim()) ||
-      "";
-    const occurred =
-      accomplishmentCalendarDay({
-        occurredAt: typeof row.occurred_at === "string" ? row.occurred_at : null,
-        occurredLocalDate: row.occurred_local_date,
-        occurredTimeKnown: row.occurred_time_known !== false,
-        timeZone: tz,
-        timestampFallback: "known_time_only",
-      }) ?? "";
-    return {
-      win_id: String(row.id),
-      goal_id: typeof row.commitment_id === "string" ? row.commitment_id : null,
-      occurred_on: occurred,
-      kind: typeof row.win_kind === "string" ? row.win_kind : null,
-      grounded: grounded.slice(0, 180),
-    };
-  });
   const winsByGoal = new Map<string, InboundRecentAccomplishment[]>();
-  for (const win of recentAccomplishments) {
-    if (!win.goal_id) continue;
-    const list = winsByGoal.get(win.goal_id) ?? [];
-    if (list.length < 4) list.push(win);
-    winsByGoal.set(win.goal_id, list);
+  const outcomesByGoal = new Map<string, ProactiveGoalOutcome[]>();
+  const independent = await loadIndependentInboundAccomplishments({
+    clerkUserId: args.clerkUserId,
+    timeZone: tz,
+  });
+  if (!independent.ok) return { ok: false, error: independent.error };
+  for (const row of activeRows) {
+    const [wins, outcomes] = await Promise.all([
+      recentAccomplishmentsForGoal(args.clerkUserId, row.id, tz),
+      recentOutcomesForGoal(row.id),
+    ]);
+    if (!wins.ok) return { ok: false, error: wins.error };
+    if (!outcomes.ok) return { ok: false, error: outcomes.error };
+    winsByGoal.set(
+      row.id,
+      wins.wins.map((win) => inboundAccomplishmentFromProactive(row.id, win))
+    );
+    outcomesByGoal.set(row.id, outcomes.outcomes);
+  }
+  const seenAccomplishmentIds = new Set<string>();
+  const recentAccomplishments: InboundRecentAccomplishment[] = [];
+  for (const win of [
+    ...independent.wins,
+    ...activeRows.flatMap((row) => winsByGoal.get(row.id) ?? []),
+  ]) {
+    if (seenAccomplishmentIds.has(win.win_id)) continue;
+    seenAccomplishmentIds.add(win.win_id);
+    recentAccomplishments.push(win);
   }
   const coachedGoals: InboundCoachedGoal[] = activeRows.map((row) => {
     const effective = getEffectiveCoachingAsk(row, receivedAtMs).trim();
@@ -647,6 +721,7 @@ export async function loadInboundRelationshipPacket(args: {
         : null,
       open_question: questionByGoal.get(row.id) ?? null,
       recent_wins: winsByGoal.get(row.id) ?? [],
+      recent_outcomes: outcomesByGoal.get(row.id) ?? [],
       overarching_objective: objective.overarchingObjective,
       objective_posture: objective.objectivePosture,
     };
@@ -751,8 +826,8 @@ export async function loadInboundRelationshipPacket(args: {
       }),
       projectHistoricalWinEvidenceCarriers({
         currentChapter: {
-          id: focus?.id ?? "",
-          behavior_statement: focus?.behavior_statement ?? "",
+          id: contextGoal?.id ?? "",
+          behavior_statement: contextGoal?.behavior_statement ?? "",
         },
         priorChapters: winSource.priors,
         wins: winSource.wins,

@@ -33,7 +33,11 @@ import {
   type SolGoalChangeConfirmationAuthorization,
 } from "@/lib/sol-goal-change-confirmation-guard";
 import type { SolGoalChangeSemanticResult } from "@/lib/sol-goal-change-semantic";
-import { applyAcceptedObjectiveUpdate } from "@/lib/v2-goal-objective";
+import {
+  applyAcceptedObjectiveUpdate,
+  normalizeObjectiveRequest,
+  type ObjectiveApplyOutcome,
+} from "@/lib/v2-goal-objective";
 import { refreshUnsentTtoDraftsAfterRelationshipChange } from "@/lib/sol-goal-change-tto-draft-refresh";
 import type {
   AcceptedCoachingDecision,
@@ -234,6 +238,94 @@ export async function capturePendingBinding(args: {
   };
 }
 
+function writerObjectiveOutcome(
+  outcome: ObjectiveApplyOutcome
+): NonNullable<SolGoalChangeConfirmationAuthorization["objective_outcome"]> {
+  if (
+    outcome === "applied" ||
+    outcome === "replayed" ||
+    outcome === "stale" ||
+    outcome === "skipped"
+  ) {
+    return outcome;
+  }
+  return "unsuccessful";
+}
+
+function clarificationAuth(
+  semantic: SolGoalChangeSemanticResult
+): SolGoalChangeConfirmationAuthorization {
+  const summary = semantic.goal_change.member_meaning_summary?.trim() || null;
+  return {
+    ...unauthorized(),
+    mutation_result: "unchanged",
+    ...(summary ? { goal_change_clarification_summary: summary } : {}),
+  };
+}
+
+/**
+ * The goal operation uses the version captured before this turn wrote.
+ * The objective write happens after that, on the named goal, and does not
+ * move the aim onto whichever other goal happens to be active.
+ */
+async function finishWithObjective(
+  args: {
+    clerkUserId: string;
+    decision: AcceptedCoachingDecision;
+    turn?: { messageSid: string; token: string } | null;
+  },
+  auth: SolGoalChangeConfirmationAuthorization
+): Promise<SolGoalChangeConfirmationAuthorization> {
+  const change = args.decision.goal_change?.goal_change;
+  const requested = normalizeObjectiveRequest(change?.objective_posture, change?.objective_text);
+  if (!change || !requested) return auth;
+  const named = change.objective_goal_id?.trim() || "";
+  let decision = args.decision;
+  let goalId = named;
+  if (!named) {
+    const created =
+      auth.goal_change_apply_authorized === true &&
+      (auth.applied_operation === "create_active" ||
+        auth.applied_operation === "create_saved" ||
+        auth.applied_operation === "replace")
+        ? auth.active_commitment_id?.trim() || ""
+        : "";
+    if (!created) {
+      return {
+        ...auth,
+        objective_outcome: "skipped",
+        objective_goal_id: null,
+        objective_posture: requested.posture,
+        objective_text: requested.text,
+      };
+    }
+    goalId = created;
+    const goalChange = decision.goal_change;
+    if (!goalChange) return auth;
+    decision = {
+      ...decision,
+      objective_binding: { goal_id: created, seen_posture: null, seen_text: null },
+      goal_change: {
+        ...goalChange,
+        goal_change: { ...goalChange.goal_change, objective_goal_id: created },
+      },
+    };
+  }
+  const outcome = await applyAcceptedObjectiveUpdate({
+    clerkUserId: args.clerkUserId,
+    decision,
+    turn: args.turn,
+  });
+  if (outcome === "failed") throw new Error("objective_write_failed");
+  return {
+    ...auth,
+    objective_outcome: writerObjectiveOutcome(outcome),
+    objective_goal_id: goalId || null,
+    objective_posture: requested.posture,
+    objective_text: requested.text,
+  };
+}
+
 export async function applyAcceptedGoalChange(args: {
   clerkUserId: string;
   messageSid: string;
@@ -246,12 +338,22 @@ export async function applyAcceptedGoalChange(args: {
 }): Promise<SolGoalChangeConfirmationAuthorization> {
   const semantic = args.decision.goal_change;
   if (!semantic || !args.onboardingCompleted) return unauthorized();
-  const objectiveOutcome = await applyAcceptedObjectiveUpdate({
-    clerkUserId: args.clerkUserId,
-    decision: args.decision,
-    turn: args.turn,
-  });
-  if (objectiveOutcome === "failed") throw new Error("objective_write_failed");
+  const goalAuth = await applyAcceptedGoalOperation(args);
+  return finishWithObjective(args, goalAuth);
+}
+
+async function applyAcceptedGoalOperation(args: {
+  clerkUserId: string;
+  messageSid: string;
+  inboundText: string;
+  decision: AcceptedCoachingDecision;
+  onboardingCompleted: boolean;
+  timezone?: string | null;
+  plannedInterruptionKnown?: boolean;
+  turn?: { messageSid: string; token: string } | null;
+}): Promise<SolGoalChangeConfirmationAuthorization> {
+  const semantic = args.decision.goal_change;
+  if (!semantic || !args.onboardingCompleted) return unauthorized();
   if (
     semantic.goal_change.needs_clarification &&
     !semantic.goal_change.goal_id &&
@@ -268,7 +370,18 @@ export async function applyAcceptedGoalChange(args: {
   }
   const intent = semantic.goal_change.intent;
   if (intent === "none" || intent === "temporary_adjustment" || intent === "possible_saved_replace") {
+    if (semantic.goal_change.needs_clarification && intent === "none") {
+      return clarificationAuth(semantic);
+    }
     return unauthorized();
+  }
+  if (
+    semantic.goal_change.needs_clarification &&
+    (semantic.goal_change.confirms_existing_pending ||
+      semantic.goal_change.rejects_existing_pending ||
+      semantic.goal_change.modifies_existing_pending_candidate)
+  ) {
+    return clarificationAuth(semantic);
   }
 
   const active = await readActiveGoals(args.clerkUserId);
@@ -444,7 +557,7 @@ export async function applyAcceptedGoalChange(args: {
     }
   }
 
-  if (semantic.goal_change.needs_clarification) return unauthorized();
+  if (semantic.goal_change.needs_clarification) return clarificationAuth(semantic);
 
   if (intent === "add_coached" || intent === "save_without_coaching") {
     if (!candidate) return unauthorized();

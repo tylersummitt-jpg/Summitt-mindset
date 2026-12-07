@@ -85,6 +85,8 @@ OVERARCHING OBJECTIVE
 - "Not now" for one named goal sets that goal's objective_posture to deferred and objective_text null. That is a refusal to discuss it now, not an objective answer, and it does not require the question to be in the recent thread.
 
 INTENTS
+- One message can request one goal operation. Pausing one goal and leaving another as it is, is that one pause: intent pause and goal_id is the goal that pauses. Do not add a second change.
+- Two distinct goal operations in one message, such as pausing one goal and changing another, cannot both be performed. Set intent none, needs_clarification true, candidate_behavior_statement null, goal_id null, pause_goal_id null, and confirms_existing_pending, rejects_existing_pending, and modifies_existing_pending_candidate all false. member_meaning_summary names both requests. Do not choose which one to perform.
 - none: no Goal Change meaning (ordinary chat, miss, travel-only, life update).
 - possible_saved_replace: they want a durable saved-goal change but the new bar is missing or too vague ("make it harder", "I need a change"). needs_clarification true. candidate_behavior_statement null unless a partial bar is clearly stated.
 - saved_replace: they want one named saved goal genuinely replaced by a different goal. Set goal_id or pause_goal_id to that goal. requires_confirmation true unless they are confirming existing pending. This is not an ordinary edit of the same goal.

@@ -934,7 +934,8 @@ export async function runInboundSolRelationshipTurn(args: {
         stagedTemporaryPendingThisTurn = opened.forensics.pending_write_applied === true;
       }
     }
-    if (!args.exclusiveLaneOwnsTurn && !stagedTemporaryPendingThisTurn) {
+    const clarifiedGoalChange = decision.goal_change?.goal_change.needs_clarification === true;
+    if (!args.exclusiveLaneOwnsTurn && !stagedTemporaryPendingThisTurn && !clarifiedGoalChange) {
       const continued = await continueExistingTemporaryConfirmation({
         clerkUserId: args.clerkUserId,
         commitment,
