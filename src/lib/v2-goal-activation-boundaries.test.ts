@@ -18,6 +18,10 @@ const MIGRATION = join(
   process.cwd(),
   "supabase/migrations/20261205120000_v2_goal_activation_boundaries.sql"
 );
+const THREE_GOAL_MIGRATION = join(
+  process.cwd(),
+  "supabase/migrations/20261207140000_v2_enable_three_coached_goals.sql"
+);
 
 describe("A1 goal activation migration boundaries", () => {
   const sql = readFileSync(MIGRATION, "utf8");
@@ -204,7 +208,7 @@ describe.skipIf(!databaseUrl)("A1 isolated PostgreSQL goal activation", () => {
         GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO service_role;
       `);
     }
-    await openIndex.query("DROP INDEX uq_v2_commitment_one_active_per_user");
+    await openIndex.query(readFileSync(THREE_GOAL_MIGRATION, "utf8"));
   }, 60000);
 
   beforeEach(async () => {
@@ -2027,6 +2031,124 @@ describe.skipIf(!databaseUrl)("A1 isolated PostgreSQL goal activation", () => {
       "uq_v2_commitment_one_active_per_user",
     ]);
   });
+
+  it("C1 migration retires the legacy RPCs and leaves the canonical writer and season index", async () => {
+    const before = await functionCatalog(main);
+    const after = await functionCatalog(openIndex);
+    const retired = [
+      "v2_apply_guided_commitment_replace_mutation",
+      "v2_apply_sms_goal_change_with_season_mutation",
+    ];
+    for (const name of retired) {
+      const prior = before.find((row) => row.proname === name);
+      const next = after.find((row) => row.proname === name);
+      expect(prior).toBeTruthy();
+      expect(next?.args).toBe(prior?.args);
+      expect(next?.owner).toBe(prior?.owner);
+      expect(next?.acl).toBe(prior?.acl);
+      expect(next?.def).not.toBe(prior?.def);
+      expect(next?.body).toContain("legacy_goal_activation_retired");
+      console.info(`[c1-migration-hash] ${name} ${next?.def}`);
+    }
+    const unchanged = [
+      "v2_apply_goal_operation",
+      "v2_coached_goal_cap",
+      "v2_lock_member_goal_mutation",
+      "v2_hold_inbound_member_turn",
+      "sob_complete_onboarding_activation",
+      "v2_write_initial_cutover_goal",
+      "v2_apply_refresh_prompted_post_send_bookkeeping_mutation",
+      "sms_account_deletion_member_blocked",
+    ];
+    for (const name of unchanged) {
+      const prior = before.find((row) => row.proname === name);
+      const next = after.find((row) => row.proname === name);
+      expect(prior?.def, name).toBeTruthy();
+      expect(next?.def, name).toBe(prior?.def);
+      expect(next?.args, name).toBe(prior?.args);
+      expect(next?.owner, name).toBe(prior?.owner);
+      expect(next?.acl, name).toBe(prior?.acl);
+    }
+
+    const openIndexes = await openIndex.query(
+      `SELECT indexname FROM pg_indexes
+       WHERE indexname IN (
+         'uq_v2_commitment_one_active_per_user',
+         'uq_user_accountability_season_one_active_per_user'
+       )`
+    );
+    expect(openIndexes.rows.map((row) => row.indexname)).toEqual([
+      "uq_user_accountability_season_one_active_per_user",
+    ]);
+
+    const user = id("c1-retired");
+    const identityId = await seedMember(openIndex, user);
+    const goalId = await seedGoal(openIndex, {
+      clerk: user,
+      status: "active",
+      title: "Guitar",
+      behavior: "Practice guitar for twenty minutes",
+      pending: "commitment_replace",
+    });
+    const seasonId = await seedSeason(openIndex, user, goalId, identityId);
+    await seedEvent(openIndex, user, goalId, `kept:${goalId}`);
+    await openIndex.query(
+      `INSERT INTO v2_win (clerk_user_id, commitment_id, win_text) VALUES ($1, $2, 'Practiced')`,
+      [user, goalId]
+    );
+    const beforeCounts = {
+      goals: await count(openIndex, "v2_commitment", user),
+      active: await count(openIndex, "v2_commitment", user, "status = 'active'"),
+      seasons: await count(openIndex, "user_accountability_season", user),
+      events: await count(openIndex, "v2_commitment_event", user),
+      wins: Number(
+        (
+          await one(openIndex, "SELECT count(*)::integer AS n FROM v2_win WHERE commitment_id = $1", [goalId])
+        ).n
+      ),
+    };
+
+    await expect(replaceGuided(openIndex, goalId, user, "A retired guided replacement")).rejects.toMatchObject({
+      code: "0A000",
+      message: "legacy_goal_activation_retired",
+    });
+    await expect(
+      replaceSeason(openIndex, goalId, user, "A retired season replacement", "retired-key")
+    ).rejects.toMatchObject({
+      code: "0A000",
+      message: "legacy_goal_activation_retired",
+    });
+
+    expect(await statusOf(openIndex, goalId)).toBe("active");
+    expect(await behaviorOf(openIndex, goalId)).toBe("Practice guitar for twenty minutes");
+    expect(await statusOfSeason(openIndex, seasonId)).toBe("active");
+    expect(await count(openIndex, "v2_commitment", user)).toBe(beforeCounts.goals);
+    expect(await count(openIndex, "v2_commitment", user, "status = 'active'")).toBe(beforeCounts.active);
+    expect(await count(openIndex, "user_accountability_season", user)).toBe(beforeCounts.seasons);
+    expect(await count(openIndex, "v2_commitment_event", user)).toBe(beforeCounts.events);
+    expect(
+      Number((await one(openIndex, "SELECT count(*)::integer AS n FROM v2_win WHERE commitment_id = $1", [goalId])).n)
+    ).toBe(beforeCounts.wins);
+    const pending = await one(openIndex, "SELECT pending_resolution_kind FROM v2_commitment WHERE id = $1", [goalId]);
+    expect(pending.pending_resolution_kind).toBe("commitment_replace");
+  });
+
+  it("C1 migration still lets onboarding establish one initial goal", async () => {
+    const user = id("c1-onboard");
+    await seedMember(openIndex, user);
+    const proposed = await seedGoal(openIndex, {
+      clerk: user,
+      status: "proposed",
+      title: "Morning training",
+      behavior: "Train before work",
+    });
+    const row = await onboard(openIndex, user);
+    expect(row.result).toBe("ok");
+    expect(row.commitment_id).toBe(proposed);
+    expect(await statusOf(openIndex, proposed)).toBe("active");
+    expect(await count(openIndex, "v2_commitment", user, "status = 'active'")).toBe(1);
+    expect(await count(openIndex, "user_accountability_season", user, "status = 'active'")).toBe(1);
+  });
 });
 
 const FIXTURE_SQL = `
@@ -2527,6 +2649,21 @@ async function refreshOf(
      )`,
     [commitmentId, clerk, messageSid]
   );
+}
+
+async function functionCatalog(pool: PgPool): Promise<Record<string, unknown>[]> {
+  const result = await pool.query(`
+    SELECT p.proname,
+           pg_get_function_identity_arguments(p.oid) AS args,
+           pg_get_userbyid(p.proowner) AS owner,
+           coalesce(p.proacl::text, '') AS acl,
+           md5(pg_get_functiondef(p.oid)) AS def,
+           pg_get_functiondef(p.oid) AS body
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public'
+  `);
+  return result.rows;
 }
 
 async function one(pool: PgPool | PgClient, sql: string, params: unknown[] = []): Promise<Record<string, unknown>> {
