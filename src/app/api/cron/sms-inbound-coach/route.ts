@@ -367,7 +367,6 @@ import {
 import {
   clearBlockerCapturePending,
   exitLowPressureReactivationOnInbound,
-  getActiveCommitment,
   loadCommitmentById,
   reloadOwnedCommitment,
   getRecentV2EventsForAi,
@@ -8808,11 +8807,17 @@ async function processV2ContractProposalConsent(
     await recomputeV2CoachingMemory(workingCommitment.id, {
       reasonCode: "inbound_exit_reactivation_before_contract_consent",
     });
-    const refreshed = await getActiveCommitment(userId);
-    if (!refreshed?.id) {
+    const refreshed = await loadCommitmentById({
+      clerkUserId: userId,
+      commitmentId: workingCommitment.id,
+    });
+    if (!refreshed.ok) {
+      throw new Error("contract_consent_commitment_reload_failed");
+    }
+    if (!refreshed.commitment) {
       throw new Error("contract_consent_commitment_missing_after_reactivation_exit");
     }
-    workingCommitment = refreshed;
+    workingCommitment = refreshed.commitment;
   }
 
   const inboundRawTrim = (job.raw_body || "").trim();
@@ -10217,7 +10222,12 @@ async function mergeInboundMemoryIntoSmsPendingResolution(args: {
   const raw = (args.job.raw_body || "").trim();
   if (!shouldAttemptInboundMemorySignalInterpretation(raw, { forceBecauseInterpretation: false })) return;
 
-  const c = (await getActiveCommitment(args.userId)) ?? args.commitmentAfterHandle;
+  const reloadedPending = await loadCommitmentById({
+    clerkUserId: args.userId,
+    commitmentId: args.commitmentAfterHandle.id,
+  });
+  if (!reloadedPending.ok || !reloadedPending.commitment) return;
+  const c = reloadedPending.commitment;
   if (!isSmsInboundPendingResolutionActionable(c)) return;
   const pend = getPendingResolutionOrNull(c);
   if (!pend?.payload || pend.payload.source !== "sms_inbound") return;
@@ -10786,7 +10796,13 @@ async function sendDegenerateSavedReplacePendingSafetyReply(args: {
         sms_state: "awaiting_candidate",
       }),
     });
-    live = (await getActiveCommitment(args.userId)) ?? args.commitment;
+    const reloadedLive = await loadCommitmentById({
+      clerkUserId: args.userId,
+      commitmentId: args.commitment.id,
+    });
+    if (!reloadedLive.ok) throw new Error("goal_read_failed");
+    if (!reloadedLive.commitment) throw new Error("goal_missing");
+    live = reloadedLive.commitment;
     consequence = "degenerate_empty_candidate_regress";
   }
 
@@ -10838,7 +10854,8 @@ async function processV2SmsInboundPendingResolution(
     commitmentId: commitment.id,
   });
   if (!reloaded.ok) throw new Error("goal_read_failed");
-  if (reloaded.commitment) c = reloaded.commitment;
+  if (!reloaded.commitment) throw new Error("goal_missing");
+  c = reloaded.commitment;
   if (!isSmsInboundPendingResolutionActionable(c)) {
     const active = await readActiveGoals(userId);
     if (!active.ok) throw new Error(`active_goals_${active.error}`);
@@ -11132,12 +11149,9 @@ async function processV2SmsInboundPendingResolution(
       userAnswerType: mapPendingConfirmationParseToUserAnswerType(pendingConfirmationParse),
       pendingApplied: pendingResolutionAppliedForLane,
       pendingCleared,
-      seasonMutationKind: result.seasonMutation?.ok
-        ? result.seasonMutation.seasonTransitionApplied
-          ? "season_transition"
-          : result.seasonMutation.sameSeasonGoalSnapshotSynced
-            ? "same_season_sync"
-            : "mutation_ok"
+      seasonMutationKind:
+      result.seasonMutation?.ok && result.seasonMutation.seasonTransitionApplied
+        ? "season_transition"
         : null,
       behaviorStatement: cAfter.behavior_statement ?? null,
     }),

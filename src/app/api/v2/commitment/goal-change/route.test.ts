@@ -146,8 +146,9 @@ describe("POST /api/v2/commitment/goal-change", () => {
       expect.objectContaining({ seasonMode: "new_chapter" })
     );
     const body = await res.json();
-    expect(body.seasonMode).toBe("new_chapter");
-    expect(body.sameChapter).toBe(false);
+    expect(body.seasonMode).toBeNull();
+    expect(body.seasonTransitionApplied).toBe(false);
+    expect(body.sameChapter).toBeNull();
     expect(body.newCommitmentId).toBe("cmt_2");
   });
 

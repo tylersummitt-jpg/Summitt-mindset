@@ -188,7 +188,7 @@ export default async function VictoryRoomPage({ searchParams }: PageProps) {
           profile={view.profile}
           goals={goalCards}
           showEditIdentityLink={true}
-          showAddGoal={cap != null && activeResult.ok}
+          showAddGoal={cap != null && activeResult.ok && activeGoals.length < cap}
           goalsUnavailable={!activeResult.ok}
           progressKnown={progressKnown}
           completedCount={goalCards.filter((goal) => goal.completedToday).length}

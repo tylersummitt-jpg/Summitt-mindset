@@ -25,6 +25,11 @@ vi.mock("@/lib/v2-commitment", async (importOriginal) => {
   return {
     ...actual,
     getActiveCommitment: getActiveCommitmentMock,
+    loadCommitmentById: async (args: { commitmentId: string }) => {
+      const row = await getActiveCommitmentMock();
+      if (!row || row.id !== args.commitmentId) return { ok: true, commitment: null };
+      return { ok: true, commitment: row };
+    },
     getRecentV2EventsForAi: vi.fn(async () => []),
   };
 });
@@ -198,6 +203,7 @@ beforeEach(() => {
 describe("Slice 6 leftover does not own saved replace", () => {
   it("synonym confirmation does not apply leftover saved-replace RPC", async () => {
     const c = commitmentAwaitingConfirm();
+    getActiveCommitmentMock.mockResolvedValue(c);
     const r = await tryHandleSmsInboundPendingResolution({
       job: { message_sid: "SMpr1", raw_body: "yes" },
       clerkUserId: "user_pr",
@@ -211,10 +217,12 @@ describe("Slice 6 leftover does not own saved replace", () => {
   it("I agree / Absolutely do not apply leftover saved-replace", async () => {
     for (const body of ["I agree", "Absolutely", "Yes, confirm"]) {
       rpcMock.mockClear();
+      const c = commitmentAwaitingConfirm();
+      getActiveCommitmentMock.mockResolvedValue(c);
       const r = await tryHandleSmsInboundPendingResolution({
         job: { message_sid: "SMpr_syn", raw_body: body },
         clerkUserId: "user_pr",
-        commitment: commitmentAwaitingConfirm(),
+        commitment: c,
       });
       expect(r.handled).toBe(false);
       expect(rpcMock).not.toHaveBeenCalled();
@@ -230,6 +238,7 @@ describe("Slice 6 leftover does not own saved replace", () => {
       candidate_behavior_statement: null,
       candidate_new_bar: null,
     });
+    getActiveCommitmentMock.mockResolvedValue(c);
     const r = await tryHandleSmsInboundPendingResolution({
       job: { message_sid: "SMpr_ai", raw_body: "Walk 20 minutes after dinner" },
       clerkUserId: "user_pr",
@@ -241,10 +250,12 @@ describe("Slice 6 leftover does not own saved replace", () => {
   });
 
   it("leftover keep-current regex does not clear saved replace", async () => {
+    const c = commitmentAwaitingConfirm();
+    getActiveCommitmentMock.mockResolvedValue(c);
     const r = await tryHandleSmsInboundPendingResolution({
       job: { message_sid: "SMpr_keep", raw_body: "Keep the same goal" },
       clerkUserId: "user_pr",
-      commitment: commitmentAwaitingConfirm(),
+      commitment: c,
     });
     expect(r.handled).toBe(false);
     expect(clearPendingMock).not.toHaveBeenCalled();
@@ -258,6 +269,7 @@ describe("Slice 6 leftover does not own saved replace", () => {
       candidate_new_bar: null,
     });
     c.behavior_statement = "I will be in bed by 9:30 pm nightly.";
+    getActiveCommitmentMock.mockResolvedValue(c);
     const r = await tryHandleSmsInboundPendingResolution({
       job: { message_sid: "SMpr_clock", raw_body: "10:30" },
       clerkUserId: "user_pr",
@@ -274,6 +286,7 @@ describe("Slice 6 leftover does not own saved replace", () => {
       candidate_new_bar: null,
       sms_state: "awaiting_confirmation",
     });
+    getActiveCommitmentMock.mockResolvedValue(c);
     const r = await tryHandleSmsInboundPendingResolution({
       job: { message_sid: "SMpr3", raw_body: "yes" },
       clerkUserId: "user_pr",
@@ -338,6 +351,7 @@ describe("Slice 6 leftover tighten still works", () => {
       candidate_tightened_bar: null,
       candidate_behavior_statement: null,
     });
+    getActiveCommitmentMock.mockResolvedValue(c);
     const r = await tryHandleSmsInboundPendingResolution({
       job: { message_sid: "SMtight2", raw_body: "Walk 10 minutes after dinner" },
       clerkUserId: "user_pr",

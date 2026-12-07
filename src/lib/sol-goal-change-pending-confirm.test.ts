@@ -10,6 +10,7 @@ import type { SolGoalChangeSemanticResult } from "@/lib/sol-goal-change-semantic
 import type { SmsGoalSeasonMutationResult } from "@/lib/v2-sms-goal-season-mutation";
 
 const getActiveCommitment = vi.hoisted(() => vi.fn());
+const loadCommitmentById = vi.hoisted(() => vi.fn());
 const recomputeV2CoachingMemory = vi.hoisted(() => vi.fn());
 const runSolGoalChangeSemanticInterpreter = vi.hoisted(() => vi.fn());
 const applyCanonicalGoalChangeWithSeasonMutation = vi.hoisted(() => vi.fn());
@@ -24,7 +25,7 @@ vi.mock("server-only", () => ({}));
 
 vi.mock("@/lib/v2-commitment", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/v2-commitment")>();
-  return { ...actual, getActiveCommitment };
+  return { ...actual, getActiveCommitment, loadCommitmentById };
 });
 
 vi.mock("@/lib/v2-coaching-memory", () => ({
@@ -377,6 +378,10 @@ describe("runSolGoalChangePendingConfirmForInbound", () => {
     vi.clearAllMocks();
     live = angelaPending();
     getActiveCommitment.mockImplementation(async () => live);
+    loadCommitmentById.mockImplementation(async (args: { commitmentId: string }) => {
+      if (live?.id !== args.commitmentId) return { ok: true, commitment: null };
+      return { ok: true, commitment: live };
+    });
     recomputeV2CoachingMemory.mockResolvedValue(undefined);
     mergeSmsPendingResolutionPayload.mockImplementation(
       async (args: { merge: (prev: Record<string, unknown>) => Record<string, unknown> }) => {

@@ -182,11 +182,7 @@ export function VictoryRoomActiveGoals({
               </p>
               {won ? (
                 <p className="mt-2 text-lg font-bold text-[#FF892E]">You won the day!</p>
-              ) : (
-                <p className="mt-2 max-w-sm text-sm leading-relaxed text-stone-400">
-                  An open goal is not a miss.
-                </p>
-              )}
+              ) : null}
             </div>
           </div>
         )}

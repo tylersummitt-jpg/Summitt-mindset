@@ -105,7 +105,7 @@ export default async function AllGoalsPage({ searchParams }: PageProps) {
         <section className={vrSectionCard}>
           <div className="flex items-center justify-between gap-3">
             <h2 className="text-lg font-bold text-white">Active</h2>
-            {cap != null && activeResult.ok ? (
+            {cap != null && activeResult.ok && !atCap ? (
               <Link href="/dashboard/victory-room/goals/new" className={`${vrAccentLink} inline-flex min-h-11 items-center`}>
                 + Add Goal
               </Link>

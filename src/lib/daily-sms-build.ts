@@ -79,12 +79,14 @@ import {
   type V2CadencePayload,
 } from "@/lib/v2-cadence";
 import {
-  getActiveCommitment,
+  establishedActiveGoal,
   getLastNV2CheckSentPayloads,
   getLastV2CheckSentForCommitment,
   getLatestBlockerCapturedAfter,
   getLatestV2AccountabilityOutcome,
   getRecentV2EventsForAi,
+  loadCommitmentById,
+  readActiveCommitments,
   type ActiveV2CommitmentRow,
   type V2EventRowForAi,
 } from "@/lib/v2-commitment";
@@ -417,7 +419,14 @@ export async function buildDailySmsContent(
 ): Promise<DailySmsBuilt> {
   const mode: DailySmsBuildMode = options?.mode ?? "send";
   const isDraftMode = mode === "draft";
-  let active = await getActiveCommitment(clerkUserId);
+  const activeRead = establishedActiveGoal(await readActiveCommitments(clerkUserId));
+  if (activeRead.status === "unreadable") {
+    return { ok: false, error: "active_goals_unreadable" };
+  }
+  if (activeRead.status === "several") {
+    return { ok: false, error: "multiple_active_goals" };
+  }
+  let active = activeRead.status === "one" ? activeRead.commitment : null;
   if (active?.behavior_statement?.trim()) {
     const tzResolved = resolveSmsUserTimezone({
       clerkMetadataTimezone: md.timezone,
@@ -483,10 +492,15 @@ export async function buildDailySmsContent(
           message: e instanceof Error ? e.message : String(e),
         });
       }
-      const refreshed = await getActiveCommitment(clerkUserId);
-      if (refreshed?.behavior_statement?.trim()) {
-        active = refreshed;
+      const refreshed = await loadCommitmentById({
+        clerkUserId,
+        commitmentId: active.id,
+      });
+      if (!refreshed.ok) return { ok: false, error: "goal_read_failed" };
+      if (!refreshed.commitment?.behavior_statement?.trim()) {
+        return { ok: false, error: "goal_missing" };
       }
+      active = refreshed.commitment;
     }
 
     const sendTimeProfileRow = await fetchV2UserSendTimeProfile(clerkUserId);
@@ -546,10 +560,15 @@ export async function buildDailySmsContent(
           clerkUserId,
           session: refreshSessionParsed,
         });
-        const reloadedActive = await getActiveCommitment(clerkUserId);
-        if (reloadedActive?.behavior_statement?.trim()) {
-          active = reloadedActive;
+        const reloadedActive = await loadCommitmentById({
+          clerkUserId,
+          commitmentId: active.id,
+        });
+        if (!reloadedActive.ok) return { ok: false, error: "goal_read_failed" };
+        if (!reloadedActive.commitment?.behavior_statement?.trim()) {
+          return { ok: false, error: "goal_missing" };
         }
+        active = reloadedActive.commitment;
         refreshSessionParsed = parseRefreshSession(active.refresh_session);
       }
     }
@@ -563,10 +582,15 @@ export async function buildDailySmsContent(
       clearedPending = await clearPendingResolutionIfExpired(active.id, active, now.getTime());
       if (clearedPending) {
         pendingExpiredClearedBeforeBuild = true;
-        const reloadedAfterPending = await getActiveCommitment(clerkUserId);
-        if (reloadedAfterPending?.behavior_statement?.trim()) {
-          active = reloadedAfterPending;
+        const reloadedAfterPending = await loadCommitmentById({
+          clerkUserId,
+          commitmentId: active.id,
+        });
+        if (!reloadedAfterPending.ok) return { ok: false, error: "goal_read_failed" };
+        if (!reloadedAfterPending.commitment?.behavior_statement?.trim()) {
+          return { ok: false, error: "goal_missing" };
         }
+        active = reloadedAfterPending.commitment;
       }
     }
 

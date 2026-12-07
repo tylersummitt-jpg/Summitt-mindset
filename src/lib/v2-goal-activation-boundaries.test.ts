@@ -212,6 +212,8 @@ describe.skipIf(!databaseUrl)("A1 isolated PostgreSQL goal activation", () => {
       await pool.query(`
         TRUNCATE
           v2_commitment_event,
+          v2_commitment_sms_thread_memory,
+          v2_win,
           v2_refresh_outbound_intent_snapshot,
           user_accountability_season,
           v2_commitment,
@@ -1710,6 +1712,321 @@ describe.skipIf(!databaseUrl)("A1 isolated PostgreSQL goal activation", () => {
     }
     expect(await count(main, "v2_commitment", user)).toBe(0);
   });
+
+  it("C1 keeps a single active goal while the commitment index is present", async () => {
+    const user = id("c1-index");
+    const identityId = await seedMember(main, user);
+    const goalId = await seedGoal(main, {
+      clerk: user,
+      status: "active",
+      title: "Guitar",
+      behavior: "Practice guitar for twenty minutes",
+    });
+    const seasonId = await seedSeason(main, user, goalId, identityId);
+    const second = await applyGoal(main, user, "create_active", randomUUID(), {
+      behavior: "Run three mornings a week",
+      title: "Run",
+    });
+    expect(second.outcome).toBe("conflict_single_active");
+    expect(await count(main, "v2_commitment", user, "status = 'active'")).toBe(1);
+    expect(await statusOf(main, goalId)).toBe("active");
+    expect(await count(main, "user_accountability_season", user, "status = 'active'")).toBe(1);
+    expect(await statusOfSeason(main, seasonId)).toBe("active");
+  });
+
+  it("C1 allows two and three active goals only after the commitment index is removed", async () => {
+    const user = id("c1-open");
+    const identityId = await seedMember(openIndex, user);
+    const first = await seedGoal(openIndex, {
+      clerk: user,
+      status: "active",
+      title: "Guitar",
+      behavior: "Practice guitar for twenty minutes",
+    });
+    const seasonId = await seedSeason(openIndex, user, first, identityId);
+    expect(
+      await applyGoal(openIndex, user, "create_active", randomUUID(), {
+        behavior: "Run three mornings a week",
+        title: "Run",
+      })
+    ).toMatchObject({ outcome: "created" });
+    expect(
+      await applyGoal(openIndex, user, "create_active", randomUUID(), {
+        behavior: "Read ten pages at night",
+        title: "Read",
+      })
+    ).toMatchObject({ outcome: "created" });
+    expect(
+      await applyGoal(openIndex, user, "create_active", randomUUID(), {
+        behavior: "A fourth coached goal",
+        title: "Fourth",
+      })
+    ).toMatchObject({ outcome: "capacity_reached" });
+    expect(await count(openIndex, "v2_commitment", user, "status = 'active'")).toBe(3);
+    expect(await count(openIndex, "user_accountability_season", user, "status = 'active'")).toBe(1);
+    expect(await statusOfSeason(openIndex, seasonId)).toBe("active");
+    const seasonIndex = await openIndex.query(
+      `SELECT 1 FROM pg_indexes WHERE indexname = 'uq_user_accountability_season_one_active_per_user'`
+    );
+    expect(seasonIndex.rowCount).toBe(1);
+  });
+
+  it("C1 lets one of two concurrent additions win when two goals are already active", async () => {
+    const user = id("c1-race-two");
+    await seedMember(openIndex, user);
+    await seedGoal(openIndex, {
+      clerk: user,
+      status: "active",
+      title: "One",
+      behavior: "Practice guitar for twenty minutes",
+    });
+    await seedGoal(openIndex, {
+      clerk: user,
+      status: "active",
+      title: "Two",
+      behavior: "Run three mornings a week",
+    });
+    const [left, right] = await Promise.all([
+      applyGoal(openIndex, user, "create_active", randomUUID(), {
+        behavior: "Read ten pages at night",
+        title: "Read",
+      }),
+      applyGoal(openIndex, user, "create_active", randomUUID(), {
+        behavior: "Stretch for ten minutes",
+        title: "Stretch",
+      }),
+    ]);
+    expect([left.outcome, right.outcome].sort()).toEqual(["capacity_reached", "created"]);
+    expect(await count(openIndex, "v2_commitment", user, "status = 'active'")).toBe(3);
+  });
+
+  it("C1 rejects concurrent additions once three goals are active", async () => {
+    const user = id("c1-race-cap");
+    await seedMember(openIndex, user);
+    for (const title of ["One", "Two", "Three"]) {
+      await seedGoal(openIndex, {
+        clerk: user,
+        status: "active",
+        title,
+        behavior: `${title} agreed action for this week`,
+      });
+    }
+    const [left, right] = await Promise.all([
+      applyGoal(openIndex, user, "create_active", randomUUID(), {
+        behavior: "Fourth action from the left",
+        title: "Left",
+      }),
+      applyGoal(openIndex, user, "create_active", randomUUID(), {
+        behavior: "Fourth action from the right",
+        title: "Right",
+      }),
+    ]);
+    expect(left.outcome).toBe("capacity_reached");
+    expect(right.outcome).toBe("capacity_reached");
+    expect(await count(openIndex, "v2_commitment", user, "status = 'active'")).toBe(3);
+  });
+
+  it("C1 reactivation uses the same cap and replacement pauses only the chosen goal", async () => {
+    const user = id("c1-replace");
+    await seedMember(openIndex, user);
+    const saved = await seedGoal(openIndex, {
+      clerk: user,
+      status: "paused",
+      title: "Saved",
+      behavior: "Return to the saved guitar practice",
+    });
+    const chosen = await seedGoal(openIndex, {
+      clerk: user,
+      status: "active",
+      title: "Chosen",
+      behavior: "Practice guitar for twenty minutes",
+    });
+    const kept = await seedGoal(openIndex, {
+      clerk: user,
+      status: "active",
+      title: "Kept",
+      behavior: "Run three mornings a week",
+    });
+    const other = await seedGoal(openIndex, {
+      clerk: user,
+      status: "active",
+      title: "Other",
+      behavior: "Read ten pages at night",
+    });
+    await openIndex.query(
+      `INSERT INTO v2_win (clerk_user_id, commitment_id, win_text) VALUES ($1, $2, 'Practiced')`,
+      [user, chosen]
+    );
+    const blocked = await applyLiveGoal(openIndex, user, "reactivate", randomUUID(), saved);
+    expect(blocked.outcome).toBe("capacity_reached");
+    expect(await statusOf(openIndex, saved)).toBe("paused");
+
+    const replaced = await applyLiveGoal(openIndex, user, "replace", randomUUID(), chosen, {
+      behavior: "Practice guitar for thirty minutes",
+      title: "Guitar",
+    });
+    expect(replaced.outcome).toBe("replaced");
+    expect(await statusOf(openIndex, chosen)).toBe("paused");
+    expect(await statusOf(openIndex, kept)).toBe("active");
+    expect(await statusOf(openIndex, other)).toBe("active");
+    expect(await behaviorOf(openIndex, kept)).toBe("Run three mornings a week");
+    expect(await count(openIndex, "v2_commitment", user, "status = 'active'")).toBe(3);
+    const wins = await openIndex.query(`SELECT count(*)::integer AS n FROM v2_win WHERE commitment_id = $1`, [
+      chosen,
+    ]);
+    expect(wins.rows[0]?.n).toBe(1);
+
+    const paused = await applyLiveGoal(openIndex, user, "pause", randomUUID(), other);
+    expect(paused.outcome).toBe("paused");
+    const reactivated = await applyLiveGoal(openIndex, user, "reactivate", randomUUID(), saved);
+    expect(reactivated.outcome).toBe("reactivated");
+    expect(await statusOf(openIndex, saved)).toBe("active");
+    expect(await statusOf(openIndex, kept)).toBe("active");
+  });
+
+  it("C1 replaces one goal for a single-goal member and replays without a duplicate", async () => {
+    const user = id("c1-single");
+    const identityId = await seedMember(main, user);
+    const goalId = await seedGoal(main, {
+      clerk: user,
+      status: "active",
+      title: "Guitar",
+      behavior: "Practice guitar for twenty minutes",
+      pending: "commitment_replace",
+    });
+    const seasonId = await seedSeason(main, user, goalId, identityId);
+    await main.query(
+      `INSERT INTO v2_win (clerk_user_id, commitment_id, win_text) VALUES ($1, $2, 'Practiced')`,
+      [user, goalId]
+    );
+    const requestId = randomUUID();
+    const expectedUpdatedAt = String(
+      (await one(main, "SELECT updated_at::text AS updated_at FROM v2_commitment WHERE id = $1", [goalId]))
+        .updated_at
+    );
+    const first = await applyGoal(main, user, "replace", requestId, {
+      commitmentId: goalId,
+      expectedUpdatedAt,
+      behavior: "Practice guitar for thirty minutes",
+      title: "Guitar",
+    });
+    expect(first.outcome).toBe("replaced");
+    const replay = await applyGoal(main, user, "replace", requestId, {
+      commitmentId: goalId,
+      expectedUpdatedAt,
+      behavior: "Practice guitar for thirty minutes",
+      title: "Guitar",
+    });
+    expect(replay.outcome).toBe("replayed");
+    expect(replay.result_incoming_commitment_id).toBe(first.result_incoming_commitment_id);
+    expect(await statusOf(main, goalId)).toBe("paused");
+    expect(await count(main, "v2_commitment", user, "status = 'active'")).toBe(1);
+    expect(await count(main, "v2_commitment", user)).toBe(2);
+    expect(await statusOfSeason(main, seasonId)).toBe("active");
+    const wins = await main.query(`SELECT count(*)::integer AS n FROM v2_win WHERE commitment_id = $1`, [goalId]);
+    expect(wins.rows[0]?.n).toBe(1);
+    const removed = await applyLiveGoal(main, user, "soft_delete", randomUUID(), goalId);
+    expect(removed.outcome).toBe("deleted");
+    const winsAfter = await main.query(`SELECT count(*)::integer AS n FROM v2_win WHERE commitment_id = $1`, [
+      goalId,
+    ]);
+    expect(winsAfter.rows[0]?.n).toBe(1);
+  });
+
+  it("C1 leaves the original goal and its win when a replacement is stale", async () => {
+    const user = id("c1-stale");
+    await seedMember(main, user);
+    const goalId = await seedGoal(main, {
+      clerk: user,
+      status: "active",
+      title: "Guitar",
+      behavior: "Practice guitar for twenty minutes",
+      pending: "commitment_replace",
+    });
+    await main.query(
+      `INSERT INTO v2_win (clerk_user_id, commitment_id, win_text) VALUES ($1, $2, 'Practiced')`,
+      [user, goalId]
+    );
+    const failed = await applyGoal(main, user, "replace", randomUUID(), {
+      commitmentId: goalId,
+      expectedUpdatedAt: "2000-01-01T00:00:00.000Z",
+      behavior: "Practice guitar for thirty minutes",
+      title: "Guitar",
+    });
+    expect(failed.outcome).toBe("conflict_stale");
+    expect(await statusOf(main, goalId)).toBe("active");
+    expect(await behaviorOf(main, goalId)).toBe("Practice guitar for twenty minutes");
+    const pending = await one(main, "SELECT pending_resolution_kind FROM v2_commitment WHERE id = $1", [goalId]);
+    expect(pending.pending_resolution_kind).toBe("commitment_replace");
+    expect(await count(main, "v2_commitment", user)).toBe(1);
+    const wins = await main.query(`SELECT count(*)::integer AS n FROM v2_win WHERE commitment_id = $1`, [goalId]);
+    expect(wins.rows[0]?.n).toBe(1);
+  });
+
+  it("C1 refuses another member's goal and a deletion-blocked member", async () => {
+    const owner = id("c1-owner");
+    const stranger = id("c1-stranger");
+    await seedMember(main, owner);
+    await seedMember(main, stranger);
+    const goalId = await seedGoal(main, {
+      clerk: owner,
+      status: "active",
+      title: "Guitar",
+      behavior: "Practice guitar for twenty minutes",
+    });
+    const stolen = await applyGoal(main, stranger, "pause", randomUUID(), {
+      commitmentId: goalId,
+      expectedUpdatedAt: "2000-01-01T00:00:00.000Z",
+    });
+    expect(stolen.outcome).toBe("not_found");
+    expect(await statusOf(main, goalId)).toBe("active");
+
+    const blocked = id("c1-blocked");
+    await seedMember(main, blocked);
+    await main.query(
+      `INSERT INTO account_deletion_requests (clerk_user_id, idempotency_key) VALUES ($1, $2)`,
+      [blocked, randomUUID()]
+    );
+    const denied = await applyGoal(main, blocked, "create_active", randomUUID(), {
+      behavior: "Practice guitar for twenty minutes",
+      title: "Guitar",
+    });
+    expect(denied.outcome).toBe("account_deletion_blocked");
+    expect(await count(main, "v2_commitment", blocked)).toBe(0);
+  });
+
+  it("C1 leaves the legacy activation RPCs installed and the season index in place", async () => {
+    const names = await main.query(
+      `SELECT proname FROM pg_proc
+       WHERE proname IN (
+         'v2_apply_goal_operation',
+         'v2_apply_sms_goal_change_with_season_mutation',
+         'v2_apply_guided_commitment_replace_mutation',
+         'sob_complete_onboarding_activation',
+         'v2_write_initial_cutover_goal',
+         'v2_apply_refresh_prompted_post_send_bookkeeping_mutation'
+       )`
+    );
+    expect(names.rows.map((row) => row.proname).sort()).toEqual([
+      "sob_complete_onboarding_activation",
+      "v2_apply_goal_operation",
+      "v2_apply_guided_commitment_replace_mutation",
+      "v2_apply_refresh_prompted_post_send_bookkeeping_mutation",
+      "v2_apply_sms_goal_change_with_season_mutation",
+      "v2_write_initial_cutover_goal",
+    ]);
+    const indexes = await main.query(
+      `SELECT indexname FROM pg_indexes
+       WHERE indexname IN (
+         'uq_v2_commitment_one_active_per_user',
+         'uq_user_accountability_season_one_active_per_user'
+       )`
+    );
+    expect(indexes.rows.map((row) => row.indexname).sort()).toEqual([
+      "uq_user_accountability_season_one_active_per_user",
+      "uq_v2_commitment_one_active_per_user",
+    ]);
+  });
 });
 
 const FIXTURE_SQL = `
@@ -1804,6 +2121,14 @@ CREATE TABLE v2_commitment (
   refresh_session jsonb,
   commitment_refresh_last_prompted_at timestamptz,
   accountability_phase text NOT NULL DEFAULT 'active_accountability',
+  reactivation_entered_at timestamptz,
+  reactivation_last_sent_at timestamptz,
+  reactivation_entry_reason_code text,
+  adaptive_proposal_text text,
+  adaptive_proposal_expires_at timestamptz,
+  adaptive_ask_text text,
+  adaptive_ask_expires_at timestamptz,
+  blocker_capture_expires_at timestamptz,
   CONSTRAINT v2_commitment_status_chk CHECK (
     status IN ('proposed', 'active', 'paused', 'completed', 'abandoned', 'superseded')
   ),
@@ -1870,6 +2195,21 @@ CREATE TABLE v2_refresh_outbound_intent_snapshot (
 
 CREATE UNIQUE INDEX v2_refresh_outbound_intent_snapshot_key_idx
   ON v2_refresh_outbound_intent_snapshot (commitment_id, refresh_session_id, refresh_step, message_sid);
+
+CREATE TABLE v2_commitment_sms_thread_memory (
+  commitment_id uuid NOT NULL,
+  clerk_user_id text NOT NULL,
+  open_question_pending boolean NOT NULL DEFAULT false,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE v2_win (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  clerk_user_id text NOT NULL,
+  commitment_id uuid,
+  status text NOT NULL DEFAULT 'active',
+  win_text text NOT NULL
+);
 
 CREATE TABLE test_unique_victim (
   id integer PRIMARY KEY
@@ -2070,6 +2410,61 @@ async function write(
       args.evolutionNotes ?? null,
     ]
   );
+}
+
+async function applyGoal(
+  pool: PgPool,
+  clerk: string,
+  operation: string,
+  requestId: string,
+  args: {
+    commitmentId?: string | null;
+    behavior?: string | null;
+    title?: string | null;
+    expectedUpdatedAt?: string | null;
+  } = {}
+): Promise<Record<string, unknown>> {
+  return one(
+    pool,
+    `SELECT * FROM v2_apply_goal_operation(
+       $1, $2, $3, $4::uuid, $5, $6, $7::timestamptz, NULL, NULL, NULL, NULL
+     )`,
+    [
+      clerk,
+      operation,
+      requestId,
+      args.commitmentId ?? null,
+      args.behavior ?? null,
+      args.title ?? null,
+      args.expectedUpdatedAt ?? null,
+    ]
+  );
+}
+
+async function applyLiveGoal(
+  pool: PgPool,
+  clerk: string,
+  operation: string,
+  requestId: string,
+  commitmentId: string,
+  args: { behavior?: string | null; title?: string | null } = {}
+): Promise<Record<string, unknown>> {
+  return one(
+    pool,
+    `SELECT op.*
+     FROM v2_commitment AS c
+     CROSS JOIN LATERAL v2_apply_goal_operation(
+       $1, $2, $3, c.id, $4, $5, c.updated_at, NULL, NULL, NULL, NULL
+     ) AS op
+     WHERE c.id = $6::uuid
+       AND c.clerk_user_id = $1`,
+    [clerk, operation, requestId, args.behavior ?? null, args.title ?? null, commitmentId]
+  );
+}
+
+async function statusOfSeason(pool: PgPool, seasonId: string): Promise<string> {
+  const row = await one(pool, "SELECT status FROM user_accountability_season WHERE id = $1", [seasonId]);
+  return String(row.status);
 }
 
 async function canonicalCreate(

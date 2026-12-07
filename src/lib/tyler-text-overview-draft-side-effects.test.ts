@@ -122,6 +122,21 @@ vi.mock("@/lib/v2-commitment", async (importOriginal) => {
   return {
     ...actual,
     getActiveCommitment: getActiveCommitmentMock,
+    readActiveCommitments: async () => {
+      const row = await getActiveCommitmentMock();
+      return { ok: true, commitments: row ? [row] : [] };
+    },
+    loadCommitmentById: async (args: { commitmentId: string }) => {
+      const row = await getActiveCommitmentMock();
+      if (!row || row.id !== args.commitmentId) return { ok: true, commitment: null };
+      return { ok: true, commitment: row };
+    },
+    establishedActiveGoal: (read: { ok: true; commitments: Array<{ id: string }> } | { ok: false }) => {
+      if (!read.ok) return { status: "unreadable" };
+      if (read.commitments.length === 0) return { status: "none" };
+      if (read.commitments.length > 1) return { status: "several" };
+      return { status: "one", commitment: read.commitments[0] };
+    },
     getLatestV2AccountabilityOutcome: vi.fn().mockResolvedValue(null),
     getRecentV2EventsForAi: vi.fn().mockResolvedValue([]),
     getLastV2CheckSentForCommitment: vi.fn().mockResolvedValue(null),

@@ -38,8 +38,8 @@ function guidedIdempotencyKey(
 
 /**
  * POST /api/v2/guided-resolution/commitment
- * Completes pending commitment_replace via canonical season-aware RPC.
- * Product law: saved Current Goal replacement always starts a new season.
+ * Completes a pending replacement of the named goal through the canonical goal operation.
+ * Does not close or create an accountability season.
  */
 export async function POST(req: Request) {
   try {
@@ -154,7 +154,8 @@ export async function POST(req: Request) {
       ok: true,
       replacedCommitmentId: applied.oldCommitmentId,
       newCommitmentId: applied.newCommitmentId,
-      seasonMode: applied.seasonMode,
+      seasonMode: null,
+      seasonTransitionApplied: false,
     });
   } catch (e) {
     console.error("[guided-resolution/commitment]", e);

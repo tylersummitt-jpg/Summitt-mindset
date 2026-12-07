@@ -2,15 +2,21 @@ import "server-only";
 
 import { clearStaleAdaptiveContractColumns } from "@/lib/v2-adaptive-contract";
 import type { ActiveV2CommitmentRow } from "@/lib/v2-commitment";
+import {
+  normalizeIntakeWhitespace,
+  V2_COMMITMENT_INTAKE_TITLE_MAX,
+} from "@/lib/v2-commitment-intake-validation";
 import { recomputeV2CoachingMemory } from "@/lib/v2-coaching-memory";
 import { insertSmsCommitmentChangeProofEvent } from "@/lib/v2-proof-moment";
 import { isUnsafeSmsGoalCandidateText } from "@/lib/sms-inbound-safety";
-import { supabaseServer } from "@/lib/supabase-server";
-import {
-  mapSmsGoalSeasonMutationRpcRow,
-  type SmsGoalSeasonMutationResult,
-} from "@/lib/v2-sms-goal-season-mutation";
+import type { SmsGoalSeasonMutationResult } from "@/lib/v2-sms-goal-season-mutation";
 import type { SmsSeasonMode } from "@/lib/v2-sms-season-mode";
+import {
+  goalOperationRecordAccepted,
+  runGoalOperation,
+  type GoalOperationResult,
+  type RejectedGoalOutcome,
+} from "@/lib/v2-goal-operations";
 import { invalidateVictorySnapshotsAfterCanonicalGoalChange } from "@/lib/v2-victory-snapshot-invalidation";
 
 export type ApplyCanonicalGoalChangeArgs = {
@@ -18,7 +24,7 @@ export type ApplyCanonicalGoalChangeArgs = {
   commitment: ActiveV2CommitmentRow;
   behaviorStatement: string;
   seasonMode: SmsSeasonMode;
-  /** Passed to RPC as p_idempotency_key (RPC prefixes sms_goal_season_bundle:). */
+  /** Stored as the goal-operation request id. A repeat of this id replays; it does not create another goal. */
   idempotencyKey: string;
   /** Used for commitment_replaced proof row idempotency (v2_sms_commitment_change_proof:...). */
   proofMessageSid: string;
@@ -31,8 +37,9 @@ export type ApplyCanonicalGoalChangeResult =
   | { ok: false; code: string };
 
 /**
- * Canonical season-aware goal change — shared by SMS confirmation, app goal-change, and guided resolution.
- * Product law: saved Current Goal change always uses new_chapter (RPC also auto-upgrades legacy same_season_sync).
+ * Confirmed replacement of one named goal.
+ * Pauses that goal and activates the new statement through v2_apply_goal_operation.
+ * Does not close or create an accountability season. seasonMode is accepted and ignored.
  */
 export async function applyCanonicalGoalChangeWithSeasonMutation(
   args: ApplyCanonicalGoalChangeArgs
@@ -40,40 +47,55 @@ export async function applyCanonicalGoalChangeWithSeasonMutation(
   if (isUnsafeSmsGoalCandidateText(args.behaviorStatement)) {
     return { ok: false, code: "unsafe_goal_content" };
   }
+  void args.seasonMode;
+  const expectedUpdatedAt = args.commitment.updated_at;
+  if (!expectedUpdatedAt) return { ok: false, code: "invalid_input" };
 
-  // Callers may still pass legacy same_season_sync; mutation authority is always new_chapter.
-  const seasonMode: SmsSeasonMode = "new_chapter";
-
-  const { data, error } = await supabaseServer.rpc("v2_apply_sms_goal_change_with_season_mutation", {
-    p_old_commitment_id: args.commitment.id,
-    p_clerk_user_id: args.clerkUserId,
-    p_new_behavior_statement: args.behaviorStatement,
-    p_season_mode: seasonMode,
-    p_expected_old_updated_at: args.commitment.updated_at,
-    p_idempotency_key: args.idempotencyKey,
-    p_now: new Date().toISOString(),
+  const applied = await runGoalOperation({
+    kind: "replace_with_new",
+    clerkUserId: args.clerkUserId,
+    outgoingCommitmentId: args.commitment.id,
+    expectedUpdatedAt,
+    behaviorStatement: args.behaviorStatement,
+    title: titleFor(args.behaviorStatement),
+    requestId: args.idempotencyKey,
   });
-  if (error) return { ok: false, code: `rpc_error:${error.message}` };
 
-  const row = Array.isArray(data) ? data[0] : null;
-  const mapped = mapSmsGoalSeasonMutationRpcRow(row, seasonMode, args.commitment.id);
-  if (!mapped.ok) return mapped;
+  if (!goalOperationRecordAccepted(applied)) {
+    return { ok: false, code: rejectedCode(applied) };
+  }
+  const newCommitmentId = applied.original.incomingCommitmentId;
+  if (!newCommitmentId) return { ok: false, code: "invalid_database_response" };
 
-  await clearStaleAdaptiveContractColumns(mapped.newCommitmentId);
+  const replay = applied.status === "replayed";
+  const mapped: SmsGoalSeasonMutationResult = {
+    ok: true,
+    rpcResult: replay ? "already_applied" : "applied",
+    seasonMode: "new_chapter",
+    commitmentReplaceApplied: true,
+    oldCommitmentId: applied.original.commitmentId,
+    newCommitmentId,
+    seasonTransitionApplied: false,
+    seasonTransitionAction: null,
+    oldSeasonId: null,
+    newSeasonId: null,
+    oldSeasonName: null,
+    newSeasonName: null,
+    sameSeasonGoalSnapshotSynced: false,
+    idempotentReplay: replay,
+    warningCode: null,
+  };
 
-  await recomputeV2CoachingMemory(mapped.newCommitmentId, {
-    reasonCode: mapped.idempotentReplay
+  await clearStaleAdaptiveContractColumns(newCommitmentId);
+  await recomputeV2CoachingMemory(newCommitmentId, {
+    reasonCode: replay
       ? (args.memoryReasonCodeIdempotentReplay ?? `${args.memoryReasonCode}_raced_winner`)
       : args.memoryReasonCode,
   });
 
-  if (
-    mapped.seasonMode === "new_chapter" &&
-    !mapped.idempotentReplay &&
-    (mapped.rpcResult === "applied" || mapped.rpcResult === "already_applied")
-  ) {
+  if (!replay) {
     await insertSmsCommitmentChangeProofEvent({
-      commitmentId: mapped.newCommitmentId,
+      commitmentId: newCommitmentId,
       clerkUserId: args.clerkUserId,
       messageSid: args.proofMessageSid,
       messagePreview: args.behaviorStatement,
@@ -81,19 +103,17 @@ export async function applyCanonicalGoalChangeWithSeasonMutation(
     });
   }
 
-  // Goal mutation already succeeded — never block on snapshot cleanup failure.
-  // new_chapter: clears any rows on the new active id; old commitment history remains.
   try {
     const inv = await invalidateVictorySnapshotsAfterCanonicalGoalChange({
       clerkUserId: args.clerkUserId,
       oldCommitmentId: mapped.oldCommitmentId,
-      newCommitmentId: mapped.newCommitmentId,
+      newCommitmentId,
     });
     if (!inv.ok) {
       console.error("[v2-apply-canonical-goal-change] victory snapshot invalidation failed", {
         clerk_user_id: args.clerkUserId,
         old_commitment_id: mapped.oldCommitmentId,
-        new_commitment_id: mapped.newCommitmentId,
+        new_commitment_id: newCommitmentId,
         error: inv.error,
       });
     }
@@ -101,10 +121,28 @@ export async function applyCanonicalGoalChangeWithSeasonMutation(
     console.error("[v2-apply-canonical-goal-change] victory snapshot invalidation threw", {
       clerk_user_id: args.clerkUserId,
       old_commitment_id: mapped.oldCommitmentId,
-      new_commitment_id: mapped.newCommitmentId,
+      new_commitment_id: newCommitmentId,
       message: e instanceof Error ? e.message : String(e),
     });
   }
 
   return mapped;
+}
+
+function titleFor(statement: string): string {
+  const normalized = normalizeIntakeWhitespace(statement);
+  if (normalized.length <= V2_COMMITMENT_INTAKE_TITLE_MAX) return normalized;
+  return normalized.slice(0, V2_COMMITMENT_INTAKE_TITLE_MAX).trim();
+}
+
+function rejectedCode(result: GoalOperationResult): string {
+  if (result.status === "failed") return result.error;
+  if (result.status === "invalid_response") return result.error;
+  if (result.status !== "rejected") return "invalid_database_response";
+  return staleName(result.outcome);
+}
+
+function staleName(outcome: RejectedGoalOutcome): string {
+  if (outcome === "conflict_stale") return "stale_commitment";
+  return outcome;
 }

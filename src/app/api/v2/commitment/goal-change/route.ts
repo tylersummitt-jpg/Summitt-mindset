@@ -24,9 +24,8 @@ function normalizeBar(s: string): string {
 
 /**
  * POST /api/v2/commitment/goal-change
- * Proactive in-app goal update via canonical season-aware RPC (after pending bootstrap).
- * Product law: saved Current Goal change always starts a new season (new_chapter).
- * Client-provided season_mode is ignored for mutation authority.
+ * Proactive in-app replacement of one named goal through the canonical goal operation.
+ * Does not close or create an accountability season.
  */
 export async function POST(req: Request) {
   try {
@@ -171,8 +170,9 @@ export async function POST(req: Request) {
 
     return NextResponse.json({
       ok: true,
-      seasonMode: applied.seasonMode,
-      sameChapter: false,
+      seasonMode: null,
+      seasonTransitionApplied: false,
+      sameChapter: null,
       oldCommitmentId: applied.oldCommitmentId,
       newCommitmentId: applied.newCommitmentId,
       idempotentReplay: applied.idempotentReplay,

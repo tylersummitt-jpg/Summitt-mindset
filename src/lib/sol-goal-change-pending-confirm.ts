@@ -4,7 +4,7 @@
  *
  * Does not create pending (Slice 2). Does not infer pending from conversation history.
  * The model never mutates Current Goal. Only applyCanonicalGoalChangeWithSeasonMutation
- * (the live production RPC wrapper) may replace.
+ * may replace, and that replacement uses the canonical goal operation.
  *
  * AUTHORITY: Sol interprets English. Code does not.
  * When runSolGoalChangeSemanticInterpreter succeeds, Sol owns meaning.
@@ -28,7 +28,7 @@
 
 import type OpenAI from "openai";
 import type { ActiveV2CommitmentRow } from "@/lib/v2-commitment";
-import { getActiveCommitment } from "@/lib/v2-commitment";
+import { loadCommitmentById } from "@/lib/v2-commitment";
 import { getEffectiveCoachingAsk } from "@/lib/v2-adaptive-contract";
 import { recomputeV2CoachingMemory } from "@/lib/v2-coaching-memory";
 import {
@@ -332,6 +332,34 @@ function neitherAuth(commitment: ActiveV2CommitmentRow): SolGoalChangeConfirmati
   };
 }
 
+/**
+ * The goal already named by this confirmation.
+ * A failed read is not an empty row, and another active goal is not a substitute.
+ */
+async function reloadNamedCommitment(
+  commitment: ActiveV2CommitmentRow
+): Promise<
+  | { status: "ready" | "missing"; commitment: ActiveV2CommitmentRow }
+  | { status: "failed"; commitment: ActiveV2CommitmentRow }
+> {
+  const loaded = await loadCommitmentById({
+    clerkUserId: commitment.clerk_user_id,
+    commitmentId: commitment.id,
+  });
+  if (!loaded.ok) return { status: "failed", commitment };
+  if (!loaded.commitment) return { status: "missing", commitment };
+  return { status: "ready", commitment: loaded.commitment };
+}
+
+async function reloadSameCommitment(
+  commitment: ActiveV2CommitmentRow
+): Promise<ActiveV2CommitmentRow> {
+  const loaded = await reloadNamedCommitment(commitment);
+  if (loaded.status === "failed") throw new Error("goal_read_failed");
+  if (loaded.status === "missing") throw new Error("goal_missing");
+  return loaded.commitment;
+}
+
 async function restageModifiedCandidate(args: {
   commitment: ActiveV2CommitmentRow;
   nextCandidate: string;
@@ -355,7 +383,7 @@ async function restageModifiedCandidate(args: {
       reasonCode: "sms_pending_resolution_candidate_refined",
     });
   }
-  return (await getActiveCommitment(args.commitment.clerk_user_id)) ?? args.commitment;
+  return reloadSameCommitment(args.commitment);
 }
 
 async function clearPendingKeepCurrent(args: {
@@ -367,7 +395,7 @@ async function clearPendingKeepCurrent(args: {
   await recomputeV2CoachingMemory(args.commitment.id, {
     reasonCode: "sms_pending_resolution_keep_current_cleared",
   });
-  return (await getActiveCommitment(args.commitment.clerk_user_id)) ?? args.commitment;
+  return reloadSameCommitment(args.commitment);
 }
 
 export async function runSolGoalChangePendingConfirmForInbound(args: {
@@ -382,7 +410,10 @@ export async function runSolGoalChangePendingConfirmForInbound(args: {
   semanticResult?: SolGoalChangeSemanticResult | null;
 }): Promise<SolGoalChangePendingConfirmResult> {
   const inbound = args.inboundRaw.trim();
-  const liveStart = (await getActiveCommitment(args.clerkUserId)) ?? args.commitment;
+  const started = await reloadNamedCommitment(args.commitment);
+  if (started.status === "failed") throw new Error("goal_read_failed");
+  if (started.status === "missing") throw new Error("goal_missing");
+  const liveStart = started.commitment;
   const startCandidate = liveReplaceConfirmationCandidate(liveStart);
 
   if (!startCandidate) {
@@ -499,7 +530,10 @@ export async function runSolGoalChangePendingConfirmForInbound(args: {
         consequence: "rejected",
         forensics: baseForensics,
       };
-    } catch {
+    } catch (error) {
+      if (error instanceof Error && (error.message === "goal_read_failed" || error.message === "goal_missing")) {
+        throw error;
+      }
       return {
         ...handledBase,
         commitment: liveStart,
@@ -520,7 +554,10 @@ export async function runSolGoalChangePendingConfirmForInbound(args: {
     };
   }
 
-  const liveBeforeRpc = (await getActiveCommitment(args.clerkUserId)) ?? liveStart;
+  const before = await reloadNamedCommitment(liveStart);
+  if (before.status === "failed") throw new Error("goal_read_failed");
+  if (before.status === "missing") throw new Error("goal_missing");
+  const liveBeforeRpc = before.commitment;
   const liveCandidate = liveReplaceConfirmationCandidate(liveBeforeRpc);
   if (!liveCandidate || normalizeBarKey(liveCandidate) !== normalizeBarKey(startCandidate)) {
     return {
@@ -580,7 +617,27 @@ export async function runSolGoalChangePendingConfirmForInbound(args: {
     };
   }
 
-  const liveAfter = await getActiveCommitment(args.clerkUserId);
+  const afterRead = await loadCommitmentById({
+    clerkUserId: args.clerkUserId,
+    commitmentId: rpc.newCommitmentId,
+  });
+  if (!afterRead.ok) {
+    return {
+      ...handledBase,
+      commitment: liveBeforeRpc,
+      authorization: neitherAuth(liveBeforeRpc),
+      consequence: "reload_mismatch",
+      forensics: {
+        ...baseForensics,
+        mutation_attempted: true,
+        rpc_ok: true,
+        rpc_code: rpc.rpcResult,
+        reload_proved: false,
+        reload_fail_reason: "goal_read_failed",
+      },
+    };
+  }
+  const liveAfter = afterRead.commitment;
   const proved = provePostMutationGoalChangeReload({
     before: liveBeforeRpc,
     after: liveAfter,

@@ -154,6 +154,27 @@ export async function readActiveCommitments(
 }
 
 /**
+ * One established goal, or an explicit empty / several / unreadable result.
+ * Several active goals are not resolved by taking the first or newest row.
+ */
+export function establishedActiveGoal(
+  read:
+    | { ok: true; commitments: readonly ActiveV2CommitmentRow[] }
+    | { ok: false; error: string }
+):
+  | { status: "one"; commitment: ActiveV2CommitmentRow }
+  | { status: "none" }
+  | { status: "several" }
+  | { status: "unreadable" } {
+  if (!read.ok) return { status: "unreadable" };
+  if (read.commitments.length === 0) return { status: "none" };
+  if (read.commitments.length > 1) return { status: "several" };
+  const commitment = read.commitments[0];
+  if (!commitment) return { status: "none" };
+  return { status: "one", commitment };
+}
+
+/**
  * Reload the commitment the caller already identified.
  * A failed read throws. It does not substitute another active goal.
  */

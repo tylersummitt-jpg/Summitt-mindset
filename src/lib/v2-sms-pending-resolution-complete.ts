@@ -1,7 +1,7 @@
 /**
  * Wave 4.1 — Complete SMS-only tighten/replace using pending_resolution_* + server RPCs.
- * AI does not mutate commitments; this module applies v2_apply_guided_commitment_replace_mutation
- * and the overlay consent path (persist + v2_apply_overlay_consent_mutation) only after confirmation.
+ * AI does not mutate commitments. A confirmed replacement uses the canonical goal operation.
+ * The overlay consent path (persist + v2_apply_overlay_consent_mutation) runs only after confirmation.
  */
 
 import { supabaseServer } from "@/lib/supabase-server";
@@ -13,7 +13,7 @@ import {
   isV2AdaptiveOverlayActive,
   isV2PendingProposalValid,
 } from "@/lib/v2-adaptive-contract";
-import { getActiveCommitment, type ActiveV2CommitmentRow } from "@/lib/v2-commitment";
+import { loadCommitmentById, type ActiveV2CommitmentRow } from "@/lib/v2-commitment";
 import { recomputeV2CoachingMemory } from "@/lib/v2-coaching-memory";
 import { applyCanonicalGoalChangeWithSeasonMutation } from "@/lib/v2-apply-canonical-goal-change";
 import type { SmsGoalSeasonMutationResult } from "@/lib/v2-sms-goal-season-mutation";
@@ -618,6 +618,21 @@ function clampCandidateForKind(kind: V2PendingResolutionKind, text: string): str
   return t;
 }
 
+async function reloadSameCommitment(
+  commitment: ActiveV2CommitmentRow
+): Promise<
+  | { ok: true; commitment: ActiveV2CommitmentRow }
+  | { ok: false; error: "database_failure" | "missing" }
+> {
+  const loaded = await loadCommitmentById({
+    clerkUserId: commitment.clerk_user_id,
+    commitmentId: commitment.id,
+  });
+  if (!loaded.ok) return { ok: false, error: "database_failure" };
+  if (!loaded.commitment) return { ok: false, error: "missing" };
+  return { ok: true, commitment: loaded.commitment };
+}
+
 function seasonModePayloadMerge(
   prev: V2SmsPendingResolutionPayload,
   mode: SmsSeasonMode,
@@ -659,7 +674,9 @@ async function applySmsTightenMutation(args: {
   inboundMessageSid: string;
 }): Promise<{ ok: true } | { ok: false; code: string }> {
   await clearStaleAdaptiveContractColumns(args.commitment.id);
-  const c = (await getActiveCommitment(args.clerkUserId)) ?? args.commitment;
+  const reloaded = await reloadSameCommitment(args.commitment);
+  if (!reloaded.ok) return { ok: false, code: reloaded.error };
+  const c = reloaded.commitment;
   const nowMs = Date.now();
   if (isV2AdaptiveOverlayActive(c, nowMs)) {
     return { ok: false, code: "overlay_already_active" };
@@ -687,7 +704,9 @@ async function applySmsTightenMutation(args: {
     return { ok: false, code: persisted.error };
   }
 
-  const after = (await getActiveCommitment(args.clerkUserId)) ?? c;
+  const afterRead = await reloadSameCommitment(c);
+  if (!afterRead.ok) return { ok: false, code: afterRead.error };
+  const after = afterRead.commitment;
   const act = await activateAdaptiveOverlayFromProposal({
     commitmentId: after.id,
     clerkUserId: args.clerkUserId,
@@ -933,7 +952,11 @@ export async function tryHandleSmsInboundPendingResolution(args: {
   const rawPreview = rawFull.slice(0, RAW_LOG_MAX);
 
   await clearPendingResolutionIfExpired(args.commitment.id, args.commitment);
-  let c = (await getActiveCommitment(args.clerkUserId)) ?? args.commitment;
+  const opened = await reloadSameCommitment(args.commitment);
+  if (!opened.ok) {
+    throw new Error(opened.error === "database_failure" ? "goal_read_failed" : "goal_missing");
+  }
+  let c = opened.commitment;
 
   const pending = getPendingResolutionOrNull(c);
   if (!pending?.payload || pending.payload.source !== "sms_inbound") {
@@ -1276,7 +1299,11 @@ export async function tryHandleSmsInboundPendingResolution(args: {
       );
     }
 
-    c = (await getActiveCommitment(args.clerkUserId)) ?? c;
+    const refreshed = await reloadSameCommitment(c);
+    if (!refreshed.ok) {
+      throw new Error(refreshed.error === "database_failure" ? "goal_read_failed" : "goal_missing");
+    }
+    c = refreshed.commitment;
 
     const normalized = normalizeShrinkProposalBindingText(cand);
     if (!normalized) {
@@ -1358,7 +1385,8 @@ export async function tryHandleSmsInboundPendingResolution(args: {
         );
     }
 
-    const reloaded = (await getActiveCommitment(args.clerkUserId)) ?? c;
+    const afterTighten = await reloadSameCommitment(c);
+    const reloaded = afterTighten.ok ? afterTighten.commitment : c;
     await clearPendingResolution(reloaded.id);
 
     logSmsPending({

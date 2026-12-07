@@ -150,7 +150,8 @@ describe("POST /api/v2/guided-resolution/commitment", () => {
       expect.objectContaining({ seasonMode: "new_chapter" })
     );
     const body = await res.json();
-    expect(body.seasonMode).toBe("new_chapter");
+    expect(body.seasonMode).toBeNull();
+    expect(body.seasonTransitionApplied).toBe(false);
     expect(body.newCommitmentId).toBe("cmt_2");
   });
 
