@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { GoalObjectiveLine } from "@/components/VictoryGoalCardActions";
-import { goalWinCountLabel } from "@/components/victory-goal-copy";
+import { goalWinCountLabel, savedGoalPresentation } from "@/components/victory-goal-copy";
 import { VrIconCalendar, VrIconChevron, VrIconIdentity, VrIconTrophy } from "@/components/VictoryRoomIcons";
 import {
   VictoryRoomActiveGoals,
@@ -14,6 +14,8 @@ export type VictoryRoomFutureGoal = {
   overarchingObjective: string | null;
   objectivePosture: string | null;
   goalWinCount: number | null;
+  status: string;
+  endedAt: string | null;
 };
 
 type VictoryRoomTopCardProps = {
@@ -29,8 +31,33 @@ type VictoryRoomTopCardProps = {
   futureHasMore: boolean;
 };
 
-function savedLaterLabel(count: number): string {
-  return count === 1 ? "1 goal saved for later" : `${count} goals saved for later`;
+function savedAndPausedSummary(goals: VictoryRoomFutureGoal[], total: number): string {
+  if (goals.length !== total) {
+    return total === 1 ? "1 saved or paused goal" : `${total} saved and paused goals`;
+  }
+  const labels = goals.map(
+    (goal) =>
+      savedGoalPresentation({
+        status: goal.status,
+        endedAt: goal.endedAt,
+        goalWinCount: goal.goalWinCount,
+      }).label
+  );
+  const paused = labels.filter((label) => label === "Paused").length;
+  const later = labels.filter((label) => label === "Saved for Later").length;
+  const unclassified = labels.length - paused - later;
+  if (unclassified === 0 && paused > 0 && later === 0) {
+    return paused === 1 ? "1 paused goal" : `${paused} paused goals`;
+  }
+  if (unclassified === 0 && later > 0 && paused === 0) {
+    return later === 1 ? "1 goal saved for later" : `${later} goals saved for later`;
+  }
+  if (unclassified === 0 && paused > 0 && later > 0) {
+    const pausedPart = paused === 1 ? "1 paused" : `${paused} paused`;
+    const laterPart = later === 1 ? "1 saved for later" : `${later} saved for later`;
+    return `${pausedPart}, ${laterPart}`;
+  }
+  return total === 1 ? "1 goal" : `${total} goals`;
 }
 
 const summaryClass =
@@ -93,26 +120,36 @@ export function VictoryRoomTopCard({
             <VrIconCalendar className="h-5 w-5" />
           </span>
           <span className="min-w-0 flex-1">
-            <span className="block text-base font-bold text-white">My Future Goals</span>
+            <span className="block text-base font-bold text-white">Saved &amp; Paused Goals</span>
             <span className="block break-words text-sm text-stone-400">
               {futureGoals == null || futureTotal == null
-                ? "Saved goals could not be loaded"
-                : savedLaterLabel(futureTotal)}
+                ? "Saved and paused goals could not be loaded"
+                : futureTotal === 0
+                  ? "None yet"
+                  : savedAndPausedSummary(futureGoals, futureTotal)}
             </span>
           </span>
           <VrIconChevron className="h-5 w-5 shrink-0 text-[#FF892E] motion-safe:transition-transform group-open:rotate-180" />
         </summary>
         <div className="border-t border-white/10">
           {futureGoals == null ? (
-            <p className="px-4 py-4 text-base text-stone-300">Saved goals could not be loaded.</p>
+            <p className="px-4 py-4 text-base text-stone-300">Saved and paused goals could not be loaded.</p>
           ) : futureGoals.length === 0 ? (
-            <p className="px-4 py-4 text-base text-stone-300">Goals you save for later will show up here.</p>
+            <p className="px-4 py-4 text-base text-stone-300">
+              Goals you pause or save for later will show up here.
+            </p>
           ) : (
             <ul className="divide-y divide-white/10">
               {futureGoals.map((goal) => {
-                const wins = goalWinCountLabel(goal.goalWinCount ?? 0);
+                const wins = goalWinCountLabel(goal.goalWinCount);
+                const status = savedGoalPresentation({
+                  status: goal.status,
+                  endedAt: goal.endedAt,
+                  goalWinCount: goal.goalWinCount,
+                }).label;
                 return (
                   <li key={goal.id} className="min-w-0 px-4 py-3.5">
+                    <p className="text-xs font-semibold text-stone-400">{status}</p>
                     <GoalObjectiveLine
                       posture={goal.objectivePosture}
                       text={goal.overarchingObjective}
@@ -138,7 +175,7 @@ export function VictoryRoomTopCard({
                 href="/dashboard/victory-room/goals"
                 className="inline-flex min-h-11 items-center text-base font-bold text-[#FF892E]"
               >
-                See all saved goals
+                Manage My Goals
               </Link>
             </p>
           ) : null}

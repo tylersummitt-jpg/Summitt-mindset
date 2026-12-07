@@ -133,6 +133,8 @@ export default async function VictoryRoomPage({ searchParams }: PageProps) {
     overarchingObjective: goal.overarchingObjective ?? null,
     objectivePosture: goal.objectivePosture ?? null,
     goalWinCount: winCounts.get(goal.id) ?? null,
+    status: goal.status,
+    endedAt: goal.endedAt,
   }));
 
   const evolutionNudge =

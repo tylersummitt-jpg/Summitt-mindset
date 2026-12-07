@@ -42,6 +42,8 @@ const baseProps = {
       overarchingObjective: null,
       objectivePosture: null,
       goalWinCount: 0,
+      status: "paused",
+      endedAt: null,
     },
   ],
   futureTotal: 1,
@@ -76,8 +78,9 @@ describe("VictoryRoomTopCard", () => {
     expect(html).toContain("2 Goal Wins");
     expect(html).toContain("Completed Today");
     expect(html).toContain("Manage My Goals");
-    expect(html).toContain("My Future Goals");
+    expect(html).toContain("Saved &amp; Paused Goals");
     expect(html).toContain("1 goal saved for later");
+    expect(html).toContain("Saved for Later");
     expect(html).toContain("Cook dinner at home.");
     expect(html).not.toContain("0 Goal Wins");
     expect(html).not.toContain("Part of it");
@@ -102,7 +105,113 @@ describe("VictoryRoomTopCard", () => {
     expect(html).not.toContain("0 of 0");
     expect(html).toContain("+ Add Goal");
     expect(html).toContain('href="/dashboard/victory-room/goals/new"');
-    expect(html).toContain("0 goals saved for later");
+    expect(html).toContain("None yet");
+    expect(html).toContain("Goals you pause or save for later will show up here.");
+  });
+
+  it("labels a previously coached paused goal as Paused and keeps its Goal Wins", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(VictoryRoomTopCard, {
+        ...baseProps,
+        futureGoals: [
+          {
+            id: "22222222-2222-4222-8222-222222222222",
+            behaviorStatement: "Train for the half marathon.",
+            overarchingObjective: null,
+            objectivePosture: null,
+            goalWinCount: 3,
+            status: "paused",
+            endedAt: "2026-08-01T00:00:00.000Z",
+          },
+        ],
+        futureTotal: 1,
+      })
+    );
+    expect(html).toContain("Saved &amp; Paused Goals");
+    expect(html).toContain("1 paused goal");
+    expect(html).toContain(">Paused</p>");
+    expect(html).toContain("Train for the half marathon.");
+    expect(html).toContain("3 Goal Wins");
+    expect(html).not.toContain("saved for later");
+  });
+
+  it("keeps a never-coached goal as saved for later", () => {
+    const html = renderToStaticMarkup(React.createElement(VictoryRoomTopCard, baseProps));
+    expect(html).toContain("1 goal saved for later");
+    expect(html).toContain(">Saved for Later</p>");
+    expect(html).not.toContain(">Paused</p>");
+  });
+
+  it("names both paused and saved goals when the section is mixed", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(VictoryRoomTopCard, {
+        ...baseProps,
+        futureGoals: [
+          {
+            id: "22222222-2222-4222-8222-222222222222",
+            behaviorStatement: "Train for the half marathon.",
+            overarchingObjective: null,
+            objectivePosture: null,
+            goalWinCount: 2,
+            status: "paused",
+            endedAt: null,
+          },
+          {
+            id: "33333333-3333-4333-8333-333333333333",
+            behaviorStatement: "Cook dinner at home.",
+            overarchingObjective: null,
+            objectivePosture: null,
+            goalWinCount: 0,
+            status: "paused",
+            endedAt: null,
+          },
+        ],
+        futureTotal: 2,
+      })
+    );
+    expect(html).toContain("1 paused, 1 saved for later");
+    expect(html).toContain(">Paused</p>");
+    expect(html).toContain(">Saved for Later</p>");
+    expect(html).toContain("2 Goal Wins");
+    expect(html).toContain("Cook dinner at home.");
+  });
+
+  it("uses the neutral saved label when coaching history cannot be determined", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(VictoryRoomTopCard, {
+        ...baseProps,
+        futureGoals: [
+          {
+            id: "22222222-2222-4222-8222-222222222222",
+            behaviorStatement: "Cook dinner at home.",
+            overarchingObjective: null,
+            objectivePosture: null,
+            goalWinCount: null,
+            status: "paused",
+            endedAt: null,
+          },
+        ],
+        futureTotal: 1,
+      })
+    );
+    expect(html).toContain(">Saved</p>");
+    expect(html).toContain("1 goal");
+    expect(html).not.toContain(">Paused</p>");
+    expect(html).not.toContain("Saved for Later");
+    expect(html).not.toContain("0 Goal Wins");
+  });
+
+  it("does not classify a partial list as entirely paused or saved", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(VictoryRoomTopCard, {
+        ...baseProps,
+        futureTotal: 5,
+        futureHasMore: true,
+      })
+    );
+    expect(html).toContain("5 saved and paused goals");
+    expect(html).toContain(">Saved for Later</p>");
+    expect(html).toContain("Manage My Goals");
   });
 
   it("marks an achieved objective instead of leaving it as an open aspiration", () => {

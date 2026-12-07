@@ -184,7 +184,7 @@ describe("member app home routing (Package 5)", () => {
     expect(page).toContain("VictoryRoomTopCard");
     expect(page).toContain("Victory Room");
     expect(topCard).toContain("Who I");
-    expect(topCard).toContain("My Future Goals");
+    expect(topCard).toContain("Saved &amp; Paused Goals");
   });
 
   it("Victory Room does not surface Coach Leadership Kit shipping card", () => {
@@ -215,7 +215,7 @@ describe("member app home routing (Package 5)", () => {
     expect(topCard).not.toContain("Current season");
     expect(topCard).not.toContain("vrFoundationBtn");
     expect(topCard).toContain("Who I");
-    expect(topCard).toContain("My Future Goals");
+    expect(topCard).toContain("Saved &amp; Paused Goals");
   });
 
   it("Account surfaces static Text Messages compliance, not preferences block", () => {
