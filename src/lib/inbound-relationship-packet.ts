@@ -480,7 +480,7 @@ function inboundAccomplishmentFromProactive(
     win_id: win.win_id,
     goal_id: goalId,
     occurred_on: win.occurred_on,
-    kind: "goal_win",
+    kind: win.kind === "proud_moment" ? "proud_moment" : "goal_win",
     grounded: win.grounded,
   };
 }

@@ -23,7 +23,11 @@ vi.mock("@/lib/sms-last-any-user-reply", () => ({
 }));
 
 import type { ActiveV2CommitmentRow } from "@/lib/v2-commitment";
-import { loadMorningRelationshipPacket } from "@/lib/morning-tto-relationship-packet";
+import {
+  loadMorningRelationshipPacket,
+  proactiveGoalFactsFingerprint,
+  recentIndependentAccomplishments,
+} from "@/lib/morning-tto-relationship-packet";
 
 const TZ = "America/Chicago";
 const NOW = new Date("2026-06-22T15:30:00.000Z");
@@ -1096,4 +1100,179 @@ describe("dayRelationToMessage", () => {
     expect(dayRelationToMessage("2026-03-07", "2026-03-09")).toBe("2 days before");
     expect(dayRelationToMessage("2026-03-08", "2026-03-09")).toBe("yesterday");
   });
+
+  it("puts an independent Proud Moment on the packet and fingerprint, and keeps a goal Proud Moment on its goal", async () => {
+    const wins = [
+      {
+        id: "goal-win",
+        clerk_user_id: "user_morning",
+        commitment_id: "cmt_morning",
+        status: "active",
+        occurred_at: "2026-06-20T16:00:00.000Z",
+        occurred_local_date: "2026-06-20",
+        occurred_time_known: true,
+        action_fact: "Wrote for an hour",
+        display_title: "Wrote for an hour",
+        win_kind: "goal_win",
+        relationship_type: "goal",
+      },
+      {
+        id: "goal-proud",
+        clerk_user_id: "user_morning",
+        commitment_id: "cmt_morning",
+        status: "active",
+        occurred_at: "2026-06-19T16:00:00.000Z",
+        occurred_local_date: "2026-06-19",
+        occurred_time_known: true,
+        action_fact: "Finished the first month",
+        display_title: "Finished the first month",
+        win_kind: "proud_moment",
+        relationship_type: "goal",
+      },
+      ...[1, 2, 3, 4, 5].map((index) => ({
+        id: `proud-${index}`,
+        clerk_user_id: "user_morning",
+        commitment_id: null,
+        status: "active",
+        occurred_at: `2026-06-1${6 - index}T16:00:00.000Z`,
+        occurred_local_date: `2026-06-1${6 - index}`,
+        occurred_time_known: true,
+        action_fact: `Proud moment ${index}`,
+        display_title: `Proud moment ${index}`,
+        win_kind: "proud_moment",
+        relationship_type: "whole_life",
+      })),
+      {
+        id: "hidden-proud",
+        clerk_user_id: "user_morning",
+        commitment_id: null,
+        status: "hidden",
+        occurred_at: "2026-06-21T16:00:00.000Z",
+        occurred_local_date: "2026-06-21",
+        occurred_time_known: true,
+        action_fact: "Hidden moment",
+        display_title: "Hidden moment",
+        win_kind: "proud_moment",
+        relationship_type: "whole_life",
+      },
+    ];
+    setupPacketSupabase({});
+    const base = supabaseFrom.getMockImplementation()!;
+    supabaseFrom.mockImplementation((table: string) => {
+      if (table === "v2_win") return filteringWins(wins);
+      return base(table);
+    });
+
+    const result = await loadMorningRelationshipPacket({
+      clerkUserId: "user_morning",
+      timezone: TZ,
+      now: NOW,
+      draftForDayKey: "2026-06-22",
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const goalWins = result.packet.coached_goals?.[0]?.recent_accomplishments ?? [];
+    expect(goalWins.map((win) => win.grounded)).toEqual([
+      "Wrote for an hour",
+      "Finished the first month",
+    ]);
+    expect(goalWins.find((win) => win.win_id === "goal-proud")?.kind).toBe("proud_moment");
+    expect(goalWins.find((win) => win.win_id === "goal-win")?.kind).toBe("goal_win");
+    expect(result.packet.independent_accomplishments?.map((item) => item.win_id)).toEqual([
+      "proud-1",
+      "proud-2",
+      "proud-3",
+      "proud-4",
+    ]);
+    expect(result.packet.independent_accomplishments?.every((item) => item.kind === "proud_moment")).toBe(
+      true
+    );
+    expect(result.packet.independent_accomplishments?.some((item) => item.win_id === "goal-proud")).toBe(
+      false
+    );
+    expect(result.packet.independent_accomplishments?.some((item) => item.win_id === "hidden-proud")).toBe(
+      false
+    );
+    const facts = proactiveGoalFactsFingerprint(
+      result.packet.coached_goals ?? [],
+      result.packet.independent_accomplishments ?? []
+    );
+    expect(result.packet.goal_facts_fingerprint?.startsWith(facts)).toBe(true);
+    expect(facts).toContain("independent:v1");
+    expect(facts).toContain("proud-1@");
+    expect(facts).not.toContain("proud-5@");
+    expect(facts).not.toContain("hidden-proud");
+    expect(facts).toContain("goal-proud@");
+    expect(facts).toContain("@proud_moment");
+    expect(facts).not.toContain("@goal_win");
+    expect(facts.match(/goal-proud@/g)).toHaveLength(1);
+    expect(proactiveGoalFactsFingerprint(result.packet.coached_goals ?? [])).not.toContain(
+      "independent:v1"
+    );
+    const withoutKinds = (result.packet.coached_goals ?? []).map((goal) => ({
+      ...goal,
+      recent_accomplishments: goal.recent_accomplishments.map((win) => ({
+        win_id: win.win_id,
+        occurred_on: win.occurred_on,
+        grounded: win.grounded,
+      })),
+    }));
+    expect(proactiveGoalFactsFingerprint(result.packet.coached_goals ?? [])).not.toBe(
+      proactiveGoalFactsFingerprint(withoutKinds)
+    );
+  });
+
+  it("does not treat a failed independent accomplishment read as an empty list", async () => {
+    setupPacketSupabase({ winError: { message: "boom" } });
+    const read = await recentIndependentAccomplishments({
+      clerkUserId: "user_morning",
+      timeZone: TZ,
+    });
+    expect(read).toEqual({ ok: false, error: "database_failure" });
+    const result = await loadMorningRelationshipPacket({
+      clerkUserId: "user_morning",
+      timezone: TZ,
+      now: NOW,
+      draftForDayKey: "2026-06-22",
+    });
+    expect(result).toEqual({ ok: false, error: "database_failure" });
+  });
 });
+
+function filteringWins(rows: Array<Record<string, unknown>>) {
+  const filters: Array<(row: Record<string, unknown>) => boolean> = [];
+  let cap: number | null = null;
+  const api = {
+    select: () => api,
+    eq: (column: string, value: unknown) => {
+      filters.push((row) => row[column] === value);
+      return api;
+    },
+    is: (column: string, value: unknown) => {
+      filters.push((row) => (value == null ? row[column] == null : row[column] === value));
+      return api;
+    },
+    in: (column: string, values: readonly unknown[]) => {
+      filters.push((row) => values.includes(row[column]));
+      return api;
+    },
+    or: () => api,
+    gte: () => api,
+    lte: () => api,
+    lt: () => api,
+    gt: () => api,
+    range: () => api,
+    not: () => api,
+    order: () => api,
+    limit: (count: number) => {
+      cap = count;
+      return api;
+    },
+    maybeSingle: () => Promise.resolve({ data: null, error: null }),
+    then: (resolve: (value: { data: unknown; error: null }) => void) => {
+      const hits = rows.filter((row) => filters.every((filter) => filter(row)));
+      resolve({ data: cap == null ? hits : hits.slice(0, cap), error: null });
+    },
+  };
+  return api;
+}

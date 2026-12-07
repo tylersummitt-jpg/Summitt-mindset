@@ -338,6 +338,7 @@ export function assembleMorningBriefInterpreterInputFromPacket(args: {
     canonicalGoalText: packet.current_goal.text,
     allowEmptyCanonicalGoal: Array.isArray(packet.coached_goals),
     coachedGoals: packet.coached_goals,
+    independentAccomplishments: packet.independent_accomplishments,
     savedGoals: packet.saved_goals,
     pendingGoalChange: packet.hard_state.pending_goal_change,
     identityAnchorText: identityText,

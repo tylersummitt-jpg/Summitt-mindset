@@ -71,6 +71,8 @@ export type MorningBriefInterpreterInputV1 = {
   };
   /** Present on proactive Morning and Evening. Weekly views omit it. */
   coached_goals?: MorningRelationshipPacket["coached_goals"];
+  /** Copied from the packet. Omitted when the member has none. */
+  independent_accomplishments?: MorningRelationshipPacket["independent_accomplishments"];
   saved_goals?: MorningRelationshipPacket["saved_goals"];
   pending_goal_change: {
     candidate_text: string;
@@ -293,6 +295,8 @@ export type AssembleMorningBriefInterpreterInputArgs = {
   coachRelationshipMemory?: string | null;
   /** Copied from packet.future_context. Do not load separately. */
   futureContext?: FutureContextView;
+  /** Copied from packet.independent_accomplishments. Do not load separately. */
+  independentAccomplishments?: MorningRelationshipPacket["independent_accomplishments"];
   /** Copied from packet.answered_user_message_links. Do not infer. */
   answeredUserMessageLinks?: AnsweredUserMessageLink[];
   /** Copied from packet.sunday_coaching. Do not load separately. */
@@ -451,6 +455,9 @@ export function assembleMorningBriefInterpreterInputV1(
     },
     canonical_goal: { text: capValue(goalText ?? "", 400) },
     ...(args.coachedGoals ? { coached_goals: args.coachedGoals } : {}),
+    ...(args.independentAccomplishments && args.independentAccomplishments.length > 0
+      ? { independent_accomplishments: args.independentAccomplishments }
+      : {}),
     ...(args.savedGoals ? { saved_goals: args.savedGoals } : {}),
     pending_goal_change,
     available_identity,

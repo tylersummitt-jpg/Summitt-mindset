@@ -61,10 +61,22 @@ export const PROACTIVE_QUESTION_BODY_SHA256_KEY = "proactive_question_body_sha25
 /** Full UTF-8 SHA-256 of the attributed body. The snippet key above stays a 200-unit hash. */
 export const PROACTIVE_QUESTION_BODY_SHA256_FULL_KEY = "proactive_question_body_sha256_full";
 
+export type ProactiveAccomplishmentKind = "goal_win" | "proud_moment";
+
 export type ProactiveGoalAccomplishment = {
   win_id: string;
   occurred_on: string;
   grounded: string;
+  /** Stored win_kind. Absent on packets built before this field. */
+  kind?: ProactiveAccomplishmentKind | null;
+};
+
+/** A recent accomplishment with no coached goal. Not another goal. */
+export type ProactiveIndependentAccomplishment = {
+  win_id: string;
+  occurred_on: string;
+  grounded: string;
+  kind: ProactiveAccomplishmentKind | null;
 };
 
 export type ProactiveGoalOutcome = {
@@ -166,38 +178,61 @@ export function objectiveInquiryGoalIdForAcceptedBody(args: {
   return args.knownGoalIds.includes(stored.goalId) ? stored.goalId : null;
 }
 
-/** Same string for generation, reconsideration, and send. Empty coaching is goals:v1. */
-export function proactiveGoalFactsFingerprint(goals: ProactiveCoachedGoal[]): string {
+/**
+ * Same string for generation, reconsideration, and send. Empty coaching is goals:v1.
+ * An empty independent list leaves that string unchanged, so an existing draft
+ * stays valid when the member has no new independent accomplishment.
+ * A Goal Win keeps the previous win line. A Proud Moment on a goal adds its kind,
+ * because that is a different fact from a Goal Win.
+ */
+export function proactiveGoalFactsFingerprint(
+  goals: ProactiveCoachedGoal[],
+  independent: readonly ProactiveIndependentAccomplishment[] = []
+): string {
   const ordered = [...goals].sort((a, b) => a.goal_id.localeCompare(b.goal_id));
-  if (ordered.length === 0) return "goals:v1";
-  const lines = ordered.map((goal) => {
-    const wins = [...goal.recent_accomplishments]
-      .sort((a, b) => a.win_id.localeCompare(b.win_id))
-      .map((win) => `${win.win_id}@${win.occurred_on}@${proactiveFact(win.grounded)}`)
-      .join(",");
-    const outcomes = [...goal.recent_outcomes]
-      .sort((a, b) => a.id.localeCompare(b.id))
-      .map((outcome) => `${outcome.id}@${outcome.event_type}@${outcome.occurred_at}`)
-      .join(",");
-    const overlay = goal.temporary_adjustment
-      ? `${proactiveFact(goal.temporary_adjustment.ask)}@${goal.temporary_adjustment.expires_at ?? ""}`
+  const base =
+    ordered.length === 0
+      ? "goals:v1"
+      : `goals:v1 ${ordered.map((goal) => proactiveGoalFingerprintLine(goal)).join(" || ")}`;
+  if (independent.length === 0) return base;
+  const lines = [...independent]
+    .sort((a, b) => a.win_id.localeCompare(b.win_id))
+    .map(
+      (item) =>
+        `${item.win_id}@${item.occurred_on}@${proactiveFact(item.grounded)}@${item.kind ?? ""}`
+    );
+  return `${base} || independent:v1 ${lines.join(",")}`;
+}
+
+function proactiveGoalFingerprintLine(goal: ProactiveCoachedGoal): string {
+  const wins = [...goal.recent_accomplishments]
+    .sort((a, b) => a.win_id.localeCompare(b.win_id))
+    .map((win) => {
+      const fact = `${win.win_id}@${win.occurred_on}@${proactiveFact(win.grounded)}`;
+      return win.kind === "proud_moment" ? `${fact}@proud_moment` : fact;
+    })
+    .join(",");
+  const outcomes = [...goal.recent_outcomes]
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map((outcome) => `${outcome.id}@${outcome.event_type}@${outcome.occurred_at}`)
+    .join(",");
+  const overlay = goal.temporary_adjustment
+    ? `${proactiveFact(goal.temporary_adjustment.ask)}@${goal.temporary_adjustment.expires_at ?? ""}`
+    : "";
+  const line = [
+    goal.goal_id,
+    proactiveFact(goal.statement),
+    proactiveFact(goal.effective_ask),
+    overlay,
+    proactiveFact(goal.pending_change?.candidate_text ?? ""),
+    wins,
+    outcomes,
+  ].join(";");
+  const objective =
+    goal.objective_posture || goal.overarching_objective
+      ? `${goal.objective_posture ?? ""}@${proactiveFact(goal.overarching_objective ?? "")}`
       : "";
-    const line = [
-      goal.goal_id,
-      proactiveFact(goal.statement),
-      proactiveFact(goal.effective_ask),
-      overlay,
-      proactiveFact(goal.pending_change?.candidate_text ?? ""),
-      wins,
-      outcomes,
-    ].join(";");
-    const objective =
-      goal.objective_posture || goal.overarching_objective
-        ? `${goal.objective_posture ?? ""}@${proactiveFact(goal.overarching_objective ?? "")}`
-        : "";
-    return objective ? `${line};${objective}` : line;
-  });
-  return `goals:v1 ${lines.join(" || ")}`;
+  return objective ? `${line};${objective}` : line;
 }
 
 export type MorningRelationshipPacket = {
@@ -234,6 +269,11 @@ export type MorningRelationshipPacket = {
    * Absent only on older packets built before this field existed.
    */
   coached_goals?: ProactiveCoachedGoal[];
+  /**
+   * Recent accomplishments with no coached goal, including Proud Moments.
+   * Omitted when there are none. A failed read fails the packet.
+   */
+  independent_accomplishments?: ProactiveIndependentAccomplishment[];
   saved_goals?: ProactiveSavedGoals;
   /** Stable comparison of the coached-goal facts and future context. Not a ranking. */
   goal_facts_fingerprint?: string;
@@ -586,6 +626,44 @@ function pendingGoalChangeFromCommitment(
   };
 }
 
+function proactiveAccomplishmentKind(value: unknown): ProactiveAccomplishmentKind | null {
+  return value === "goal_win" || value === "proud_moment" ? value : null;
+}
+
+function proactiveAccomplishmentFromRow(
+  row: {
+    id?: unknown;
+    occurred_at?: unknown;
+    occurred_local_date?: unknown;
+    occurred_time_known?: unknown;
+    action_fact?: unknown;
+    display_title?: unknown;
+    win_kind?: unknown;
+  },
+  timeZone: string
+): ProactiveGoalAccomplishment | null {
+  const winId = typeof row.id === "string" ? row.id : "";
+  if (!winId) return null;
+  const grounded =
+    (typeof row.action_fact === "string" && row.action_fact.trim()) ||
+    (typeof row.display_title === "string" && row.display_title.trim()) ||
+    "";
+  const occurred =
+    accomplishmentCalendarDay({
+      occurredAt: typeof row.occurred_at === "string" ? row.occurred_at : null,
+      occurredLocalDate: row.occurred_local_date,
+      occurredTimeKnown: row.occurred_time_known !== false,
+      timeZone,
+      timestampFallback: "known_time_only",
+    }) ?? "";
+  return {
+    win_id: winId,
+    occurred_on: occurred,
+    grounded: grounded.slice(0, 180),
+    kind: proactiveAccomplishmentKind(row.win_kind),
+  };
+}
+
 export async function recentAccomplishmentsForGoal(
   clerkUserId: string,
   goalId: string,
@@ -593,7 +671,9 @@ export async function recentAccomplishmentsForGoal(
 ): Promise<{ ok: true; wins: ProactiveGoalAccomplishment[] } | { ok: false; error: string }> {
   const { data, error } = await supabaseServer
     .from("v2_win")
-    .select("id, occurred_at, occurred_local_date, occurred_time_known, action_fact, display_title")
+    .select(
+      "id, commitment_id, occurred_at, occurred_local_date, occurred_time_known, action_fact, display_title, win_kind"
+    )
     .eq("clerk_user_id", clerkUserId)
     .eq("commitment_id", goalId)
     .eq("status", "active")
@@ -603,23 +683,57 @@ export async function recentAccomplishmentsForGoal(
   if (error) return { ok: false, error: "database_failure" };
   const wins: ProactiveGoalAccomplishment[] = [];
   for (const row of data ?? []) {
-    const winId = typeof row.id === "string" ? row.id : "";
-    if (!winId) continue;
-    const grounded =
-      (typeof row.action_fact === "string" && row.action_fact.trim()) ||
-      (typeof row.display_title === "string" && row.display_title.trim()) ||
-      "";
-    const occurred =
-      accomplishmentCalendarDay({
-        occurredAt: typeof row.occurred_at === "string" ? row.occurred_at : null,
-        occurredLocalDate: row.occurred_local_date,
-        occurredTimeKnown: row.occurred_time_known !== false,
-        timeZone,
-        timestampFallback: "known_time_only",
-      }) ?? "";
-    wins.push({ win_id: winId, occurred_on: occurred, grounded: grounded.slice(0, 180) });
+    const commitmentId = (row as { commitment_id?: unknown }).commitment_id;
+    if (commitmentId === null) continue;
+    if (typeof commitmentId === "string" && commitmentId !== goalId) continue;
+    const win = proactiveAccomplishmentFromRow(row, timeZone);
+    if (win) wins.push(win);
   }
   return { ok: true, wins };
+}
+
+/** Recent active accomplishments that are not attached to a goal. A failed read is not an empty list. */
+export async function recentIndependentAccomplishments(args: {
+  clerkUserId: string;
+  timeZone: string;
+}): Promise<
+  { ok: true; accomplishments: ProactiveIndependentAccomplishment[] } | { ok: false; error: string }
+> {
+  const { data, error } = await supabaseServer
+    .from("v2_win")
+    .select(
+      "id, commitment_id, occurred_at, occurred_local_date, occurred_time_known, action_fact, display_title, win_kind"
+    )
+    .eq("clerk_user_id", args.clerkUserId)
+    .eq("status", "active")
+    .is("commitment_id", null)
+    .order("occurred_at", { ascending: false })
+    .order("id", { ascending: true })
+    .limit(PROACTIVE_ACCOMPLISHMENTS_PER_GOAL);
+  if (error) return { ok: false, error: "database_failure" };
+  const accomplishments: ProactiveIndependentAccomplishment[] = [];
+  for (const row of data ?? []) {
+    if ((row as { commitment_id?: unknown }).commitment_id != null) continue;
+    const win = proactiveAccomplishmentFromRow(row, args.timeZone);
+    if (!win) continue;
+    accomplishments.push({
+      win_id: win.win_id,
+      occurred_on: win.occurred_on,
+      grounded: win.grounded,
+      kind: win.kind ?? null,
+    });
+  }
+  return { ok: true, accomplishments };
+}
+
+function omitAccomplishmentsAlreadyOnGoals(
+  goals: readonly ProactiveCoachedGoal[],
+  independent: readonly ProactiveIndependentAccomplishment[]
+): ProactiveIndependentAccomplishment[] {
+  const seen = new Set(
+    goals.flatMap((goal) => goal.recent_accomplishments.map((win) => win.win_id))
+  );
+  return independent.filter((item) => !seen.has(item.win_id));
 }
 
 export async function recentOutcomesForGoal(
@@ -731,17 +845,21 @@ export async function readProactiveCoachedGoals(args: {
       ok: true;
       goals: ProactiveCoachedGoal[];
       saved: ProactiveSavedGoals;
+      independent: ProactiveIndependentAccomplishment[];
       fingerprint: string;
       future: FutureContextView;
     }
   | { ok: false; error: string }
 > {
-  const [active, allGoals] = await Promise.all([
+  const zone = args.timezone ?? "America/New_York";
+  const [active, allGoals, independentRead] = await Promise.all([
     readActiveGoals(args.clerkUserId),
     readAllNonDeletedGoals(args.clerkUserId),
+    recentIndependentAccomplishments({ clerkUserId: args.clerkUserId, timeZone: zone }),
   ]);
   if (!active.ok) return { ok: false, error: active.error };
   if (!allGoals.ok) return { ok: false, error: allGoals.error };
+  if (!independentRead.ok) return { ok: false, error: independentRead.error };
 
   const goals: ProactiveCoachedGoal[] = [];
   for (const listed of active.goals) {
@@ -778,7 +896,6 @@ export async function readProactiveCoachedGoals(args: {
       objective_posture: goal.objectivePosture ?? null,
     })),
   };
-  const zone = args.timezone ?? "America/New_York";
   const asOf =
     args.memberLocalDate && /^\d{4}-\d{2}-\d{2}$/.test(args.memberLocalDate)
       ? args.memberLocalDate
@@ -790,13 +907,15 @@ export async function readProactiveCoachedGoals(args: {
     presentation: "proactive",
   });
   if (!future.ok) return { ok: false, error: future.error };
+  const independent = omitAccomplishmentsAlreadyOnGoals(goals, independentRead.accomplishments);
   return {
     ok: true,
     goals,
     saved,
+    independent,
     future: future.view,
     fingerprint: appendFutureContextFingerprint(
-      proactiveGoalFactsFingerprint(goals),
+      proactiveGoalFactsFingerprint(goals, independent),
       future.fingerprint
     ),
   };
@@ -852,6 +971,7 @@ export async function loadMorningRelationshipPacket(args: {
 
   let coachedGoals: ProactiveCoachedGoal[];
   let savedGoals: ProactiveSavedGoals;
+  let independentAccomplishments: ProactiveIndependentAccomplishment[];
   let fingerprint: string;
   let futureContext: FutureContextView;
   if (args.commitmentId) {
@@ -879,9 +999,18 @@ export async function loadMorningRelationshipPacket(args: {
       presentation: "proactive",
     });
     if (!future.ok) return { ok: false, error: future.error };
+    const independent = await recentIndependentAccomplishments({
+      clerkUserId: args.clerkUserId,
+      timeZone: tz,
+    });
+    if (!independent.ok) return { ok: false, error: independent.error };
     futureContext = future.view;
+    independentAccomplishments = omitAccomplishmentsAlreadyOnGoals(
+      coachedGoals,
+      independent.accomplishments
+    );
     fingerprint = appendFutureContextFingerprint(
-      proactiveGoalFactsFingerprint(coachedGoals),
+      proactiveGoalFactsFingerprint(coachedGoals, independentAccomplishments),
       future.fingerprint
     );
   } else {
@@ -895,6 +1024,7 @@ export async function loadMorningRelationshipPacket(args: {
     coachedGoals = facts.goals;
     futureContext = facts.future;
     savedGoals = facts.saved;
+    independentAccomplishments = facts.independent;
     fingerprint = facts.fingerprint;
   }
   const soleGoal = coachedGoals.length === 1 ? coachedGoals[0] : null;
@@ -976,6 +1106,9 @@ export async function loadMorningRelationshipPacket(args: {
     preferred_name: trimOrNull(profile?.preferred_name),
     current_goal: { text: soleGoal?.effective_ask ?? "" },
     coached_goals: coachedGoals,
+    ...(independentAccomplishments.length > 0
+      ? { independent_accomplishments: independentAccomplishments }
+      : {}),
     saved_goals: savedGoals,
     goal_facts_fingerprint: fingerprint,
     future_context: futureContext,

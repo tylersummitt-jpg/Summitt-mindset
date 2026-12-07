@@ -1650,7 +1650,10 @@ describe("inbound relationship packet", () => {
       ),
       winRow("walk-new", "goal-only", "Walked Tuesday", "2026-11-20T15:00:00.000Z"),
       winRow("walk-old", "goal-only", "Walked Monday", "2026-11-18T15:00:00.000Z"),
-      winRow("goal-proud", "goal-only", "Finished the first month", "2026-11-19T15:00:00.000Z"),
+      {
+        ...winRow("goal-proud", "goal-only", "Finished the first month", "2026-11-19T15:00:00.000Z"),
+        win_kind: "proud_moment",
+      },
     ];
     const original = supabaseFrom.getMockImplementation();
     supabaseFrom.mockImplementation((table: string) => {
@@ -1675,6 +1678,15 @@ describe("inbound relationship packet", () => {
       "Walked Monday",
       "Finished the first month",
     ]);
+    expect(
+      loaded.packet.coached_goals[0]?.recent_wins.find((win) => win.grounded === "Finished the first month")
+        ?.kind
+    ).toBe("proud_moment");
+    expect(
+      loaded.packet.coached_goals[0]?.recent_wins
+        .filter((win) => win.grounded.startsWith("Walked"))
+        .every((win) => win.kind === "goal_win")
+    ).toBe(true);
     expect(loaded.packet.recent_accomplishments.filter((win) => win.goal_id == null)).toHaveLength(12);
     expect(loaded.packet.recent_accomplishments.some((win) => win.grounded === "Finished the first month")).toBe(
       true
