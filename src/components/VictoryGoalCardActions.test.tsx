@@ -120,3 +120,24 @@ describe("VictoryGoalCardActions replacement", () => {
     expect(body.commitmentId).toBe("incoming");
   });
 });
+
+describe("VictoryGoalCardActions cadence reporting", () => {
+  const active: VictoryGoalCardModel = {
+    ...incoming,
+    status: "active",
+    cadenceKind: "daily",
+  };
+
+  it("offers a partial report only for an every-day goal", () => {
+    render(<VictoryGoalCardActions goal={active} reporting />);
+    expect(screen.getByRole("button", { name: "I partly did this" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "I did not do this" })).toBeTruthy();
+    cleanup();
+    render(
+      <VictoryGoalCardActions goal={{ ...active, cadenceKind: "non_daily" }} reporting />
+    );
+    expect(screen.queryByRole("button", { name: "I partly did this" })).toBeNull();
+    expect(screen.getByRole("button", { name: "I missed an agreed action" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "I did this" })).toBeTruthy();
+  });
+});

@@ -22,6 +22,10 @@ const THREE_GOAL_MIGRATION = join(
   process.cwd(),
   "supabase/migrations/20261207140000_v2_enable_three_coached_goals.sql"
 );
+const CADENCE_MIGRATION = join(
+  process.cwd(),
+  "supabase/migrations/20261207180000_v2_goal_cadence.sql"
+);
 
 describe("A1 goal activation migration boundaries", () => {
   const sql = readFileSync(MIGRATION, "utf8");
@@ -209,6 +213,12 @@ describe.skipIf(!databaseUrl)("A1 isolated PostgreSQL goal activation", () => {
       `);
     }
     await openIndex.query(readFileSync(THREE_GOAL_MIGRATION, "utf8"));
+    const refineSql = extractDollarFunction(canonicalSql, "CREATE OR REPLACE FUNCTION public.v2_refine_goal(");
+    await main.query(refineSql);
+    await openIndex.query(refineSql);
+    const cadenceSql = readFileSync(CADENCE_MIGRATION, "utf8");
+    await main.query(cadenceSql);
+    await openIndex.query(cadenceSql);
   }, 60000);
 
   beforeEach(async () => {

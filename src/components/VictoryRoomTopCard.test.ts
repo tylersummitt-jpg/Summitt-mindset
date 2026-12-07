@@ -118,6 +118,51 @@ describe("VictoryRoomTopCard", () => {
     expect(html).not.toContain("Goal Win");
   });
 
+  it("counts only every-day goals and does not show a daily checkbox for the others", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(VictoryRoomTopCard, {
+        ...baseProps,
+        goals: [
+          { ...baseGoal, completedToday: true, cadenceKind: "daily" },
+          {
+            ...baseGoal,
+            id: "33333333-3333-4333-8333-333333333333",
+            behaviorStatement: "Finish the certification by June.",
+            completedToday: false,
+            cadenceKind: "non_daily",
+          },
+        ],
+        completedCount: 1,
+      })
+    );
+    expect(html).toContain("1 of 1");
+    expect(html).not.toContain("1 of 2");
+    expect(html).not.toContain("0 of 0");
+    expect(html).toContain("Finish the certification by June.");
+    expect(html).not.toContain("Not completed today");
+  });
+
+  it("does not show a zero daily count when every coached goal is not every day", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(VictoryRoomTopCard, {
+        ...baseProps,
+        goals: [
+          {
+            ...baseGoal,
+            completedToday: false,
+            cadenceKind: "non_daily",
+            behaviorStatement: "Lift three times a week.",
+          },
+        ],
+        completedCount: 0,
+      })
+    );
+    expect(html).toContain("count follows goals you agreed to do every day.");
+    expect(html).not.toContain("0 of 0");
+    expect(html).not.toContain("Not completed today");
+    expect(html).toContain("Lift three times a week.");
+  });
+
   it("shows Edit Identity through the existing edit path", () => {
     const html = renderToStaticMarkup(
       React.createElement(VictoryRoomTopCard, { ...baseProps, showEditIdentityLink: true })

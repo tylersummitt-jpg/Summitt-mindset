@@ -30,6 +30,7 @@ export default function NewGoalClient(props: Props) {
   const [step, setStep] = useState<Step>("builder");
   const [statement, setStatement] = useState("");
   const [title, setTitle] = useState("");
+  const [cadence, setCadence] = useState<"daily" | "non_daily">("daily");
   const [builderDraft, setBuilderDraft] = useState<GoalBuilderAppEditDraft | null>(null);
   const requestId = useRef(newRequestId());
   const [outgoingId, setOutgoingId] = useState("");
@@ -46,10 +47,15 @@ export default function NewGoalClient(props: Props) {
     setBuilderDraft(draft);
   }, []);
 
-  function onGoalReady(payload: { title: string; behaviorStatement: string }) {
+  function onGoalReady(payload: {
+    title: string;
+    behaviorStatement: string;
+    cadence?: "daily" | "non_daily";
+  }) {
     setError(null);
     setTitle(payload.title);
     setStatement(payload.behaviorStatement);
+    setCadence(payload.cadence === "non_daily" ? "non_daily" : "daily");
     requestId.current = newRequestId();
     setStep("confirm");
   }
@@ -75,6 +81,7 @@ export default function NewGoalClient(props: Props) {
                 requestId: requestId.current,
                 title: normalizeIntakeWhitespace(title),
                 behaviorStatement: normalizeIntakeWhitespace(statement),
+                cadence,
               }
             : outgoing
               ? {
@@ -82,6 +89,7 @@ export default function NewGoalClient(props: Props) {
                   requestId: requestId.current,
                   title: normalizeIntakeWhitespace(title),
                   behaviorStatement: normalizeIntakeWhitespace(statement),
+                  cadence,
                   outgoingCommitmentId: outgoing.id,
                   outgoingExpectedUpdatedAt: outgoing.updatedAt,
                 }
@@ -90,6 +98,7 @@ export default function NewGoalClient(props: Props) {
                   requestId: requestId.current,
                   title: normalizeIntakeWhitespace(title),
                   behaviorStatement: normalizeIntakeWhitespace(statement),
+                  cadence,
                 }
         ),
       });
@@ -154,6 +163,7 @@ export default function NewGoalClient(props: Props) {
               appEditDraft={builderDraft}
               onAppEditDraftChange={handleBuilderDraftChange}
               backHref={MEMBER_APP_HOME_PATH}
+              showCadenceChoice
               copy={{ backLabel: "Cancel", continueLabel: "Continue" }}
               onGoalReady={onGoalReady}
             />
@@ -165,6 +175,7 @@ export default function NewGoalClient(props: Props) {
             <div className="mt-6 rounded-lg border border-gray-100 bg-gray-50/80 p-4 text-sm">
               <p className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">New goal</p>
               <p className="mt-1 font-medium text-gray-900">{statement.trim()}</p>
+              <p className="mt-2 text-gray-700">{cadence === "non_daily" ? "Not every day" : "Every day"}</p>
             </div>
             <p className="mt-4 text-sm leading-relaxed text-gray-600">
               Coaching this goal uses one of your coached-goal places. Saving it does not. A saved goal does not

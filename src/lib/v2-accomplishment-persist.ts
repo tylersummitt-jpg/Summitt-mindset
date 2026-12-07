@@ -79,7 +79,8 @@ export type AccomplishmentRejection =
   | "conflict_obsolete_question"
   | "conflict_status"
   | "account_deletion_blocked"
-  | "idempotency_conflict";
+  | "idempotency_conflict"
+  | "conflict_cadence";
 
 export type AccomplishmentCurrent = {
   winId: string;
@@ -134,6 +135,7 @@ const REJECTED = new Set<AccomplishmentRejection>([
   "conflict_status",
   "account_deletion_blocked",
   "idempotency_conflict",
+  "conflict_cadence",
 ]);
 
 function asRecord(value: unknown): Record<string, unknown> | null {

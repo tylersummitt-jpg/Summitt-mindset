@@ -122,7 +122,8 @@ export default async function VictoryRoomPage({ searchParams }: PageProps) {
     overarchingObjective: goal.overarchingObjective ?? null,
     objectivePosture: goal.objectivePosture ?? null,
     goalWinCount: winCounts.get(goal.id) ?? null,
-    completedToday: completedToday?.has(goal.id) ?? false,
+    cadenceKind: goal.cadenceKind,
+    completedToday: goal.cadenceKind !== "non_daily" && (completedToday?.has(goal.id) ?? false),
     completionId: dailyGoalCompletionId(goal.id, todayKey),
     renderedLocalDay: todayKey,
   }));

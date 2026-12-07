@@ -23,6 +23,7 @@ export type VictoryGoalCardModel = {
   objectivePosture?: string | null;
   /** Set for a saved or paused goal. Completed and earlier goals omit it. */
   coachingAction?: "Resume Coaching" | "Start Coaching" | "Coach this again";
+  cadenceKind?: string | null;
 };
 
 export function GoalObjectiveLine(props: {
@@ -228,8 +229,13 @@ export function VictoryGoalCardActions({
             I did this
           </button>
           <button type="button" className={buttonClass} disabled={busy !== null} onClick={() => void report("missed")}>
-            I did not do this
+            {goal.cadenceKind === "non_daily" ? "I missed an agreed action" : "I did not do this"}
           </button>
+          {goal.cadenceKind === "non_daily" ? null : (
+            <button type="button" className={buttonClass} disabled={busy !== null} onClick={() => void report("partial")}>
+              I partly did this
+            </button>
+          )}
         </div>
       ) : null}
 

@@ -44,6 +44,7 @@ function toCard(goal: MemberGoalRecord, counts: Map<string, number | null>): Vic
     updatedAt: goal.updatedAt,
     status: goal.status === "proposed" ? "paused" : goal.status,
     goalWinCount: counts.get(goal.id) ?? null,
+    cadenceKind: goal.cadenceKind,
     coachingAction: presentation.action === "" ? undefined : presentation.action,
   };
 }

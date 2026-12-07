@@ -61,14 +61,19 @@ import { applyAcceptedGoalChange } from "@/lib/inbound-sol-goal-apply";
 const TURN = { messageSid: "SMturn", token: "token-1" };
 const CANDIDATE = "Walk twenty minutes three days a week";
 
-function memberGoal(id: string, statement: string, status: MemberGoalRecord["status"] = "active"): MemberGoalRecord {
+function memberGoal(
+  id: string,
+  statement: string,
+  status: MemberGoalRecord["status"] = "active",
+  cadenceKind: MemberGoalRecord["cadenceKind"] = "unspecified"
+): MemberGoalRecord {
   return {
     id,
     clerkUserId: "user-1",
     status,
     title: statement,
     behaviorStatement: statement,
-    cadenceKind: "unspecified",
+    cadenceKind,
     createdAt: "2026-12-01T00:00:00.000Z",
     updatedAt: "T1",
     startedAt: "2026-12-01T00:00:00.000Z",
@@ -119,7 +124,7 @@ function commitment(args: {
   statement?: string;
   objective?: string | null;
   posture?: string | null;
-  pending?: { intent: string; candidate: string } | null;
+  pending?: { intent: string; candidate: string; cadence?: "daily" | "non_daily" } | null;
 }): ActiveV2CommitmentRow {
   const pending = args.pending;
   return {
@@ -143,6 +148,7 @@ function commitment(args: {
           sms_state: "awaiting_confirmation",
           sol_goal_intent: pending.intent,
           candidate_behavior_statement: pending.candidate,
+          ...(pending.cadence ? { cadence_kind: pending.cadence } : {}),
         }
       : null,
   } as ActiveV2CommitmentRow;
@@ -339,6 +345,7 @@ describe("larger aspirations", () => {
         goalChange: {
           intent: "add_coached",
           candidate_behavior_statement: CANDIDATE,
+          cadence: "daily",
           objective_posture: "established",
           objective_text: "Lose 30 pounds",
           objective_goal_id: null,
@@ -361,7 +368,7 @@ describe("larger aspirations", () => {
     }));
     readGoalForMember.mockImplementation(async (_clerk: string, id: string) => ({
       ok: true as const,
-      goal: memberGoal(id, id === "goal-new" ? CANDIDATE : "Practice guitar"),
+      goal: memberGoal(id, id === "goal-new" ? CANDIDATE : "Practice guitar", "active", id === "goal-new" ? "daily" : "unspecified"),
     }));
     runGoalOperation.mockResolvedValue(
       applied({ outcome: "created", operation: "create_active", commitmentId: "goal-new", statement: CANDIDATE })
@@ -375,6 +382,7 @@ describe("larger aspirations", () => {
         goalChange: {
           intent: "add_coached",
           candidate_behavior_statement: CANDIDATE,
+          cadence: "daily",
           objective_posture: "established",
           objective_text: "Lose 30 pounds",
           objective_goal_id: null,
@@ -399,7 +407,7 @@ describe("larger aspirations", () => {
     }));
     readGoalForMember.mockImplementation(async (_clerk: string, id: string) => ({
       ok: true as const,
-      goal: memberGoal(id, id === "goal-new" ? CANDIDATE : "Practice guitar"),
+      goal: memberGoal(id, id === "goal-new" ? CANDIDATE : "Practice guitar", "active", id === "goal-new" ? "daily" : "unspecified"),
     }));
     runGoalOperation.mockResolvedValue(
       applied({ outcome: "created", operation: "create_active", commitmentId: "goal-new", statement: CANDIDATE })
@@ -413,6 +421,7 @@ describe("larger aspirations", () => {
         goalChange: {
           intent: "add_coached",
           candidate_behavior_statement: CANDIDATE,
+          cadence: "daily",
           objective_posture: "established",
           objective_text: "Play a song I wrote",
           objective_goal_id: "goal-guitar",
@@ -442,12 +451,19 @@ describe("larger aspirations", () => {
         id: commitmentId,
         updatedAt: operated ? "T2" : "T1",
         statement: commitmentId === "goal-read" ? CANDIDATE : "Run three times a week",
-        pending: !operated && commitmentId === "goal-run" ? { intent: "saved_replace", candidate: CANDIDATE } : null,
+        pending: !operated && commitmentId === "goal-run"
+          ? { intent: "saved_replace", candidate: CANDIDATE, cadence: "daily" as const }
+          : null,
       }),
     }));
     readGoalForMember.mockImplementation(async (_clerk: string, id: string) => ({
       ok: true as const,
-      goal: memberGoal(id, id === "goal-read" ? CANDIDATE : "Run three times a week", "active"),
+      goal: memberGoal(
+        id,
+        id === "goal-read" ? CANDIDATE : "Run three times a week",
+        "active",
+        id === "goal-read" ? "daily" : "unspecified"
+      ),
     }));
     runGoalOperation.mockImplementation(async () => {
       operated = true;
@@ -506,12 +522,19 @@ describe("larger aspirations", () => {
       commitment: commitment({
         id: commitmentId,
         updatedAt: operated ? "T2" : "T1",
-        pending: !operated && commitmentId === "goal-run" ? { intent: "saved_replace", candidate: CANDIDATE } : null,
+        pending: !operated && commitmentId === "goal-run"
+          ? { intent: "saved_replace", candidate: CANDIDATE, cadence: "daily" as const }
+          : null,
       }),
     }));
     readGoalForMember.mockImplementation(async (_clerk: string, id: string) => ({
       ok: true as const,
-      goal: memberGoal(id, id === "goal-read" ? CANDIDATE : "Run three times a week"),
+      goal: memberGoal(
+        id,
+        id === "goal-read" ? CANDIDATE : "Run three times a week",
+        "active",
+        id === "goal-read" ? "daily" : "unspecified"
+      ),
     }));
     runGoalOperation.mockImplementation(async () => {
       operated = true;
@@ -924,6 +947,210 @@ describe("one goal operation", () => {
     expect(result.goal_change_clarification_summary).toBeUndefined();
   });
 
+  it("writes the agreed non-daily frequency and does not invent one when frequency is unclear", async () => {
+    readActiveGoals.mockResolvedValue({ ok: true, goals: [] });
+    readAllNonDeletedGoals.mockResolvedValue({ ok: true, goals: [] });
+    readGoalForMember.mockResolvedValue({
+      ok: true,
+      goal: { ...memberGoal("goal-new", "Lift weights three times a week"), cadenceKind: "non_daily" },
+    });
+    loadCommitmentById.mockResolvedValue({
+      ok: true,
+      commitment: commitment({ id: "goal-new", statement: "Lift weights three times a week" }),
+    });
+    runGoalOperation.mockResolvedValue(
+      applied({
+        outcome: "created",
+        operation: "create_active",
+        commitmentId: "goal-new",
+        statement: "Lift weights three times a week",
+      })
+    );
+    const created = await applyAcceptedGoalChange({
+      clerkUserId: "user-1",
+      messageSid: "SMturn",
+      inboundText: "I want to lift weights three times a week.",
+      onboardingCompleted: true,
+      decision: decision({
+        goalChange: {
+          intent: "add_coached",
+          candidate_behavior_statement: "Lift weights three times a week",
+          cadence: "non_daily",
+          needs_clarification: false,
+        },
+      }),
+      turn: TURN,
+    });
+    expect(created.applied_operation).toBe("create_active");
+    expect(runGoalOperation).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "create_active", cadenceKind: "non_daily" }),
+      TURN
+    );
+
+    runGoalOperation.mockClear();
+    const unclear = await applyAcceptedGoalChange({
+      clerkUserId: "user-1",
+      messageSid: "SMturn",
+      inboundText: "I want to get in better shape.",
+      onboardingCompleted: true,
+      decision: decision({
+        goalChange: {
+          intent: "add_coached",
+          candidate_behavior_statement: "Get in better shape",
+          cadence: null,
+          needs_clarification: true,
+        },
+      }),
+      turn: TURN,
+    });
+    expect(runGoalOperation).not.toHaveBeenCalled();
+    expect(unclear.goal_change_apply_authorized).toBe(false);
+
+    const acceptedWithoutCadence = await applyAcceptedGoalChange({
+      clerkUserId: "user-1",
+      messageSid: "SMturn",
+      inboundText: "I want a new goal.",
+      onboardingCompleted: true,
+      decision: decision({
+        goalChange: {
+          intent: "add_coached",
+          candidate_behavior_statement: "Get in better shape",
+          cadence: null,
+          needs_clarification: false,
+          member_meaning_summary: "A new goal without an agreed frequency",
+        },
+      }),
+      turn: TURN,
+    });
+    expect(runGoalOperation).not.toHaveBeenCalled();
+    expect(acceptedWithoutCadence.goal_change_apply_authorized).toBe(false);
+    expect(acceptedWithoutCadence.goal_change_clarification_summary).toBe(
+      "A new goal without an agreed frequency"
+    );
+  });
+
+  it("binds a confirmed cadence to the pending candidate, not the later reply", async () => {
+    let operated = false;
+    readActiveGoals.mockResolvedValue({ ok: true, goals: [memberGoal("goal-run", "Run three times a week")] });
+    readAllNonDeletedGoals.mockResolvedValue({
+      ok: true,
+      goals: [memberGoal("goal-run", "Run three times a week")],
+    });
+    releaseObsoleteBlockerWindowForRefine.mockResolvedValue("T1");
+    loadCommitmentById.mockImplementation(async ({ commitmentId }: { commitmentId: string }) => ({
+      ok: true as const,
+      commitment: commitment({
+        id: commitmentId,
+        updatedAt: operated ? "T2" : "T1",
+        pending: !operated
+          ? { intent: "refine", candidate: "Run twice a week", cadence: "non_daily" }
+          : null,
+      }),
+    }));
+    readGoalForMember.mockResolvedValue({
+      ok: true,
+      goal: { ...memberGoal("goal-run", "Run twice a week"), cadenceKind: "non_daily" },
+    });
+    runGoalOperation.mockImplementation(async () => {
+      operated = true;
+      return applied({
+        outcome: "refined",
+        operation: "refine",
+        commitmentId: "goal-run",
+        statement: "Run twice a week",
+      });
+    });
+    await applyAcceptedGoalChange({
+      clerkUserId: "user-1",
+      messageSid: "SMturn",
+      inboundText: "Yes, every day",
+      onboardingCompleted: true,
+      decision: decision({
+        goalChange: {
+          intent: "refine",
+          goal_id: "goal-run",
+          confirms_existing_pending: true,
+          candidate_behavior_statement: "Run twice a week",
+          cadence: "daily",
+        },
+        binding: pendingBinding({ commitmentId: "goal-run", intent: "refine", candidate: "Run twice a week" }),
+      }),
+      turn: TURN,
+    });
+    expect(runGoalOperation.mock.calls[0]?.[0]).toEqual(
+      expect.objectContaining({ kind: "refine", cadenceKind: "non_daily" })
+    );
+  });
+
+  it("does not create a goal from a pending candidate that has no agreed cadence", async () => {
+    readActiveGoals.mockResolvedValue({
+      ok: true,
+      goals: [
+        memberGoal("goal-a", "Read"),
+        memberGoal("goal-b", "Walk"),
+        memberGoal("goal-c", "Lift"),
+      ],
+    });
+    readAllNonDeletedGoals.mockResolvedValue({
+      ok: true,
+      goals: [
+        memberGoal("goal-a", "Read"),
+        memberGoal("goal-b", "Walk"),
+        memberGoal("goal-c", "Lift"),
+      ],
+    });
+    const atCapacity = await applyAcceptedGoalChange({
+      clerkUserId: "user-1",
+      messageSid: "SMturn",
+      inboundText: "I also want to meditate.",
+      onboardingCompleted: true,
+      decision: decision({
+        goalChange: {
+          intent: "add_coached",
+          candidate_behavior_statement: "Meditate",
+          cadence: null,
+          needs_clarification: false,
+          pause_goal_id: "goal-a",
+        },
+      }),
+      turn: TURN,
+    });
+    expect(runGoalOperation).not.toHaveBeenCalled();
+    expect(atCapacity.goal_change_apply_authorized).toBe(false);
+
+    loadCommitmentById.mockImplementation(async ({ commitmentId }: { commitmentId: string }) => ({
+      ok: true as const,
+      commitment: commitment({
+        id: commitmentId,
+        pending: commitmentId === "goal-a" ? { intent: "saved_replace", candidate: "Meditate" } : null,
+      }),
+    }));
+    const confirmed = await applyAcceptedGoalChange({
+      clerkUserId: "user-1",
+      messageSid: "SMturn",
+      inboundText: "Yes",
+      onboardingCompleted: true,
+      decision: decision({
+        goalChange: {
+          intent: "saved_replace",
+          goal_id: "goal-a",
+          confirms_existing_pending: true,
+          candidate_behavior_statement: "Meditate",
+          cadence: "daily",
+        },
+        binding: pendingBinding({
+          commitmentId: "goal-a",
+          intent: "saved_replace",
+          candidate: "Meditate",
+          outgoingId: "goal-a",
+        }),
+      }),
+      turn: TURN,
+    });
+    expect(runGoalOperation).not.toHaveBeenCalled();
+    expect(confirmed.goal_change_apply_authorized).toBe(false);
+  });
+
   it("tells the interpreter that one pause is not two operations", () => {
     expect(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT).toContain(
       "Pausing one goal and leaving another as it is, is that one pause"
@@ -932,5 +1159,15 @@ describe("one goal operation", () => {
       "Two distinct goal operations in one message"
     );
     expect(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT).toContain("Do not choose which one to perform");
+    expect(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT).toContain(
+      "I want to read for 10 minutes every day."
+    );
+    expect(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT).toContain(
+      "I want to lift weights three times a week."
+    );
+    expect(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT).toContain(
+      "I want to finish my certification by June."
+    );
+    expect(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT).toContain("Do not guess daily");
   });
 });

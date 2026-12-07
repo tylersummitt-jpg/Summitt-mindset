@@ -70,6 +70,7 @@ export default async function EditGoalPage({ params }: PageProps) {
       expectedUpdatedAt={goalResult.goal.updatedAt}
       currentBehaviorStatement={goalResult.goal.behaviorStatement}
       currentTitle={goalResult.goal.title}
+      currentCadence={goalResult.goal.cadenceKind === "non_daily" ? "non_daily" : "daily"}
       identityAnchor={identityDraft.identityAnchorText?.trim() ?? ""}
       personalizationContext={{
         ingredientIds: identityDraft.ingredientIds,

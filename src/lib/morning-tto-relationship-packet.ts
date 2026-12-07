@@ -106,6 +106,7 @@ export type ProactiveCoachedGoal = {
   recent_outcomes: ProactiveGoalOutcome[];
   overarching_objective?: string | null;
   objective_posture?: string | null;
+  cadence_kind?: "daily" | "non_daily";
 };
 
 export type ProactiveSavedGoals = {
@@ -117,6 +118,7 @@ export type ProactiveSavedGoals = {
     status: string;
     overarching_objective?: string | null;
     objective_posture?: string | null;
+    cadence_kind?: "daily" | "non_daily";
   }>;
 };
 
@@ -232,7 +234,8 @@ function proactiveGoalFingerprintLine(goal: ProactiveCoachedGoal): string {
     goal.objective_posture || goal.overarching_objective
       ? `${goal.objective_posture ?? ""}@${proactiveFact(goal.overarching_objective ?? "")}`
       : "";
-  return objective ? `${line};${objective}` : line;
+  const base = objective ? `${line};${objective}` : line;
+  return goal.cadence_kind === "non_daily" ? `${base};non_daily` : base;
 }
 
 export type MorningRelationshipPacket = {
@@ -826,6 +829,7 @@ async function proactiveGoalFromCommitment(args: {
       recent_outcomes: outcomes.outcomes,
       overarching_objective: objective.overarchingObjective,
       objective_posture: objective.objectivePosture,
+      cadence_kind: args.commitment.cadence_kind === "non_daily" ? "non_daily" : "daily",
     },
   };
 }
@@ -894,6 +898,7 @@ export async function readProactiveCoachedGoals(args: {
       status: goal.status,
       overarching_objective: goal.overarchingObjective ?? null,
       objective_posture: goal.objectivePosture ?? null,
+      cadence_kind: goal.cadenceKind === "non_daily" ? "non_daily" : "daily",
     })),
   };
   const asOf =

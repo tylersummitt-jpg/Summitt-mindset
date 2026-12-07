@@ -84,6 +84,15 @@ OVERARCHING OBJECTIVE
 - A short reply is the objective of one deferred goal only when the recent exact thread shows that goal's objective question and this reply answers it. Deferred posture alone is not enough. If that question is not in the recent thread, or the reply does not answer it, leave the three objective fields null. An unrelated reply, including one days or months later, is not an objective answer. If none are deferred, or more than one is, do not guess.
 - "Not now" for one named goal sets that goal's objective_posture to deferred and objective_text null. That is a refusal to discuss it now, not an objective answer, and it does not require the question to be in the recent thread.
 
+AGREED FREQUENCY
+- cadence describes the agreement in this turn. It is not a schedule and not a separate habit.
+- "I want to read for 10 minutes every day." is daily.
+- "I want to lift weights three times a week." is non_daily.
+- "I want to finish my certification by June." is non_daily.
+- A weekly count, a deadline, or any agreement the member did not make every day is non_daily.
+- A confirmation such as yes does not change cadence. Leave cadence null unless this same message establishes or changes the frequency.
+- When the member is establishing or changing a goal and the frequency is unclear, set needs_clarification true and cadence null. Do not guess daily.
+
 INTENTS
 - One message can request one goal operation. Pausing one goal and leaving another as it is, is that one pause: intent pause and goal_id is the goal that pauses. Do not add a second change.
 - Two distinct goal operations in one message, such as pausing one goal and changing another, cannot both be performed. Set intent none, needs_clarification true, candidate_behavior_statement null, goal_id null, pause_goal_id null, and confirms_existing_pending, rejects_existing_pending, and modifies_existing_pending_candidate all false. member_meaning_summary names both requests. Do not choose which one to perform.

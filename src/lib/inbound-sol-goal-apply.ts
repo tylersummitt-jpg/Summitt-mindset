@@ -64,6 +64,10 @@ const CONFIRMED_LIFECYCLE = new Set([
   "saved_replace",
 ]);
 
+function agreedCadence(value: unknown): "daily" | "non_daily" | null {
+  return value === "daily" || value === "non_daily" ? value : null;
+}
+
 function titleFor(statement: string): string {
   const normalized = normalizeIntakeWhitespace(statement);
   if (normalized.length <= V2_COMMITMENT_INTAKE_TITLE_MAX) return normalized;
@@ -166,10 +170,14 @@ async function prove(args: {
   goalId: string;
   status: string;
   statement?: string | null;
+  cadence?: "daily" | "non_daily" | null;
+  title?: string | null;
 }): Promise<boolean> {
   const read = await readGoalForMember(args.clerkUserId, args.goalId);
   if (!read.ok || !read.goal || read.goal.status !== args.status) return false;
   if (args.statement && !sameText(read.goal.behaviorStatement, args.statement)) return false;
+  if (args.cadence && read.goal.cadenceKind !== args.cadence) return false;
+  if (args.title && !sameText(read.goal.title, args.title)) return false;
   const row = await loadCommitmentById({
     clerkUserId: args.clerkUserId,
     commitmentId: args.goalId,
@@ -430,6 +438,13 @@ async function applyAcceptedGoalOperation(args: {
       });
       if (!boundHost.ok) throw new Error("goal_read_failed");
       if (!boundHost.commitment) return unauthorized();
+      const boundPayload = smsSolPayload(getPendingResolutionOrNull(boundHost.commitment)?.payload);
+      const createsGoal =
+        boundPayload?.sol_goal_intent === "add_coached" ||
+        boundPayload?.sol_goal_intent === "saved_replace";
+      if (createsGoal && !agreedCadence(boundPayload?.cadence_kind)) {
+        return clarificationAuth(semantic);
+      }
       return confirmPending({
         clerkUserId: args.clerkUserId,
         host: boundHost.commitment,
@@ -482,6 +497,7 @@ async function applyAcceptedGoalOperation(args: {
         binding: matches ? binding : null,
         inboundText: args.inboundText,
         candidate: semantic.goal_change.candidate_behavior_statement?.trim() || "",
+        cadence: agreedCadence(semantic.goal_change.cadence),
       });
     }
     return pendingAuth(
@@ -518,6 +534,7 @@ async function applyAcceptedGoalOperation(args: {
   if (candidate && isUnsafeSmsGoalCandidateText(candidate)) return unauthorized();
 
   if (intent === "add_coached" && candidate && active.goals.length >= cap.cap) {
+    if (!agreedCadence(semantic.goal_change.cadence)) return clarificationAuth(semantic);
     const namedPause = semantic.goal_change.pause_goal_id;
     const pauseId = namedPause && activeIds.has(namedPause) ? namedPause : null;
     const hostId = pauseId ?? active.goals[0]?.id;
@@ -531,6 +548,7 @@ async function applyAcceptedGoalOperation(args: {
       goalId: null,
       pauseGoalId: pauseId,
       candidate,
+      cadence: agreedCadence(semantic.goal_change.cadence),
       outgoingGoalRequired: pauseId == null,
     });
   }
@@ -563,17 +581,26 @@ async function applyAcceptedGoalOperation(args: {
     if (!candidate) return unauthorized();
     if (!IMMEDIATE.has(intent)) return unauthorized();
     const kind = intent === "add_coached" ? "create_active" : "create_saved";
+    const cadence = agreedCadence(semantic.goal_change.cadence);
+    if (!cadence) return clarificationAuth(semantic);
     const result = await runGoalOperation({
       kind,
       clerkUserId: args.clerkUserId,
       behaviorStatement: candidate,
       title: titleFor(candidate),
       requestId: args.decision.goal_request_id,
+      ...(cadence ? { cadenceKind: cadence } : {}),
     }, args.turn);
     if (!goalOperationRecordAccepted(result)) return unauthorized();
     const goalId = result.original.commitmentId;
     const expectedStatus = kind === "create_active" ? "active" : "paused";
-    if (!(await prove({ clerkUserId: args.clerkUserId, goalId, status: expectedStatus, statement: candidate }))) {
+    if (!(await prove({
+      clerkUserId: args.clerkUserId,
+      goalId,
+      status: expectedStatus,
+      statement: candidate,
+      cadence,
+    }))) {
       return unauthorized();
     }
     await refreshDrafts(args.clerkUserId);
@@ -603,6 +630,7 @@ async function applyAcceptedGoalOperation(args: {
         ? semantic.goal_change.pause_goal_id
         : null,
     candidate: candidate || goal.goal.behaviorStatement,
+    cadence: agreedCadence(semantic.goal_change.cadence),
   });
 }
 
@@ -672,6 +700,7 @@ async function openPending(args: {
   goalId: string | null;
   pauseGoalId: string | null;
   candidate: string;
+  cadence?: "daily" | "non_daily" | null;
   outgoingGoalRequired?: boolean;
 }): Promise<SolGoalChangeConfirmationAuthorization> {
   const host = await loadCommitmentById({
@@ -693,7 +722,8 @@ async function openPending(args: {
     const same =
       existingSms?.sol_goal_intent === args.intent &&
       (existingSms?.candidate_behavior_statement ?? "") === args.candidate &&
-      (existingSms?.sol_goal_id ?? null) === args.goalId;
+      (existingSms?.sol_goal_id ?? null) === args.goalId &&
+      agreedCadence(existingSms?.cadence_kind) === (args.cadence ?? null);
     if (!same && !aboutThisGoal) {
       return pendingAuth(
         host.commitment.behavior_statement,
@@ -740,6 +770,7 @@ async function openPending(args: {
       sol_pause_goal_id: args.pauseGoalId,
       sol_expected_updated_at: stagedAt,
       sol_pause_expected_updated_at: pauseExpected,
+      ...(args.cadence ? { cadence_kind: args.cadence } : {}),
     },
   });
   return pendingAuth(
@@ -789,6 +820,7 @@ async function modifyPending(args: {
   binding: AcceptedPendingBinding | null;
   inboundText: string;
   candidate: string;
+  cadence?: "daily" | "non_daily" | null;
 }): Promise<SolGoalChangeConfirmationAuthorization> {
   const current = args.payload.candidate_behavior_statement ?? null;
   if (!args.binding || !args.candidate || isUnsafeSmsGoalCandidateText(args.candidate)) {
@@ -807,6 +839,7 @@ async function modifyPending(args: {
         raw_user_text: args.inboundText.slice(0, 500),
         candidate_behavior_statement: args.candidate,
         candidate_new_bar: args.candidate,
+        ...(args.cadence ? { cadence_kind: args.cadence } : {}),
         sol_expected_updated_at: stagedAt,
       },
     });
@@ -858,6 +891,7 @@ async function confirmPending(args: {
       ? args.binding.outgoing_commitment_id
       : null;
   const outgoingVersion = args.binding.outgoing_expected_updated_at;
+  const storedCadence = agreedCadence(payload?.cadence_kind);
 
   let input: GoalOperationInput | null = null;
   if (intent === "add_coached" || intent === "saved_replace") {
@@ -872,6 +906,7 @@ async function confirmPending(args: {
       behaviorStatement: candidate,
       title: titleFor(candidate),
       requestId: args.requestId,
+      ...(storedCadence ? { cadenceKind: storedCadence } : {}),
     };
   } else if (intent === "refine" && candidate) {
     const refineVersion = await releaseObsoleteBlockerWindowForRefine({
@@ -887,6 +922,7 @@ async function confirmPending(args: {
       behaviorStatement: candidate,
       requestId: args.requestId,
       confirmationMessageSid: args.binding.inbound_message_sid,
+      ...(storedCadence ? { cadenceKind: storedCadence } : {}),
     };
   } else if (intent === "reactivate" && args.activeCount >= args.cap) {
     if (!pauseId || !outgoingVersion) {
@@ -969,6 +1005,10 @@ async function confirmPending(args: {
       statement:
         operation === "refine" || (operation === "replace" && input.kind === "replace_with_new")
           ? candidate
+          : null,
+      cadence:
+        operation === "refine" || (operation === "replace" && input.kind === "replace_with_new")
+          ? storedCadence
           : null,
     }))
   ) {

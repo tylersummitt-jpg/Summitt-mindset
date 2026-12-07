@@ -78,6 +78,7 @@ export default async function UpdateGoalPage() {
         title: goal.title,
         behaviorStatement: goal.behaviorStatement,
         updatedAt: goal.updatedAt,
+        cadence: goal.cadenceKind === "non_daily" ? "non_daily" : "daily",
       }))}
       effectiveCoachingAsk={showSplitAsk ? effectiveAsk : null}
     />

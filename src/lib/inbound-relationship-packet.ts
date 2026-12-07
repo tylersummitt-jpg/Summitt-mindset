@@ -113,6 +113,7 @@ export type InboundCoachedGoal = {
   recent_outcomes?: ProactiveGoalOutcome[];
   overarching_objective?: string | null;
   objective_posture?: string | null;
+  cadence_kind?: "daily" | "non_daily";
 };
 
 export type InboundSavedGoalRef = {
@@ -123,6 +124,7 @@ export type InboundSavedGoalRef = {
   pending_candidate?: string | null;
   overarching_objective?: string | null;
   objective_posture?: string | null;
+  cadence_kind?: "daily" | "non_daily";
 };
 
 export type InboundRelationshipPacket = {
@@ -724,6 +726,7 @@ export async function loadInboundRelationshipPacket(args: {
       recent_outcomes: outcomesByGoal.get(row.id) ?? [],
       overarching_objective: objective.overarchingObjective,
       objective_posture: objective.objectivePosture,
+      cadence_kind: row.cadence_kind === "non_daily" ? "non_daily" : "daily",
     };
   });
   const pendingQuestions = coachedGoals
@@ -796,6 +799,7 @@ export async function loadInboundRelationshipPacket(args: {
           pending_candidate: pending?.candidate ?? null,
           overarching_objective: goal.overarchingObjective ?? null,
           objective_posture: goal.objectivePosture ?? null,
+          cadence_kind: goal.cadenceKind === "non_daily" ? "non_daily" : "daily",
         };
       }),
     },

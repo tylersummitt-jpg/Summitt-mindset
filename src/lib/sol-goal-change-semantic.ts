@@ -189,6 +189,11 @@ export type SolGoalChangeSemanticGoalChange = {
   objective_posture?: "established" | "none" | "declined" | "deferred" | "achieved" | null;
   objective_text?: string | null;
   objective_goal_id?: string | null;
+  /**
+   * Agreed frequency for this turn. Null or absent means this turn does not
+   * establish or change it. Older stored interpretations omit it.
+   */
+  cadence?: "daily" | "non_daily" | null;
 };
 
 export type SolGoalChangeSemanticConcurrentMeaning = {
@@ -783,6 +788,13 @@ function parseRawShape(raw: unknown): SolGoalChangeSemanticResult | null {
   if (g.member_meaning_summary != null && typeof g.member_meaning_summary !== "string") {
     return null;
   }
+  const cadence =
+    g.cadence == null
+      ? null
+      : g.cadence === "daily" || g.cadence === "non_daily"
+        ? g.cadence
+        : undefined;
+  if (cadence === undefined) return null;
 
   const duration = parseTemporaryDurationFields(g);
   if (!duration) return null;
@@ -810,6 +822,7 @@ function parseRawShape(raw: unknown): SolGoalChangeSemanticResult | null {
       objective_posture: objectivePostureOrNull(g.objective_posture),
       objective_text: trimOrNull(g.objective_text, 500),
       objective_goal_id: trimOrNull(g.objective_goal_id, 80),
+      ...(cadence ? { cadence } : {}),
       ...duration,
     },
     concurrent_meaning: {

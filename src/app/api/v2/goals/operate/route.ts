@@ -19,6 +19,12 @@ function text(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
+function requestedCadence(value: unknown): "daily" | "non_daily" | null | "invalid" {
+  if (value == null || value === "") return null;
+  if (value === "daily" || value === "non_daily") return value;
+  return "invalid";
+}
+
 function rejection(outcome: RejectedGoalOutcome): { error: string; code: string } {
   switch (outcome) {
     case "capacity_reached":
@@ -86,6 +92,10 @@ export async function POST(req: Request) {
 
   const behaviorStatement = text(body.behaviorStatement);
   const title = text(body.title);
+  const cadence = requestedCadence(body.cadence);
+  if (cadence === "invalid") {
+    return NextResponse.json({ ok: false, error: "That goal could not be saved." }, { status: 400 });
+  }
   if (
     (behaviorStatement && isUnsafeSmsGoalCandidateText(behaviorStatement)) ||
     (title && isUnsafeSmsGoalCandidateText(title))
@@ -95,9 +105,23 @@ export async function POST(req: Request) {
 
   let input: GoalOperationInput;
   if (operation === "create_active") {
-    input = { kind: "create_active", clerkUserId: userId, requestId, behaviorStatement, title };
+    input = {
+      kind: "create_active",
+      clerkUserId: userId,
+      requestId,
+      behaviorStatement,
+      title,
+      ...(cadence ? { cadenceKind: cadence } : {}),
+    };
   } else if (operation === "create_saved") {
-    input = { kind: "create_saved", clerkUserId: userId, requestId, behaviorStatement, title };
+    input = {
+      kind: "create_saved",
+      clerkUserId: userId,
+      requestId,
+      behaviorStatement,
+      title,
+      ...(cadence ? { cadenceKind: cadence } : {}),
+    };
   } else if (operation === "refine") {
     const commitmentId = text(body.commitmentId).trim();
     const expectedUpdatedAt = text(body.expectedUpdatedAt);
@@ -116,6 +140,8 @@ export async function POST(req: Request) {
       commitmentId,
       expectedUpdatedAt: refineVersion,
       behaviorStatement,
+      ...(typeof body.title === "string" ? { title } : {}),
+      ...(cadence ? { cadenceKind: cadence } : {}),
     };
   } else if (
     operation === "pause" ||
@@ -143,6 +169,7 @@ export async function POST(req: Request) {
       title,
       outgoingCommitmentId,
       expectedUpdatedAt,
+      ...(cadence ? { cadenceKind: cadence } : {}),
     };
   } else if (operation === "replace_with_existing") {
     const outgoingCommitmentId = text(body.outgoingCommitmentId).trim();

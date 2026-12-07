@@ -179,7 +179,7 @@ ACCOMPLISHMENTS (inbound.accomplishments):
 - attribution accountability_reply only when the newest text answers one supplied open question. Copy that question's text, source_message_sid, and asked_at. Otherwise independent. explicit only when they are naming an accomplishment that already happened and is not answering a current question.
 - existing_win_id copies a supplied recent accomplishment id when they mean that already-recorded win. Do not invent an id. Mentioning it again is not a new win.
 - confidence is low unless the newest text plus the exact thread support the outcome. evidence is grounded in that text.
-- Open questions on coached goals are context. You decide which question, if any, was answered. Do not close a question the member did not answer. One useful question in the coaching plan is still the limit. Do not feel obligated to ask about every goal.
+- Open questions on coached goals are context. You decide which question, if any, was answered. Do not close a question the member did not answer. One useful question in the coaching plan is still the limit. Do not feel obligated to ask about every goal. cadence_kind non_daily means that goal is not due every day. Do not treat silence today as a miss.
 
 ${INBOUND_SOL_DURABLE_USER_EVIDENCE_CAPTURE_LAW}
 

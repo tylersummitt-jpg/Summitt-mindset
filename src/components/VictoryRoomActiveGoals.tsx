@@ -14,6 +14,7 @@ export type VictoryRoomGoalRow = {
   objectivePosture: string | null;
   goalWinCount: number | null;
   completedToday: boolean;
+  cadenceKind?: string | null;
   completionId: string;
   /** Member-local day this checkbox was rendered for. */
   renderedLocalDay?: string;
@@ -103,8 +104,9 @@ export function VictoryRoomActiveGoals({
       current && goals.some((goal) => goal.id === current && goal.completedToday) ? current : null
     );
   }, [goals, completedCount]);
-  const total = rows.length;
-  const won = progressKnown && total > 0 && doneCount >= total;
+  const coachedCount = rows.length;
+  const dailyTotal = rows.filter((goal) => goal.cadenceKind !== "non_daily").length;
+  const won = progressKnown && dailyTotal > 0 && doneCount >= dailyTotal;
 
   async function markComplete(goal: VictoryRoomGoalRow) {
     if (goal.completedToday || completedIds.current.has(goal.id) || locks.current.has(goal.id)) return;
@@ -169,16 +171,20 @@ export function VictoryRoomActiveGoals({
         </h2>
         {goalsUnavailable || !progressKnown ? (
           <p className="mt-3 text-base leading-relaxed text-stone-300">Today&apos;s progress could not be loaded.</p>
-        ) : total === 0 ? (
+        ) : coachedCount === 0 ? (
           <p className="mt-3 text-base leading-relaxed text-stone-300">
             Add a goal to coach, and today can start counting.
           </p>
+        ) : dailyTotal === 0 ? (
+          <p className="mt-3 text-base leading-relaxed text-stone-300">
+            Today&apos;s count follows goals you agreed to do every day.
+          </p>
         ) : (
           <div className="mt-4 flex flex-wrap items-center gap-4">
-            <ProgressRing done={doneCount} total={total} complete={won} />
+            <ProgressRing done={doneCount} total={dailyTotal} complete={won} />
             <div className="min-w-0">
               <p className="text-4xl font-bold tabular-nums leading-none text-white sm:text-5xl" aria-live="polite">
-                {doneCount} of {total}
+                {doneCount} of {dailyTotal}
               </p>
               {won ? (
                 <p className="mt-2 text-lg font-bold text-[#FF892E]">You won the day!</p>
@@ -206,7 +212,7 @@ export function VictoryRoomActiveGoals({
           <p className="rounded-2xl border border-white/10 bg-[#162131] px-4 py-4 text-base text-stone-300">
             Your goals could not be loaded.
           </p>
-        ) : total === 0 ? (
+        ) : coachedCount === 0 ? (
           <p className="rounded-2xl border border-white/10 bg-[#162131] px-4 py-4 text-base text-stone-300">
             No goals are being coached right now.
           </p>
@@ -214,10 +220,11 @@ export function VictoryRoomActiveGoals({
           <ul className="divide-y divide-white/10 overflow-hidden rounded-2xl border border-white/10 bg-[#162131]">
             {rows.map((goal) => {
               const wins = goalWinCountLabel(goal.goalWinCount ?? 0);
-              const done = goal.completedToday;
+              const daily = goal.cadenceKind !== "non_daily";
+              const done = daily && goal.completedToday;
               return (
                 <li key={goal.id} className="flex items-start gap-3 px-3 py-3.5 sm:px-4">
-                  {progressKnown ? (
+                  {progressKnown && daily ? (
                     <button
                       type="button"
                       role="checkbox"

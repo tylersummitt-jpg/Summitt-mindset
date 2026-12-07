@@ -575,10 +575,18 @@ export async function runSolGoalChangePendingConfirmForInbound(args: {
 
   let rpc: SmsGoalSeasonMutationResult | { ok: false; code: string };
   try {
+    const pendingPayload = getPendingResolutionOrNull(liveBeforeRpc)?.payload;
+    const storedCadence =
+      pendingPayload &&
+      pendingPayload.source === "sms_inbound" &&
+      (pendingPayload.cadence_kind === "daily" || pendingPayload.cadence_kind === "non_daily")
+        ? pendingPayload.cadence_kind
+        : null;
     rpc = await applyCanonicalGoalChangeWithSeasonMutation({
       clerkUserId: args.clerkUserId,
       commitment: liveBeforeRpc,
       behaviorStatement: liveCandidate,
+      cadenceKind: storedCadence,
       seasonMode: "new_chapter",
       idempotencyKey: args.messageSid,
       proofMessageSid: args.messageSid,

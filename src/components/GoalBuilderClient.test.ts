@@ -146,6 +146,28 @@ describe("GoalBuilderClient app_edit", () => {
     expect(html).toContain("aria-label=\"Short name for this goal\"");
   });
 
+  it("asks how often on add and edit, and leaves onboarding without that choice", () => {
+    const edit = renderBuilder({
+      mode: "app_edit",
+      identityAnchor: IDENTITY,
+      currentTitle: "Read",
+      currentCadence: "non_daily",
+      showCadenceChoice: true,
+      backHref: "/dashboard/victory-room",
+      onGoalReady: vi.fn(),
+    });
+    expect(edit).toContain("How often did you agree to do this?");
+    expect(edit).toContain("Every day");
+    expect(edit).toContain("Not every day");
+    expect(edit).toContain('checked=""');
+    const onboard = renderBuilder({
+      mode: "onboarding",
+      identityAnchor: IDENTITY,
+      backHref: "/onboarding/identity",
+    });
+    expect(onboard).not.toContain("How often did you agree to do this?");
+  });
+
   it("syncs draft to parent before onGoalReady", () => {
     const src = fs.readFileSync(
       path.join(process.cwd(), "src/components/GoalBuilderClient.tsx"),

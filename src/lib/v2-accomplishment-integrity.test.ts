@@ -20,6 +20,7 @@ import { recordAccomplishments } from "@/lib/v2-accomplishment-persist";
 
 const ROOT = process.cwd();
 const MIGRATION = join(ROOT, "supabase/migrations/20261206120000_v2_accomplishment_integrity.sql");
+const CADENCE_MIGRATION = join(ROOT, "supabase/migrations/20261207180000_v2_goal_cadence.sql");
 const RECORD_SQL = join(ROOT, "supabase/migrations/20261203120000_v2_hold_expected_member.sql");
 const EDIT_SQL = join(ROOT, "supabase/migrations/20260809120000_v2_win_user_edit.sql");
 const LOCK_SQL = join(ROOT, "supabase/migrations/20261128120000_v2_coached_goal_foundation.sql");
@@ -484,6 +485,23 @@ describe.skipIf(!databaseUrl)("A2 isolated PostgreSQL accomplishment integrity",
       GRANT EXECUTE ON FUNCTION public.v2_record_accomplishments(text, jsonb, text, uuid) TO service_role;
     `);
     await pool.query(readFileSync(MIGRATION, "utf8"));
+    const deployed = await pool.query(
+      `SELECT md5(pg_get_functiondef('public.v2_record_accomplishments(text,jsonb,text,uuid)'::regprocedure)) AS record_md5`
+    );
+    expect(deployed.rows[0]?.record_md5).toBe("f8ceaa918ebba2994b268fbe2220006a");
+    await pool.query(
+      `ALTER TABLE public.v2_commitment
+         ADD COLUMN IF NOT EXISTS cadence_kind text NOT NULL DEFAULT 'daily'`
+    );
+    await pool.query(`
+      CREATE FUNCTION public.v2_apply_goal_operation(
+        text, text, text, uuid, text, text, timestamptz, uuid, timestamptz, text, uuid
+      ) RETURNS void LANGUAGE sql AS 'SELECT NULL::void';
+      CREATE FUNCTION public.v2_refine_goal(
+        text, uuid, text, timestamptz, text, text, text, uuid
+      ) RETURNS void LANGUAGE sql AS 'SELECT NULL::void';
+    `);
+    await pool.query(readFileSync(CADENCE_MIGRATION, "utf8"));
   }, 120000);
 
   afterAll(async () => {
@@ -1802,7 +1820,7 @@ describe.skipIf(!databaseUrl)("A2 isolated PostgreSQL accomplishment integrity",
     const definition = await pool.query(
       `SELECT md5(pg_get_functiondef('public.v2_record_accomplishments(text,jsonb,text,uuid)'::regprocedure)) AS record_md5`
     );
-    expect(definition.rows[0]?.record_md5).toBe("f8ceaa918ebba2994b268fbe2220006a");
+    const recordBeforeQuestionMigration = definition.rows[0]?.record_md5;
 
     await pool.query(`
       CREATE SCHEMA IF NOT EXISTS extensions;
@@ -1832,6 +1850,10 @@ describe.skipIf(!databaseUrl)("A2 isolated PostgreSQL accomplishment integrity",
         "utf8"
       )
     );
+    const afterQuestionMigration = await pool.query(
+      `SELECT md5(pg_get_functiondef('public.v2_record_accomplishments(text,jsonb,text,uuid)'::regprocedure)) AS record_md5`
+    );
+    expect(afterQuestionMigration.rows[0]?.record_md5).toBe(recordBeforeQuestionMigration);
 
     const clerk = "user_a2_a3";
     const commitmentId = await goal(clerk);

@@ -17,6 +17,7 @@ type EditableGoal = {
   title: string;
   behaviorStatement: string;
   updatedAt: string;
+  cadence: "daily" | "non_daily";
 };
 
 type Props = {
@@ -39,6 +40,8 @@ export default function UpdateGoalClient(props: Props) {
   const [step, setStep] = useState<Step>(onlyGoal ? "builder" : "choose");
   const [selectedId, setSelectedId] = useState(onlyGoal?.id ?? "");
   const [newBar, setNewBar] = useState("");
+  const [nextTitle, setNextTitle] = useState("");
+  const [nextCadence, setNextCadence] = useState<"daily" | "non_daily">("daily");
   const [builderDraft, setBuilderDraft] = useState<GoalBuilderAppEditDraft | null>(null);
   const requestId = useRef(newClientRequestId());
   const [busy, setBusy] = useState(false);
@@ -54,9 +57,15 @@ export default function UpdateGoalClient(props: Props) {
     setBuilderDraft(draft);
   }, []);
 
-  function onGoalReady(payload: { title: string; behaviorStatement: string }) {
+  function onGoalReady(payload: {
+    title: string;
+    behaviorStatement: string;
+    cadence?: "daily" | "non_daily";
+  }) {
     setError(null);
+    setNextTitle(payload.title);
     setNewBar(payload.behaviorStatement);
+    setNextCadence(payload.cadence === "non_daily" ? "non_daily" : "daily");
     requestId.current = newClientRequestId();
     setStep("confirm");
   }
@@ -75,7 +84,9 @@ export default function UpdateGoalClient(props: Props) {
           requestId: requestId.current,
           commitmentId: selected.id,
           expectedUpdatedAt: selected.updatedAt,
+          title: normalizeIntakeWhitespace(nextTitle),
           behaviorStatement: normalizeIntakeWhitespace(newBar),
+          cadence: nextCadence,
         }),
       });
       const data = (await res.json().catch(() => ({}))) as {
@@ -174,6 +185,8 @@ export default function UpdateGoalClient(props: Props) {
               generateEndpoint="/api/v2/commitment/generate-goal-options"
               initialLiveBehaviorStatement={selected.behaviorStatement}
               currentTitle={selected.title}
+              currentCadence={selected.cadence}
+              showCadenceChoice
               effectiveCoachingAsk={onlyGoal ? props.effectiveCoachingAsk : null}
               appEditDraft={builderDraft}
               onAppEditDraftChange={handleBuilderDraftChange}

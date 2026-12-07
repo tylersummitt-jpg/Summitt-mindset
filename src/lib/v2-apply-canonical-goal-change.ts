@@ -30,6 +30,7 @@ export type ApplyCanonicalGoalChangeArgs = {
   proofMessageSid: string;
   memoryReasonCode: string;
   memoryReasonCodeIdempotentReplay?: string;
+  cadenceKind?: "daily" | "non_daily" | null;
 };
 
 export type ApplyCanonicalGoalChangeResult =
@@ -59,6 +60,9 @@ export async function applyCanonicalGoalChangeWithSeasonMutation(
     behaviorStatement: args.behaviorStatement,
     title: titleFor(args.behaviorStatement),
     requestId: args.idempotencyKey,
+    ...(args.cadenceKind === "daily" || args.cadenceKind === "non_daily"
+      ? { cadenceKind: args.cadenceKind }
+      : {}),
   });
 
   if (!goalOperationRecordAccepted(applied)) {

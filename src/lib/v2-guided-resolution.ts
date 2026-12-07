@@ -59,6 +59,8 @@ export type V2SmsPendingResolutionPayload = {
   candidate_new_bar?: string | null;
   /** Canonical normalized bar used for confirmation + mutation. */
   candidate_behavior_statement?: string | null;
+  /** Agreed frequency bound to this pending candidate. Absent keeps the stored goal cadence. */
+  cadence_kind?: "daily" | "non_daily" | null;
   confirmation_prompt_sent_at?: string | null;
   /** Wave 4.2 — last AI candidate extraction attempt (bounded; no prompt text). */
   ai_candidate_extraction_used?: boolean;
@@ -310,6 +312,9 @@ function parsePayload(raw: unknown): V2PendingResolutionPayload | null {
         : {}),
       ...(typeof o.temporary_interpreted_at === "string"
         ? { temporary_interpreted_at: o.temporary_interpreted_at }
+        : {}),
+      ...(o.cadence_kind === "daily" || o.cadence_kind === "non_daily"
+        ? { cadence_kind: o.cadence_kind }
         : {}),
       ...(typeof o.sol_goal_intent === "string" ? { sol_goal_intent: o.sol_goal_intent } : {}),
       ...(typeof o.sol_goal_id === "string" ? { sol_goal_id: o.sol_goal_id } : {}),

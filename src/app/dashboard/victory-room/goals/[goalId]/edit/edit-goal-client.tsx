@@ -15,6 +15,7 @@ type Props = {
   expectedUpdatedAt: string;
   currentBehaviorStatement: string;
   currentTitle: string;
+  currentCadence: "daily" | "non_daily";
   identityAnchor: string;
   personalizationContext: GoalPersonalizationInput;
   effectiveCoachingAsk: string | null;
@@ -33,6 +34,8 @@ export default function EditGoalClient(props: Props) {
   const router = useRouter();
   const [step, setStep] = useState<Step>("builder");
   const [statement, setStatement] = useState("");
+  const [title, setTitle] = useState(props.currentTitle);
+  const [cadence, setCadence] = useState<"daily" | "non_daily">(props.currentCadence);
   const [builderDraft, setBuilderDraft] = useState<GoalBuilderAppEditDraft | null>(null);
   const requestId = useRef(newRequestId());
   const [busy, setBusy] = useState(false);
@@ -85,9 +88,15 @@ export default function EditGoalClient(props: Props) {
     setBuilderDraft(draft);
   }, []);
 
-  function onGoalReady(payload: { title: string; behaviorStatement: string }) {
+  function onGoalReady(payload: {
+    title: string;
+    behaviorStatement: string;
+    cadence?: "daily" | "non_daily";
+  }) {
     setError(null);
+    setTitle(payload.title);
     setStatement(payload.behaviorStatement);
+    if (payload.cadence) setCadence(payload.cadence);
     requestId.current = newRequestId();
     setStep("confirm");
   }
@@ -106,7 +115,9 @@ export default function EditGoalClient(props: Props) {
           requestId: requestId.current,
           commitmentId: props.goalId,
           expectedUpdatedAt: props.expectedUpdatedAt,
+          title: normalizeIntakeWhitespace(title),
           behaviorStatement: normalizeIntakeWhitespace(statement),
+          cadence,
         }),
       });
       const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string; code?: string };
@@ -185,6 +196,8 @@ export default function EditGoalClient(props: Props) {
             generateEndpoint="/api/v2/commitment/generate-goal-options"
             initialLiveBehaviorStatement={props.currentBehaviorStatement}
             currentTitle={props.currentTitle}
+            currentCadence={props.currentCadence}
+            showCadenceChoice
             effectiveCoachingAsk={props.effectiveCoachingAsk}
             appEditDraft={builderDraft}
             onAppEditDraftChange={handleBuilderDraftChange}
@@ -203,6 +216,10 @@ export default function EditGoalClient(props: Props) {
               <div>
                 <p className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">Updated wording</p>
                 <p className="mt-1 font-medium text-gray-900">{statement.trim()}</p>
+              </div>
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">How often</p>
+                <p className="mt-1 text-gray-900">{cadence === "non_daily" ? "Not every day" : "Every day"}</p>
               </div>
             </div>
             <p className="mt-4 text-sm leading-relaxed text-gray-600">

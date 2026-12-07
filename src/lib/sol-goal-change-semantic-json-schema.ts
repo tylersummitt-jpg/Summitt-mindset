@@ -46,6 +46,7 @@ export const SOL_GOAL_CHANGE_SEMANTIC_OPENAI_JSON_SCHEMA_V1 = {
         "objective_posture",
         "objective_text",
         "objective_goal_id",
+        "cadence",
       ],
       properties: {
         intent: { type: "string", enum: [...SOL_GOAL_CHANGE_INTENTS] },
@@ -97,6 +98,9 @@ export const SOL_GOAL_CHANGE_SEMANTIC_OPENAI_JSON_SCHEMA_V1 = {
         },
         objective_text: { anyOf: [{ type: "string" }, { type: "null" }] },
         objective_goal_id: { anyOf: [{ type: "string" }, { type: "null" }] },
+        cadence: {
+          anyOf: [{ type: "string", enum: ["daily", "non_daily"] }, { type: "null" }],
+        },
       },
     },
     concurrent_meaning: {
@@ -143,6 +147,7 @@ export function buildSolGoalChangeSemanticExactContractPromptAppendix(): string 
     "goal_change.objective_posture: established | none | declined | deferred | achieved | null. Null when this turn does not change the larger aim.",
     "goal_change.objective_text: string | null. Required for established and achieved. Null for none, declined, and deferred.",
     "goal_change.objective_goal_id: string | null — copy the supplied goal id whose larger aim changed. Null when none did, or when which goal is ambiguous.",
+    "goal_change.cadence: daily | non_daily | null. daily means the member agreed to do it every day. non_daily means the agreement is not every day, including a weekly count or a deadline. null means this turn does not establish or change that agreement. If the frequency is unclear, set needs_clarification true and cadence null. Do not invent an every-day agreement.",
     "Temporary duration fields are meaningful ONLY when intent is temporary_adjustment. For every other intent: temporary_duration_kind=unspecified and the three detail fields null.",
     "Never output UTC timestamps. Never output adaptive_ask_expires_at. Server owns expiry calendar math.",
     "concurrent_meaning.planned_interruption: boolean",

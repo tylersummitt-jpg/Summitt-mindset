@@ -192,6 +192,7 @@ type CreateInput = {
   behaviorStatement: string;
   title: string;
   requestId: string;
+  cadenceKind?: "daily" | "non_daily" | null;
 };
 
 type ExistingGoalInput = {
@@ -207,6 +208,8 @@ export type GoalOperationInput =
   | ({
       kind: "refine";
       confirmationMessageSid?: string | null;
+      title?: string | null;
+      cadenceKind?: "daily" | "non_daily" | null;
     } & ExistingGoalInput & { behaviorStatement: string })
   | ({ kind: "pause" } & ExistingGoalInput)
   | ({ kind: "complete" } & ExistingGoalInput)
@@ -688,6 +691,7 @@ async function callApply(args: {
   expectedUpdatedAt?: string | null;
   incomingCommitmentId?: string | null;
   incomingExpectedUpdatedAt?: string | null;
+  cadenceKind?: "daily" | "non_daily" | null;
   turn?: { messageSid: string; token: string } | null;
 }): Promise<GoalOperationResult> {
   const { data, error } = await supabaseServer.rpc("v2_apply_goal_operation", {
@@ -700,6 +704,9 @@ async function callApply(args: {
     p_expected_updated_at: args.expectedUpdatedAt ?? null,
     p_incoming_commitment_id: args.incomingCommitmentId ?? null,
     p_incoming_expected_updated_at: args.incomingExpectedUpdatedAt ?? null,
+    ...(args.cadenceKind === "daily" || args.cadenceKind === "non_daily"
+      ? { p_cadence_kind: args.cadenceKind }
+      : {}),
     ...(args.turn?.token
       ? { p_turn_message_sid: args.turn.messageSid, p_turn_token: args.turn.token }
       : {}),
@@ -728,6 +735,8 @@ async function callRefine(
   input: ExistingGoalInput & {
     behaviorStatement: string;
     confirmationMessageSid?: string | null;
+    title?: string | null;
+    cadenceKind?: "daily" | "non_daily" | null;
     turn?: { messageSid: string; token: string } | null;
   }
 ): Promise<GoalOperationResult> {
@@ -738,6 +747,10 @@ async function callRefine(
     p_expected_updated_at: input.expectedUpdatedAt,
     p_request_id: input.requestId,
     p_confirmation_message_sid: input.confirmationMessageSid ?? null,
+    ...(input.title != null ? { p_title: input.title } : {}),
+    ...(input.cadenceKind === "daily" || input.cadenceKind === "non_daily"
+      ? { p_cadence_kind: input.cadenceKind }
+      : {}),
     ...(input.turn?.token
       ? { p_turn_message_sid: input.turn.messageSid, p_turn_token: input.turn.token }
       : {}),
@@ -773,6 +786,7 @@ export async function runGoalOperation(
         requestId: input.requestId,
         behaviorStatement: input.behaviorStatement,
         title: input.title,
+        cadenceKind: input.cadenceKind,
         turn,
       });
     case "refine":
@@ -780,6 +794,7 @@ export async function runGoalOperation(
       if (normalizeStoredText(input.behaviorStatement).length > V2_COMMITMENT_INTAKE_BEHAVIOR_MAX) {
         return rejectedInput(input.kind);
       }
+      if (input.title != null && createTextInvalid("kept", input.title)) return rejectedInput(input.kind);
       return callRefine({ ...input, turn });
     case "pause":
     case "complete":
@@ -803,6 +818,7 @@ export async function runGoalOperation(
         expectedUpdatedAt: input.expectedUpdatedAt,
         behaviorStatement: input.behaviorStatement,
         title: input.title,
+        cadenceKind: input.cadenceKind,
         turn,
       });
     case "replace_with_existing":

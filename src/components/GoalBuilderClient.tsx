@@ -76,6 +76,7 @@ export type GoalBuilderAppEditDraft = {
   warnMessage: string | null;
   /** App edit only. The current goal already has its area and id. */
   startedFromCurrentGoal?: boolean;
+  cadence?: "daily" | "non_daily";
 };
 
 export type GoalBuilderClientProps = {
@@ -93,6 +94,10 @@ export type GoalBuilderClientProps = {
   initialLiveBehaviorStatement?: string | null;
   /** App edit: stored short name, used only by Start from current goal. */
   currentTitle?: string | null;
+  /** App edit: stored agreement. Omitted means every day. */
+  currentCadence?: "daily" | "non_daily" | null;
+  /** Add and edit forms. Onboarding leaves this off. */
+  showCadenceChoice?: boolean;
   effectiveCoachingAsk?: string | null;
   backHref: string;
   copy?: GoalBuilderCopy;
@@ -101,7 +106,11 @@ export type GoalBuilderClientProps = {
   /** App edit: sync transient builder state to parent on change. */
   onAppEditDraftChange?: (draft: GoalBuilderAppEditDraft) => void;
   /** App edit: called when builder validation passes with a new goal candidate. */
-  onGoalReady?: (payload: { title: string; behaviorStatement: string }) => void;
+  onGoalReady?: (payload: {
+    title: string;
+    behaviorStatement: string;
+    cadence?: "daily" | "non_daily";
+  }) => void;
 };
 
 export default function GoalBuilderClient({
@@ -116,6 +125,8 @@ export default function GoalBuilderClient({
   initialWeakAccept = false,
   initialLiveBehaviorStatement,
   currentTitle = null,
+  currentCadence = null,
+  showCadenceChoice = false,
   effectiveCoachingAsk,
   backHref,
   copy = {},
@@ -167,6 +178,12 @@ export default function GoalBuilderClient({
         ? ""
         : strFromSaved(initialBehaviorStatement)
   );
+  const [cadence, setCadence] = useState<"daily" | "non_daily">(() => {
+    if (appEditDraft?.cadence === "daily" || appEditDraft?.cadence === "non_daily") {
+      return appEditDraft.cadence;
+    }
+    return currentCadence === "non_daily" ? "non_daily" : "daily";
+  });
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
   const [intakeOrigin, setIntakeOrigin] = useState<
     "user_written" | "generated" | "template" | "recommended"
@@ -215,6 +232,7 @@ export default function GoalBuilderClient({
       weakAccept,
       warnMessage,
       startedFromCurrentGoal,
+      cadence,
     };
   }
 
@@ -376,12 +394,21 @@ export default function GoalBuilderClient({
     const normalizedBehavior = normalizeIntakeWhitespace(behaviorStatement);
 
     if (isAppEdit) {
-      if (liveBar && normalizedBehavior === normalizeIntakeWhitespace(liveBar)) {
-        setError("Choose a new daily bar — this matches what Pat already holds you to.");
+      const behaviorSame =
+        Boolean(liveBar) && normalizedBehavior === normalizeIntakeWhitespace(liveBar ?? "");
+      const titleSame = normalizedTitle === normalizeIntakeWhitespace(currentTitle ?? "");
+      const storedCadence = currentCadence === "non_daily" ? "non_daily" : "daily";
+      const cadenceSame = !showCadenceChoice || cadence === storedCadence;
+      if (behaviorSame && titleSame && cadenceSame) {
+        setError("Change the short name, the action, or how often you agreed to do it.");
         return;
       }
       onAppEditDraftChange?.(buildAppEditDraftSnapshot());
-      onGoalReady?.({ title: normalizedTitle, behaviorStatement: normalizedBehavior });
+      onGoalReady?.({
+        title: normalizedTitle,
+        behaviorStatement: normalizedBehavior,
+        ...(showCadenceChoice ? { cadence } : {}),
+      });
       return;
     }
 
@@ -581,8 +608,31 @@ export default function GoalBuilderClient({
           rows={4}
           className={fieldClass}
           placeholder={WRITE_OWN_BEHAVIOR_PLACEHOLDER}
-          aria-label="Daily behavior Coach Pat should check on"
+          aria-label="What you agreed to do"
         />
+        {showCadenceChoice ? (
+          <fieldset className="space-y-2">
+            <legend className="text-sm font-semibold text-gray-900">How often did you agree to do this?</legend>
+            <label className="flex min-h-11 items-center gap-2 text-sm text-gray-900">
+              <input
+                type="radio"
+                name="goal-cadence"
+                checked={cadence === "daily"}
+                onChange={() => setCadence("daily")}
+              />
+              Every day
+            </label>
+            <label className="flex min-h-11 items-center gap-2 text-sm text-gray-900">
+              <input
+                type="radio"
+                name="goal-cadence"
+                checked={cadence === "non_daily"}
+                onChange={() => setCadence("non_daily")}
+              />
+              Not every day
+            </label>
+          </fieldset>
+        ) : null}
       </div>
 
       {warnMessage ? (

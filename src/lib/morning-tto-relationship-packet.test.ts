@@ -1220,6 +1220,13 @@ describe("dayRelationToMessage", () => {
     expect(proactiveGoalFactsFingerprint(result.packet.coached_goals ?? [])).not.toBe(
       proactiveGoalFactsFingerprint(withoutKinds)
     );
+    const coached = result.packet.coached_goals ?? [];
+    expect(coached[0]?.cadence_kind).toBe("daily");
+    const withoutCadence = coached.map(({ cadence_kind: _cadence, ...goal }) => goal);
+    expect(proactiveGoalFactsFingerprint(coached)).toBe(proactiveGoalFactsFingerprint(withoutCadence));
+    expect(
+      proactiveGoalFactsFingerprint(coached.map((goal) => ({ ...goal, cadence_kind: "non_daily" })))
+    ).toContain(";non_daily");
   });
 
   it("does not treat a failed independent accomplishment read as an empty list", async () => {

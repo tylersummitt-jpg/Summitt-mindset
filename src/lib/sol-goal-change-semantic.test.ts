@@ -112,6 +112,7 @@ describe("sol goal change semantic schema", () => {
     ]);
     expect(SOL_GOAL_CHANGE_SEMANTIC_RESPONSE_FORMAT.type).toBe("json_schema");
     expect(SOL_GOAL_CHANGE_SEMANTIC_RESPONSE_FORMAT.json_schema.strict).toBe(true);
+    expect(schema.properties.goal_change.required).toContain("cadence");
   });
 
   it("prompt appendix forbids SMS body keys", () => {
@@ -121,6 +122,39 @@ describe("sol goal change semantic schema", () => {
     expect(appendix).toContain("Never output UTC timestamps");
     expect(appendix).toContain("Never output adaptive_ask_expires_at");
     expect(appendix).not.toContain("adaptive_ask_expires_at:");
+    expect(appendix).toContain("goal_change.cadence: daily | non_daily | null");
+  });
+
+  it("keeps an omitted cadence absent and accepts an explicit agreement", () => {
+    const omitted = parseSolGoalChangeSemanticResult(
+      modelJson({ intent: "none" }),
+      input({ canonicalSavedBehaviorStatement: ANGELA_CANONICAL, latestInboundText: "Yes" })
+    );
+    expect(omitted.ok).toBe(true);
+    if (!omitted.ok) return;
+    expect(omitted.result.goal_change.cadence).toBeUndefined();
+    const agreed = parseSolGoalChangeSemanticResult(
+      modelJson({
+        intent: "add_coached",
+        candidate_behavior_statement: "Lift weights three times a week",
+        cadence: "non_daily",
+      }),
+      input({
+        canonicalSavedBehaviorStatement: ANGELA_CANONICAL,
+        latestInboundText: "I want to lift weights three times a week.",
+      })
+    );
+    expect(agreed.ok).toBe(true);
+    if (!agreed.ok) return;
+    expect(agreed.result.goal_change.cadence).toBe("non_daily");
+    const invented = parseSolGoalChangeSemanticResult(
+      modelJson({ intent: "add_coached", cadence: "weekly" as "daily" }),
+      input({
+        canonicalSavedBehaviorStatement: ANGELA_CANONICAL,
+        latestInboundText: "Three times a week",
+      })
+    );
+    expect(invented.ok).toBe(false);
   });
 });
 
