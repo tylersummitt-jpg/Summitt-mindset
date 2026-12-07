@@ -57,6 +57,42 @@ describe("sms pending payload parse — sms_raise_bar_request", () => {
     }
   });
 
+  it("reads a handed-off temporary proposal without a fabricated inbound", () => {
+    const parsed = getPendingResolutionOrNull(
+      rowWithPayload({
+        source: "sms_inbound",
+        detected_intent: "sms_tighten_request",
+        raw_user_text: "",
+        inbound_message_sid: "",
+        ai_confidence: null,
+        sms_state: "awaiting_confirmation",
+        candidate_behavior_statement: "Practice for ten minutes",
+        sol_temporary_overlay: true,
+        confirmation_prompt_sent_at: null,
+      })
+    );
+    expect(parsed?.payload?.source).toBe("sms_inbound");
+    if (parsed?.payload?.source === "sms_inbound") {
+      expect(parsed.payload.candidate_behavior_statement).toBe("Practice for ten minutes");
+      expect(parsed.payload.raw_user_text).toBe("");
+      expect(parsed.payload.inbound_message_sid).toBe("");
+      expect(parsed.payload.confirmation_prompt_sent_at).toBeNull();
+    }
+  });
+
+  it("still rejects an empty inbound when it is not a temporary overlay", () => {
+    const parsed = getPendingResolutionOrNull(
+      rowWithPayload({
+        source: "sms_inbound",
+        detected_intent: "sms_tighten_request",
+        raw_user_text: "",
+        inbound_message_sid: "",
+        candidate_behavior_statement: "Practice for ten minutes",
+      })
+    );
+    expect(parsed?.payload).toBeNull();
+  });
+
   it("rejects unknown detected_intent as null payload", () => {
     const parsed = getPendingResolutionOrNull(
       rowWithPayload({

@@ -10,10 +10,13 @@
  */
 
 import { getDateKeyInTimezone, resolveUserTimezone } from "@/lib/timezone";
-import { isV2AdaptiveOverlayActive } from "@/lib/v2-adaptive-contract";
-import { getActiveCommitment, type ActiveV2CommitmentRow } from "@/lib/v2-commitment";
+import { supabaseServer } from "@/lib/supabase-server";
+import { isV2AdaptiveOverlayActive, isV2PendingProposalValid } from "@/lib/v2-adaptive-contract";
+import { loadCommitmentById, type ActiveV2CommitmentRow } from "@/lib/v2-commitment";
+import { readActiveGoals } from "@/lib/v2-goal-operations";
 import { recomputeV2CoachingMemory } from "@/lib/v2-coaching-memory";
 import {
+  clearPendingResolutionIfExpired,
   getPendingResolutionOrNull,
   isSmsInboundPendingResolutionActionable,
   mergeSmsPendingResolutionPayload,
@@ -25,6 +28,7 @@ import {
   trySubstituteClockFragmentIntoCanonical,
 } from "@/lib/sol-goal-change-clock-substitute";
 import {
+  buildAuthorizedTemporaryConfirmationAsk,
   SOL_GOAL_CHANGE_CONFIRMATION_UNAUTHORIZED,
   type SolGoalChangeConfirmationAuthorization,
 } from "@/lib/sol-goal-change-confirmation-guard";
@@ -504,6 +508,31 @@ export function frozenDurationFromExistingPayload(
   };
 }
 
+async function reloadAuthorizedHoldingGoal(
+  bound: ActiveV2CommitmentRow
+): Promise<ActiveV2CommitmentRow> {
+  const clerkUserId = bound.clerk_user_id;
+  const active = await readActiveGoals(clerkUserId);
+  if (!active.ok) throw new Error(`active_goals_${active.error}`);
+  const loaded = await loadCommitmentById({
+    clerkUserId,
+    commitmentId: bound.id,
+  });
+  if (!loaded.ok) throw new Error("goal_read_failed");
+  const row = loaded.commitment;
+  const listed = active.goals.some((goal) => goal.id === bound.id);
+  if (
+    !row ||
+    row.id !== bound.id ||
+    row.clerk_user_id !== clerkUserId ||
+    row.status !== "active" ||
+    !listed
+  ) {
+    throw new Error("authorized_goal_not_active");
+  }
+  return row;
+}
+
 export async function runSolTemporaryOverlayHoldingForInbound(args: {
   commitment: ActiveV2CommitmentRow;
   nowMs: number;
@@ -512,7 +541,7 @@ export async function runSolTemporaryOverlayHoldingForInbound(args: {
   authorization: SolGoalChangeConfirmationAuthorization;
   demoted: boolean;
 }> {
-  const live = (await getActiveCommitment(args.commitment.clerk_user_id)) ?? args.commitment;
+  const live = await reloadAuthorizedHoldingGoal(args.commitment);
   const pending = getPendingResolutionOrNull(live);
   const payload =
     pending?.payload && pending.payload.source === "sms_inbound" ? pending.payload : null;
@@ -574,7 +603,7 @@ export async function runSolTemporaryOverlayHoldingForInbound(args: {
       reasonCode: "sol_temporary_overlay_holding_demote",
     });
   }
-  const reloaded = (await getActiveCommitment(live.clerk_user_id)) ?? live;
+  const reloaded = await reloadAuthorizedHoldingGoal(live);
   return {
     commitment: reloaded,
     authorization: temporaryConfirmationAuthorizationFromReloadedCommitment(
@@ -645,7 +674,23 @@ export function temporaryConfirmationAuthorizationFromReloadedCommitment(
 
   if (smsState !== "awaiting_confirmation") return none;
   if (!candidate) return none;
-  if (!payload.temporary_expires_at?.trim()) return none;
+  if (!payload.temporary_expires_at?.trim()) {
+    if (!isAcceptanceDefaultTemporaryDuration(payload)) return none;
+    return {
+      ...none,
+      goal_change_confirmation_authorized: false,
+      goal_change_apply_authorized: false,
+      temporary_adjustment_confirmation_authorized: true,
+      candidate_behavior_statement: candidate,
+      canonical_behavior_statement: canonical,
+      pending_state: "awaiting_confirmation",
+      temporary_duration_kind: "days",
+      temporary_last_included_local_date: null,
+      temporary_expires_at: null,
+      duration_clarification_required: false,
+      pending_cleared: false,
+    };
+  }
   if (expectedCandidate?.trim()) {
     const a = candidate.trim().replace(/\s+/g, " ").toLowerCase();
     const b = expectedCandidate.trim().replace(/\s+/g, " ").toLowerCase();
@@ -678,4 +723,263 @@ export function activeOverlayBlocksTemporaryPending(
   nowMs: number = Date.now()
 ): boolean {
   return isV2AdaptiveOverlayActive(commitment, nowMs);
+}
+
+const LEGACY_PROPOSAL_OVERLAY_DAYS = 7;
+
+export function isAcceptanceDefaultTemporaryDuration(payload: {
+  sms_state?: string | null;
+  temporary_duration_kind?: string | null;
+  temporary_duration_days?: number | null;
+  temporary_expires_at?: string | null;
+}): boolean {
+  return (
+    (payload.sms_state ?? "awaiting_candidate") === "awaiting_confirmation" &&
+    payload.temporary_duration_kind === "days" &&
+    payload.temporary_duration_days === LEGACY_PROPOSAL_OVERLAY_DAYS &&
+    !payload.temporary_expires_at?.trim()
+  );
+}
+
+function sameTemporaryProposal(
+  payload: V2SmsPendingResolutionPayload,
+  commitmentId: string,
+  candidate: string
+): boolean {
+  return (
+    payload.sol_temporary_overlay === true &&
+    payload.sol_goal_id === commitmentId &&
+    (payload.sms_state ?? "awaiting_candidate") === "awaiting_confirmation" &&
+    (payload.candidate_behavior_statement ?? "").trim() === candidate &&
+    !payload.confirmation_prompt_sent_at?.trim()
+  );
+}
+
+/**
+ * Record that the provider accepted the existing temporary confirmation question
+ * for this goal and this proposal. Authorization to ask is not that evidence.
+ * A different outbound, a changed pending, or an existing timestamp is left alone.
+ */
+export async function recordCommunicatedTemporaryConfirmationPrompt(args: {
+  clerkUserId: string;
+  commitmentId: string;
+  acceptedAtIso: string;
+  acceptedBody: string;
+}): Promise<void> {
+  const acceptedAt = args.acceptedAtIso.trim();
+  const acceptedBody = args.acceptedBody.trim();
+  if (!acceptedAt || !Number.isFinite(Date.parse(acceptedAt)) || !acceptedBody) return;
+  const loaded = await loadCommitmentById({
+    clerkUserId: args.clerkUserId,
+    commitmentId: args.commitmentId,
+  });
+  if (!loaded.ok || !loaded.commitment) return;
+  const commitment = loaded.commitment;
+  if (!isSolOwnedTemporaryAwaitingConfirmationPending(commitment)) return;
+  const authorization = temporaryConfirmationAuthorizationFromReloadedCommitment(commitment);
+  if (authorization.temporary_adjustment_confirmation_authorized !== true) return;
+  if (authorization.active_commitment_id !== commitment.id) return;
+  const candidate = (authorization.candidate_behavior_statement ?? "").trim();
+  if (!candidate || buildAuthorizedTemporaryConfirmationAsk(authorization) !== acceptedBody) return;
+  const pending = getPendingResolutionOrNull(commitment);
+  const payload = pending?.payload?.source === "sms_inbound" ? pending.payload : null;
+  if (!payload || !sameTemporaryProposal(payload, commitment.id, candidate)) return;
+  const merged = await mergeSmsPendingResolutionPayload({
+    commitmentId: commitment.id,
+    merge: (prev) =>
+      sameTemporaryProposal(prev, commitment.id, candidate)
+        ? { ...prev, confirmation_prompt_sent_at: acceptedAt }
+        : prev,
+  });
+  if (!merged.ok) {
+    console.warn("[sol-temporary-confirmation] prompt_acceptance_not_recorded", {
+      commitment_id: commitment.id,
+      error: merged.error,
+    });
+  }
+}
+
+export type StandaloneProposalHandoffResult =
+  | { ok: true; outcome: "established" | "already_established" | "not_needed" }
+  | { ok: false; outcome: "pending_conflict" | "expired" | "cas_mismatch" | "not_applied" | "read_failed" };
+
+function proposalTextOf(row: ActiveV2CommitmentRow): string {
+  return row.adaptive_proposal_text?.trim() ?? "";
+}
+
+function pendingMatchesProposal(row: ActiveV2CommitmentRow, text: string): boolean {
+  const pending = getPendingResolutionOrNull(row);
+  if (!pending || pending.kind !== "commitment_tighten") return false;
+  const payload = pending.payload;
+  if (!payload || payload.source !== "sms_inbound") return false;
+  if (payload.sol_temporary_overlay !== true) return false;
+  if (payload.sol_goal_id !== row.id) return false;
+  return (payload.candidate_behavior_statement ?? "").trim() === text;
+}
+
+/**
+ * Hand a still-valid standalone adaptive proposal to the existing SOL
+ * temporary pending. One row update establishes the pending and clears the
+ * proposal together. Conversion is not member consent and does not activate
+ * an overlay. Proposal expiry stays the confirmation window. The overlay
+ * length stays the existing 7-day acceptance default, resolved later when
+ * SOL actually authorizes the change.
+ *
+ * setPendingResolution cannot do this: it replaces the expiry with a 7-day
+ * guided TTL and does not clear the proposal in the same write.
+ */
+export async function handStandaloneAdaptiveProposalToTemporaryPending(args: {
+  clerkUserId: string;
+  commitment: ActiveV2CommitmentRow;
+  nowMs?: number;
+}): Promise<StandaloneProposalHandoffResult> {
+  const nowMs = args.nowMs ?? Date.now();
+  if (args.commitment.clerk_user_id !== args.clerkUserId) {
+    return { ok: false, outcome: "not_applied" };
+  }
+  if (args.commitment.status !== "active") return { ok: true, outcome: "not_needed" };
+
+  let row = args.commitment;
+  const text = proposalTextOf(row);
+  if (!isV2PendingProposalValid(row, nowMs)) {
+    const pending = getPendingResolutionOrNull(row);
+    const staged =
+      pending?.payload && pending.payload.source === "sms_inbound"
+        ? (pending.payload.candidate_behavior_statement ?? "").trim()
+        : "";
+    if (!text && staged && pendingMatchesProposal(row, staged)) {
+      return { ok: true, outcome: "already_established" };
+    }
+    if (text) return { ok: false, outcome: "expired" };
+    return { ok: true, outcome: "not_needed" };
+  }
+
+  if (
+    isSmsInboundPendingResolutionActionable(row, nowMs) &&
+    !pendingMatchesProposal(row, text)
+  ) {
+    return { ok: false, outcome: "pending_conflict" };
+  }
+
+  if (!isSmsInboundPendingResolutionActionable(row, nowMs)) {
+    const cleared = await clearPendingResolutionIfExpired(row.id, row, nowMs);
+    if (cleared) {
+      const reloaded = await loadCommitmentById({
+        clerkUserId: args.clerkUserId,
+        commitmentId: row.id,
+      });
+      if (!reloaded.ok) return { ok: false, outcome: "read_failed" };
+      if (!reloaded.commitment) return { ok: false, outcome: "not_applied" };
+      row = reloaded.commitment;
+      if (!isV2PendingProposalValid(row, nowMs)) {
+        return proposalTextOf(row) ? { ok: false, outcome: "expired" } : { ok: true, outcome: "not_needed" };
+      }
+    }
+  }
+
+  const liveText = proposalTextOf(row);
+  const proposalExpires = row.adaptive_proposal_expires_at?.trim() ?? "";
+  if (!liveText || !proposalExpires || !row.updated_at) {
+    return { ok: false, outcome: "not_applied" };
+  }
+  if (
+    isSmsInboundPendingResolutionActionable(row, nowMs) &&
+    pendingMatchesProposal(row, liveText)
+  ) {
+    const clearedProposal = await supabaseServer
+      .from("v2_commitment")
+      .update({
+        adaptive_proposal_text: null,
+        adaptive_proposal_created_at: null,
+        adaptive_proposal_expires_at: null,
+        updated_at: new Date(nowMs).toISOString(),
+      })
+      .eq("id", row.id)
+      .eq("clerk_user_id", args.clerkUserId)
+      .eq("status", "active")
+      .is("member_deleted_at", null)
+      .eq("updated_at", row.updated_at)
+      .eq("adaptive_proposal_text", row.adaptive_proposal_text)
+      .eq("adaptive_proposal_expires_at", proposalExpires)
+      .select("id")
+      .maybeSingle();
+    if (clearedProposal.error) return { ok: false, outcome: "not_applied" };
+    if (!clearedProposal.data) {
+      const again = await loadCommitmentById({
+        clerkUserId: args.clerkUserId,
+        commitmentId: row.id,
+      });
+      if (!again.ok) return { ok: false, outcome: "read_failed" };
+      if (again.commitment && pendingMatchesProposal(again.commitment, liveText) && !proposalTextOf(again.commitment)) {
+        return { ok: true, outcome: "already_established" };
+      }
+      return { ok: false, outcome: "cas_mismatch" };
+    }
+    return { ok: true, outcome: "already_established" };
+  }
+
+  const createdAt = row.adaptive_proposal_created_at?.trim() || new Date(nowMs).toISOString();
+  const payload: V2SmsPendingResolutionPayload = {
+    source: "sms_inbound",
+    sms_state: "awaiting_confirmation",
+    detected_intent: "sms_tighten_request",
+    raw_user_text: "",
+    inbound_message_sid: "",
+    ai_confidence: null,
+    candidate_behavior_statement: liveText,
+    candidate_tightened_bar: liveText,
+    candidate_new_bar: null,
+    confirmation_prompt_sent_at: null,
+    sol_goal_intent: "temporary_adjustment",
+    sol_goal_id: row.id,
+    sol_temporary_overlay: true,
+    sol_expected_updated_at: row.updated_at,
+    canonical_behavior_snapshot: row.behavior_statement.trim(),
+    temporary_duration_kind: "days",
+    temporary_duration_days: LEGACY_PROPOSAL_OVERLAY_DAYS,
+    temporary_expires_at: null,
+  };
+
+  const written = await supabaseServer
+    .from("v2_commitment")
+    .update({
+      pending_resolution_kind: "commitment_tighten",
+      pending_resolution_created_at: createdAt,
+      pending_resolution_expires_at: proposalExpires,
+      pending_resolution_payload: payload as unknown as Record<string, unknown>,
+      adaptive_proposal_text: null,
+      adaptive_proposal_created_at: null,
+      adaptive_proposal_expires_at: null,
+      updated_at: new Date(nowMs).toISOString(),
+    })
+    .eq("id", row.id)
+    .eq("clerk_user_id", args.clerkUserId)
+    .eq("status", "active")
+    .is("member_deleted_at", null)
+    .eq("updated_at", row.updated_at)
+    .eq("adaptive_proposal_text", row.adaptive_proposal_text)
+    .eq("adaptive_proposal_expires_at", proposalExpires)
+    .is("pending_resolution_kind", null)
+    .gt("adaptive_proposal_expires_at", new Date(nowMs).toISOString())
+    .select("id")
+    .maybeSingle();
+
+  if (written.error) return { ok: false, outcome: "not_applied" };
+  if (written.data) return { ok: true, outcome: "established" };
+
+  const after = await loadCommitmentById({
+    clerkUserId: args.clerkUserId,
+    commitmentId: row.id,
+  });
+  if (!after.ok) return { ok: false, outcome: "read_failed" };
+  const next = after.commitment;
+  if (!next) return { ok: false, outcome: "not_applied" };
+  if (pendingMatchesProposal(next, liveText) && !proposalTextOf(next)) {
+    return { ok: true, outcome: "already_established" };
+  }
+  if (isSmsInboundPendingResolutionActionable(next, nowMs) && !pendingMatchesProposal(next, liveText)) {
+    return { ok: false, outcome: "pending_conflict" };
+  }
+  if (!isV2PendingProposalValid(next, nowMs)) return { ok: false, outcome: "expired" };
+  return { ok: false, outcome: "cas_mismatch" };
 }

@@ -23,15 +23,12 @@ describe("sms-inbound-coach route — Phase 3F-3 ambiguous consent (static)", ()
   const routePath = join(__dirname, "../app/api/cron/sms-inbound-coach/route.ts");
   const route = readFileSync(routePath, "utf8");
 
-  it("runs handleAdaptiveProposalConsentAmbiguousInbound after processV2ContractProposalConsent and before memory confirmation", () => {
-    const cIdx = route.indexOf("await processV2ContractProposalConsent");
-    const aIdx = route.indexOf("await handleAdaptiveProposalConsentAmbiguousInbound");
-    const memIdx = route.indexOf("await processV2MemoryConfirmationInbound");
-    expect(cIdx).toBeGreaterThan(-1);
-    expect(aIdx).toBeGreaterThan(-1);
-    expect(memIdx).toBeGreaterThan(-1);
-    expect(cIdx).toBeLessThan(aIdx);
-    expect(aIdx).toBeLessThan(memIdx);
+  it("ordinary coaching does not enter the legacy proposal-consent lanes", () => {
+    expect(route).not.toContain("await processV2ContractProposalConsent");
+    expect(route).not.toContain("await handleAdaptiveProposalConsentAmbiguousInbound");
+    expect(route).toContain("async function processV2ContractProposalConsent");
+    expect(route).toContain("async function handleAdaptiveProposalConsentAmbiguousInbound");
+    expect(route).toContain("handStandaloneAdaptiveProposalToTemporaryPending");
   });
 
   it("persistAdaptiveProposalConsentClarificationAndSend uses isolated Sol writer then unified guard", () => {

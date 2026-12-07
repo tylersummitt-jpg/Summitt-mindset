@@ -192,7 +192,7 @@ describe("shouldBypassBlockerCaptureForProposalAck — P0 Step E", () => {
 });
 
 describe("blocker-capture route wiring (static)", () => {
-  it("blocker pending branch runs TU gate before processV2BlockerCapture", async () => {
+  it("an existing blocker window is cleared before ordinary coaching", async () => {
     const fs = await import("fs");
     const path = await import("path");
     const route = fs.readFileSync(
@@ -204,12 +204,10 @@ describe("blocker-capture route wiring (static)", () => {
     const slice = route.slice(start, start + 5500);
     expect(slice).toContain("runBlockerPendingPreCaptureGate");
     expect(slice).toContain("blocker_pending_pre_capture_gate");
+    expect(slice).toContain("clearBlockerCapturePending");
+    expect(slice).not.toContain("await processV2BlockerCapture");
     expect(route).toContain("evaluateBlockerPendingRouteDecision");
     expect(route).toContain("deferredBlockerGate");
-    const gateIdx = slice.indexOf("runBlockerPendingPreCaptureGate");
-    const captureIdx = slice.indexOf("processV2BlockerCapture");
-    expect(gateIdx).toBeGreaterThanOrEqual(0);
-    expect(captureIdx).toBeGreaterThan(gateIdx);
     expect(slice).not.toContain("isStrongV2YesNoOutcome");
   });
 });

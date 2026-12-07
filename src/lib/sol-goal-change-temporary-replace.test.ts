@@ -21,6 +21,8 @@ import {
 import { getPendingResolutionOrNull } from "@/lib/v2-guided-resolution";
 
 const getActiveCommitment = vi.hoisted(() => vi.fn());
+const loadCommitmentById = vi.hoisted(() => vi.fn());
+const readActiveGoals = vi.hoisted(() => vi.fn());
 const recomputeV2CoachingMemory = vi.hoisted(() => vi.fn());
 const applyWave4SmsCommitmentPendingResolution = vi.hoisted(() => vi.fn());
 const bootstrapSmsPendingConfirmationFromInbound = vi.hoisted(() => vi.fn());
@@ -40,7 +42,12 @@ vi.mock("server-only", () => ({}));
 
 vi.mock("@/lib/v2-commitment", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/v2-commitment")>();
-  return { ...actual, getActiveCommitment };
+  return { ...actual, getActiveCommitment, loadCommitmentById };
+});
+
+vi.mock("@/lib/v2-goal-operations", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/v2-goal-operations")>();
+  return { ...actual, readActiveGoals };
 });
 
 vi.mock("@/lib/v2-coaching-memory", () => ({
@@ -427,6 +434,24 @@ describe("7F-2 pending-open + confirm", () => {
     });
     live = overlayRow();
     getActiveCommitment.mockImplementation(async () => live);
+    loadCommitmentById.mockImplementation(async () => ({ ok: true, commitment: live }));
+    readActiveGoals.mockImplementation(async () => ({
+      ok: true,
+      goals: [
+        {
+          id: live.id,
+          clerkUserId: live.clerk_user_id,
+          status: "active",
+          title: live.title,
+          behaviorStatement: live.behavior_statement,
+          cadenceKind: "daily",
+          createdAt: live.started_at ?? live.updated_at,
+          updatedAt: live.updated_at,
+          startedAt: live.started_at ?? live.updated_at,
+          endedAt: null,
+        },
+      ],
+    }));
     recomputeV2CoachingMemory.mockResolvedValue(undefined);
     clearStaleAdaptiveContractColumns.mockResolvedValue(undefined);
     persistContractOverlayProposed.mockResolvedValue({ ok: true, updatedAt: UPDATED });

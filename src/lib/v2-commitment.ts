@@ -339,22 +339,70 @@ export function isBlockerCapturePendingExpired(row: ActiveV2CommitmentRow): bool
   return Date.now() >= exp;
 }
 
-export async function clearBlockerCapturePending(commitmentId: string): Promise<void> {
-  const { error } = await supabaseServer
+export async function clearBlockerCapturePending(
+  commitmentId: string,
+  expectedUpdatedAt?: string | null,
+  ownership?: { clerkUserId: string }
+): Promise<string | null> {
+  const nowIso = new Date().toISOString();
+  let query = supabaseServer
     .from("v2_commitment")
     .update({
       blocker_capture_expires_at: null,
       blocker_capture_after_event: null,
-      updated_at: new Date().toISOString(),
+      updated_at: nowIso,
     })
     .eq("id", commitmentId);
+  if (typeof expectedUpdatedAt === "string" && expectedUpdatedAt.trim()) {
+    query = query.eq("updated_at", expectedUpdatedAt.trim());
+  }
+  const clerkUserId = ownership?.clerkUserId.trim() ?? "";
+  if (clerkUserId) {
+    query = query.eq("clerk_user_id", clerkUserId).is("member_deleted_at", null);
+  }
+  const { data, error } = await query.select("updated_at").maybeSingle();
 
   if (error) {
     console.error("[v2-commitment] clearBlockerCapturePending failed", {
       commitment_id: commitmentId,
       message: error.message,
     });
+    return null;
   }
+  return typeof data?.updated_at === "string" ? data.updated_at : null;
+}
+
+/**
+ * An unexpired blocker window makes v2_refine_goal return conflict_pending.
+ * Clear that window only, and only when this version has no live standalone
+ * proposal. Historical blocker events stay. A version mismatch leaves the
+ * caller's expected timestamp unchanged so refine still fails closed.
+ */
+export async function releaseObsoleteBlockerWindowForRefine(args: {
+  clerkUserId: string;
+  commitmentId: string;
+  expectedUpdatedAt: string;
+}): Promise<string> {
+  const loaded = await loadCommitmentById({
+    clerkUserId: args.clerkUserId,
+    commitmentId: args.commitmentId,
+  });
+  if (!loaded.ok) throw new Error("goal_read_failed");
+  const row = loaded.commitment;
+  if (!row || row.clerk_user_id !== args.clerkUserId) return args.expectedUpdatedAt;
+  if (row.updated_at !== args.expectedUpdatedAt) return args.expectedUpdatedAt;
+  if (!isBlockerCapturePendingActive(row)) return args.expectedUpdatedAt;
+  const proposalText = row.adaptive_proposal_text?.trim() ?? "";
+  const proposalExp = row.adaptive_proposal_expires_at
+    ? new Date(row.adaptive_proposal_expires_at).getTime()
+    : Number.NaN;
+  if (proposalText && Number.isFinite(proposalExp) && proposalExp > Date.now()) {
+    return args.expectedUpdatedAt;
+  }
+  const clearedAt = await clearBlockerCapturePending(row.id, row.updated_at, {
+    clerkUserId: args.clerkUserId,
+  });
+  return clearedAt ?? args.expectedUpdatedAt;
 }
 
 export async function setBlockerCapturePending(

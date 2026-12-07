@@ -176,10 +176,11 @@ describe("inbound Sol main-branch wire", () => {
     const normalStart = src.indexOf("async function processV2NormalInboundOutcome");
     const normalSol = src.indexOf("await runInboundSolRelationshipTurn", normalStart);
     expect(src.slice(normalStart, normalSol)).toContain("processV2SmsInboundPendingResolution");
-    expect(exclusive).toContain("processV2ContractProposalConsent");
+    expect(exclusive).not.toContain("processV2ContractProposalConsent");
+    expect(exclusive).not.toContain("await processV2BlockerCapture");
+    expect(exclusive).toContain("clearBlockerCapturePending");
     expect(exclusive).toContain("processV2MemoryConfirmationInbound");
     expect(exclusive).toContain("processV2CoachingRefreshInbound");
-    expect(exclusive).toContain("processV2BlockerCapture");
     expect(exclusive).not.toContain("runInboundSolRelationshipTurn");
     const persistStart = src.indexOf("async function persistContractConsentInboundLaneAckAndSend");
     const persistEnd = src.indexOf("async function persistAdaptiveProposalConsentClarificationAndSend");
@@ -196,7 +197,7 @@ describe("inbound Sol main-branch wire", () => {
     expect(clarify).not.toContain("northStarGatePersistBodyAsync");
     expect(clarify).not.toContain("writeInboundSolBody");
     expect(clarify).not.toContain("runInboundSolRelationshipTurn");
-    expect(exclusive).toContain("handleAdaptiveProposalConsentAmbiguousInbound");
+    expect(exclusive).not.toContain("handleAdaptiveProposalConsentAmbiguousInbound");
   });
 
   it("true Sol normal turn is exactly 1 interpreter + 1 writer, no TU/mini/shadow/win models", () => {

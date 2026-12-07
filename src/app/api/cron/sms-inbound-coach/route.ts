@@ -108,7 +108,6 @@ import {
   buildV2ContractOverlayYesAckSms,
   buildV2InboundReplySms,
   classifyV2InboundReply,
-  isStrongV2YesNoOutcome,
   v2UserReplyIdempotencyKey,
   type V2ContractOverlayKind,
   type V2InboundEventType,
@@ -184,6 +183,7 @@ import {
   conservativeRelationshipCandidate,
   fetchLatestAwaitingMemoryConfirmation,
   insertWave11MemoryResolutionEvent,
+  legacyMemoryConfirmationAction,
   parseMemoryConfirmationReply,
   persistMemoryConfirmationTruthOnNoSend,
   wave11AppendConfirmationIfFits,
@@ -346,7 +346,9 @@ import {
   type SolGoalChangeAwaitingCandidateResult,
 } from "@/lib/sol-goal-change-awaiting-candidate";
 import {
+  handStandaloneAdaptiveProposalToTemporaryPending,
   isSolOwnedTemporaryOverlayPending,
+  recordCommunicatedTemporaryConfirmationPrompt,
 } from "@/lib/sol-goal-change-temporary-pending";
 import {
   runSolTemporaryOverlayConfirmForInbound,
@@ -371,7 +373,6 @@ import {
   getRecentV2EventsForAi,
   isBlockerCapturePendingActive,
   isBlockerCapturePendingExpired,
-  setBlockerCapturePending,
   type ActiveV2CommitmentRow,
   type V2AccountabilityOutcome,
 } from "@/lib/v2-commitment";
@@ -3805,13 +3806,6 @@ async function processV2NormalInboundOutcome(
           reasonCode: "inbound_user_outcome",
         });
 
-        if (gdFallback.should_open_blocker_capture) {
-          await setBlockerCapturePending(
-            commitment.id,
-            gdFallback.final_event_type as V2AccountabilityOutcome
-          );
-        }
-
         return legacyPersistResult;
       };
 
@@ -5972,6 +5966,7 @@ async function processV2NormalInboundOutcome(
         meaningShadow: null,
         photoRequested: solTurn.photoRequested === true,
         candidatePhotoTargetWinId: solTurn.candidatePhotoTargetWinId,
+        temporaryConfirmationCommitmentId: solTurn.temporaryConfirmationCommitmentId ?? null,
       };
 
       await insertInboundTurnTelemetryBestEffort({
@@ -7577,12 +7572,6 @@ async function processV2NormalInboundOutcome(
       ...(outcomeNotebook ? { v3LearningNotebookAppend: outcomeNotebook } : {}),
     });
 
-    if (gatedDecision.should_open_blocker_capture) {
-      await setBlockerCapturePending(
-        commitment.id,
-        (gatedDecision.final_event_type ?? eventType) as V2AccountabilityOutcome
-      );
-    }
   } else {
     const nonOutcomeNotebook =
       !gatedDecision.should_write_outcome_event &&
@@ -10322,14 +10311,16 @@ async function processV2MemoryConfirmationInbound(
     return false;
   }
 
-  if (isStrongV2YesNoOutcome(classification.eventType)) {
-    return false;
-  }
+  const memoryAction = legacyMemoryConfirmationAction({
+    raw,
+    classificationEventType: classification.eventType,
+  });
+  if (memoryAction === "bypass" || memoryAction === "continue") return false;
 
   const pending = await fetchLatestAwaitingMemoryConfirmation(commitment.id);
   if (!pending) return false;
 
-  const replyKind = parseMemoryConfirmationReply(raw);
+  const replyKind = memoryAction === "decline" ? "no" : "yes";
 
   const candidateSummary = JSON.stringify({
     pending_kind: pending.pendingKind,
@@ -10337,96 +10328,6 @@ async function processV2MemoryConfirmationInbound(
     has_people_candidate: Boolean(pending.candidatePeopleSummary?.trim()),
     has_responsibility_candidate: Boolean(pending.candidateResponsibility?.trim()),
   }).slice(0, 400);
-
-  if (replyKind === "ambiguous") {
-    const legacyMachine =
-      "Should I remember that going forward, or leave the current profile as-is?";
-    const memFacts: InboundV3MemoryConfirmationFacts = {
-      pending_memory_kind: pending.pendingKind,
-      candidate_memory_fields: candidateSummary,
-      user_confirmation_parse: "ambiguous",
-      memory_applied: false,
-      memory_declined: false,
-      ambiguous: true,
-      legacy_memory_reply_preview: legacyMachine,
-      memory_proof_structured_hint: null,
-    };
-    const { facts, contextPacket, winRecognition } = await buildTransactionalInboundLaneFactsPackage({
-      job,
-      userId,
-      commitment,
-      timezone,
-      inboundRaw: raw,
-      splitSuppressedMessageSids: [],
-      routePurpose: "memory_clarification",
-      branchName: "wave11_memory_ambiguous",
-      wave11MemoryConfirmationPending: true,
-      memoryConfirmationFacts: memFacts,
-    });
-    const outcomeClaimEvidenceAmb = await buildMemoryLaneOutcomeClaimEvidence({
-      inboundRaw: raw,
-      commitment,
-      contextPacket,
-      relationshipFacts: facts,
-    });
-    const sendAmb = await persistInboundV3RelationshipLaneReplyReadyAndSend({
-      job,
-      userId,
-      commitment,
-      timezone,
-      splitSuppressedMessageSids: [],
-      inboundRaw: raw,
-      relationshipFacts: facts,
-      winRecognition,
-      telemetry_fact_sources: [
-        "fetchLatestAwaitingMemoryConfirmation",
-        "parseMemoryConfirmationReply",
-        "v2_memory_confirmation_machine_legacy_preview_only",
-      ],
-      northStarChannel: "memory_confirmation",
-      contextPacket,
-      branchName: "wave11_memory_ambiguous",
-      logTag: "memory_clarification",
-      meaningShadow: buildMemoryConfirmationMeaningShadow({
-        commitmentId: commitment.id,
-        route: MEANING_INTERPRETER_ROUTES.memory_clarification,
-        memoryPendingKind: pending.pendingKind,
-        confirmationParse: "ambiguous",
-        memoryApplied: false,
-        classifierEventType: classification.eventType,
-      }),
-      unifiedFinalGuard: {
-        mode: "transactional_coaching_limited",
-        routePurpose: "memory_clarification",
-        branchName: "wave11_memory_ambiguous",
-        outcomeClaimEvidence: outcomeClaimEvidenceAmb,
-        memoryNoSendTruthPolicy: {
-          branch: "ambiguous",
-          commitmentId: commitment.id,
-          clerkUserId: userId,
-          inboundMessageSid: job.message_sid,
-          pendingSourceMessageSid: pending.sourceMessageSid,
-          pendingEventId: pending.eventId,
-        },
-      },
-    });
-    if (!sendAmb.ok) {
-      return true;
-    }
-    await recordV2SendTimeProfileInboundEngagement(userId, timezone, new Date());
-    await insertWave11MemoryResolutionEvent({
-      commitmentId: commitment.id,
-      clerkUserId: userId,
-      inboundMessageSid: job.message_sid,
-      resolvedPendingSourceMessageSid: pending.sourceMessageSid,
-      outcome: "ambiguous_clarify",
-      priorEventId: pending.eventId,
-      appliedIdentity: false,
-      appliedPeopleSummary: false,
-      appliedResponsibility: false,
-    });
-    return true;
-  }
 
   if (replyKind === "no") {
     const legacyDecline = "Got it. I won’t save that. We’ll keep the current context.";
@@ -11286,8 +11187,9 @@ async function processV2CoachingRefreshInbound(
       resolved: token,
     });
   }
-  if (exactToken === "UNKNOWN" && token === "UNKNOWN") {
+  if (token === "UNKNOWN") {
     console.info("[sms-inbound-coach] refresh_natural_language_unknown", { step: session.step });
+    return false;
   }
 
   if (session.step === "identity") {
@@ -12287,10 +12189,6 @@ async function handleV2SmsInboundCoachJob(
         unresolved_after_both: reconcile.unresolvedAfterBoth,
       });
     }
-    const refreshedAfterReconcile = await getActiveCommitment(userId);
-    if (refreshedAfterReconcile) {
-      c = refreshedAfterReconcile;
-    }
   } catch (e) {
     console.error("[sms-inbound-coach] refresh post-send reconcile failed", {
       clerk_user_id: userId,
@@ -12298,6 +12196,15 @@ async function handleV2SmsInboundCoachJob(
       message: e instanceof Error ? e.message : String(e),
     });
   }
+
+  const adoptedAfterRefresh = await adoptAuthoritativeOrdinaryGoal({
+    job,
+    userId,
+    timezone,
+    clerkTimezone,
+  });
+  if (!adoptedAfterRefresh) return;
+  c = adoptedAfterRefresh;
 
   if (isBlockerCapturePendingExpired(c)) {
     await clearBlockerCapturePending(c.id);
@@ -12394,13 +12301,12 @@ async function handleV2SmsInboundCoachJob(
       ...routeDecision.telemetry,
     });
 
-    if (routeDecision.shouldRunProcessV2BlockerCapture) {
-      await processV2BlockerCapture(job, userId, c, original, timezone);
-      return;
-    }
-
     let workingCommitment = c;
-    if (routeDecision.shouldClearBlockerPending) {
+    if (
+      routeDecision.shouldRunProcessV2BlockerCapture ||
+      routeDecision.shouldClearBlockerPending ||
+      isBlockerCapturePendingActive(c)
+    ) {
       await clearBlockerCapturePending(c.id);
       workingCommitment = {
         ...c,
@@ -12445,10 +12351,14 @@ async function handleV2SmsInboundCoachJob(
   }
 
   await clearStaleAdaptiveContractColumns(c.id);
-  const reloadedCommitment = await getActiveCommitment(userId);
-  if (reloadedCommitment) {
-    c = reloadedCommitment;
-  }
+  const adoptedBeforeCoaching = await adoptAuthoritativeOrdinaryGoal({
+    job,
+    userId,
+    timezone,
+    clerkTimezone,
+  });
+  if (!adoptedBeforeCoaching) return;
+  c = adoptedBeforeCoaching;
 
   if (await processV2CoachingRefreshInbound(job, userId, c, timezone)) {
     if (deferredBlockerGate) {
@@ -12456,30 +12366,6 @@ async function handleV2SmsInboundCoachJob(
         job,
         commitmentId: c.id,
         handler: "refresh",
-        deferredBlockerGate,
-      });
-    }
-    return;
-  }
-
-  if (await processV2ContractProposalConsent(job, userId, c, timezone)) {
-    if (deferredBlockerGate) {
-      logBlockerGateTransactionalHandlerConsumed({
-        job,
-        commitmentId: c.id,
-        handler: "contract",
-        deferredBlockerGate,
-      });
-    }
-    return;
-  }
-
-  if (await handleAdaptiveProposalConsentAmbiguousInbound(job, userId, c, timezone)) {
-    if (deferredBlockerGate) {
-      logBlockerGateTransactionalHandlerConsumed({
-        job,
-        commitmentId: c.id,
-        handler: "adaptive",
         deferredBlockerGate,
       });
     }
@@ -12502,8 +12388,7 @@ async function handleV2SmsInboundCoachJob(
   }
 
   if (deferredBlockerGate) {
-    const normalCommitment =
-      (await getActiveCommitment(userId)) ?? deferredBlockerGate.commitment;
+    const normalCommitment = c;
     await processV2NormalInboundOutcome(
       job,
       userId,
@@ -12541,6 +12426,156 @@ async function handleV2SmsInboundCoachJob(
   );
 }
 
+async function prepareActiveGoalsForOrdinarySol(clerkUserId: string): Promise<void> {
+  const active = await readActiveGoals(clerkUserId);
+  if (!active.ok) throw new Error(`active_goals_${active.error}`);
+  for (const goal of active.goals) {
+    const loaded = await loadCommitmentById({
+      clerkUserId,
+      commitmentId: goal.id,
+    });
+    if (!loaded.ok) throw new Error("goal_read_failed");
+    if (!loaded.commitment) continue;
+    const handed = await handStandaloneAdaptiveProposalToTemporaryPending({
+      clerkUserId,
+      commitment: loaded.commitment,
+    });
+    if (
+      !handed.ok &&
+      (handed.outcome === "read_failed" ||
+        handed.outcome === "cas_mismatch" ||
+        handed.outcome === "not_applied")
+    ) {
+      throw new Error(`proposal_handoff_${handed.outcome}`);
+    }
+    if (isBlockerCapturePendingActive(loaded.commitment)) {
+      await clearBlockerCapturePending(loaded.commitment.id);
+    }
+  }
+}
+
+async function runDirectInboundSol(args: {
+  job: JobRow;
+  userId: string;
+  timezone: string;
+  clerkTimezone: unknown;
+  activeGoalCount: number;
+}): Promise<void> {
+  await prepareActiveGoalsForOrdinarySol(args.userId);
+  const rawZero = (args.job.raw_body || "").trim();
+  if (isAppleMessengerTapbackLine(rawZero)) {
+    await markJobFinal({
+      messageSid: args.job.message_sid,
+      status: "cancelled",
+      lastError: "imessage_tapback_suppressed",
+      nextRetry: farFutureIso(),
+    });
+    return;
+  }
+  if (await processInboundSmsSafetyShortCircuit(args.job, args.userId, null)) {
+    return;
+  }
+  const exitDetection = detectSmsRelationshipExitIntent(rawZero);
+  const exitActive = isRelationshipExitLaneActive({
+    detection: exitDetection,
+    deferToGoalHandoff: shouldDeferRelationshipExitToGoalHandoff({
+      detection: exitDetection,
+      plannedInterruptionActionable: isPlannedInterruptionActionable(
+        detectSmsPlannedInterruption(rawZero)
+      ),
+    }),
+  });
+  const identityActive = isIdentityEditLaneActive({
+    detection: detectSmsIdentityEditIntent(rawZero),
+    relationshipExitLaneActive: exitActive,
+  });
+  const solTurn = await runInboundSolRelationshipTurn({
+    clerkUserId: args.userId,
+    timezone: args.timezone,
+    clerkTimezone: args.clerkTimezone,
+    commitment: null,
+    latestInboundText: args.job.raw_body,
+    messageSid: args.job.message_sid,
+    recentEventsNewestFirst: [],
+    gatedDecision: exitActive
+      ? applyRelationshipExitGatedOverride(exitDetection)
+      : identityActive
+        ? applyIdentityEditGatedOverride(detectSmsIdentityEditIntent(rawZero))
+        : defaultGatedDecision(
+            "user_partial",
+            args.activeGoalCount === 0 ? "zero_active_goals" : "multiple_active_goals"
+          ),
+    classifierEventType: "user_partial",
+    classifierNormalizedHint: null,
+    exclusiveLaneOwnsTurn: exitActive || identityActive,
+    relationshipBoundaryTurn: exitActive,
+    memberTurnToken: args.job.member_turn_token ?? null,
+    pendingConfirmationConflict: false,
+    receivedAt: args.job.created_at ?? null,
+    applyGoalChanges: true,
+    onboardingCompleted: true,
+  });
+  if (solTurn.shouldSend && solTurn.body?.trim()) {
+    const now = new Date().toISOString();
+    await supabaseServer
+      .from("sms_inbound_coach_jobs")
+      .update({
+        reply_body: solTurn.body.trim(),
+        status: "reply_ready",
+        next_retry_at: now,
+        updated_at: now,
+        last_error: null,
+      })
+      .eq("message_sid", args.job.message_sid)
+      .eq("status", "processing")
+      .eq("member_turn_token", args.job.member_turn_token ?? "");
+    const fresh = (await loadJob(args.job.message_sid)) ?? args.job;
+    await commitAndSendInboundCoachReply(fresh, args.userId, {
+      commitmentId: "",
+      temporaryConfirmationCommitmentId: solTurn.temporaryConfirmationCommitmentId ?? null,
+    });
+    return;
+  }
+  await markJobFinal({
+    messageSid: args.job.message_sid,
+    status: "cancelled",
+    lastError: solTurn.noSendReason ?? "zero_goal_no_send",
+    nextRetry: farFutureIso(),
+  });
+}
+
+async function adoptAuthoritativeOrdinaryGoal(args: {
+  job: JobRow;
+  userId: string;
+  timezone: string;
+  clerkTimezone: unknown;
+}): Promise<ActiveV2CommitmentRow | null> {
+  const active = await readActiveGoals(args.userId);
+  if (!active.ok) throw new Error(`active_goals_${active.error}`);
+  if (active.goals.length !== 1) {
+    await runDirectInboundSol({
+      job: args.job,
+      userId: args.userId,
+      timezone: args.timezone,
+      clerkTimezone: args.clerkTimezone,
+      activeGoalCount: active.goals.length,
+    });
+    return null;
+  }
+  await prepareActiveGoalsForOrdinarySol(args.userId);
+  const loaded = await loadCommitmentById({
+    clerkUserId: args.userId,
+    commitmentId: active.goals[0]?.id ?? "",
+  });
+  if (!loaded.ok || !loaded.commitment || loaded.commitment.status !== "active") {
+    throw new Error("goal_read_failed");
+  }
+  if (loaded.commitment.id !== active.goals[0]?.id) {
+    throw new Error("goal_read_failed");
+  }
+  return loaded.commitment;
+}
+
 type InboundCoachReplyThreadMemoryContext = {
   commitmentId: string;
   expectedAnswerType?: string | null;
@@ -12548,6 +12583,7 @@ type InboundCoachReplyThreadMemoryContext = {
   meaningShadow?: MeaningInterpreterShadowScheduleArgs | null;
   photoRequested?: boolean;
   candidatePhotoTargetWinId?: string | null;
+  temporaryConfirmationCommitmentId?: string | null;
 };
 
 /** Relationship/coaching inbound sends — always pass durable thread memory context (Slice 1+). */
@@ -12836,6 +12872,25 @@ export async function commitAndSendInboundCoachReply(
     clerkUserId: userId,
   });
 
+  const temporaryConfirmationCommitmentId =
+    threadMemory?.temporaryConfirmationCommitmentId?.trim() ?? "";
+  if (temporaryConfirmationCommitmentId) {
+    try {
+      await recordCommunicatedTemporaryConfirmationPrompt({
+        clerkUserId: userId,
+        commitmentId: temporaryConfirmationCommitmentId,
+        acceptedAtIso: acceptedAt,
+        acceptedBody: bodyToSend,
+      });
+    } catch (promptErr) {
+      console.warn("[sms-inbound-coach] temporary_confirmation_prompt_not_recorded", {
+        message_sid: job.message_sid,
+        commitment_id: temporaryConfirmationCommitmentId,
+        error: promptErr instanceof Error ? promptErr.message.slice(0, 120) : "unknown",
+      });
+    }
+  }
+
   try {
     const stored = await supabaseServer
       .from("sms_inbound_coach_jobs")
@@ -13059,84 +13114,13 @@ export async function processJob(claimedJob: JobRow): Promise<void> {
     return;
   }
   if (activeGoals.goals.length !== 1) {
-    const rawZero = (job.raw_body || "").trim();
-    if (isAppleMessengerTapbackLine(rawZero)) {
-      await markJobFinal({
-        messageSid: job.message_sid,
-        status: "cancelled",
-        lastError: "imessage_tapback_suppressed",
-        nextRetry: farFutureIso(),
-      });
-      return;
-    }
-    if (await processInboundSmsSafetyShortCircuit(job, userId, null)) {
-      return;
-    }
-    const v2Timezone = resolveUserTimezone(md.timezone);
-    const exitDetection = detectSmsRelationshipExitIntent(rawZero);
-    const exitActive = isRelationshipExitLaneActive({
-      detection: exitDetection,
-      deferToGoalHandoff: shouldDeferRelationshipExitToGoalHandoff({
-        detection: exitDetection,
-        plannedInterruptionActionable: isPlannedInterruptionActionable(
-          detectSmsPlannedInterruption(rawZero)
-        ),
-      }),
-    });
-    const identityActive = isIdentityEditLaneActive({
-      detection: detectSmsIdentityEditIntent(rawZero),
-      relationshipExitLaneActive: exitActive,
-    });
-    const solTurn = await runInboundSolRelationshipTurn({
-      clerkUserId: userId,
-      timezone: v2Timezone,
+    await runDirectInboundSol({
+      job,
+      userId,
+      timezone: resolveUserTimezone(md.timezone),
       clerkTimezone: md.timezone,
-      commitment: null,
-      latestInboundText: job.raw_body,
-      messageSid: job.message_sid,
-      recentEventsNewestFirst: [],
-      gatedDecision: exitActive
-        ? applyRelationshipExitGatedOverride(exitDetection)
-        : identityActive
-          ? applyIdentityEditGatedOverride(detectSmsIdentityEditIntent(rawZero))
-          : defaultGatedDecision(
-              "user_partial",
-              activeGoals.goals.length === 0 ? "zero_active_goals" : "multiple_active_goals"
-            ),
-      classifierEventType: "user_partial",
-      classifierNormalizedHint: null,
-      exclusiveLaneOwnsTurn: exitActive || identityActive,
-      relationshipBoundaryTurn: exitActive,
-      memberTurnToken: job.member_turn_token ?? null,
-      pendingConfirmationConflict: false,
-      receivedAt: job.created_at ?? null,
-      applyGoalChanges: true,
-      onboardingCompleted: true,
+      activeGoalCount: activeGoals.goals.length,
     });
-    if (solTurn.shouldSend && solTurn.body?.trim()) {
-      const now = new Date().toISOString();
-      await supabaseServer
-        .from("sms_inbound_coach_jobs")
-        .update({
-          reply_body: solTurn.body.trim(),
-          status: "reply_ready",
-          next_retry_at: now,
-          updated_at: now,
-          last_error: null,
-        })
-        .eq("message_sid", job.message_sid)
-        .eq("status", "processing")
-        .eq("member_turn_token", job.member_turn_token ?? "");
-      const fresh = (await loadJob(job.message_sid)) ?? job;
-      await commitAndSendInboundCoachReply(fresh, userId);
-    } else {
-      await markJobFinal({
-        messageSid: job.message_sid,
-        status: "cancelled",
-        lastError: solTurn.noSendReason ?? "zero_goal_no_send",
-        nextRetry: farFutureIso(),
-      });
-    }
     return;
   }
   const primary = await loadCommitmentById({

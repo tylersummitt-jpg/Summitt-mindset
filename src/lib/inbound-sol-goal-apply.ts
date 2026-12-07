@@ -5,7 +5,11 @@
 
 import { normalizeIntakeWhitespace } from "@/lib/v2-commitment-intake-validation";
 import { V2_COMMITMENT_INTAKE_TITLE_MAX } from "@/lib/v2-commitment-intake-validation";
-import { loadCommitmentById, type ActiveV2CommitmentRow } from "@/lib/v2-commitment";
+import {
+  loadCommitmentById,
+  releaseObsoleteBlockerWindowForRefine,
+  type ActiveV2CommitmentRow,
+} from "@/lib/v2-commitment";
 import {
   readActiveGoals,
   readAllNonDeletedGoals,
@@ -757,11 +761,16 @@ async function confirmPending(args: {
       requestId: args.requestId,
     };
   } else if (intent === "refine" && candidate) {
+    const refineVersion = await releaseObsoleteBlockerWindowForRefine({
+      clerkUserId: args.clerkUserId,
+      commitmentId: goalId,
+      expectedUpdatedAt: args.binding.expected_updated_at,
+    });
     input = {
       kind: "refine",
       clerkUserId: args.clerkUserId,
       commitmentId: goalId,
-      expectedUpdatedAt: args.binding.expected_updated_at,
+      expectedUpdatedAt: refineVersion,
       behaviorStatement: candidate,
       requestId: args.requestId,
       confirmationMessageSid: args.binding.inbound_message_sid,

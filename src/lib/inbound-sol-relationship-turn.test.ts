@@ -740,7 +740,7 @@ describe("runInboundSolRelationshipTurn", () => {
     receivedAt: new Date("2026-08-18T16:00:00.000Z"),
   });
 
-  it("user_no: event persisted, recompute + blocker pending before writer", async () => {
+  it("user_no: event persisted and memory recomputed before writer, no blocker window", async () => {
     const order: string[] = [];
     recordAccomplishments.mockImplementation(async (args) => {
       order.push("persist");
@@ -748,9 +748,6 @@ describe("runInboundSolRelationshipTurn", () => {
     });
     recomputeV2CoachingMemory.mockImplementation(async () => {
       order.push("recompute");
-    });
-    setBlockerCapturePending.mockImplementation(async () => {
-      order.push("blocker");
     });
     writeInboundSolBody.mockImplementation(async () => {
       order.push("writer");
@@ -775,11 +772,11 @@ describe("runInboundSolRelationshipTurn", () => {
       expect.objectContaining({ kind: "missed", commitmentId: "c1", sourceType: "sms_inbound" }),
     ]);
     expect(recomputeV2CoachingMemory).toHaveBeenCalledTimes(1);
-    expect(setBlockerCapturePending).toHaveBeenCalledWith("c1", "user_no");
-    expect(order).toEqual(["persist", "recompute", "blocker", "writer"]);
+    expect(setBlockerCapturePending).not.toHaveBeenCalled();
+    expect(order).toEqual(["persist", "recompute", "writer"]);
   });
 
-  it("user_partial: event persisted, recompute + blocker pending before writer", async () => {
+  it("user_partial: event persisted and memory recomputed before writer, no blocker window", async () => {
     const order: string[] = [];
     recordAccomplishments.mockImplementation(async (args) => {
       order.push("persist");
@@ -787,9 +784,6 @@ describe("runInboundSolRelationshipTurn", () => {
     });
     recomputeV2CoachingMemory.mockImplementation(async () => {
       order.push("recompute");
-    });
-    setBlockerCapturePending.mockImplementation(async () => {
-      order.push("blocker");
     });
     writeInboundSolBody.mockImplementation(async () => {
       order.push("writer");
@@ -813,9 +807,8 @@ describe("runInboundSolRelationshipTurn", () => {
     expect(recordedItems()).toEqual([
       expect.objectContaining({ kind: "partial", commitmentId: "c1", sourceType: "sms_inbound" }),
     ]);
-    expect(setBlockerCapturePending).toHaveBeenCalledWith("c1", "user_partial");
-    expect(order.indexOf("recompute")).toBeLessThan(order.indexOf("writer"));
-    expect(order.indexOf("blocker")).toBeLessThan(order.indexOf("writer"));
+    expect(setBlockerCapturePending).not.toHaveBeenCalled();
+    expect(order).toEqual(["persist", "recompute", "writer"]);
   });
 
   it("user_no + life: user_no row and distinct life win, no accountability merge", async () => {
@@ -4170,6 +4163,46 @@ describe("runInboundSolRelationshipTurn", () => {
       expect((rpc.saves.at(-1)?.p_decision as { text_schedule_result?: { message_sid?: string } }).text_schedule_result?.message_sid).toBe(
         "SMsched"
       );
+    });
+
+    it("sends obstacle, accomplishment, and schedule text to one SOL turn", async () => {
+      const text = "My knee hurts, but I practiced guitar today. Can you text me at 8 AM instead?";
+      loadedPacketLatestInboundText = text;
+      useChicagoSnapshot();
+      const rpc = installRpc("saved");
+      runInboundSolBriefInterpreter.mockResolvedValue({
+        ok: true,
+        brief: brief({
+          accountability_interpretation: {
+            relevance: "central",
+            outcome: "completed",
+            confidence: "high",
+            evidence: "I practiced guitar today.",
+          },
+          text_schedule: scheduleDecision({
+            schedule: "replace",
+            time_authority: "stated",
+            days: [{ weekday: "monday", local_minute: 8 * 60 }],
+          }),
+        }),
+        capture: { retry_occurred: false },
+      });
+      const result = await runInboundSolRelationshipTurn({
+        ...turnArgs("SMcompound", text),
+        memberTurnToken: token,
+        clerkTimezone: "America/Chicago",
+        receivedAt: new Date(ANCHOR),
+      });
+      expect(result.shouldSend).toBe(true);
+      expect(loadInboundRelationshipPacket).toHaveBeenCalledWith(
+        expect.objectContaining({ latestInboundText: text })
+      );
+      expect(runInboundSolBriefInterpreter.mock.calls.at(-1)?.[0].packet.latest_inbound_text).toBe(text);
+      expect(recordedItems()).toEqual([
+        expect.objectContaining({ kind: "goal_win", actionFact: "I practiced guitar today." }),
+      ]);
+      expect(rpc.upserts).toHaveLength(1);
+      expect(setBlockerCapturePending).not.toHaveBeenCalled();
     });
   });
 });

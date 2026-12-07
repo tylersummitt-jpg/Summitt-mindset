@@ -30,9 +30,11 @@ vi.mock("@/lib/v2-coaching-memory", () => ({
   recomputeV2CoachingMemory: (...args: unknown[]) => recomputeMock(...args),
 }));
 
+import { classifyV2InboundReply } from "@/lib/v2-sms-accountability";
 import {
   applyWave11ConfirmedProfileUpdates,
   insertWave11MemoryResolutionEvent,
+  legacyMemoryConfirmationAction,
   persistMemoryConfirmationTruthOnNoSend,
 } from "@/lib/v2-memory-confirmation-sms";
 
@@ -393,5 +395,31 @@ describe("persistMemoryConfirmationTruthOnNoSend", () => {
     });
 
     expect(telemetry.memory_resolution_duplicate).toBe(true);
+  });
+});
+
+describe("legacyMemoryConfirmationAction", () => {
+  function action(raw: string) {
+    return legacyMemoryConfirmationAction({
+      raw,
+      classificationEventType: classifyV2InboundReply(raw).eventType,
+    });
+  }
+
+  it("lets strong yes and no bypass the memory applier", () => {
+    expect(action("yes")).toBe("bypass");
+    expect(action("no")).toBe("bypass");
+  });
+
+  it("still applies or declines the explicit replies that are not strong accountability answers", () => {
+    expect(action("okay")).toBe("apply");
+    expect(action("sounds good")).toBe("apply");
+    expect(action("remember that")).toBe("apply");
+    expect(action("not that")).toBe("decline");
+  });
+
+  it("lets ambiguous memory input continue without resolving the candidate", () => {
+    expect(action("My knee hurts, but I practiced guitar today.")).toBe("continue");
+    expect(action("maybe later")).toBe("continue");
   });
 });

@@ -179,7 +179,11 @@ function parsePayload(raw: unknown): V2PendingResolutionPayload | null {
     const raw_user_text = typeof o.raw_user_text === "string" ? o.raw_user_text.trim() : "";
     const inbound_message_sid =
       typeof o.inbound_message_sid === "string" ? o.inbound_message_sid.trim() : "";
-    if (!raw_user_text || !inbound_message_sid) return null;
+    const handedOffTemporaryOverlay =
+      o.sol_temporary_overlay === true &&
+      typeof o.candidate_behavior_statement === "string" &&
+      o.candidate_behavior_statement.trim().length > 0;
+    if ((!raw_user_text || !inbound_message_sid) && !handedOffTemporaryOverlay) return null;
     const ac = o.ai_confidence;
     const ai_confidence =
       typeof ac === "number" && Number.isFinite(ac) ? ac : null;

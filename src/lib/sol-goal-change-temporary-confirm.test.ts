@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ActiveV2CommitmentRow } from "@/lib/v2-commitment";
+import type { V2SmsPendingResolutionPayload } from "@/lib/v2-guided-resolution";
 import {
   emptySolGoalChangeSemanticResult,
   SOL_GOAL_CHANGE_SEMANTIC_VERSION,
@@ -18,6 +19,8 @@ import {
 } from "@/lib/v2-adaptive-contract";
 
 const getActiveCommitment = vi.hoisted(() => vi.fn());
+const loadCommitmentById = vi.hoisted(() => vi.fn());
+const readActiveGoals = vi.hoisted(() => vi.fn());
 const recomputeV2CoachingMemory = vi.hoisted(() => vi.fn());
 const runSolGoalChangeSemanticInterpreter = vi.hoisted(() => vi.fn());
 const mergeSmsPendingResolutionPayload = vi.hoisted(() => vi.fn());
@@ -35,7 +38,12 @@ vi.mock("server-only", () => ({}));
 
 vi.mock("@/lib/v2-commitment", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/v2-commitment")>();
-  return { ...actual, getActiveCommitment };
+  return { ...actual, getActiveCommitment, loadCommitmentById };
+});
+
+vi.mock("@/lib/v2-goal-operations", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/v2-goal-operations")>();
+  return { ...actual, readActiveGoals };
 });
 
 vi.mock("@/lib/v2-coaching-memory", () => ({
@@ -175,6 +183,7 @@ function tempPayload(overrides: Record<string, unknown> = {}) {
     canonical_behavior_snapshot: CANONICAL,
     temporary_interpreted_local_date: "2026-09-07",
     temporary_interpreted_at: NOW.toISOString(),
+    confirmation_prompt_sent_at: "2026-09-07T12:05:00.000Z",
     ...overrides,
   };
 }
@@ -418,6 +427,28 @@ describe("resolveSolTemporaryConfirmMeaning", () => {
     ).toBe("reject");
     expect(
       resolveSolTemporaryConfirmMeaning({
+        inboundRaw: "Yes",
+        semantic: null,
+        interpreterOk: false,
+        payload: tempPayload({
+          confirmation_prompt_sent_at: null,
+        }) as V2SmsPendingResolutionPayload,
+        liveCanonical: CANONICAL,
+      }).meaning
+    ).toBe("ambiguous");
+    expect(
+      resolveSolTemporaryConfirmMeaning({
+        inboundRaw: "No",
+        semantic: null,
+        interpreterOk: false,
+        payload: tempPayload({
+          confirmation_prompt_sent_at: null,
+        }) as V2SmsPendingResolutionPayload,
+        liveCanonical: CANONICAL,
+      }).meaning
+    ).toBe("ambiguous");
+    expect(
+      resolveSolTemporaryConfirmMeaning({
         inboundRaw: "Absolutely",
         semantic: null,
         interpreterOk: false,
@@ -489,6 +520,24 @@ describe("runSolTemporaryOverlayConfirmForInbound", () => {
     vi.clearAllMocks();
     live = withTempPending(commitment());
     getActiveCommitment.mockImplementation(async () => live);
+    loadCommitmentById.mockImplementation(async () => ({ ok: true, commitment: live }));
+    readActiveGoals.mockImplementation(async () => ({
+      ok: true,
+      goals: [
+        {
+          id: live.id,
+          clerkUserId: live.clerk_user_id,
+          status: "active",
+          title: live.title,
+          behaviorStatement: live.behavior_statement,
+          cadenceKind: "daily",
+          createdAt: live.started_at ?? live.updated_at,
+          updatedAt: live.updated_at,
+          startedAt: live.started_at ?? live.updated_at,
+          endedAt: null,
+        },
+      ],
+    }));
     recomputeV2CoachingMemory.mockResolvedValue(undefined);
     clearStaleAdaptiveContractColumns.mockResolvedValue(undefined);
     mergeSmsPendingResolutionPayload.mockImplementation(
@@ -576,6 +625,46 @@ describe("runSolTemporaryOverlayConfirmForInbound", () => {
     let i = 0;
     return () => times[Math.min(i++, times.length - 1)]!;
   }
+
+  it("does not bind a confirmation to a different active goal", async () => {
+    readActiveGoals.mockResolvedValue({
+      ok: true,
+      goals: [
+        {
+          id: "cmt_other",
+          clerkUserId: "user_angela",
+          status: "active",
+          title: "Other",
+          behaviorStatement: "Something else",
+          cadenceKind: "daily",
+          createdAt: "2026-09-01T00:00:00.000Z",
+          updatedAt: "2026-09-07T12:00:00.000Z",
+          startedAt: "2026-09-01T00:00:00.000Z",
+          endedAt: null,
+        },
+      ],
+    });
+    await expect(run("Yes")).rejects.toThrow("authorized_goal_not_active");
+    expect(activateAdaptiveOverlayFromProposal).not.toHaveBeenCalled();
+    expect(live.behavior_statement).toBe(CANONICAL);
+  });
+
+  it("a failed active-goal read retries instead of using the captured row", async () => {
+    readActiveGoals.mockResolvedValue({ ok: false, error: "database_failure" });
+    await expect(run("Yes")).rejects.toThrow("active_goals_database_failure");
+    expect(activateAdaptiveOverlayFromProposal).not.toHaveBeenCalled();
+  });
+
+  it("an accomplishment that says finished does not apply the pending adjustment", async () => {
+    runSolGoalChangeSemanticInterpreter.mockResolvedValue(
+      interpreterOk(semantic({ confirms_existing_pending: false }))
+    );
+    const r = await run("I finished it, yes");
+    expect(r.consequence).not.toBe("applied");
+    expect(activateAdaptiveOverlayFromProposal).not.toHaveBeenCalled();
+    expect(live.behavior_statement).toBe(CANONICAL);
+    expect(live.adaptive_ask_text).toBeNull();
+  });
 
   it("exact Yes applies overlay with frozen expiry, proves, and does not mutate canonical", async () => {
     runSolGoalChangeSemanticInterpreter.mockResolvedValue(
@@ -714,6 +803,18 @@ describe("runSolTemporaryOverlayConfirmForInbound", () => {
     const r = await run("Maybe");
     expect(r.consequence).toBe("ambiguous");
     expect(live.pending_resolution_kind).toBe("commitment_tighten");
+    expect(activateAdaptiveOverlayFromProposal).not.toHaveBeenCalled();
+    expect(clearPendingResolution).not.toHaveBeenCalled();
+  });
+
+  it("uncommunicated proposal Yes does not apply when the interpreter fails", async () => {
+    live = withTempPending(
+      commitment(),
+      tempPayload({ confirmation_prompt_sent_at: null })
+    );
+    runSolGoalChangeSemanticInterpreter.mockResolvedValue(interpreterFail());
+    const yes = await run("Yes");
+    expect(yes.consequence).toBe("ambiguous");
     expect(activateAdaptiveOverlayFromProposal).not.toHaveBeenCalled();
     expect(clearPendingResolution).not.toHaveBeenCalled();
   });

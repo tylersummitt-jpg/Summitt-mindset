@@ -1,18 +1,18 @@
 /**
- * Sol canonical-outcome side effects — recompute + blocker pending only.
+ * Sol canonical-outcome side effects — coaching-memory recompute only.
  * Authority is the already-resolved persist result. No classifier, regex, or TU.
+ * A miss or partial does not arm blocker_capture_expires_at. Obstacle detail
+ * stays in the same SOL turn's relationship memory and future context.
  * No V3 learning notebook append.
  */
 
 import { recomputeV2CoachingMemory } from "@/lib/v2-coaching-memory";
-import {
-  setBlockerCapturePending,
-  type V2AccountabilityOutcome,
-} from "@/lib/v2-commitment";
+import type { V2AccountabilityOutcome } from "@/lib/v2-commitment";
 import type { InboundOutcomePersistResult } from "@/lib/v2-inbound-accountability-outcome-persist";
 
 export type SolInboundOutcomeSideEffectsResult = {
   recomputed: boolean;
+  /** Retired. Always null. Kept so existing callers can read the field. */
   blockerCaptureSet: V2AccountabilityOutcome | null;
 };
 
@@ -34,9 +34,9 @@ function persistedAccountabilityEventType(
 
 /**
  * After canonical Sol outcome persist, before writer/send.
- * inserted/duplicate user_yes → recompute, no blocker.
- * inserted/duplicate user_no | user_partial → recompute + blocker pending.
+ * inserted/duplicate user_yes, user_no, or user_partial → recompute only.
  * skipped/error/plan/attempt/life-only → neither.
+ * Completion does not depend on a blocker window being created.
  */
 export async function applySolInboundOutcomeSideEffects(args: {
   commitmentId: string;
@@ -50,11 +50,6 @@ export async function applySolInboundOutcomeSideEffects(args: {
   await recomputeV2CoachingMemory(args.commitmentId, {
     reasonCode: "inbound_user_outcome",
   });
-
-  if (eventType === "user_no" || eventType === "user_partial") {
-    await setBlockerCapturePending(args.commitmentId, eventType);
-    return { recomputed: true, blockerCaptureSet: eventType };
-  }
 
   return { recomputed: true, blockerCaptureSet: null };
 }

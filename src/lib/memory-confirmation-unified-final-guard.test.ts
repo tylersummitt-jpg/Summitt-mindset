@@ -116,10 +116,10 @@ describe("PR 2.1b-pr2a memory confirmation unified guard — route wiring", () =
     expect(memoryBlock).not.toContain("Got it — I won’t save that.");
   });
 
-  it("3: memory_clarification helper call uses unified guard opt-in", () => {
-    expect(memoryBlock).toContain('routePurpose: "memory_clarification"');
-    expect(memoryBlock).toContain('branch: "ambiguous"');
-    expect(memoryBlock).toContain("memoryNoSendTruthPolicy:");
+  it("3: ambiguous memory input returns before a clarification send", () => {
+    expect(memoryBlock).toContain('memoryAction === "bypass" || memoryAction === "continue"');
+    expect(memoryBlock).not.toContain('routePurpose: "memory_clarification"');
+    expect(memoryBlock).not.toContain('branch: "ambiguous"');
   });
 
   it("4: refresh helper passes unifiedFinalGuard opt-in for identity intents only", () => {
@@ -404,7 +404,10 @@ describe("PR 2.1b-pr2a memory confirmation — guard behavior (transactional_coa
 describe("Phase 2.1g-A memory confirmation — engagement-on-no-send cleanup", () => {
   const src = fs.readFileSync(ROUTE, "utf8");
   const memoryFnStart = src.indexOf("async function processV2MemoryConfirmationInbound");
-  const memoryBlock = src.slice(memoryFnStart, src.indexOf("async function processV2SmsInboundPendingResolution"));
+  const memoryBlock = src.slice(
+    memoryFnStart,
+    src.indexOf("async function sendSolGoalChangeOwnedPendingInboundReply")
+  );
   const refreshBlock = src.slice(
     src.indexOf("async function processV2CoachingRefreshInbound"),
     src.indexOf("async function processV2CoachingRefreshInbound") + 80000
@@ -418,10 +421,10 @@ describe("Phase 2.1g-A memory confirmation — engagement-on-no-send cleanup", (
     return memoryBlock.slice(idx, braceEnd + 1);
   }
 
-  it("1: memory ambiguous no-send does NOT call recordV2SendTimeProfileInboundEngagement", () => {
-    const block = noSendIfBody("sendAmb");
-    expect(block).not.toContain("recordV2SendTimeProfileInboundEngagement");
-    expect(block).toContain("return true");
+  it("1: ambiguous memory input does not send or record engagement", () => {
+    expect(memoryBlock).not.toContain("sendAmb");
+    expect(memoryBlock).not.toContain("ambiguous_clarify");
+    expect(memoryBlock).toContain('memoryAction === "bypass" || memoryAction === "continue"');
   });
 
   it("2: memory decline no-send does NOT call engagement", () => {
@@ -436,13 +439,9 @@ describe("Phase 2.1g-A memory confirmation — engagement-on-no-send cleanup", (
     expect(block).toContain("return true");
   });
 
-  it("4: memory ambiguous successful send DOES call engagement", () => {
-    const ambIdx = memoryBlock.indexOf("const sendAmb = await persistInboundV3RelationshipLaneReplyReadyAndSend");
-    const ambSlice = memoryBlock.slice(ambIdx, ambIdx + 1800);
-    const noSendReturn = ambSlice.indexOf("if (!sendAmb.ok)");
-    const engagementIdx = ambSlice.indexOf("recordV2SendTimeProfileInboundEngagement", noSendReturn);
-    expect(noSendReturn).toBeGreaterThan(-1);
-    expect(engagementIdx).toBeGreaterThan(noSendReturn);
+  it("4: ambiguous memory input does not resolve the pending candidate", () => {
+    expect(memoryBlock).not.toContain("ambiguous_clarify");
+    expect(memoryBlock).toContain("applyWave11ConfirmedProfileUpdates");
   });
 
   it("5: memory decline successful send DOES call engagement", () => {
@@ -484,15 +483,13 @@ describe("Phase 2.1g-A memory confirmation — engagement-on-no-send cleanup", (
     expect(memSrc).toContain("insertWave11MemoryResolutionEvent");
   });
 
-  it("9: memory ambiguous no-send still leaves pending active", () => {
-    const ambNoSend = noSendIfBody("sendAmb");
-    expect(ambNoSend).not.toContain("insertWave11MemoryResolutionEvent");
+  it("9: ambiguous memory input leaves the candidate unresolved", () => {
+    expect(memoryBlock).not.toContain("ambiguous_clarify");
     const memSrc = fs.readFileSync(
       path.join(process.cwd(), "src/lib/v2-memory-confirmation-sms.ts"),
       "utf8"
     );
-    const ambIdx = memSrc.indexOf('if (args.branch === "ambiguous")');
-    expect(memSrc.slice(ambIdx, ambIdx + 120)).not.toContain("insertWave11MemoryResolutionEvent");
+    expect(memSrc).toContain('if (reply === "ambiguous") return "continue"');
   });
 
   it("15: refresh B1/B2 engagement ordering unchanged", () => {

@@ -16,6 +16,8 @@ import {
 import * as durationMod from "@/lib/sol-goal-change-temporary-duration";
 
 const getActiveCommitment = vi.hoisted(() => vi.fn());
+const loadCommitmentById = vi.hoisted(() => vi.fn());
+const readActiveGoals = vi.hoisted(() => vi.fn());
 const recomputeV2CoachingMemory = vi.hoisted(() => vi.fn());
 const applyWave4SmsCommitmentPendingResolution = vi.hoisted(() => vi.fn());
 const bootstrapSmsPendingConfirmationFromInbound = vi.hoisted(() => vi.fn());
@@ -29,7 +31,12 @@ vi.mock("@/lib/supabase-server", () => ({
 
 vi.mock("@/lib/v2-commitment", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/v2-commitment")>();
-  return { ...actual, getActiveCommitment };
+  return { ...actual, getActiveCommitment, loadCommitmentById };
+});
+
+vi.mock("@/lib/v2-goal-operations", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/v2-goal-operations")>();
+  return { ...actual, readActiveGoals };
 });
 
 vi.mock("@/lib/v2-coaching-memory", () => ({
@@ -1481,12 +1488,34 @@ describe("Slice 7B correction — temporal binding + future-expiry gate", () => 
   });
 });
 
+function bindHoldingGoal(row: ActiveV2CommitmentRow) {
+  loadCommitmentById.mockImplementation(async () => ({ ok: true, commitment: row }));
+  readActiveGoals.mockImplementation(async () => ({
+    ok: true,
+    goals: [
+      {
+        id: row.id,
+        clerkUserId: row.clerk_user_id,
+        status: "active",
+        title: row.title,
+        behaviorStatement: row.behavior_statement,
+        cadenceKind: "daily",
+        createdAt: row.started_at ?? row.updated_at,
+        updatedAt: row.updated_at,
+        startedAt: row.started_at ?? row.updated_at,
+        endedAt: null,
+      },
+    ],
+  }));
+}
+
 describe("Slice 7B correction — exclusive temp awaiting_confirmation owner", () => {
   const base = commitment();
   const confirmRow = withPending(base, tempPayload());
 
   beforeEach(() => {
     getActiveCommitment.mockReset().mockResolvedValue(confirmRow);
+    bindHoldingGoal(confirmRow);
     recomputeV2CoachingMemory.mockReset().mockResolvedValue(undefined);
     mergeSmsPendingResolutionPayload.mockReset().mockResolvedValue({
       ok: true,
@@ -1535,7 +1564,7 @@ describe("Slice 7B correction — exclusive temp awaiting_confirmation owner", (
         temporary_expires_at: exp,
       })
     );
-    getActiveCommitment.mockResolvedValue(expired);
+    bindHoldingGoal(expired);
     const held = await runSolTemporaryOverlayHoldingForInbound({
       commitment: expired,
       nowMs: Date.parse(exp) + 1000,
@@ -1549,6 +1578,48 @@ describe("Slice 7B correction — exclusive temp awaiting_confirmation owner", (
       expect(merged.temporary_expires_at).toBeNull();
       expect(merged.candidate_behavior_statement).toBe(CANDIDATE);
     }
+  });
+
+  it("failed active-goal read does not keep the captured goal", async () => {
+    readActiveGoals.mockResolvedValue({ ok: false, error: "database_failure" });
+    await expect(
+      runSolTemporaryOverlayHoldingForInbound({
+        commitment: confirmRow,
+        nowMs: NOW.getTime(),
+      })
+    ).rejects.toThrow("active_goals_database_failure");
+    expect(mergeSmsPendingResolutionPayload).not.toHaveBeenCalled();
+  });
+
+  it("does not substitute another active goal", async () => {
+    readActiveGoals.mockResolvedValue({
+      ok: true,
+      goals: [
+        {
+          id: "other-goal",
+          clerkUserId: confirmRow.clerk_user_id,
+          status: "active",
+          title: "Other",
+          behaviorStatement: "Walk daily.",
+          cadenceKind: "daily",
+          createdAt: confirmRow.updated_at,
+          updatedAt: confirmRow.updated_at,
+          startedAt: confirmRow.updated_at,
+          endedAt: null,
+        },
+      ],
+    });
+    loadCommitmentById.mockResolvedValue({
+      ok: true,
+      commitment: { ...confirmRow, id: "other-goal", behavior_statement: "Walk daily." },
+    });
+    await expect(
+      runSolTemporaryOverlayHoldingForInbound({
+        commitment: confirmRow,
+        nowMs: NOW.getTime(),
+      })
+    ).rejects.toThrow("authorized_goal_not_active");
+    expect(mergeSmsPendingResolutionPayload).not.toHaveBeenCalled();
   });
 
   it("holding owner source does not parse confirmation English or leftover tighten", () => {

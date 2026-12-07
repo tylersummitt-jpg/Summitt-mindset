@@ -79,7 +79,10 @@ import {
 } from "@/lib/inbound-text-schedule";
 import { applyAcceptedGoalChange, capturePendingBinding } from "@/lib/inbound-sol-goal-apply";
 import { runSolGoalChangePendingOpenForInbound } from "@/lib/sol-goal-change-pending-open";
+import { runSolTemporaryOverlayConfirmForInbound } from "@/lib/sol-goal-change-temporary-confirm";
+import { isSolOwnedTemporaryAwaitingConfirmationPending } from "@/lib/sol-goal-change-temporary-pending";
 import { loadCommitmentById } from "@/lib/v2-commitment";
+import { getPendingResolutionOrNull } from "@/lib/v2-guided-resolution";
 import { getClerkPublicMetadata } from "@/lib/clerk-rest";
 import { runSolGoalChangeSemanticInterpreter } from "@/lib/sol-goal-change-semantic-interpreter";
 import {
@@ -145,6 +148,11 @@ export type InboundSolRelationshipTurnResult = {
   candidatePhotoTargetWinId: string | null;
   /** Validated coached goal the final SMS actually asks about. Null when it does not. */
   questionGoalId?: string | null;
+  /**
+   * Set when this turn asks about a temporary pending that has not yet been
+   * communicated. The send path records it only after provider acceptance.
+   */
+  temporaryConfirmationCommitmentId?: string | null;
   forensics: Record<string, unknown>;
 };
 
@@ -195,6 +203,75 @@ function photoCandidateWinId(winId: string | null): string | null {
 
 function skippedPersist(skipReason: InboundOutcomePersistSkipReason): InboundOutcomePersistResult {
   return { status: "skipped", skipReason };
+}
+
+async function continueExistingTemporaryConfirmation(args: {
+  clerkUserId: string;
+  commitment: ActiveV2CommitmentRow | null;
+  packet: InboundRelationshipPacket;
+  inboundRaw: string;
+  messageSid: string;
+  timezone?: string | null;
+  semantic: NonNullable<AcceptedCoachingDecision["goal_change"]>;
+  namedGoalId: string | null;
+}): Promise<{
+  authorization: SolGoalChangeConfirmationAuthorization;
+  recordPromptForCommitmentId: string | null;
+} | null> {
+  const named = args.namedGoalId?.trim() || null;
+  let host: ActiveV2CommitmentRow | null = null;
+  if (
+    args.commitment &&
+    isSolOwnedTemporaryAwaitingConfirmationPending(args.commitment) &&
+    (!named || named === args.commitment.id)
+  ) {
+    host = args.commitment;
+  } else {
+    const matches = args.packet.coached_goals.filter(
+      (goal) => goal.pending_goal_change?.operation === "temporary_adjustment"
+    );
+    const chosen = named
+      ? matches.find((goal) => goal.goal_id === named) ?? null
+      : matches.length === 1
+        ? matches[0] ?? null
+        : null;
+    if (!chosen) return null;
+    if (args.commitment?.id === chosen.goal_id) {
+      host = isSolOwnedTemporaryAwaitingConfirmationPending(args.commitment)
+        ? args.commitment
+        : null;
+    } else {
+      const loaded = await loadCommitmentById({
+        clerkUserId: args.clerkUserId,
+        commitmentId: chosen.goal_id,
+      });
+      if (!loaded.ok) throw new Error("goal_read_failed");
+      host =
+        loaded.commitment && isSolOwnedTemporaryAwaitingConfirmationPending(loaded.commitment)
+          ? loaded.commitment
+          : null;
+    }
+  }
+  if (!host) return null;
+  const confirm = await runSolTemporaryOverlayConfirmForInbound({
+    clerkUserId: args.clerkUserId,
+    commitment: host,
+    inboundRaw: args.inboundRaw,
+    messageSid: args.messageSid,
+    timezone: args.timezone,
+    semanticResult: args.semantic,
+  });
+  if (!confirm.handled) return null;
+  const payload = getPendingResolutionOrNull(confirm.commitment)?.payload;
+  const alreadyCommunicated =
+    payload?.source === "sms_inbound" && Boolean(payload.confirmation_prompt_sent_at?.trim());
+  const asking =
+    confirm.authorization.temporary_adjustment_confirmation_authorized === true &&
+    confirm.authorization.temporary_adjustment_apply_authorized !== true;
+  return {
+    authorization: confirm.authorization,
+    recordPromptForCommitmentId: asking && !alreadyCommunicated ? confirm.commitment.id : null,
+  };
 }
 
 export async function runInboundSolRelationshipTurn(args: {
@@ -523,6 +600,8 @@ export async function runInboundSolRelationshipTurn(args: {
 
   const commitment = args.commitment;
   let goalChangeAuthorization = args.goalChangeConfirmationAuthorization ?? null;
+  let temporaryConfirmationCommitmentId: string | null = null;
+  let stagedTemporaryPendingThisTurn = false;
   const relationshipBoundaryTurn = args.relationshipBoundaryTurn === true;
   if (relationshipBoundaryTurn) {
     baseForensics.inbound_sol_relationship_boundary = true;
@@ -697,13 +776,9 @@ export async function runInboundSolRelationshipTurn(args: {
                   overrideGatedNoWrite: false,
                 },
               });
-              const needsBlocker = eventType === "user_no" || eventType === "user_partial";
-              const effectsSucceeded =
-                effects.recomputed === true &&
-                (needsBlocker
-                  ? effects.blockerCaptureSet === eventType
-                  : effects.blockerCaptureSet == null);
-              if (!effectsSucceeded) throw new Error("outcome_side_effects_incomplete");
+              if (effects.recomputed !== true) {
+                throw new Error("outcome_side_effects_incomplete");
+              }
               decision = await commitDecision({
                 ...decision,
                 consequences_applied: [...applied, source.accomplishmentId],
@@ -856,6 +931,23 @@ export async function runInboundSolRelationshipTurn(args: {
           semanticResult: decision.goal_change,
         });
         goalChangeAuthorization = opened.authorization;
+        stagedTemporaryPendingThisTurn = opened.forensics.pending_write_applied === true;
+      }
+    }
+    if (!args.exclusiveLaneOwnsTurn && !stagedTemporaryPendingThisTurn) {
+      const continued = await continueExistingTemporaryConfirmation({
+        clerkUserId: args.clerkUserId,
+        commitment,
+        packet,
+        inboundRaw: args.latestInboundText,
+        messageSid: args.messageSid,
+        timezone: args.timezone,
+        semantic: decision.goal_change ?? emptySolGoalChangeSemanticResult(),
+        namedGoalId: decision.goal_change?.goal_change.goal_id ?? null,
+      });
+      if (continued) {
+        goalChangeAuthorization = continued.authorization;
+        temporaryConfirmationCommitmentId = continued.recordPromptForCommitmentId;
       }
     }
   }
@@ -1319,6 +1411,7 @@ export async function runInboundSolRelationshipTurn(args: {
     photoRequested: finalPhotoRequested,
     candidatePhotoTargetWinId,
     questionGoalId,
+    temporaryConfirmationCommitmentId,
     forensics: {
       ...baseForensics,
       photo_requested: finalPhotoRequested,

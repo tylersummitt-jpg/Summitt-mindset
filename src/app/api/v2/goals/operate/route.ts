@@ -1,6 +1,7 @@
 import { auth } from "@clerk/nextjs/server";
 import { NextResponse } from "next/server";
 import { isUnsafeSmsGoalCandidateText } from "@/lib/sms-inbound-safety";
+import { releaseObsoleteBlockerWindowForRefine } from "@/lib/v2-commitment";
 import {
   goalOperationRecordAccepted,
   runGoalOperation,
@@ -103,12 +104,17 @@ export async function POST(req: Request) {
     if (!UUID_RE.test(commitmentId) || !expectedUpdatedAt) {
       return NextResponse.json({ ok: false, error: "That goal could not be saved." }, { status: 400 });
     }
+    const refineVersion = await releaseObsoleteBlockerWindowForRefine({
+      clerkUserId: userId,
+      commitmentId,
+      expectedUpdatedAt,
+    });
     input = {
       kind: "refine",
       clerkUserId: userId,
       requestId,
       commitmentId,
-      expectedUpdatedAt,
+      expectedUpdatedAt: refineVersion,
       behaviorStatement,
     };
   } else if (

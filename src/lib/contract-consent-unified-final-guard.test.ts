@@ -349,9 +349,10 @@ describe("Phase 2.1g-B1 contract consent — engagement-on-no-send cleanup", () 
   it("18: memory/pending g-A behavior unchanged", () => {
     const memoryStart = src.indexOf("async function processV2MemoryConfirmationInbound");
     const memoryBlock = src.slice(memoryStart, src.indexOf("async function processV2SmsInboundPendingResolution"));
-    const ambNoSend = memoryBlock.indexOf("if (!sendAmb.ok)");
-    const ambBrace = memoryBlock.indexOf("}", ambNoSend);
-    expect(memoryBlock.slice(ambNoSend, ambBrace + 1)).not.toContain(
+    expect(memoryBlock).not.toContain("sendAmb");
+    const declineNoSend = memoryBlock.indexOf("if (!sendDecl.ok)");
+    const declineBrace = memoryBlock.indexOf("}", declineNoSend);
+    expect(memoryBlock.slice(declineNoSend, declineBrace + 1)).not.toContain(
       "recordV2SendTimeProfileInboundEngagement"
     );
     const pendingStart = src.indexOf("async function processV2SmsInboundPendingResolution");

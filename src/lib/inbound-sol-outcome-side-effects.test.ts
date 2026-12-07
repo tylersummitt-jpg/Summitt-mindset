@@ -30,7 +30,7 @@ describe("applySolInboundOutcomeSideEffects", () => {
     setBlockerCapturePending.mockResolvedValue(undefined);
   });
 
-  it("user_no inserted: recompute + blocker pending", async () => {
+  it("user_no inserted: recompute without arming a blocker window", async () => {
     const persistResult: InboundOutcomePersistResult = {
       status: "inserted",
       eventType: "user_no",
@@ -43,14 +43,14 @@ describe("applySolInboundOutcomeSideEffects", () => {
       persistResult,
     });
     expect(r.recomputed).toBe(true);
-    expect(r.blockerCaptureSet).toBe("user_no");
+    expect(r.blockerCaptureSet).toBeNull();
     expect(recomputeV2CoachingMemory).toHaveBeenCalledWith("c1", {
       reasonCode: "inbound_user_outcome",
     });
-    expect(setBlockerCapturePending).toHaveBeenCalledWith("c1", "user_no");
+    expect(setBlockerCapturePending).not.toHaveBeenCalled();
   });
 
-  it("user_partial duplicate: recompute + blocker pending", async () => {
+  it("user_partial duplicate: recompute without arming a blocker window", async () => {
     const persistResult: InboundOutcomePersistResult = {
       status: "duplicate",
       eventType: "user_partial",
@@ -62,8 +62,8 @@ describe("applySolInboundOutcomeSideEffects", () => {
       persistResult,
     });
     expect(r.recomputed).toBe(true);
-    expect(r.blockerCaptureSet).toBe("user_partial");
-    expect(setBlockerCapturePending).toHaveBeenCalledWith("c1", "user_partial");
+    expect(r.blockerCaptureSet).toBeNull();
+    expect(setBlockerCapturePending).not.toHaveBeenCalled();
   });
 
   it("user_yes: recompute, no blocker", async () => {

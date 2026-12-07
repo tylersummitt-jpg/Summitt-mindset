@@ -9,6 +9,10 @@ import { validateOnboardingIdentityAnchorInput } from "@/lib/v2-identity-anchor"
 import { persistWave11ConfirmedIdentityAnchorEdit } from "@/lib/v2-persist-identity-edit";
 import { buildProofMomentForMemoryUpdated, proofMomentPayloadFields } from "@/lib/v2-proof-moment";
 import { parseSmsConfirmation } from "@/lib/v2-sms-pending-resolution-complete";
+import {
+  isStrongV2YesNoOutcome,
+  type V2InboundEventType,
+} from "@/lib/v2-sms-accountability";
 
 export const WAVE11_MEMORY_CONFIRMATION_TTL_MS = 72 * 60 * 60 * 1000;
 
@@ -41,6 +45,22 @@ export function parseMemoryConfirmationReply(raw: string): "yes" | "no" | "ambig
     return "yes";
   }
   return parseSmsConfirmation(t);
+}
+
+/**
+ * Strong yes/no already bypasses this applier.
+ * Ambiguous text continues into ordinary coaching and does not resolve the candidate.
+ * Only a parser yes/no that is not a strong accountability yes/no applies or declines.
+ */
+export function legacyMemoryConfirmationAction(args: {
+  raw: string;
+  classificationEventType: V2InboundEventType;
+}): "bypass" | "continue" | "apply" | "decline" {
+  if (isStrongV2YesNoOutcome(args.classificationEventType)) return "bypass";
+  const reply = parseMemoryConfirmationReply(args.raw);
+  if (reply === "ambiguous") return "continue";
+  if (reply === "no") return "decline";
+  return "apply";
 }
 
 function wordCount(s: string): number {

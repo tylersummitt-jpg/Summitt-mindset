@@ -120,7 +120,7 @@ describe("inbound turn understanding route invariants", () => {
     expect(helperBlock).toContain("runPendingResolutionNoSendTruthPolicyIfConfigured");
     expect(src).toContain("memoryNoSendTruthPolicy?: MemoryConfirmationNoSendTruthPolicyContext");
 
-    expect(src).toContain('branch: "ambiguous"');
+    expect(src).not.toContain('branch: "ambiguous"');
     expect(src).toContain('branch: "decline"');
     expect(src).toContain('branch: "yes"');
 
@@ -145,16 +145,13 @@ describe("inbound turn understanding route invariants", () => {
     expect(src).toContain("brain_gate_skipped_turn_understanding_authoritative");
   });
 
-  it("N: Phase 2.2.0 blocker pending runs TU gate before processV2BlockerCapture", () => {
+  it("N: an existing blocker window is cleared and ordinary coaching continues", () => {
     const start = src.indexOf("if (isBlockerCapturePendingActive(c))");
     expect(start).toBeGreaterThan(0);
     const slice = src.slice(start, start + 5500);
     expect(slice).toContain("runBlockerPendingPreCaptureGate");
-    expect(slice).toContain("routeDecision.shouldRunProcessV2BlockerCapture");
-    const gateIdx = slice.indexOf("runBlockerPendingPreCaptureGate");
-    const captureIdx = slice.indexOf("processV2BlockerCapture");
-    expect(gateIdx).toBeGreaterThan(0);
-    expect(captureIdx).toBeGreaterThan(gateIdx);
+    expect(slice).toContain("clearBlockerCapturePending");
+    expect(slice).not.toContain("await processV2BlockerCapture");
     expect(slice).not.toContain("isStrongV2YesNoOutcome");
   });
 
@@ -164,18 +161,20 @@ describe("inbound turn understanding route invariants", () => {
     expect(src).toContain("blocker_tu_reused_in_normal_path");
   });
 
-  it("P: refresh/pending/contract/memory ordering unchanged after blocker branch", () => {
+  it("P: ordinary coaching reaches SOL without the legacy proposal-consent lane", () => {
     const blockerBranchEnd = src.indexOf("await clearStaleAdaptiveContractColumns");
-    const contractIdx = src.indexOf("if (await processV2ContractProposalConsent", blockerBranchEnd);
-    const normalIdx = src.indexOf("await processV2NormalInboundOutcome", contractIdx);
+    const refreshIdx = src.indexOf("if (await processV2CoachingRefreshInbound", blockerBranchEnd);
+    const memoryIdx = src.indexOf("if (await processV2MemoryConfirmationInbound", refreshIdx);
+    const normalIdx = src.indexOf("await processV2NormalInboundOutcome", memoryIdx);
     const normalStart = src.indexOf("async function processV2NormalInboundOutcome");
-    const pendingIdx = src.indexOf("await processV2SmsInboundPendingResolution", normalStart);
-    const solIdx = src.indexOf("await runInboundSolRelationshipTurn", pendingIdx);
+    const solIdx = src.indexOf("await runInboundSolRelationshipTurn", normalStart);
     expect(blockerBranchEnd).toBeGreaterThan(0);
-    expect(contractIdx).toBeGreaterThan(blockerBranchEnd);
-    expect(normalIdx).toBeGreaterThan(contractIdx);
-    expect(pendingIdx).toBeGreaterThan(normalStart);
-    expect(solIdx).toBeGreaterThan(pendingIdx);
+    expect(refreshIdx).toBeGreaterThan(blockerBranchEnd);
+    expect(memoryIdx).toBeGreaterThan(refreshIdx);
+    expect(normalIdx).toBeGreaterThan(memoryIdx);
+    expect(solIdx).toBeGreaterThan(normalStart);
+    expect(src).not.toContain("await processV2ContractProposalConsent");
+    expect(src).not.toContain("await handleAdaptiveProposalConsentAmbiguousInbound");
   });
 
   it("Q: Phase 2.2.1 defers non-blocker gate to transactional dispatch before normal", () => {
@@ -465,20 +464,21 @@ describe("Phase 2.1g-B2 normal coaching — engagement-on-no-send cleanup", () =
     expect(preFvg).toContain('reasonCode: "inbound_user_outcome"');
   });
 
-  it("21: setBlockerCapturePending unchanged before FVG", () => {
+  it("21: ordinary outcome tail recomputes without arming a blocker window", () => {
     const fvgIdx = normalBlock.indexOf("if (!finalVoiceGate.shouldSend)");
     const preFvg = normalBlock.slice(0, fvgIdx);
-    expect(preFvg).toContain("setBlockerCapturePending");
-    expect(preFvg).toContain("should_open_blocker_capture");
+    expect(preFvg).toContain("recomputeV2CoachingMemory");
+    expect(preFvg).not.toContain("setBlockerCapturePending");
   });
 
-  it("22: memory/pending g-A behavior unchanged", () => {
+  it("22: ambiguous memory input does not resolve the candidate", () => {
     const memoryStart = src.indexOf("async function processV2MemoryConfirmationInbound");
     const memoryBlock = src.slice(memoryStart, src.indexOf("async function processV2SmsInboundPendingResolution"));
-    const ambNoSend = memoryBlock.indexOf("if (!sendAmb.ok)");
-    expect(memoryBlock.slice(ambNoSend, memoryBlock.indexOf("}", ambNoSend) + 1)).not.toContain(
-      "recordV2SendTimeProfileInboundEngagement"
-    );
+    expect(memoryBlock).toContain("legacyMemoryConfirmationAction");
+    expect(memoryBlock).toContain('memoryAction === "bypass" || memoryAction === "continue"');
+    expect(memoryBlock).not.toContain("ambiguous_clarify");
+    expect(memoryBlock).not.toContain("sendAmb");
+    expect(memoryBlock).toContain("applyWave11ConfirmedProfileUpdates");
   });
 
   it("23: contract/blocker B1 behavior unchanged", () => {
@@ -624,8 +624,9 @@ describe("Phase 2.1g-B2.1 duplicate reply_ready engagement micro-gaps", () => {
     expect(src).toContain("if (visibleSent)");
     const memoryStart = src.indexOf("async function processV2MemoryConfirmationInbound");
     const memoryBlock = src.slice(memoryStart, src.indexOf("async function processV2SmsInboundPendingResolution"));
-    const ambNoSend = memoryBlock.indexOf("if (!sendAmb.ok)");
-    expect(memoryBlock.slice(ambNoSend, memoryBlock.indexOf("}", ambNoSend) + 1)).not.toContain(
+    expect(memoryBlock).not.toContain("sendAmb");
+    const declineNoSend = memoryBlock.indexOf("if (!sendDecl.ok)");
+    expect(memoryBlock.slice(declineNoSend, memoryBlock.indexOf("}", declineNoSend) + 1)).not.toContain(
       "recordV2SendTimeProfileInboundEngagement"
     );
     expect(src).not.toContain("persistCommitmentChangeHandoffLaneAndSend");
