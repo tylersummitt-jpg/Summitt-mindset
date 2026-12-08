@@ -27,6 +27,11 @@ import {
 } from "@/lib/morning-tto-relationship-packet";
 import { loadActiveFutureContext, type FutureContextView } from "@/lib/future-context";
 import type { LifetimeMemoryBoundaryState, LifetimeMemoryInterpreterView } from "@/lib/lifetime-memory";
+import {
+  omitExcludedInboundSourceRows,
+  omitExcludedThreadMessages,
+  readLifetimeSourceExclusions,
+} from "@/lib/lifetime-source-exclusions";
 import { getEffectiveCoachingAsk } from "@/lib/v2-adaptive-contract";
 import { buildAuthoritativeActiveOverlaySnapshot } from "@/lib/sol-goal-change-temporary-revert";
 import {
@@ -599,6 +604,7 @@ export async function loadInboundRelationshipPacket(args: {
     evidenceRows,
     winSource,
     coachRelationshipMemorySnapshot,
+    exclusions,
   ] = await Promise.all([
       supabaseServer
         .from("user_profiles")
@@ -623,6 +629,7 @@ export async function loadInboundRelationshipPacket(args: {
       fetchActiveDurableUserEvidenceRows(args.clerkUserId),
       fetchHistoricalWinEvidenceSource(args.clerkUserId),
       fetchCoachRelationshipMemorySnapshot(args.clerkUserId),
+      readLifetimeSourceExclusions(args.clerkUserId),
     ]);
 
   const identityRaw = trimOrNull(profile?.identity_anchor_text);
@@ -649,6 +656,11 @@ export async function loadInboundRelationshipPacket(args: {
     messageForLocalDate: local_date,
     options: { messageForLocalDate: local_date },
   });
+  const threadMessages = omitExcludedThreadMessages(exactThread.messages, exclusions, {
+    keepSourceIds: currentTurnMessageSids,
+  });
+  const visibleEvidence = omitExcludedInboundSourceRows(evidenceRows, exclusions);
+  const visibleWins = omitExcludedInboundSourceRows(winSource.wins, exclusions);
 
   let pending_media_context: InboundMmsD1PendingContext =
     EMPTY_INBOUND_MMS_D1_PENDING_CONTEXT;
@@ -824,7 +836,7 @@ export async function loadInboundRelationshipPacket(args: {
     coach_relationship_memory_items: coachRelationshipMemorySnapshot.items,
     historical_evidence: mergeHistoricalEvidenceChronologically(
       projectDurableUserEvidenceCarriers({
-        rows: evidenceRows,
+        rows: visibleEvidence,
         timezone: tz,
         survivingExactThreadMessageSids: exactThread.surviving_message_sids,
       }),
@@ -834,15 +846,16 @@ export async function loadInboundRelationshipPacket(args: {
           behavior_statement: contextGoal?.behavior_statement ?? "",
         },
         priorChapters: winSource.priors,
-        wins: winSource.wins,
+        wins: visibleWins,
         timezone: tz,
         survivingExactThreadMessageSids: exactThread.surviving_message_sids,
+        unlabeledChapterIds: winSource.unlabeledChapterIds,
       })
     ),
     exact_thread: {
       window_days: MORNING_TTO_THREAD_WINDOW_DAYS,
       max_messages: MORNING_TTO_THREAD_MAX_MESSAGES,
-      messages: exactThread.messages,
+      messages: threadMessages,
       omitted_older_turn_count: exactThread.omitted_older_turn_count,
     },
     text_schedule_now: await textScheduleNowForPacket({

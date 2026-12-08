@@ -358,6 +358,143 @@ describe("inbound relationship packet", () => {
     expect(buildRecentExactThread72h).toHaveBeenCalled();
   });
 
+  it("drops an excluded inbound source from the thread and durable evidence", async () => {
+    const previous = supabaseFrom.getMockImplementation();
+    supabaseFrom.mockImplementation((table: string) => {
+      if (table === "v2_member_memory_boundary") return thenable([]);
+      if (table === "v2_member_memory_boundary_source") {
+        return thenable([{ source_kind: "inbound", source_id: "SM_DROP" }]);
+      }
+      if (table === "v2_durable_user_evidence") {
+        return thenable([
+          {
+            id: "e-drop",
+            occurred_at: "2026-07-01T16:00:00.000Z",
+            source_message_sid: "SM_DROP",
+            exact_user_evidence: "Secret excluded fact",
+            created_at: "2026-07-01T16:00:01.000Z",
+          },
+          {
+            id: "e-keep",
+            occurred_at: "2026-07-02T16:00:00.000Z",
+            source_message_sid: "SM_KEEP_EVIDENCE",
+            exact_user_evidence: "Unrelated durable fact",
+            created_at: "2026-07-02T16:00:01.000Z",
+          },
+        ]);
+      }
+      return previous?.(table);
+    });
+    buildRecentExactThread72h.mockResolvedValue({
+      messages: [
+        threadMsg({
+          role: "user",
+          at: "2026-08-17T16:00:00.000Z",
+          message_sid: "SM_KEEP",
+          body: "Keep this sentence",
+        }),
+        threadMsg({
+          role: "user",
+          at: "2026-08-18T15:00:00.000Z",
+          message_sid: "SM_DROP",
+          body: "Drop this sentence",
+        }),
+      ],
+      window_hours: 21 * 24,
+      message_count: 2,
+      had_preview_messages: false,
+      had_system_no_send: false,
+    });
+    const loaded = await loadInboundRelationshipPacket({
+      clerkUserId: "user_1",
+      timezone: "America/Chicago",
+      commitment,
+      latestInboundText: "Need a 5 passenger SUV",
+      latestInboundMessageSid: "SMangel",
+      receivedAt: new Date("2026-08-18T16:30:00.000Z"),
+    });
+    expect(loaded.ok).toBe(true);
+    if (!loaded.ok) return;
+    const bodies = loaded.packet.exact_thread.messages.map((message) => message.body);
+    expect(bodies).toContain("Keep this sentence");
+    expect(bodies).not.toContain("Drop this sentence");
+    const evidence = JSON.stringify(loaded.packet.historical_evidence);
+    expect(evidence).toContain("Unrelated durable fact");
+    expect(evidence).not.toContain("Secret excluded fact");
+  });
+
+  it("keeps the current message and drops historical text when exclusions cannot be read", async () => {
+    const previous = supabaseFrom.getMockImplementation();
+    supabaseFrom.mockImplementation((table: string) => {
+      if (table === "user_profiles") {
+        return {
+          select: () => ({
+            eq: () => ({
+              maybeSingle: async () => ({
+                data: {
+                  preferred_name: "Angel",
+                  identity_anchor_text: "A steady father",
+                  identity_source: "user_edited",
+                },
+                error: null,
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === "v2_member_memory_boundary" || table === "v2_member_memory_boundary_source") {
+        return thenable(null, { message: "connection reset" });
+      }
+      if (table === "v2_durable_user_evidence") {
+        return thenable([
+          {
+            id: "e-secret",
+            occurred_at: "2026-07-01T16:00:00.000Z",
+            source_message_sid: "SM_SECRET",
+            exact_user_evidence: "Secret excluded fact",
+            created_at: "2026-07-01T16:00:01.000Z",
+          },
+        ]);
+      }
+      return previous?.(table);
+    });
+    buildRecentExactThread72h.mockResolvedValue({
+      messages: [
+        threadMsg({
+          role: "user",
+          at: "2026-08-17T16:00:00.000Z",
+          message_sid: "SM_SECRET",
+          body: "Secret history",
+        }),
+        threadMsg({
+          role: "user",
+          at: "2026-08-18T16:30:00.000Z",
+          message_sid: "SMangel",
+          body: "Need a 5 passenger SUV",
+        }),
+      ],
+      window_hours: 21 * 24,
+      message_count: 2,
+      had_preview_messages: false,
+      had_system_no_send: false,
+    });
+    const loaded = await loadInboundRelationshipPacket({
+      clerkUserId: "user_1",
+      timezone: "America/Chicago",
+      commitment,
+      latestInboundText: "Need a 5 passenger SUV",
+      latestInboundMessageSid: "SMangel",
+      receivedAt: new Date("2026-08-18T16:30:00.000Z"),
+    });
+    expect(loaded.ok).toBe(true);
+    if (!loaded.ok) return;
+    expect(loaded.packet.latest_inbound_text).toBe("Need a 5 passenger SUV");
+    expect(JSON.stringify(loaded.packet.exact_thread.messages)).not.toContain("Secret history");
+    expect(JSON.stringify(loaded.packet.historical_evidence)).not.toContain("Secret excluded fact");
+    expect(loaded.packet.preferred_name).toBe("Angel");
+    expect(loaded.packet.current_identity.text).toBe("A steady father");
+  });
+
   it("exposes member-local current_local_time from the inbound receive clock", async () => {
     const evening = await loadInboundRelationshipPacket({
       clerkUserId: "user_1",

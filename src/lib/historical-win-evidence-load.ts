@@ -27,7 +27,7 @@ const LIFE_IDENTITY_RELATIONSHIP_TYPES = new Set(["whole_life", "identity"]);
 const PRIOR_CLOSED_STATUS_SET = new Set<string>(PRIOR_CLOSED_COMMITMENT_STATUSES);
 
 const PRIOR_SELECT =
-  "id, behavior_statement, started_at, ended_at, status" as const;
+  "id, behavior_statement, started_at, ended_at, status, member_deleted_at" as const;
 const WIN_SELECT =
   "id, occurred_at, action_fact, supporting_quote, relationship_type, commitment_id, source_message_sid, sensitivity_caution" as const;
 
@@ -58,9 +58,11 @@ export type CurrentChapterForWinHistory = {
 export type HistoricalWinEvidenceSource = {
   priors: PriorClosedCommitmentRow[];
   wins: HistoricalWinRow[];
+  /** Closed goals the member deleted. Their active wins stay, without a then-standard label. */
+  unlabeledChapterIds: string[];
 };
 
-const EMPTY_SOURCE: HistoricalWinEvidenceSource = { priors: [], wins: [] };
+const EMPTY_SOURCE: HistoricalWinEvidenceSource = { priors: [], wins: [], unlabeledChapterIds: [] };
 
 function compareOccurredAtThenIdAsc(
   a: { occurred_at: string; id: string },
@@ -112,6 +114,7 @@ export function selectHistoricalWinCandidateRows(args: {
   currentChapterId: string | null;
   priorChapters: readonly PriorClosedCommitmentRow[];
   wins: readonly HistoricalWinRow[];
+  unlabeledChapterIds?: readonly string[];
 }): HistoricalWinRow[] {
   const chapterIds: string[] = [];
   const currentId = args.currentChapterId?.trim() || "";
@@ -137,9 +140,22 @@ export function selectHistoricalWinCandidateRows(args: {
       LIFE_IDENTITY_RELATIONSHIP_TYPES.has(row.relationship_type) && !selectedIds.has(row.id)
   );
   for (const row of uniqueBookends(lifePool)) {
+    if (selected.length >= HISTORICAL_WIN_CANDIDATE_MAX) break;
     if (selectedIds.has(row.id)) continue;
     selected.push(row);
     selectedIds.add(row.id);
+  }
+
+  for (const chapterId of args.unlabeledChapterIds ?? []) {
+    if (selected.length >= HISTORICAL_WIN_CANDIDATE_MAX) break;
+    if (!chapterId || chapterIds.includes(chapterId)) continue;
+    const chapterWins = args.wins.filter((row) => row.commitment_id === chapterId);
+    for (const row of uniqueBookends(chapterWins)) {
+      if (selected.length >= HISTORICAL_WIN_CANDIDATE_MAX) break;
+      if (selectedIds.has(row.id)) continue;
+      selected.push(row);
+      selectedIds.add(row.id);
+    }
   }
 
   return selected;
@@ -189,6 +205,7 @@ export function projectHistoricalWinEvidenceCarriers(args: {
   wins: readonly HistoricalWinRow[];
   timezone: string;
   survivingExactThreadMessageSids: Iterable<string>;
+  unlabeledChapterIds?: readonly string[];
 }): HistoricalEvidenceChronologyCarrier[] {
   const inThread = survivingMessageSidSet(args.survivingExactThreadMessageSids);
   const behaviorById = behaviorByChapterId({
@@ -199,6 +216,7 @@ export function projectHistoricalWinEvidenceCarriers(args: {
     currentChapterId: args.currentChapter?.id ?? null,
     priorChapters: args.priorChapters,
     wins: args.wins,
+    unlabeledChapterIds: args.unlabeledChapterIds,
   });
 
   const carriers: HistoricalEvidenceChronologyCarrier[] = [];
@@ -225,8 +243,15 @@ export function projectHistoricalWinEvidenceCarriers(args: {
   return carriers;
 }
 
+function memberDeletedAt(raw: unknown): boolean {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const value = (raw as { member_deleted_at?: unknown }).member_deleted_at;
+  return typeof value === "string" && value.trim().length > 0;
+}
+
 function parsePriorRow(raw: unknown): PriorClosedCommitmentRow | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (memberDeletedAt(raw)) return null;
   const r = raw as Record<string, unknown>;
   if (typeof r.id !== "string" || !r.id.trim()) return null;
   if (typeof r.status !== "string" || !PRIOR_CLOSED_STATUS_SET.has(r.status)) return null;
@@ -286,8 +311,7 @@ export async function fetchHistoricalWinEvidenceSource(
         .select(PRIOR_SELECT)
         .eq("clerk_user_id", clerk)
         .in("status", [...PRIOR_CLOSED_COMMITMENT_STATUSES])
-        .order("started_at", { ascending: false })
-        .limit(PRIOR_CLOSED_CHAPTER_LIMIT),
+        .order("started_at", { ascending: false }),
       supabaseServer
         .from("v2_win")
         .select(WIN_SELECT)
@@ -313,8 +337,17 @@ export async function fetchHistoricalWinEvidenceSource(
     }
 
     const priors: PriorClosedCommitmentRow[] = [];
+    const unlabeledChapterIds: string[] = [];
     if (Array.isArray(priorRes.data)) {
       for (const row of priorRes.data) {
+        if (memberDeletedAt(row)) {
+          const id =
+            row && typeof row === "object" && typeof (row as { id?: unknown }).id === "string"
+              ? (row as { id: string }).id.trim()
+              : "";
+          if (id) unlabeledChapterIds.push(id);
+          continue;
+        }
         const parsed = parsePriorRow(row);
         if (parsed) priors.push(parsed);
       }
@@ -328,7 +361,7 @@ export async function fetchHistoricalWinEvidenceSource(
       }
     }
 
-    return { priors, wins };
+    return { priors, wins, unlabeledChapterIds };
   } catch (err) {
     console.warn("[historical-win-evidence-load-failed]", {
       clerk_user_id: clerk,

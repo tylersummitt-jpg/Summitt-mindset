@@ -7,6 +7,7 @@
 import { createHash } from "node:crypto";
 import OpenAI from "openai";
 import { supabaseServer } from "@/lib/supabase-server";
+import { readLifetimeSourceExclusions } from "@/lib/lifetime-source-exclusions";
 
 export const LIFETIME_MEMORY_EMBEDDING_MODEL = "text-embedding-3-small" as const;
 export const LIFETIME_MEMORY_EMBEDDING_DIMENSIONS = 1536 as const;
@@ -75,14 +76,14 @@ future_context_id and future_context_version, when present, address the current 
 If an episode cannot be used without inventing a date, a quote, a feeling, or an outcome, leave it out.`;
 
 export const LIFETIME_MEMORY_WRITER_LAW = `LIFETIME MEMORY
-Standing relationship memory, durable evidence, historical victories, future context, the recent exact conversation, identity, and important people stay available under their own laws when lifetime_memory is absent or empty.
+Standing relationship memory, durable evidence, historical victories, future context, the recent exact conversation, identity, and important people stay available under their own laws when lifetime_memory is absent or empty and lifetime_boundary is absent.
 lifetime_memory, when present, is the historical evidence for this text. Use only those supplied turns. Do not mention a lifetime episode whose evidence_id is not in that object.
 Do not invent dates, quotations, experiences, feelings, or outcomes for a lifetime episode. Do not add an episode that was not supplied.
 A coach turn is prior Coach Pat wording, not a member fact. omitted counts mean unquoted neighbors, not quoted text. A newer supplied member turn is evidence you judge. It does not automatically erase the older wording.
 used_lifetime_evidence_ids lists the supplied evidence_id values whose episode this SMS actually uses. An empty array means this SMS does not use a lifetime episode. Do not list an id you did not use.
 A supplied memory is still optional. A direct answer or a live human situation comes first.
 If the Brief names a historical episode and lifetime_memory does not contain that episode, do not mention it and do not invent the missing evidence.
-When lifetime_boundary is present, it outranks the Brief's historical move. Do not use a lifetime episode in this SMS. If lifetime_boundary.persistence is failed, do not say the memory was deleted.`;
+When lifetime_boundary is present, it outranks the Brief's historical move. Do not use a lifetime episode, and do not restore a historical message, durable quote, or future plan that is absent from this packet. The current incoming member message remains available. If lifetime_boundary.persistence is failed, do not say the memory was deleted or that a restriction was saved.`;
 
 export const LIFETIME_MEMORY_BOUNDARY_LAW = `MEMORY BOUNDARY
 memory_boundary is null on ordinary turns.
@@ -310,22 +311,15 @@ export async function readMemoryBoundaryEpoch(clerkUserId: string, signal?: Abor
   };
 }
 
-async function excludedSourceIds(clerkUserId: string, signal?: AbortSignal): Promise<Set<string>> {
-  const { data, error } = await withSignal(
-    supabaseServer
-      .from("v2_member_memory_boundary_source")
-      .select("source_kind, source_id")
-      .eq("clerk_user_id", clerkUserId),
-    signal
-  );
-  if (error || !Array.isArray(data)) return new Set();
+async function excludedSourceIds(
+  clerkUserId: string
+): Promise<{ ok: true; ids: Set<string> } | { ok: false }> {
+  const exclusions = await readLifetimeSourceExclusions(clerkUserId);
+  if (exclusions.status !== "ready") return { ok: false };
   const ids = new Set<string>();
-  for (const row of data) {
-    const kind = row.source_kind === "outbound" ? "outbound" : row.source_kind === "inbound" ? "inbound" : null;
-    const sourceId = typeof row.source_id === "string" ? row.source_id : "";
-    if (kind && sourceId) ids.add(lifetimeEvidenceId(kind, sourceId));
-  }
-  return ids;
+  for (const sourceId of exclusions.inboundIds) ids.add(lifetimeEvidenceId("inbound", sourceId));
+  for (const sourceId of exclusions.outboundIds) ids.add(lifetimeEvidenceId("outbound", sourceId));
+  return { ok: true, ids };
 }
 
 function collectEvidenceIds(value: unknown, into: Set<string>): void {
@@ -786,10 +780,14 @@ export async function retrieveLifetimeMemory(args: {
   }
   try {
     const boundary = await readLifetimeBoundaryGate(clerk, signal);
-    if (!boundary.ok && !boundary.missing) {
+    if (!boundary.ok) {
       return {
         status: "failed",
-        diagnostics: { ...diagnostics, failure: "boundary_read_failed", latency_ms: Date.now() - started },
+        diagnostics: {
+          ...diagnostics,
+          failure: boundary.missing ? "boundary_unreadable" : "boundary_read_failed",
+          latency_ms: Date.now() - started,
+        },
         interpreter: null,
       };
     }
@@ -806,10 +804,18 @@ export async function retrieveLifetimeMemory(args: {
       };
     }
     const expired = () => signal.aborted || Date.now() - started > LIFETIME_MEMORY_RETRIEVAL_DEADLINE_MS;
-    const [excluded, discussed] = await Promise.all([
-      excludedSourceIds(clerk, signal),
+    const [excludedRead, discussed] = await Promise.all([
+      excludedSourceIds(clerk),
       recentDiscussedEvidenceIds(clerk, signal),
     ]);
+    if (!excludedRead.ok) {
+      return {
+        status: "failed",
+        diagnostics: { ...diagnostics, failure: "exclusion_read_failed", latency_ms: Date.now() - started },
+        interpreter: null,
+      };
+    }
+    const excluded = excludedRead.ids;
     for (const id of args.excludeEvidenceIds) excluded.add(id);
     const query = args.queryText.trim().slice(0, 1500);
     let promptTokens: number | null = null;
@@ -941,7 +947,7 @@ export async function retrieveLifetimeMemory(args: {
           (turn) => turn.source_id === evidenceId || !excluded.has(turn.source_id)
         ),
       };
-      const anchor = item.turns.find((turn) => turn.source_id === evidenceId) ?? item.turns.find((turn) => turn.speaker === "member");
+      const anchor = item.turns.find((turn) => turn.source_id === evidenceId);
       if (!anchor) continue;
       const alreadyVisible = (args.threadBodies ?? []).some((body) => {
         const text = body.trim();
@@ -994,7 +1000,7 @@ export async function retrieveLifetimeMemory(args: {
       if (episodes.length >= LIFETIME_MEMORY_MAX_EPISODES) break;
       if (expired()) break;
       const evidenceId = lifetimeEvidenceId("inbound", item.hit.source_id);
-      const anchor = item.turns.find((turn) => turn.source_id === evidenceId) ?? item.turns.find((turn) => turn.speaker === "member");
+      const anchor = item.turns.find((turn) => turn.source_id === evidenceId);
       if (!anchor) continue;
       let vector = item.hit.embedding;
       if (!vector) {
@@ -1245,11 +1251,14 @@ export async function readLifetimeBoundaryGate(
   return gate;
 }
 
-async function precedingCoachText(clerkUserId: string, beforeIso: string): Promise<string> {
+async function precedingCoachTurn(
+  clerkUserId: string,
+  beforeIso: string
+): Promise<{ sourceId: string; body: string } | { error: true } | null> {
   const [send, job] = await Promise.all([
     supabaseServer
       .from("sms_send_events")
-      .select("sms_body, created_at")
+      .select("message_sid, sms_body, created_at")
       .eq("clerk_user_id", clerkUserId)
       .eq("status", "sent")
       .lt("created_at", beforeIso)
@@ -1258,7 +1267,7 @@ async function precedingCoachText(clerkUserId: string, beforeIso: string): Promi
       .maybeSingle(),
     supabaseServer
       .from("sms_inbound_coach_jobs")
-      .select("reply_body, sent_at")
+      .select("outbound_message_sid, reply_body, sent_at")
       .eq("clerk_user_id", clerkUserId)
       .eq("status", "sent")
       .not("outbound_message_sid", "is", null)
@@ -1267,12 +1276,22 @@ async function precedingCoachText(clerkUserId: string, beforeIso: string): Promi
       .limit(1)
       .maybeSingle(),
   ]);
+  if (send.error || job.error) return { error: true };
   const sendAt = send.data?.created_at ? Date.parse(String(send.data.created_at)) : 0;
   const jobAt = job.data?.sent_at ? Date.parse(String(job.data.sent_at)) : 0;
   const sendBody = typeof send.data?.sms_body === "string" ? send.data.sms_body.trim() : "";
   const jobBody = typeof job.data?.reply_body === "string" ? job.data.reply_body.trim() : "";
-  const body = jobAt > sendAt ? jobBody : sendBody;
-  return body.slice(0, 480);
+  const useJob = jobAt > sendAt;
+  const body = (useJob ? jobBody : sendBody).slice(0, 480);
+  const sourceId = useJob
+    ? typeof job.data?.outbound_message_sid === "string"
+      ? job.data.outbound_message_sid.trim()
+      : ""
+    : typeof send.data?.message_sid === "string"
+      ? send.data.message_sid.trim()
+      : "";
+  if (!body || !sourceId) return null;
+  return { sourceId, body };
 }
 
 async function indexOneInbound(
@@ -1303,36 +1322,37 @@ async function indexOneInbound(
     .eq("source_kind", "inbound")
     .eq("source_id", sourceId)
     .maybeSingle();
-  if (exclusion.data?.source_id) {
-    const existing = await supabaseServer
-      .from("v2_member_memory_embedding")
+  if (exclusion.error) return "failed";
+  const storeExcluded = async (): Promise<"indexed" | "skipped" | "failed" | "blocked"> => {
+    const stored = await supabaseServer.rpc("v2_upsert_member_memory_embedding", {
+      p_clerk_user_id: clerkUserId,
+      p_source_id: sourceId,
+      p_occurred_at: occurredAt,
+      p_content_hash: sha256(body),
+      p_embedding_model: LIFETIME_MEMORY_EMBEDDING_MODEL,
+      p_embedding: vectorLiteral(new Array(1536).fill(0)),
+      p_status: "excluded",
+      p_eligibility: eligibility === "reviewed_historical" ? "reviewed_historical" : "incremental",
+      p_not_before: eligibility === "reviewed_historical" ? null : notBefore,
+    });
+    if (stored.error) return "failed";
+    return memberMemoryUpsertDisposition(typeof stored.data === "string" ? stored.data : null);
+  };
+  if (exclusion.data?.source_id) return storeExcluded();
+  const coach = await precedingCoachTurn(clerkUserId, occurredAt);
+  if (coach && "error" in coach) return "failed";
+  if (coach?.sourceId) {
+    const outbound = await supabaseServer
+      .from("v2_member_memory_boundary_source")
       .select("source_id")
       .eq("clerk_user_id", clerkUserId)
-      .eq("source_kind", "inbound")
-      .eq("source_id", sourceId)
+      .eq("source_kind", "outbound")
+      .eq("source_id", coach.sourceId)
       .maybeSingle();
-    if (existing.data?.source_id) {
-      await supabaseServer
-        .from("v2_member_memory_embedding")
-        .update({ status: "excluded", updated_at: new Date().toISOString() })
-        .eq("clerk_user_id", clerkUserId)
-        .eq("source_kind", "inbound")
-        .eq("source_id", sourceId);
-    } else {
-      await supabaseServer.rpc("v2_upsert_member_memory_embedding", {
-        p_clerk_user_id: clerkUserId,
-        p_source_id: sourceId,
-        p_occurred_at: occurredAt,
-        p_content_hash: sha256(body),
-        p_embedding_model: LIFETIME_MEMORY_EMBEDDING_MODEL,
-        p_embedding: vectorLiteral(new Array(1536).fill(0)),
-        p_status: "excluded",
-      });
-    }
-    return "skipped";
+    if (outbound.error) return "failed";
+    if (outbound.data?.source_id) return storeExcluded();
   }
-  const coach = await precedingCoachText(clerkUserId, occurredAt);
-  const embedInput = coach ? `coach: ${coach}\nmember: ${body}` : `member: ${body}`;
+  const embedInput = coach ? `coach: ${coach.body}\nmember: ${body}` : `member: ${body}`;
   const contentHash = sha256(embedInput);
   const existing = await supabaseServer
     .from("v2_member_memory_embedding")
@@ -1341,6 +1361,7 @@ async function indexOneInbound(
     .eq("source_kind", "inbound")
     .eq("source_id", sourceId)
     .maybeSingle();
+  if (existing.error) return "failed";
   if (existing.data?.status === "excluded") return "skipped";
   if (existing.data?.content_hash === contentHash && existing.data.status === "active") return "indexed";
   const embedded = await embedTexts([embedInput]);
@@ -1365,7 +1386,7 @@ export function memberMemoryUpsertDisposition(
   data: string | null
 ): "indexed" | "skipped" | "blocked" | "failed" {
   if (data === "blocked") return "blocked";
-  if (data === "not_eligible" || data === "excluded") return "skipped";
+  if (data === "not_eligible" || data === "excluded" || data === "missing") return "skipped";
   return data === "indexed" ? "indexed" : "failed";
 }
 

@@ -46,6 +46,12 @@ import {
 } from "@/lib/historical-win-evidence-load";
 import { fetchCoachRelationshipMemory } from "@/lib/coach-relationship-memory-load";
 import type { LifetimeMemoryBoundaryState, LifetimeMemoryInterpreterView } from "@/lib/lifetime-memory";
+import {
+  omitExcludedAnsweredLinks,
+  omitExcludedInboundSourceRows,
+  omitExcludedThreadMessages,
+  readLifetimeSourceExclusions,
+} from "@/lib/lifetime-source-exclusions";
 
 /** Intended SMS daypart for shared Sol coaching (Morning wrappers always pass "morning"). */
 export type TtoMessageDaypart = "morning" | "evening";
@@ -1044,6 +1050,7 @@ export async function loadMorningRelationshipPacket(args: {
     evidenceRows,
     winSource,
     coachRelationshipMemory,
+    exclusions,
   ] = await Promise.all([
       supabaseServer
         .from("user_profiles")
@@ -1068,11 +1075,16 @@ export async function loadMorningRelationshipPacket(args: {
       fetchActiveDurableUserEvidenceRows(args.clerkUserId),
       fetchHistoricalWinEvidenceSource(args.clerkUserId),
       fetchCoachRelationshipMemory(args.clerkUserId),
+      readLifetimeSourceExclusions(args.clerkUserId),
     ]);
 
   if (exactThread.retrieval_incomplete) {
     return { ok: false, error: "conversation_retrieval_incomplete" };
   }
+  const threadMessages = omitExcludedThreadMessages(exactThread.messages, exclusions);
+  const answeredLinks = omitExcludedAnsweredLinks(exactThread.answered_user_message_links, exclusions);
+  const visibleEvidence = omitExcludedInboundSourceRows(evidenceRows, exclusions);
+  const visibleWins = omitExcludedInboundSourceRows(winSource.wins, exclusions);
 
   const identityRaw = trimOrNull(profile?.identity_anchor_text);
   const identitySource =
@@ -1128,7 +1140,7 @@ export async function loadMorningRelationshipPacket(args: {
     coach_relationship_memory: coachRelationshipMemory,
     historical_evidence: mergeHistoricalEvidenceChronologically(
       projectDurableUserEvidenceCarriers({
-        rows: evidenceRows,
+        rows: visibleEvidence,
         timezone: tz,
         survivingExactThreadMessageSids: exactThread.surviving_message_sids,
       }),
@@ -1138,18 +1150,19 @@ export async function loadMorningRelationshipPacket(args: {
           behavior_statement: soleGoal?.statement ?? "",
         },
         priorChapters: winSource.priors,
-        wins: winSource.wins,
+        wins: visibleWins,
         timezone: tz,
         survivingExactThreadMessageSids: exactThread.surviving_message_sids,
+        unlabeledChapterIds: winSource.unlabeledChapterIds,
       })
     ),
     exact_thread: {
       window_days: exactThread.window_days,
       max_messages: exactThread.max_messages,
-      messages: exactThread.messages,
+      messages: threadMessages,
       omitted_older_turn_count: exactThread.omitted_older_turn_count,
     },
-    answered_user_message_links: exactThread.answered_user_message_links,
+    answered_user_message_links: answeredLinks,
   };
 
   return {

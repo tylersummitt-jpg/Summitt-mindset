@@ -402,11 +402,18 @@ function brief(
 
 describe("runInboundSolRelationshipTurn", () => {
   let loadedPacketLatestInboundText = "Got the whole thing finished before lunch.";
-  let loadedPacketExactThreadMessages: Array<{ sender: string; body: string }> = [];
+  let loadedPacketExactThreadMessages: Array<{ sender: string; body: string; source_id?: string }> = [];
+  let loadedPacketHistoricalEvidence: Array<{
+    source: string;
+    occurred_at: string;
+    evidence: string;
+    user_quote?: string;
+  }> = [];
 
   beforeEach(() => {
     loadedPacketLatestInboundText = "Got the whole thing finished before lunch.";
     loadedPacketExactThreadMessages = [];
+    loadedPacketHistoricalEvidence = [];
     persistSolInboundUserEvidence.mockReset();
     persistSolInboundUserEvidence.mockResolvedValue({ status: "none", reason: "null_capture" });
     persistSolCoachRelationshipMemory.mockReset();
@@ -500,7 +507,7 @@ describe("runInboundSolRelationshipTurn", () => {
           candidate: null,
           recent_wins: [],
         },
-        historical_evidence: [],
+        historical_evidence: loadedPacketHistoricalEvidence,
         coach_relationship_memory: null,
         coach_relationship_memory_items: [],
         exact_thread: {
@@ -582,6 +589,132 @@ describe("runInboundSolRelationshipTurn", () => {
     });
     expect(setBlockerCapturePending).not.toHaveBeenCalled();
     expect(scheduleC1IfWinsDurable).not.toHaveBeenCalled();
+  });
+
+  it("removes a newly excluded source from the writer packet after the restriction is saved", async () => {
+    loadedPacketLatestInboundText = "Please don't remember the lake house.";
+    loadedPacketExactThreadMessages = [
+      { sender: "user", source_id: "SM_OLD", body: "We talked about the lake house." },
+      { sender: "user", source_id: "SMfin", body: "Please don't remember the lake house." },
+    ];
+    loadedPacketHistoricalEvidence = [
+      {
+        source: "user_message",
+        occurred_at: "2026-07-01",
+        evidence: "We talked about the lake house.",
+        user_quote: "We talked about the lake house.",
+      },
+      { source: "v2_win", occurred_at: "2026-04-01", evidence: "Kept the writing hour" },
+    ];
+    const saved: Array<Record<string, unknown>> = [];
+    const fromFn = supabaseServer.from as unknown as {
+      mockImplementation: (impl: () => unknown) => void;
+    };
+    fromFn.mockImplementation(() => {
+      const builder = {
+        select: () => builder,
+        update: (payload: Record<string, unknown>) => {
+          saved.push(payload);
+          return builder;
+        },
+        eq: () => builder,
+        is: () => builder,
+        or: () => builder,
+        order: () => builder,
+        range: () => builder,
+        maybeSingle: async () => ({
+          data: { message_sid: "SMfin", accepted_coaching_decision: null },
+          error: null,
+        }),
+        then: (resolve: (value: { data: null; error: null }) => void) =>
+          resolve({ data: null, error: null }),
+      };
+      return builder;
+    });
+    const rpcFn = supabaseServer.rpc as unknown as {
+      mockImplementation: (impl: (fn: string) => Promise<unknown>) => void;
+    };
+    rpcFn.mockImplementation(async (fn: string) => {
+      if (fn === "v2_persist_member_memory_boundary") return { data: "applied", error: null };
+      return { data: false, error: null };
+    });
+    runInboundSolBriefInterpreter.mockResolvedValue({
+      ok: true,
+      brief: brief({
+        accomplishments: [],
+        memory_boundary: {
+          action: "do_not_remember",
+          source_ids: ["inbound:SM_OLD"],
+          withhold_historical_retrieval: false,
+        },
+      }),
+      capture: { retry_occurred: false },
+    });
+    writeInboundSolBody.mockResolvedValue({
+      ok: true,
+      body: "I won't bring the lake house back up.",
+      capture: { retry_occurred: false },
+      used_lifetime_evidence_ids: [],
+    });
+
+    const result = await runInboundSolRelationshipTurn({
+      clerkUserId: "user_1",
+      timezone: "America/Chicago",
+      commitment,
+      latestInboundText: "Please don't remember the lake house.",
+      messageSid: "SMfin",
+      recentEventsNewestFirst: [],
+      gatedDecision: defaultGatedDecision("user_no", "test"),
+      classifierEventType: "user_no",
+      classifierNormalizedHint: null,
+      exclusiveLaneOwnsTurn: false,
+      pendingConfirmationConflict: false,
+    });
+
+    expect(result.shouldSend).toBe(true);
+    const writerPacket = writeInboundSolBody.mock.calls[0]?.[0]?.packet;
+    expect(writerPacket.latest_inbound_text).toBe("Please don't remember the lake house.");
+    expect(JSON.stringify(writerPacket.exact_thread.messages)).not.toContain("We talked about the lake house.");
+    expect(JSON.stringify(writerPacket.exact_thread.messages)).toContain("Please don't remember the lake house.");
+    expect(JSON.stringify(writerPacket.historical_evidence)).not.toContain("We talked about the lake house.");
+    expect(JSON.stringify(writerPacket.historical_evidence)).toContain("Kept the writing hour");
+    expect(writerPacket.lifetime_boundary).toEqual({ persistence: "applied" });
+    expect(writerPacket.coached_goals[0]?.statement).toBe("Lift 30 minutes");
+    const stored = saved.at(-1)?.accepted_coaching_decision as {
+      outbound_reply?: { boundary_acknowledgement?: boolean };
+    };
+    expect(stored.outbound_reply?.boundary_acknowledgement).toBe(true);
+
+    saved.length = 0;
+    rpcFn.mockImplementation(async (fn: string) => {
+      if (fn === "v2_persist_member_memory_boundary") {
+        return { data: null, error: { message: "connection reset" } };
+      }
+      return { data: false, error: null };
+    });
+    writeInboundSolBody.mockClear();
+    const failed = await runInboundSolRelationshipTurn({
+      clerkUserId: "user_1",
+      timezone: "America/Chicago",
+      commitment,
+      latestInboundText: "Please don't remember the lake house.",
+      messageSid: "SMfin",
+      recentEventsNewestFirst: [],
+      gatedDecision: defaultGatedDecision("user_no", "test"),
+      classifierEventType: "user_no",
+      classifierNormalizedHint: null,
+      exclusiveLaneOwnsTurn: false,
+      pendingConfirmationConflict: false,
+    });
+    expect(failed.shouldSend).toBe(true);
+    const failedPacket = writeInboundSolBody.mock.calls[0]?.[0]?.packet;
+    expect(failedPacket.latest_inbound_text).toBe("Please don't remember the lake house.");
+    expect(JSON.stringify(failedPacket.exact_thread.messages)).not.toContain("We talked about the lake house.");
+    expect(failedPacket.lifetime_boundary).toEqual({ persistence: "failed" });
+    const failedStored = saved.at(-1)?.accepted_coaching_decision as {
+      outbound_reply?: { boundary_acknowledgement?: boolean };
+    };
+    expect(failedStored.outbound_reply?.boundary_acknowledgement).toBeUndefined();
   });
 
   it("passes display-only trophy overlays after user_yes without a second persist path", async () => {

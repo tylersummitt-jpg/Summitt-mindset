@@ -31,6 +31,7 @@ describe("lifetime embedding failure classification", () => {
 describe("member memory upsert disposition", () => {
   it("does not count an excluded row as an active index", () => {
     expect(memberMemoryUpsertDisposition("excluded")).toBe("skipped");
+    expect(memberMemoryUpsertDisposition("missing")).toBe("skipped");
     expect(memberMemoryUpsertDisposition("not_eligible")).toBe("skipped");
     expect(memberMemoryUpsertDisposition("indexed")).toBe("indexed");
     expect(memberMemoryUpsertDisposition("blocked")).toBe("blocked");

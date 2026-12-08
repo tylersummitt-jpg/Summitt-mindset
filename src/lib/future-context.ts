@@ -6,6 +6,7 @@
 
 import { createHash } from "node:crypto";
 import { supabaseServer } from "@/lib/supabase-server";
+import { lifetimeSourceBlocked, readLifetimeSourceExclusions } from "@/lib/lifetime-source-exclusions";
 import { getDateKeyInTimezone } from "@/lib/timezone";
 import { wholeCalendarDaysBetweenDayKeys } from "@/lib/v2-cadence";
 
@@ -436,6 +437,7 @@ type StoredFutureRow = {
   local_date_end: string | null;
   goal_id: string | null;
   learned_at: string;
+  source_message_sid?: string | null;
 };
 
 function dateOnly(value: unknown): string | null {
@@ -484,13 +486,14 @@ export async function loadActiveFutureContext(args: {
   if (!clerk || !isRealCalendarDate(args.asOfLocalDate)) {
     return { ok: false, error: "database_failure" };
   }
+  const exclusions = await readLifetimeSourceExclusions(clerk);
   const rows: unknown[] = [];
   const pageSize = 1000;
   for (let from = 0; ; from += pageSize) {
     const { data, error } = await supabaseServer
       .from("v2_future_context")
       .select(
-        "context_id, version, meaning, timing_note, timing_precision, local_date, local_date_end, goal_id, learned_at"
+        "context_id, version, meaning, timing_note, timing_precision, local_date, local_date_end, goal_id, learned_at, source_message_sid"
       )
       .eq("clerk_user_id", clerk)
       .eq("status", "active")
@@ -504,6 +507,9 @@ export async function loadActiveFutureContext(args: {
   const items: FutureContextItem[] = [];
   for (const raw of rows) {
     const row = raw as StoredFutureRow;
+    const sourceSid = typeof row.source_message_sid === "string" ? row.source_message_sid.trim() : "";
+    if (exclusions.status !== "ready") continue;
+    if (sourceSid && lifetimeSourceBlocked(exclusions, "inbound", sourceSid)) continue;
     const contextId = typeof row.context_id === "string" ? row.context_id.trim().toLowerCase() : "";
     const meaning = cleanText(row.meaning, FUTURE_CONTEXT_MEANING_MAX);
     const precision = row.timing_precision;

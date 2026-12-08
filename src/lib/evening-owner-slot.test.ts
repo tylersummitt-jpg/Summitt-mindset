@@ -251,6 +251,59 @@ describe("evening owner versus evening_checkin slot", () => {
       machineNoSendReason: null,
       metadata: authorizedMetadata(),
     })).toEqual({ action: "send", body: "Cari text" });
+    const emptyLifetimeEvidence = {
+      ...authorizedMetadata(),
+      input_evidence: {
+        ...authorizedMetadata().input_evidence,
+        considered_source_ids: ["SM_SECRET"],
+        memory_boundary_epoch: 0,
+      },
+    };
+    expect(scheduledDailyBodyAuthorization({
+      ...shared,
+      occurrenceState: "generated",
+      draft: machineDraft,
+      machineShouldSend: true,
+      machineNoSendReason: null,
+      metadata: emptyLifetimeEvidence,
+      memoryBoundaryEpoch: 1,
+    })).toEqual({ action: "hold", reason: "memory_boundary_changed" });
+    expect(scheduledDailyBodyAuthorization({
+      ...shared,
+      occurrenceState: "generated",
+      draft: machineDraft,
+      machineShouldSend: true,
+      machineNoSendReason: null,
+      metadata: emptyLifetimeEvidence,
+      exclusionReadFailed: true,
+    })).toEqual({ action: "hold", reason: "memory_boundary_unresolved" });
+    expect(scheduledDailyBodyAuthorization({
+      ...shared,
+      occurrenceState: "generated",
+      draft: machineDraft,
+      machineShouldSend: true,
+      machineNoSendReason: null,
+      metadata: emptyLifetimeEvidence,
+      memoryBoundaryReadFailed: true,
+    })).toEqual({ action: "hold", reason: "memory_boundary_unresolved" });
+    expect(scheduledDailyBodyAuthorization({
+      ...shared,
+      occurrenceState: "generated",
+      draft: machineDraft,
+      machineShouldSend: true,
+      machineNoSendReason: null,
+      metadata: authorizedMetadata(),
+      restrictedDraftSource: true,
+    })).toEqual({ action: "hold", reason: "memory_boundary_changed" });
+    expect(scheduledDailyBodyAuthorization({
+      ...shared,
+      occurrenceState: "generated",
+      draft: { ...machineDraft, editedByTyler: true, bodySource: "tyler_edit" },
+      machineShouldSend: true,
+      machineNoSendReason: null,
+      metadata: authorizedMetadata(),
+      restrictedDraftSource: true,
+    })).toEqual({ action: "hold", reason: "tyler_memory_boundary_conflict" });
     const failedBody = {
       ...authorizedMetadata(),
       reconsideration_failure_evidence: {

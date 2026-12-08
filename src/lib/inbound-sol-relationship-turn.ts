@@ -24,7 +24,8 @@ import {
   compactInboundSolBriefForTelemetry,
   type InboundCoachingBriefV1,
 } from "@/lib/inbound-sol-coaching-brief";
-import { persistFutureContextChanges } from "@/lib/future-context";
+import { loadActiveFutureContext, persistFutureContextChanges, presentFutureContext } from "@/lib/future-context";
+import { withoutNamedExactSources } from "@/lib/lifetime-source-exclusions";
 import {
   allowedLifetimeEvidenceIds,
   persistMemoryBoundary,
@@ -455,7 +456,7 @@ export async function runInboundSolRelationshipTurn(args: {
       packet = {
         ...packet,
         lifetime_memory: null,
-        lifetime_boundary: { persistence: boundaryNow.withhold || deletionBlocked ? "applied" : "failed" },
+        lifetime_boundary: { persistence: boundaryNow.withhold ? "applied" : "failed" },
       };
     } else if (!deletionBlocked && boundaryNow.ok && !boundaryNow.withhold) {
       packet = { ...packet, lifetime_memory: decision.lifetime_evidence_snapshot };
@@ -1131,34 +1132,6 @@ export async function runInboundSolRelationshipTurn(args: {
   }
 
   let patSourceEvidence: PatSourceEvidencePacketV1 | null = null;
-  if (brief.inbound.requires_pat_personal_knowledge === "yes") {
-    const evidence = await getPatEvidenceForSms({
-      query: buildPatSmsRetrievalQuery({
-        latestInboundText: packet.latest_inbound_text,
-        directQuestionOrNeed: brief.human_situation.direct_question_or_need,
-        exactThreadMessages: packet.exact_thread.messages,
-      }),
-    });
-    patSourceEvidence = evidence.packet;
-    Object.assign(baseForensics, evidence.forensics);
-    if (
-      patSourceEvidence.retrieval_status === "empty" ||
-      patSourceEvidence.retrieval_status === "error"
-    ) {
-      return noSend("manual_pat_answer_needed", {
-        packet,
-        brief,
-        persistResult,
-        winResult,
-        forensics: {
-          ...baseForensics,
-          inbound_sol_needs_manual_pat_answer: true,
-        },
-      });
-    }
-  } else {
-    Object.assign(baseForensics, skippedPatSourceEvidenceForensics());
-  }
 
   const singleFreshWinId =
     freshGoalWinId && freshLifeWinId ? null : freshGoalWinId ?? freshLifeWinId;
@@ -1236,9 +1209,9 @@ export async function runInboundSolRelationshipTurn(args: {
         : null,
     });
     baseForensics.lifetime_memory_boundary_status = boundary;
-    if (boundary === "account_deletion_blocked" || boundary === "applied") {
+    if (boundary === "applied") {
       packet = { ...packet, lifetime_memory: null, lifetime_boundary: { persistence: "applied" } };
-    } else if (brief.inbound.memory_boundary) {
+    } else if (brief.inbound.memory_boundary || boundary === "account_deletion_blocked") {
       packet = { ...packet, lifetime_memory: null, lifetime_boundary: { persistence: "failed" } };
     } else {
       packet = { ...packet, lifetime_memory: selectedLifetime };
@@ -1248,6 +1221,66 @@ export async function runInboundSolRelationshipTurn(args: {
     packet = brief.inbound.memory_boundary
       ? { ...packet, lifetime_memory: null, lifetime_boundary: { persistence: "failed" } }
       : { ...packet, lifetime_memory: selectedLifetime };
+  }
+
+  if (brief.inbound.memory_boundary) {
+    const stripped = withoutNamedExactSources({
+      messages: packet.exact_thread.messages,
+      historicalEvidence: packet.historical_evidence,
+      episodes: decision.lifetime_evidence_snapshot?.episodes,
+      sourceIds: brief.inbound.memory_boundary.source_ids,
+      keepSourceIds: [packet.latest_inbound_message_sid, args.messageSid],
+    });
+    packet = {
+      ...packet,
+      exact_thread: { ...packet.exact_thread, messages: stripped.messages },
+      historical_evidence: stripped.historicalEvidence,
+    };
+    if (packet.lifetime_boundary?.persistence === "applied") {
+      const emptyFuture = presentFutureContext([], packet.message_for.local_date, "reactive");
+      let futureView = emptyFuture;
+      try {
+        const future = await loadActiveFutureContext({
+          clerkUserId: args.clerkUserId,
+          asOfLocalDate: packet.message_for.local_date,
+          timezone: packet.message_for.timezone,
+          presentation: "reactive",
+        });
+        futureView = future.ok ? future.view : emptyFuture;
+      } catch {
+        futureView = emptyFuture;
+      }
+      packet = { ...packet, future_context: futureView };
+    }
+  }
+
+  if (brief.inbound.requires_pat_personal_knowledge === "yes") {
+    const evidence = await getPatEvidenceForSms({
+      query: buildPatSmsRetrievalQuery({
+        latestInboundText: packet.latest_inbound_text,
+        directQuestionOrNeed: brief.human_situation.direct_question_or_need,
+        exactThreadMessages: packet.exact_thread.messages,
+      }),
+    });
+    patSourceEvidence = evidence.packet;
+    Object.assign(baseForensics, evidence.forensics);
+    if (
+      patSourceEvidence.retrieval_status === "empty" ||
+      patSourceEvidence.retrieval_status === "error"
+    ) {
+      return noSend("manual_pat_answer_needed", {
+        packet,
+        brief,
+        persistResult,
+        winResult,
+        forensics: {
+          ...baseForensics,
+          inbound_sol_needs_manual_pat_answer: true,
+        },
+      });
+    }
+  } else {
+    Object.assign(baseForensics, skippedPatSourceEvidenceForensics());
   }
 
   const requestedLifetimeIds = brief.lifetime_evidence_ids ?? [];
@@ -1395,7 +1428,7 @@ export async function runInboundSolRelationshipTurn(args: {
       ...(bodyUnchanged && !packet.lifetime_boundary && usedLifetimeEvidenceIds.length > 0
         ? { lifetime_evidence_ids: usedLifetimeEvidenceIds }
         : {}),
-      ...(packet.lifetime_boundary && usedLifetimeEvidenceIds.length === 0
+      ...(packet.lifetime_boundary?.persistence === "applied" && usedLifetimeEvidenceIds.length === 0
         ? { boundary_acknowledgement: true as const }
         : {}),
     },

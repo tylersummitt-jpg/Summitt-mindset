@@ -37,6 +37,10 @@ import {
 import { classifyTwilioSendFailure, isTwilioReady, sendSMS } from "@/lib/twilio";
 import { recordedInstantsMatch, successfulConsiderationEvidence } from "@/lib/tyler-text-overview-generate";
 import { acceptedSendLifetimeEvidencePatch, readLifetimeBoundaryGate } from "@/lib/lifetime-memory";
+import {
+  draftRecordsRestrictedSource,
+  readLifetimeSourceExclusions,
+} from "@/lib/lifetime-source-exclusions";
 import { isAccountDeletionOutboundSmsError } from "@/lib/account-deletion/deletion-guards";
 import { runMorningTtoPostSendBookkeeping } from "@/lib/morning-tto-post-send-bookkeeping";
 import { upsertCommitmentSmsThreadMemoryFromOutbound } from "@/lib/v2-commitment-sms-thread-memory";
@@ -2006,10 +2010,16 @@ async function prepareScheduledDailyDelivery(args: {
         })
       : "not_sunday";
   const boundaryAtSend = await readLifetimeBoundaryGate(clerkUserId);
+  const sourceExclusions = await readLifetimeSourceExclusions(clerkUserId);
   const decision = scheduledDailyBodyAuthorization({
     memoryBoundaryEpoch: boundaryAtSend.ok && !boundaryAtSend.missing ? boundaryAtSend.epoch : undefined,
-    memoryBoundaryReadFailed: !boundaryAtSend.ok && !boundaryAtSend.missing,
+    memoryBoundaryReadFailed: !boundaryAtSend.ok || boundaryAtSend.missing,
     memoryBoundaryPending: boundaryAtSend.pending,
+    restrictedDraftSource: draftRecordsRestrictedSource({
+      metadata: metadata && typeof metadata === "object" ? (metadata as Record<string, unknown>) : null,
+      exclusions: sourceExclusions,
+    }),
+    exclusionReadFailed: sourceExclusions.status !== "ready",
     now: authorizationNow,
     live: resolved,
     occurrenceState: occurrence?.state ?? null,

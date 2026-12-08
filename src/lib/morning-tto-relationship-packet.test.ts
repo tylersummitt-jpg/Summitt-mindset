@@ -81,6 +81,9 @@ function setupPacketSupabase(args: {
   priorCommitmentRows?: unknown[];
   winError?: { message: string } | null;
   memoryRows?: unknown[] | unknown | null;
+  boundarySourceRows?: unknown[];
+  boundaryReadError?: { message: string } | null;
+  futureRows?: unknown[];
 }) {
   supabaseFrom.mockImplementation((table: string) => {
     switch (table) {
@@ -159,6 +162,12 @@ function setupPacketSupabase(args: {
         return chain(args.winRows ?? [], args.winError ?? null);
       case "v2_coach_relationship_memory":
         return chain(args.memoryRows ?? null);
+      case "v2_member_memory_boundary":
+        return chain(null, args.boundaryReadError ?? null);
+      case "v2_member_memory_boundary_source":
+        return chain(args.boundarySourceRows ?? [], args.boundaryReadError ?? null);
+      case "v2_future_context":
+        return chain(args.futureRows ?? []);
       default:
         return chain([]);
     }
@@ -329,6 +338,172 @@ describe("loadMorningRelationshipPacket", () => {
     expect(JSON.stringify(result.packet.exact_thread.messages)).not.toContain("message_sid");
     expect(supabaseFrom).toHaveBeenCalledWith("v2_durable_user_evidence");
     expect(supabaseFrom).toHaveBeenCalledWith("v2_win");
+  });
+
+  it("removes an excluded exact source and keeps an unrelated win", async () => {
+    setupPacketSupabase({
+      profile: { preferred_name: "Pat" },
+      sendRows: [
+        {
+          sms_body: "How did writing go?",
+          created_at: "2026-06-21T14:00:00.000Z",
+          status: "sent",
+          message_sid: "SM_COACH",
+          sent_at: "2026-06-21T14:00:00.000Z",
+        },
+      ],
+      inboundRows: [
+        {
+          raw_body: "Got an hour in before breakfast.",
+          received_at: "2026-06-21T16:00:00.000Z",
+          message_sid: "SM_USER",
+          inserted_at: "2026-06-21T16:00:01.000Z",
+        },
+      ],
+      evidenceRows: [
+        {
+          id: "e-out",
+          occurred_at: "2026-05-01T16:00:00.000Z",
+          source_message_sid: "SM_FALLEN",
+          exact_user_evidence: "I like when you challenge me directly.",
+          created_at: "2026-05-01T16:00:01.000Z",
+        },
+      ],
+      winRows: [
+        {
+          id: "win-keep",
+          occurred_at: "2026-04-01T12:00:00.000Z",
+          action_fact: "Kept the writing hour",
+          supporting_quote: null,
+          relationship_type: "goal",
+          commitment_id: "cmt_morning",
+          source_message_sid: null,
+          sensitivity_caution: false,
+        },
+      ],
+      boundarySourceRows: [
+        { source_kind: "inbound", source_id: "SM_USER" },
+        { source_kind: "inbound", source_id: "SM_FALLEN" },
+      ],
+      futureRows: [
+        {
+          context_id: "11111111-1111-4111-8111-111111111111",
+          version: 1,
+          meaning: "Excluded trip to the lake",
+          timing_note: null,
+          timing_precision: "unknown",
+          local_date: null,
+          local_date_end: null,
+          goal_id: null,
+          learned_at: "2026-06-01T12:00:00.000Z",
+          source_message_sid: "SM_FALLEN",
+        },
+        {
+          context_id: "22222222-2222-4222-8222-222222222222",
+          version: 1,
+          meaning: "Keep the Saturday breakfast",
+          timing_note: null,
+          timing_precision: "unknown",
+          local_date: null,
+          local_date_end: null,
+          goal_id: null,
+          learned_at: "2026-06-02T12:00:00.000Z",
+          source_message_sid: "SM_OTHER",
+        },
+      ],
+    });
+    const result = await loadMorningRelationshipPacket({
+      clerkUserId: "user_morning",
+      timezone: TZ,
+      now: NOW,
+      draftForDayKey: "2026-06-22",
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const bodies = result.packet.exact_thread.messages.map((message) => message.body);
+    expect(bodies).toContain("How did writing go?");
+    expect(bodies).not.toContain("Got an hour in before breakfast.");
+    const evidence = JSON.stringify(result.packet.historical_evidence);
+    expect(evidence).not.toContain("I like when you challenge me directly.");
+    expect(evidence).toContain("Kept the writing hour");
+    const future = JSON.stringify(result.packet.future_context);
+    expect(future).not.toContain("Excluded trip to the lake");
+    expect(future).toContain("Keep the Saturday breakfast");
+  });
+
+  it("omits historical conversation when the exclusion list cannot be read", async () => {
+    setupPacketSupabase({
+      profile: { preferred_name: "Pat", identity_anchor_text: "A writer" },
+      sendRows: [
+        {
+          sms_body: "How did writing go?",
+          created_at: "2026-06-21T14:00:00.000Z",
+          status: "sent",
+          message_sid: "SM_COACH",
+          sent_at: "2026-06-21T14:00:00.000Z",
+        },
+      ],
+      inboundRows: [
+        {
+          raw_body: "Got an hour in before breakfast.",
+          received_at: "2026-06-21T16:00:00.000Z",
+          message_sid: "SM_USER",
+          inserted_at: "2026-06-21T16:00:01.000Z",
+        },
+      ],
+      evidenceRows: [
+        {
+          id: "e-out",
+          occurred_at: "2026-05-01T16:00:00.000Z",
+          source_message_sid: "SM_FALLEN",
+          exact_user_evidence: "I like when you challenge me directly.",
+          created_at: "2026-05-01T16:00:01.000Z",
+        },
+      ],
+      winRows: [
+        {
+          id: "win-keep",
+          occurred_at: "2026-04-01T12:00:00.000Z",
+          action_fact: "Kept the writing hour",
+          supporting_quote: null,
+          relationship_type: "goal",
+          commitment_id: "cmt_morning",
+          source_message_sid: null,
+          sensitivity_caution: false,
+        },
+      ],
+      boundaryReadError: { message: "connection reset" },
+      futureRows: [
+        {
+          context_id: "22222222-2222-4222-8222-222222222222",
+          version: 1,
+          meaning: "Keep the Saturday breakfast",
+          timing_note: null,
+          timing_precision: "unknown",
+          local_date: null,
+          local_date_end: null,
+          goal_id: null,
+          learned_at: "2026-06-02T12:00:00.000Z",
+          source_message_sid: "SM_OTHER",
+        },
+      ],
+    });
+    const result = await loadMorningRelationshipPacket({
+      clerkUserId: "user_morning",
+      timezone: TZ,
+      now: NOW,
+      draftForDayKey: "2026-06-22",
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.packet.exact_thread.messages).toEqual([]);
+    expect(JSON.stringify(result.packet.historical_evidence)).not.toContain(
+      "I like when you challenge me directly."
+    );
+    expect(JSON.stringify(result.packet.historical_evidence)).toContain("Kept the writing hour");
+    expect(JSON.stringify(result.packet.future_context)).not.toContain("Keep the Saturday breakfast");
+    expect(result.packet.preferred_name).toBe("Pat");
+    expect(JSON.stringify(result.packet.coached_goals)).toContain("One hour of focused writing each morning");
   });
 
   it("Evening inherits the same historical_evidence loader as Morning", async () => {

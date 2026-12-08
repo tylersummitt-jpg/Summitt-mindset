@@ -541,6 +541,29 @@ describe("win evidence projection", () => {
   });
 });
 
+describe("member-deleted completed goals", () => {
+  it("keeps the win and does not label it with the deleted goal", () => {
+    const carriers = projectHistoricalWinEvidenceCarriers({
+      currentChapter: { id: "c-current", behavior_statement: "Strength train 2x/week" },
+      priorChapters: [],
+      wins: [
+        win({
+          id: "deleted-win",
+          commitment_id: "deleted-goal",
+          action_fact: "Finished the old chapter",
+          relationship_type: "goal",
+          occurred_at: "2026-03-02T12:00:00.000Z",
+        }),
+      ],
+      timezone: TZ,
+      survivingExactThreadMessageSids: [],
+      unlabeledChapterIds: ["deleted-goal"],
+    });
+    expect(carriers).toHaveLength(1);
+    expect(carriers[0]?.item.evidence).toBe("Finished the old chapter");
+  });
+});
+
 describe("fetchHistoricalWinEvidenceSource", () => {
   beforeEach(() => {
     from.mockReset();
@@ -581,10 +604,61 @@ describe("fetchHistoricalWinEvidenceSource", () => {
     expect(priorEq).toHaveBeenCalledWith("clerk_user_id", "user_1");
     expect(priorIn).toHaveBeenCalledWith("status", ["completed", "abandoned", "superseded"]);
     expect(priorOrder).toHaveBeenCalledWith("started_at", { ascending: false });
-    expect(priorLimit).toHaveBeenCalledWith(3);
+    expect(priorLimit).not.toHaveBeenCalled();
     expect(winEq).toHaveBeenCalledWith("clerk_user_id", "user_1");
     expect(winEq).toHaveBeenCalledWith("status", "active");
     expect(winEq).not.toHaveBeenCalledWith("status", "hidden");
+  });
+
+  it("does not treat a member-deleted completed goal as a current chapter label", async () => {
+    const priorBuilder = {
+      select: () => priorBuilder,
+      eq: () => priorBuilder,
+      in: () => priorBuilder,
+      order: () => priorBuilder,
+      then: (resolve: (v: { data: unknown[]; error: null }) => void) =>
+        resolve({
+          data: [
+            {
+              id: "deleted-goal",
+              behavior_statement: "Old deleted standard",
+              started_at: "2026-04-01T00:00:00.000Z",
+              ended_at: "2026-05-01T00:00:00.000Z",
+              status: "completed",
+              member_deleted_at: "2026-05-02T00:00:00.000Z",
+            },
+            {
+              id: "kept-goal",
+              behavior_statement: "Kept standard",
+              started_at: "2026-01-01T00:00:00.000Z",
+              ended_at: "2026-02-01T00:00:00.000Z",
+              status: "completed",
+              member_deleted_at: null,
+            },
+          ],
+          error: null,
+        }),
+    };
+    const winBuilder = {
+      select: () => winBuilder,
+      eq: () => winBuilder,
+      then: (resolve: (v: { data: unknown[]; error: null }) => void) =>
+        resolve({
+          data: [
+            win({
+              id: "deleted-win",
+              commitment_id: "deleted-goal",
+              action_fact: "Finished the old chapter",
+            }),
+          ],
+          error: null,
+        }),
+    };
+    from.mockImplementation((table: string) => (table === "v2_win" ? winBuilder : priorBuilder));
+    const result = await fetchHistoricalWinEvidenceSource("user_1");
+    expect(result.priors.map((row) => row.id)).toEqual(["kept-goal"]);
+    expect(result.unlabeledChapterIds).toEqual(["deleted-goal"]);
+    expect(result.wins.map((row) => row.id)).toEqual(["deleted-win"]);
   });
 
   it("DB read failure → []", async () => {
@@ -599,7 +673,7 @@ describe("fetchHistoricalWinEvidenceSource", () => {
     };
     from.mockReturnValue(builder);
     const result = await fetchHistoricalWinEvidenceSource("user_1");
-    expect(result).toEqual({ priors: [], wins: [] });
+    expect(result).toEqual({ priors: [], wins: [], unlabeledChapterIds: [] });
   });
 
   it("thrown query → []", async () => {
@@ -607,7 +681,7 @@ describe("fetchHistoricalWinEvidenceSource", () => {
       throw new Error("network");
     });
     const result = await fetchHistoricalWinEvidenceSource("user_1");
-    expect(result).toEqual({ priors: [], wins: [] });
+    expect(result).toEqual({ priors: [], wins: [], unlabeledChapterIds: [] });
   });
 
   it("skips hidden rows because fetch is status=active only", async () => {
@@ -655,6 +729,7 @@ describe("no mutation path", () => {
     expect(src).toContain('.from("v2_win")');
     expect(src).toContain('.from("v2_commitment")');
     expect(src).toContain('.eq("status", "active")');
+    expect(src).toContain("member_deleted_at");
     expect(src).not.toContain(".insert(");
     expect(src).not.toContain(".update(");
     expect(src).not.toContain(".delete(");

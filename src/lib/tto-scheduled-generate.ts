@@ -25,6 +25,10 @@ import {
 import { supabaseServer } from "@/lib/supabase-server";
 import { processMemberMemoryIndexQueue, readMemoryBoundaryEpoch } from "@/lib/lifetime-memory";
 import {
+  draftRecordsRestrictedSource,
+  readLifetimeSourceExclusions,
+} from "@/lib/lifetime-source-exclusions";
+import {
   sundayContextChanged,
   readProactiveCoachedGoals,
   sundayContextEvidenceFromCoaching,
@@ -2782,6 +2786,13 @@ export function reconsiderationInputsChanged(args: {
   requiredTouchChanged?: boolean;
   /** Current explicit memory-boundary epoch. Omitted when unread. Not candidate ordering. */
   memoryBoundaryEpoch?: number;
+  /** A recorded source id is now excluded. Requires regeneration. Not a schedule keep. */
+  restrictedDraftSource?: boolean;
+  /**
+   * The source list could not be confirmed. Do not treat the draft as unchanged.
+   * An epoch change still regenerates. A failed read without that change waits.
+   */
+  exclusionReadFailed?: boolean;
   /**
    * Current Sunday tape. "not_sunday" and omitted mean Monday–Saturday: no Sunday read.
    */
@@ -2833,7 +2844,9 @@ export function reconsiderationInputsChanged(args: {
       sundayVsFailure !== "changed" &&
       sundayVsFailure !== "unresolved" &&
       (typeof args.memoryBoundaryEpoch !== "number" ||
-        args.memoryBoundaryEpoch === (args.failedAttempt.memory_boundary_epoch ?? 0))
+        args.memoryBoundaryEpoch === (args.failedAttempt.memory_boundary_epoch ?? 0)) &&
+      args.restrictedDraftSource !== true &&
+      args.exclusionReadFailed !== true
     ) {
       return "backoff";
     }
@@ -2849,10 +2862,12 @@ export function reconsiderationInputsChanged(args: {
     args.scheduleChangedSinceSuccess ||
     args.editContextRequiresReconsideration === true ||
     args.requiredTouchChanged === true ||
-    boundaryEpochChanged
+    boundaryEpochChanged ||
+    args.restrictedDraftSource === true
   ) {
     return "changed";
   }
+  if (args.exclusionReadFailed === true) return "unresolved";
   return "unchanged";
 }
 
@@ -3098,20 +3113,6 @@ function recordedBoundaryEpoch(metadata: Record<string, unknown> | null): number
   return typeof epoch === "number" ? epoch : 0;
 }
 
-function recordedLifetimeEvidenceIds(metadata: Record<string, unknown> | null): string[] {
-  const view = metadata?.lifetime_memory_for_writer;
-  if (!view || typeof view !== "object" || Array.isArray(view)) return [];
-  const episodes = (view as { episodes?: unknown }).episodes;
-  if (!Array.isArray(episodes)) return [];
-  const ids: string[] = [];
-  for (const episode of episodes) {
-    if (!episode || typeof episode !== "object" || Array.isArray(episode)) continue;
-    const id = (episode as { evidence_id?: unknown }).evidence_id;
-    if (typeof id === "string" && id.trim()) ids.push(id.trim());
-  }
-  return ids;
-}
-
 export function scheduledDailyBodyAuthorization(args: {
   now: Date;
   live: {
@@ -3145,6 +3146,10 @@ export function scheduledDailyBodyAuthorization(args: {
   memoryBoundaryReadFailed?: boolean;
   /** A recognized boundary is not stored yet. Hold the draft. Do not rewrite a Tyler body. */
   memoryBoundaryPending?: boolean;
+  /** Recorded evidence or a considered source is now excluded. */
+  restrictedDraftSource?: boolean;
+  /** The exact-source list could not be confirmed. An empty evidence list does not authorize send. */
+  exclusionReadFailed?: boolean;
 }): { action: "send"; body: string } | { action: "silence"; reason: "intentional_space" | "tyler_blank" } | { action: "hold"; reason: string } {
   const grace = evaluateScheduledDeliveryGrace({
     now: args.now,
@@ -3188,8 +3193,7 @@ export function scheduledDailyBodyAuthorization(args: {
   const body = (draft.body ?? "").trim();
   const tyler = draft.editedByTyler === true || draft.bodySource === "tyler_edit";
   const recordedEpoch = recordedBoundaryEpoch(args.metadata);
-  const selectedEvidence = recordedLifetimeEvidenceIds(args.metadata);
-  if (args.memoryBoundaryReadFailed === true && (selectedEvidence.length > 0 || recordedEpoch > 0)) {
+  if (args.memoryBoundaryReadFailed === true || args.exclusionReadFailed === true) {
     return { action: "hold", reason: "memory_boundary_unresolved" };
   }
   if (typeof args.memoryBoundaryEpoch === "number" && args.memoryBoundaryEpoch !== recordedEpoch) {
@@ -3202,6 +3206,12 @@ export function scheduledDailyBodyAuthorization(args: {
     return {
       action: "hold",
       reason: tyler ? "tyler_memory_boundary_conflict" : "memory_boundary_pending",
+    };
+  }
+  if (args.restrictedDraftSource === true) {
+    return {
+      action: "hold",
+      reason: tyler ? "tyler_memory_boundary_conflict" : "memory_boundary_changed",
     };
   }
   if (tyler && !body) return { action: "silence", reason: "tyler_blank" };
@@ -4801,8 +4811,14 @@ async function runScheduledReconsideration(args: {
       recordReconsiderationSkip(diagnostic, "memory_boundary_unreadable");
       continue;
     }
+    const sourceExclusions = await readLifetimeSourceExclusions(candidate.occurrence.clerkUserId);
     const decision = reconsiderationInputsChanged({
       memoryBoundaryEpoch: boundaryEpoch.ok && !boundaryEpoch.missing ? boundaryEpoch.epoch : undefined,
+      restrictedDraftSource: draftRecordsRestrictedSource({
+        metadata: metadata ?? null,
+        exclusions: sourceExclusions,
+      }),
+      exclusionReadFailed: sourceExclusions.status !== "ready",
       considered,
       failedAttempt,
       discovered,
