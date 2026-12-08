@@ -21,6 +21,13 @@ const UUID_RE =
 export type CoachRelationshipMemoryItem = {
   memory_id: string;
   text: string;
+  /** When this standing fact was last confirmed. Absent on older in-memory fixtures. */
+  updated_at?: string | null;
+};
+
+export type CoachRelationshipMemoryUpdate = {
+  memory_id: string;
+  text: string;
 };
 
 export type CoachRelationshipMemorySnapshot = {
@@ -30,8 +37,40 @@ export type CoachRelationshipMemorySnapshot = {
 
 export type CoachRelationshipMemoryChanges = {
   add: string[];
+  /** Explicit corrections of an existing item. Absent on briefs stored before updates. */
+  update?: CoachRelationshipMemoryUpdate[];
   delete: string[];
 };
+
+export type CoachRelationshipMemoryReceipt =
+  | "none"
+  | "applied_addition"
+  | "applied_correction"
+  | "applied_removal"
+  | "validation_rejected"
+  | "failed"
+  | "applied_unverified"
+  | "ambiguous";
+
+export function relationshipMemoryUpdates(
+  changes: CoachRelationshipMemoryChanges | null | undefined
+): CoachRelationshipMemoryUpdate[] {
+  return changes?.update ?? [];
+}
+
+/** Counts from a successful mutation. A replacement is a correction. */
+export function relationshipMemoryReceiptFromCounts(args: {
+  addCount: number;
+  updateCount: number;
+  deleteCount: number;
+}): CoachRelationshipMemoryReceipt {
+  if (args.updateCount > 0 || (args.addCount > 0 && args.deleteCount > 0)) {
+    return "applied_correction";
+  }
+  if (args.deleteCount > 0) return "applied_removal";
+  if (args.addCount > 0) return "applied_addition";
+  return "none";
+}
 
 export const EMPTY_COACH_RELATIONSHIP_MEMORY_SNAPSHOT: CoachRelationshipMemorySnapshot =
   {
@@ -57,8 +96,24 @@ F alone does NOT prove repetition or a pattern.
 F alone cannot justify "lately", "you keep", "you always", or "this is becoming a pattern".
 Pattern claims require repeated evidence visible in current context.
 
-Never say "I saved that", "I'll remember that", "I've got that stored", or "I'll keep that in mind".
-Do not claim persistence.`;
+FACT PRECEDENCE
+The current member message is the newest explicit statement.
+coach_relationship_memory is the confirmed standing coaching facts. coach_relationship_memory_facts lists each fact with updated_at, the time that fact was confirmed.
+personal_context is the account profile. A text does not change it. A confirmed standing fact can supersede a stale profile value for coaching. A newer explicit statement in the current message outranks both the standing fact and the profile. An older quotation, thread line, or lifetime episode does not prove a newer correction wrong.
+Do not treat an older standing fact as a permanent override of a newer explicit correction. There is no per-field profile edit time in this packet.
+
+coach_relationship_memory_receipt is the only authority for whether this turn saved a fact.
+none: nothing changed. Do not say it was saved.
+applied_addition, applied_correction, or applied_removal: the standing memory in this packet was reloaded after the write. You may acknowledge that save or correction.
+applied_unverified: the database accepted the change, but the saved wording could not be reloaded. coach_relationship_memory is empty because the earlier copy is stale. Do not invent the saved wording. Do not say you verified it. The current message remains available. Continue the coaching reply.
+validation_rejected or failed: the write did not succeed. Standing memory in the packet is the last confirmed copy. Do not say it was saved. Continue the coaching reply.
+ambiguous: ask one useful question. Do not say it was saved.
+
+subject_restrictions is an array of member instructions when the list was read, and null when it could not be read.
+do_not_discuss: do not bring that subject up. You may answer the current message. A mention is not permission to raise it later.
+do_not_remember: do not use that information for coaching.
+null: do not use standing memory, profile facts, or historical optional memory to introduce a subject. Goals, identity, and the current message remain available.
+Do not say records were erased. Deciding whether a sentence is about a listed subject is your judgment. The list is not a keyword filter.`;
 
 export function isCoachRelationshipMemoryUuid(raw: string): boolean {
   return UUID_RE.test(raw);
@@ -124,7 +179,11 @@ export function isCoachRelationshipMemoryChangesNoop(
   changes: CoachRelationshipMemoryChanges | null | undefined
 ): boolean {
   if (changes == null) return true;
-  return changes.add.length === 0 && changes.delete.length === 0;
+  return (
+    changes.add.length === 0 &&
+    relationshipMemoryUpdates(changes).length === 0 &&
+    changes.delete.length === 0
+  );
 }
 
 export function isCoachRelationshipMemoryChangesProposed(
@@ -144,15 +203,26 @@ export function parseCoachRelationshipMemoryChanges(
   if (typeof raw !== "object" || Array.isArray(raw)) return null;
   const o = raw as Record<string, unknown>;
   const keys = Object.keys(o);
-  if (keys.some((k) => k !== "add" && k !== "delete")) return null;
+  if (keys.some((k) => k !== "add" && k !== "update" && k !== "delete")) return null;
   if (!Array.isArray(o.add) || !Array.isArray(o.delete)) {
     return null;
   }
+  if (o.update != null && !Array.isArray(o.update)) return null;
 
   const add: string[] = [];
   for (const item of o.add) {
     if (typeof item !== "string") return null;
     add.push(item);
+  }
+
+  const update: CoachRelationshipMemoryUpdate[] = [];
+  if (Array.isArray(o.update)) {
+    for (const item of o.update) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+      const row = item as Record<string, unknown>;
+      if (typeof row.memory_id !== "string" || typeof row.text !== "string") return null;
+      update.push({ memory_id: row.memory_id, text: row.text });
+    }
   }
 
   const del: string[] = [];
@@ -161,7 +231,7 @@ export function parseCoachRelationshipMemoryChanges(
     del.push(id);
   }
 
-  return { add, delete: del };
+  return { add, update, delete: del };
 }
 
 export type CoachRelationshipMemoryValidationOk = {
@@ -188,9 +258,11 @@ export function validateCoachRelationshipMemoryChanges(
   changes: CoachRelationshipMemoryChanges,
   oldItems: readonly CoachRelationshipMemoryItem[]
 ): CoachRelationshipMemoryValidation {
+  const updates = relationshipMemoryUpdates(changes);
   const addCount = changes.add.length;
+  const updateCount = updates.length;
   const deleteCount = changes.delete.length;
-  if (addCount + deleteCount > COACH_RELATIONSHIP_MEMORY_MAX_OPS) {
+  if (addCount + updateCount + deleteCount > COACH_RELATIONSHIP_MEMORY_MAX_OPS) {
     return { ok: false, reason: "op_cap" };
   }
 
@@ -201,6 +273,27 @@ export function validateCoachRelationshipMemoryChanges(
     if (id == null) continue;
     oldIds.add(id);
     remaining.set(id, item.text);
+  }
+
+  const seenUpdate = new Set<string>();
+  const normalizedUpdates: CoachRelationshipMemoryUpdate[] = [];
+  for (const raw of updates) {
+    const memoryId = canonicalizeCoachRelationshipMemoryUuid(raw.memory_id);
+    if (memoryId == null) return { ok: false, reason: "invalid_id" };
+    if (seenUpdate.has(memoryId)) return { ok: false, reason: "duplicate_update_id" };
+    if (!oldIds.has(memoryId)) return { ok: false, reason: "id_not_in_old_set" };
+    const text = normalizeCoachRelationshipMemoryItemText(raw.text);
+    if (text == null) {
+      return {
+        ok: false,
+        reason:
+          typeof raw.text === "string" && raw.text.trim().length > 0
+            ? "update_text_too_long"
+            : "empty_update_text",
+      };
+    }
+    seenUpdate.add(memoryId);
+    normalizedUpdates.push({ memory_id: memoryId, text });
   }
 
   const seenDelete = new Set<string>();
@@ -215,6 +308,9 @@ export function validateCoachRelationshipMemoryChanges(
     }
     if (!oldIds.has(memoryId)) {
       return { ok: false, reason: "id_not_in_old_set" };
+    }
+    if (seenUpdate.has(memoryId)) {
+      return { ok: false, reason: "id_conflict" };
     }
     seenDelete.add(memoryId);
     normalizedDeletes.push(memoryId);
@@ -236,6 +332,7 @@ export function validateCoachRelationshipMemoryChanges(
   }
 
   for (const id of normalizedDeletes) remaining.delete(id);
+  for (const update of normalizedUpdates) remaining.set(update.memory_id, update.text);
 
   const resultingItemCount = remaining.size + normalizedAdds.length;
   if (resultingItemCount > COACH_RELATIONSHIP_MEMORY_MAX_ITEMS) {
@@ -257,6 +354,7 @@ export function validateCoachRelationshipMemoryChanges(
     ok: true,
     changes: {
       add: normalizedAdds,
+      update: normalizedUpdates,
       delete: normalizedDeletes,
     },
     resulting_item_count: resultingItemCount,

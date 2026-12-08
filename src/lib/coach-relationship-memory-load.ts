@@ -12,7 +12,7 @@ import {
   type CoachRelationshipMemorySnapshot,
 } from "@/lib/coach-relationship-memory";
 
-const ITEM_SELECT = "memory_id, memory_text, created_at" as const;
+const ITEM_SELECT = "memory_id, memory_text, created_at, updated_at" as const;
 
 function warnLoadFailed(clerk: string, error: string): void {
   console.warn("[coach-relationship-memory-load-failed]", {
@@ -29,15 +29,13 @@ function parseLoadedItem(row: unknown): CoachRelationshipMemoryItem | null {
   }
   const text = normalizeCoachRelationshipMemoryItemText(rec.memory_text);
   if (text == null) return null;
-  return { memory_id: rec.memory_id, text };
+  const item = { memory_id: rec.memory_id, text };
+  return typeof rec.updated_at === "string" ? { ...item, updated_at: rec.updated_at } : item;
 }
 
-export async function fetchCoachRelationshipMemorySnapshot(
-  clerkUserId: string
-): Promise<CoachRelationshipMemorySnapshot> {
-  const clerk = clerkUserId.trim();
-  if (!clerk) return { items: [], rendered: null };
-
+async function queryCoachRelationshipMemoryItems(
+  clerk: string
+): Promise<{ ok: true; items: CoachRelationshipMemoryItem[] } | { ok: false }> {
   try {
     const { data, error } = await supabaseServer
       .from("v2_coach_relationship_memory")
@@ -46,27 +44,54 @@ export async function fetchCoachRelationshipMemorySnapshot(
       .order("created_at", { ascending: true })
       .order("memory_id", { ascending: true });
 
-    if (error) {
-      warnLoadFailed(clerk, error.message);
-      return { items: [], rendered: null };
+    if (error || !Array.isArray(data)) {
+      if (error) warnLoadFailed(clerk, error.message);
+      return { ok: false };
     }
-    if (!Array.isArray(data)) {
-      return { items: [], rendered: null };
-    }
-
     const items: CoachRelationshipMemoryItem[] = [];
     for (const row of data) {
       const item = parseLoadedItem(row);
       if (item) items.push(item);
     }
-    return {
-      items,
-      rendered: renderCoachRelationshipMemory(items),
-    };
+    return { ok: true, items };
   } catch (err) {
     warnLoadFailed(clerk, err instanceof Error ? err.message : "unknown");
-    return { items: [], rendered: null };
+    return { ok: false };
   }
+}
+
+export async function fetchCoachRelationshipMemorySnapshot(
+  clerkUserId: string
+): Promise<CoachRelationshipMemorySnapshot> {
+  const clerk = clerkUserId.trim();
+  if (!clerk) return { items: [], rendered: null };
+
+  const read = await queryCoachRelationshipMemoryItems(clerk);
+  if (!read.ok) return { items: [], rendered: null };
+  return {
+    items: read.items,
+    rendered: renderCoachRelationshipMemory(read.items),
+  };
+}
+
+/** A failed read is not an empty standing-memory set. */
+export async function readAuthoritativeCoachRelationshipMemory(
+  clerkUserId: string
+): Promise<
+  | { ok: true; snapshot: CoachRelationshipMemorySnapshot }
+  | { ok: false }
+> {
+  const clerk = clerkUserId.trim();
+  if (!clerk) return { ok: false };
+  const read = await queryCoachRelationshipMemoryItems(clerk);
+  if (!read.ok) return { ok: false };
+  return {
+    ok: true,
+    snapshot: {
+      items: read.items,
+      rendered: renderCoachRelationshipMemory(read.items),
+    },
+  };
 }
 
 /** Writer/proactive projection. Inbound persist uses the snapshot items. */

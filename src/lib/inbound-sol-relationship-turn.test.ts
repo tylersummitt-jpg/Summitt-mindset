@@ -58,7 +58,9 @@ import type { InboundCoachingBriefV1 } from "@/lib/inbound-sol-coaching-brief";
 import { EMPTY_INBOUND_SOL_WIN_PRESENTATION } from "@/lib/inbound-sol-coaching-brief";
 
 const persistSolInboundUserEvidence = vi.hoisted(() => vi.fn());
+const persistFutureContextChanges = vi.hoisted(() => vi.fn());
 const persistSolCoachRelationshipMemory = vi.hoisted(() => vi.fn());
+const readAuthoritativeCoachRelationshipMemory = vi.hoisted(() => vi.fn());
 const persistInboundAccountabilityOutcomeEvent = vi.hoisted(() => vi.fn());
 const persistInboundWinsWithAccountability = vi.hoisted(() => vi.fn());
 const persistRecognizedWins = vi.hoisted(() => vi.fn());
@@ -79,12 +81,24 @@ const applySolAnsweredOpenCoachQuestion = vi.hoisted(() =>
   vi.fn(async () => ({ ok: true as const, applied: false as const, reason: "no_answered_question" }))
 );
 
+vi.mock("@/lib/coach-relationship-memory-load", () => ({
+  readAuthoritativeCoachRelationshipMemory,
+}));
+
 vi.mock("@/lib/inbound-sol-coach-relationship-memory", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("@/lib/inbound-sol-coach-relationship-memory")>();
   return {
     ...actual,
     persistSolCoachRelationshipMemory,
+  };
+});
+
+vi.mock("@/lib/future-context", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/future-context")>();
+  return {
+    ...actual,
+    persistFutureContextChanges,
   };
 });
 
@@ -416,7 +430,11 @@ describe("runInboundSolRelationshipTurn", () => {
     loadedPacketHistoricalEvidence = [];
     persistSolInboundUserEvidence.mockReset();
     persistSolInboundUserEvidence.mockResolvedValue({ status: "none", reason: "null_capture" });
+    persistFutureContextChanges.mockReset();
+    persistFutureContextChanges.mockResolvedValue({ status: "none", reason: null });
     persistSolCoachRelationshipMemory.mockReset();
+    readAuthoritativeCoachRelationshipMemory.mockReset();
+    readAuthoritativeCoachRelationshipMemory.mockResolvedValue({ ok: false });
     persistSolCoachRelationshipMemory.mockResolvedValue({
       status: "none",
       reason: "null_or_empty_changes",
@@ -2720,7 +2738,7 @@ describe("runInboundSolRelationshipTurn", () => {
     );
   });
 
-  it("persists Coach Relationship Memory after interpreter and before writer without reloading the packet", async () => {
+  it("gives the writer the reloaded standing memory after a successful add", async () => {
     const oldMemory =
       "Quiet one-on-one time with Brooke matters more than elaborate plans.";
     const oldItems = [
@@ -2729,10 +2747,25 @@ describe("runInboundSolRelationshipTurn", () => {
         text: oldMemory,
       },
     ];
+    const added = "Breck initiating time together is especially meaningful to Tyler.";
     const changes = {
-      add: ["Breck initiating time together is especially meaningful to Tyler."],
+      add: [added],
       delete: [] as [],
     };
+    readAuthoritativeCoachRelationshipMemory.mockResolvedValue({
+      ok: true,
+      snapshot: {
+        items: [
+          ...oldItems,
+          {
+            memory_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            text: added,
+            updated_at: "2026-08-18T16:05:00.000Z",
+          },
+        ],
+        rendered: `${oldMemory}\n${added}`,
+      },
+    });
     loadInboundRelationshipPacket.mockImplementation(async (args: { receivedAt?: Date | string | null }) => ({
       ok: true,
       receivedAt:
@@ -2796,7 +2829,7 @@ describe("runInboundSolRelationshipTurn", () => {
         old_item_count: 1,
         new_item_count: 2,
         old_total_chars: oldMemory.length,
-        new_total_chars: oldMemory.length + changes.add[0].length,
+        new_total_chars: oldMemory.length + added.length,
       };
     });
     writeInboundSolBody.mockImplementation(async () => {
@@ -2822,8 +2855,12 @@ describe("runInboundSolRelationshipTurn", () => {
     });
     expect(order).toEqual(["memory", "writer"]);
     const writerPacket = writeInboundSolBody.mock.calls[0]?.[0]?.packet;
-    expect(writerPacket.coach_relationship_memory).toBe(oldMemory);
-    expect(writerPacket.coach_relationship_memory).not.toBe(changes.add[0]);
+    expect(writerPacket.coach_relationship_memory).toBe(`${oldMemory}\n${added}`);
+    expect(writerPacket.coach_relationship_memory_receipt).toBe("applied_addition");
+    expect(writerPacket.coach_relationship_memory_facts).toEqual([
+      { text: oldMemory, updated_at: null },
+      { text: added, updated_at: "2026-08-18T16:05:00.000Z" },
+    ]);
     expect(result.forensics.inbound_sol_coach_relationship_memory_returned).toBe(true);
     expect(result.forensics.inbound_sol_coach_relationship_memory_persist_status).toBe(
       "applied"
@@ -2831,6 +2868,305 @@ describe("runInboundSolRelationshipTurn", () => {
     expect(result.forensics.inbound_sol_coach_relationship_memory_add_count).toBe(1);
     expect(result.forensics.inbound_sol_coach_relationship_memory_old_item_count).toBe(1);
     expect(result.forensics.inbound_sol_coach_relationship_memory_new_item_count).toBe(2);
+  });
+
+  it("hides stale standing memory when the write succeeds and the reload fails", async () => {
+    const oldMemory = "Husband's name is David.";
+    loadInboundRelationshipPacket.mockImplementation(async () => ({
+      ok: true,
+      receivedAt: new Date("2026-08-18T16:00:00.000Z"),
+      packet: {
+        version: "inbound_relationship_v1",
+        message_for: {
+          timezone: "America/Chicago",
+          local_date: "2026-08-18",
+          local_weekday: "Tuesday",
+          daypart: "inbound",
+          current_local_time: "11:00",
+        },
+        preferred_name: "Tyler",
+        current_goal: { text: "" },
+        coached_goals: [],
+        saved_goals: { goals: [] },
+        current_identity: { text: null },
+        personal_context: [{ type: "partner_name", value: "David" }],
+        hard_state: { pending_goal_change: null, open_coach_question: null },
+        latest_inbound_text: "Actually, my husband's name is Daniel.",
+        latest_inbound_message_sid: "SMname",
+        pending_media_context: { candidate_count: 0, candidate: null, recent_wins: [] },
+        historical_evidence: [],
+        coach_relationship_memory: oldMemory,
+        coach_relationship_memory_items: [
+          { memory_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", text: oldMemory },
+        ],
+        exact_thread: { window_days: 21, max_messages: 30, messages: [], omitted_older_turn_count: 0 },
+      },
+    }));
+    persistSolCoachRelationshipMemory.mockResolvedValue({
+      status: "applied",
+      reason: null,
+      add_count: 0,
+      update_count: 1,
+      delete_count: 0,
+      old_item_count: 1,
+      new_item_count: 1,
+      old_total_chars: oldMemory.length,
+      new_total_chars: 28,
+    });
+    readAuthoritativeCoachRelationshipMemory.mockResolvedValue({ ok: false });
+    runInboundSolBriefInterpreter.mockResolvedValue({
+      ok: true,
+      brief: brief({
+        accomplishments: [],
+        coach_relationship_memory_changes: {
+          add: [],
+          update: [
+            {
+              memory_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+              text: "Husband's name is Daniel.",
+            },
+          ],
+          delete: [],
+        },
+      }),
+      capture: { retry_occurred: false },
+    });
+    writeInboundSolBody.mockResolvedValue({
+      ok: true,
+      body: "Daniel. I'll stay with what you just told me.",
+      capture: { retry_occurred: false },
+    });
+    const result = await runInboundSolRelationshipTurn(
+      turnArgs("SMname", "Actually, my husband's name is Daniel.")
+    );
+    expect(result.shouldSend).toBe(true);
+    expect(result.body).toBe("Daniel. I'll stay with what you just told me.");
+    expect(result.forensics.inbound_sol_coach_relationship_memory_persist_status).toBe(
+      "applied"
+    );
+    expect(result.forensics.inbound_sol_coach_relationship_memory_update_count).toBe(1);
+    const writerPacket = writeInboundSolBody.mock.calls[0]?.[0]?.packet;
+    expect(writerPacket.latest_inbound_text).toBe("Actually, my husband's name is Daniel.");
+    expect(writerPacket.coach_relationship_memory).toBeNull();
+    expect(writerPacket.coach_relationship_memory_items).toEqual([]);
+    expect(writerPacket.coach_relationship_memory_facts).toEqual([]);
+    expect(writerPacket.coach_relationship_memory_receipt).toBe("applied_unverified");
+    expect(JSON.stringify(writerPacket)).not.toContain("Husband's name is Daniel.");
+    expect(writerPacket.personal_context).toEqual([{ type: "partner_name", value: "David" }]);
+  });
+
+  it("keeps an active do-not-remember subject on a later mention and still saves an unrelated fact", async () => {
+    const restriction = {
+      subject_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      text: "the divorce",
+      restriction: "do_not_remember" as const,
+    };
+    const inbound =
+      "The divorce still hurts, and Sunday breakfast with Brooke is the part of the week I protect.";
+    const unrelated = "Sunday breakfast with Brooke is the part of the week Tyler protects.";
+    vi.mocked(supabaseServer.rpc).mockClear();
+    loadInboundRelationshipPacket.mockImplementation(async () => ({
+      ok: true,
+      receivedAt: new Date("2026-09-08T16:00:00.000Z"),
+      packet: {
+        version: "inbound_relationship_v1",
+        message_for: {
+          timezone: "America/Chicago",
+          local_date: "2026-09-08",
+          local_weekday: "Tuesday",
+          daypart: "inbound",
+          current_local_time: "11:00",
+        },
+        preferred_name: "Tyler",
+        current_goal: { text: "" },
+        coached_goals: [],
+        saved_goals: { goals: [] },
+        current_identity: { text: null },
+        personal_context: [],
+        hard_state: { pending_goal_change: null, open_coach_question: null },
+        latest_inbound_text: inbound,
+        latest_inbound_message_sid: "SMlater",
+        pending_media_context: { candidate_count: 0, candidate: null, recent_wins: [] },
+        historical_evidence: [],
+        coach_relationship_memory: null,
+        coach_relationship_memory_items: [],
+        subject_restrictions: [restriction],
+        exact_thread: { window_days: 21, max_messages: 30, messages: [], omitted_older_turn_count: 0 },
+      },
+    }));
+    persistSolCoachRelationshipMemory.mockResolvedValue({
+      status: "applied",
+      reason: null,
+      add_count: 1,
+      update_count: 0,
+      delete_count: 0,
+      old_item_count: 0,
+      new_item_count: 1,
+      old_total_chars: 0,
+      new_total_chars: unrelated.length,
+    });
+    readAuthoritativeCoachRelationshipMemory.mockResolvedValue({
+      ok: true,
+      snapshot: {
+        items: [
+          {
+            memory_id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+            text: unrelated,
+            updated_at: "2026-09-08T16:05:00.000Z",
+          },
+        ],
+        rendered: unrelated,
+      },
+    });
+    runInboundSolBriefInterpreter.mockResolvedValue({
+      ok: true,
+      brief: brief({
+        accomplishments: [],
+        memory_boundary: null,
+        durable_user_evidence: {
+          exact_user_evidence: "Sunday breakfast with Brooke is the part of the week I protect.",
+        },
+        future_context_changes: null,
+        coach_relationship_memory_changes: {
+          add: [unrelated],
+          delete: [],
+        },
+      }),
+      capture: { retry_occurred: false },
+    });
+    writeInboundSolBody.mockResolvedValue({
+      ok: true,
+      body: "Sunday breakfast with Brooke. I'll stay with that.",
+      capture: { retry_occurred: false },
+    });
+    const result = await runInboundSolRelationshipTurn(turnArgs("SMlater", inbound));
+    expect(result.shouldSend).toBe(true);
+    expect(persistSolCoachRelationshipMemory).toHaveBeenCalledWith(
+      expect.objectContaining({
+        changes: { add: [unrelated], delete: [] },
+      })
+    );
+    expect(persistSolInboundUserEvidence).toHaveBeenCalledWith(
+      expect.objectContaining({
+        durableUserEvidence: {
+          exact_user_evidence: "Sunday breakfast with Brooke is the part of the week I protect.",
+        },
+      })
+    );
+    const boundaryCalls = vi
+      .mocked(supabaseServer.rpc)
+      .mock.calls.filter((call) => call[0] === "v2_persist_member_memory_boundary");
+    expect(boundaryCalls).toHaveLength(0);
+    const writerPacket = writeInboundSolBody.mock.calls[0]?.[0]?.packet;
+    expect(writerPacket.latest_inbound_text).toBe(inbound);
+    expect(writerPacket.subject_restrictions).toEqual([restriction]);
+    expect(writerPacket.coach_relationship_memory).toBe(unrelated);
+    expect(writerPacket.coach_relationship_memory_receipt).toBe("applied_addition");
+  });
+
+  it("does not store future context about a subject on the turn that asks not to remember it", async () => {
+    const divorcePlan = {
+      meaning: "The divorce hearing is next month.",
+      timing_note: "next month",
+      local_date: null,
+      local_date_end: null,
+      goal_id: null,
+    };
+    const close = {
+      context_id: "22222222-2222-4222-8222-222222222222",
+      expected_version: 1,
+      reason: "do_not_remember" as const,
+    };
+    runInboundSolBriefInterpreter.mockResolvedValue({
+      ok: true,
+      brief: brief({
+        accomplishments: [],
+        memory_boundary: {
+          action: "do_not_remember",
+          source_ids: [],
+          withhold_historical_retrieval: false,
+          subject_changes: {
+            add: [{ text: "the divorce", restriction: "do_not_remember" }],
+            lift: [],
+            set_restriction: [],
+          },
+          lift_withhold: false,
+        },
+        future_context_changes: {
+          remember: [divorcePlan],
+          update: [
+            {
+              ...divorcePlan,
+              meaning: "Keep the divorce hearing on the calendar.",
+              context_id: "11111111-1111-4111-8111-111111111111",
+              expected_version: 1,
+            },
+          ],
+          close: [close],
+        },
+        coach_relationship_memory_changes: {
+          add: ["The divorce hearing is next month."],
+          delete: [],
+        },
+        durable_user_evidence: {
+          exact_user_evidence: "The divorce hearing is next month.",
+        },
+      }),
+      capture: { retry_occurred: false },
+    });
+    writeInboundSolBody.mockResolvedValue({
+      ok: true,
+      body: "I hear you. I will not keep that for coaching.",
+      capture: { retry_occurred: false },
+    });
+    const result = await runInboundSolRelationshipTurn(
+      turnArgs("SMforget", "Please don't remember the divorce. The hearing is next month.")
+    );
+    expect(result.shouldSend).toBe(true);
+    expect(result.body).toBe("I hear you. I will not keep that for coaching.");
+    expect(persistFutureContextChanges).toHaveBeenCalledWith(
+      expect.objectContaining({
+        changes: {
+          remember: [],
+          update: [],
+          close: [close],
+        },
+      })
+    );
+    expect(persistSolCoachRelationshipMemory).toHaveBeenCalledWith(
+      expect.objectContaining({
+        changes: { add: [], update: [], delete: [] },
+      })
+    );
+    expect(persistSolInboundUserEvidence).not.toHaveBeenCalled();
+  });
+
+  it("does not write an ambiguous personal-fact correction", async () => {
+    runInboundSolBriefInterpreter.mockResolvedValue({
+      ok: true,
+      brief: brief({
+        accomplishments: [],
+        memory_clarification: true,
+        coach_relationship_memory_changes: {
+          add: ["Husband's name is Daniel."],
+          delete: [],
+        },
+      }),
+      capture: { retry_occurred: false },
+    });
+    writeInboundSolBody.mockResolvedValue({
+      ok: true,
+      body: "Do you mean your husband's name, or someone else?",
+      capture: { retry_occurred: false },
+    });
+    const result = await runInboundSolRelationshipTurn(
+      turnArgs("SMamb", "His name is Daniel.")
+    );
+    expect(result.shouldSend).toBe(true);
+    expect(persistSolCoachRelationshipMemory).not.toHaveBeenCalled();
+    expect(writeInboundSolBody.mock.calls[0]?.[0]?.packet.coach_relationship_memory_receipt).toBe(
+      "ambiguous"
+    );
   });
 
   it("Coach Relationship Memory persist throw cannot block Sol Coach send", async () => {
@@ -2857,6 +3193,9 @@ describe("runInboundSolRelationshipTurn", () => {
     expect(result.body).toBe("Proud you finished before lunch.");
     expect(writeInboundSolBody).toHaveBeenCalledTimes(1);
     expect(result.forensics.inbound_sol_coach_relationship_memory_persist_status).toBe(
+      "failed"
+    );
+    expect(writeInboundSolBody.mock.calls[0]?.[0]?.packet.coach_relationship_memory_receipt).toBe(
       "failed"
     );
   });

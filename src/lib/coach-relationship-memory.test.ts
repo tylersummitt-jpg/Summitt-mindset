@@ -21,6 +21,7 @@ import {
   normalizeCoachRelationshipMemoryItemText,
   parseCoachRelationshipMemoryChanges,
   renderCoachRelationshipMemory,
+  relationshipMemoryReceiptFromCounts,
   validateCoachRelationshipMemoryChanges,
   type CoachRelationshipMemoryItem,
 } from "@/lib/coach-relationship-memory";
@@ -170,21 +171,29 @@ describe("parseCoachRelationshipMemoryChanges", () => {
     ).toBeNull();
   });
 
-  it("old update-only shape does not become a valid mutation", () => {
+  it("parses an explicit update of an existing item", () => {
     expect(
       parseCoachRelationshipMemoryChanges({
         add: [],
         update: [{ memory_id: ID_A, text: "x" }],
         delete: [],
       })
-    ).toBeNull();
+    ).toEqual({
+      add: [],
+      update: [{ memory_id: ID_A, text: "x" }],
+      delete: [],
+    });
     expect(
       parseCoachRelationshipMemoryChanges({
         add: ["new standing meaning"],
         update: [{ memory_id: ID_A, text: "rewritten" }],
         delete: [],
       })
-    ).toBeNull();
+    ).toEqual({
+      add: ["new standing meaning"],
+      update: [{ memory_id: ID_A, text: "rewritten" }],
+      delete: [],
+    });
   });
 
   it("bad delete shape → null", () => {
@@ -199,6 +208,7 @@ describe("parseCoachRelationshipMemoryChanges", () => {
   it("all-empty arrays parse as a noop object", () => {
     expect(parseCoachRelationshipMemoryChanges({ add: [], delete: [] })).toEqual({
       add: [],
+      update: [],
       delete: [],
     });
   });
@@ -211,6 +221,7 @@ describe("parseCoachRelationshipMemoryChanges", () => {
       })
     ).toEqual({
       add: ["  new standing meaning  "],
+      update: [],
       delete: ["also-not-uuid"],
     });
   });
@@ -248,6 +259,60 @@ describe("validateCoachRelationshipMemoryChanges", () => {
     expect(r.ok).toBe(true);
     if (!r.ok) return;
     expect(r.resulting_item_count).toBe(1);
+  });
+
+  it("updates an existing fact in place", () => {
+    const r = validateCoachRelationshipMemoryChanges(
+      {
+        add: [],
+        update: [{ memory_id: ID_A, text: "Husband's name is Daniel." }],
+        delete: [],
+      },
+      old
+    );
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.changes.update).toEqual([
+      { memory_id: ID_A, text: "Husband's name is Daniel." },
+    ]);
+    expect(r.resulting_item_count).toBe(2);
+  });
+
+  it("rejects an update of another member's id and a delete of the same item", () => {
+    expect(
+      validateCoachRelationshipMemoryChanges(
+        { add: [], update: [{ memory_id: ID_UNSEEN, text: "No." }], delete: [] },
+        old
+      )
+    ).toEqual({ ok: false, reason: "id_not_in_old_set" });
+    expect(
+      validateCoachRelationshipMemoryChanges(
+        {
+          add: [],
+          update: [{ memory_id: ID_A, text: "Corrected." }],
+          delete: [ID_A],
+        },
+        old
+      )
+    ).toEqual({ ok: false, reason: "id_conflict" });
+  });
+
+  it("rejects an addition when the set is already full", () => {
+    const full = Array.from({ length: 40 }, (_, index) =>
+      item(`00000000-0000-4000-8000-${String(index).padStart(12, "0")}`, `Fact ${index}`)
+    );
+    expect(
+      validateCoachRelationshipMemoryChanges({ add: ["One more fact."], delete: [] }, full)
+    ).toEqual({ ok: false, reason: "item_cap" });
+    const corrected = validateCoachRelationshipMemoryChanges(
+      {
+        add: [],
+        update: [{ memory_id: full[0]?.memory_id ?? "", text: "I no longer work at the hospital." }],
+        delete: [],
+      },
+      full
+    );
+    expect(corrected.ok).toBe(true);
   });
 
   it("add + delete valid", () => {
@@ -557,7 +622,7 @@ describe("fetchCoachRelationshipMemorySnapshot", () => {
     });
 
     const snap = await fetchCoachRelationshipMemorySnapshot(" user_1 ");
-    expect(selects).toEqual(["memory_id, memory_text, created_at"]);
+    expect(selects).toEqual(["memory_id, memory_text, created_at, updated_at"]);
     expect(eqs).toEqual([["clerk_user_id", "user_1"]]);
     expect(orders).toEqual([
       ["created_at", { ascending: true }],
@@ -620,5 +685,25 @@ describe("fetchCoachRelationshipMemorySnapshot", () => {
       throw new Error("network");
     });
     expect(await fetchCoachRelationshipMemory("user_1")).toBeNull();
+  });
+});
+
+describe("relationship memory receipts", () => {
+  it("names an addition, a correction, a removal, and a no-op", () => {
+    expect(relationshipMemoryReceiptFromCounts({ addCount: 1, updateCount: 0, deleteCount: 0 })).toBe(
+      "applied_addition"
+    );
+    expect(relationshipMemoryReceiptFromCounts({ addCount: 0, updateCount: 1, deleteCount: 0 })).toBe(
+      "applied_correction"
+    );
+    expect(relationshipMemoryReceiptFromCounts({ addCount: 1, updateCount: 0, deleteCount: 1 })).toBe(
+      "applied_correction"
+    );
+    expect(relationshipMemoryReceiptFromCounts({ addCount: 0, updateCount: 0, deleteCount: 1 })).toBe(
+      "applied_removal"
+    );
+    expect(relationshipMemoryReceiptFromCounts({ addCount: 0, updateCount: 0, deleteCount: 0 })).toBe(
+      "none"
+    );
   });
 });

@@ -83,14 +83,28 @@ A coach turn is prior Coach Pat wording, not a member fact. omitted counts mean 
 used_lifetime_evidence_ids lists the supplied evidence_id values whose episode this SMS actually uses. An empty array means this SMS does not use a lifetime episode. Do not list an id you did not use.
 A supplied memory is still optional. A direct answer or a live human situation comes first.
 If the Brief names a historical episode and lifetime_memory does not contain that episode, do not mention it and do not invent the missing evidence.
-When lifetime_boundary is present, it outranks the Brief's historical move. Do not use a lifetime episode, and do not restore a historical message, durable quote, or future plan that is absent from this packet. The current incoming member message remains available. If lifetime_boundary.persistence is failed, do not say the memory was deleted or that a restriction was saved.`;
+When lifetime_boundary is present, it outranks the Brief's historical move. Do not use a lifetime episode, and do not restore a historical message, durable quote, or future plan that is absent from this packet. The current incoming member message remains available. If lifetime_boundary.persistence is failed, do not say the memory was deleted or that a restriction was saved.
+An older lifetime episode does not prove a newer standing correction wrong.`;
+
+export const MEMORY_SUBJECT_USE_LAW = `SUBJECT RESTRICTIONS
+subject_restrictions is an array when the member's restrictions were read, and null when they could not be read.
+Each entry has subject_id, text, and restriction.
+do_not_discuss means do not bring that subject up in this text. The current member message may still be answered. Mentioning the subject is not permission to raise it in a later text.
+do_not_remember means do not use that information for coaching. Do not treat it as a standing fact, a profile detail, a quote, a plan, or a reason to mention a goal or accomplishment.
+Apply this to profile facts, standing coaching facts, the recent conversation, durable evidence, future context, and lifetime episodes. Goals and identity remain available when the text is not about a restricted subject.
+When subject_restrictions is null, do not use standing memory, profile facts, or historical optional memory to introduce a subject. Do not say a subject restriction was saved.
+Acknowledge a stored subject restriction only when that entry is present in the array.
+Do not say records were erased. A subject lift does not restore an excluded message.
+Deciding whether a sentence is about a listed subject is your judgment. The list is not a keyword filter.`;
 
 export const LIFETIME_MEMORY_BOUNDARY_LAW = `MEMORY BOUNDARY
-memory_boundary is null on ordinary turns.
-Set it only when the newest text explicitly asks Coach Pat not to remember or not to discuss a subject.
-action do_not_remember or do_not_discuss. source_ids copies evidence_id or exact-thread source_id values that carry that subject. Do not invent an id.
-Set withhold_historical_retrieval true when the subject may also exist in older messages you were not shown, or when you cannot point at every supplied copy.
-Do not store a retelling of the subject. Listing ids is the whole instruction.`;
+memory_boundary is null on ordinary turns, including when the member only mentions a restricted subject.
+Set it when the newest text explicitly asks not to discuss a subject, not to remember or retrieve a subject, to withhold historical coaching memory, or to change one identified restriction.
+action do_not_discuss: do not proactively discuss that subject. source_ids copy supplied evidence_id or exact-thread source_id values that carry it. withhold_historical_retrieval stays false unless they ask to withhold historical coaching memory as a whole.
+action do_not_remember: do not retain or retrieve that information. withhold_historical_retrieval is true only for a member-wide historical restriction, not for one subject or one message.
+subject_changes is null when the subject list does not change. add stores the subject in the member's words and do_not_discuss or do_not_remember. lift copies subject_id from subject_restrictions and removes only that restriction. set_restriction may strengthen do_not_discuss to do_not_remember. Never change do_not_remember into do_not_discuss.
+lift_withhold is true only when they explicitly lift the member-wide historical restriction. It does not restore excluded messages. An ambiguous lift is memory_boundary null.
+Do not invent an id. Do not store a retelling. A mention of a restricted subject is not a lift.`;
 
 export type LifetimeMemoryTurn = {
   speaker: "member" | "coach";
@@ -144,10 +158,26 @@ export type LifetimeMemoryRetrieval = {
   interpreter: LifetimeMemoryInterpreterView | null;
 };
 
+export type MemorySubjectRestrictionKind = "do_not_discuss" | "do_not_remember";
+
+export type MemorySubjectRestriction = {
+  subject_id: string;
+  text: string;
+  restriction: MemorySubjectRestrictionKind;
+};
+
+export type MemorySubjectChanges = {
+  add: Array<{ text: string; restriction: MemorySubjectRestrictionKind }>;
+  lift: string[];
+  set_restriction: Array<{ subject_id: string; restriction: MemorySubjectRestrictionKind }>;
+};
+
 export type LifetimeMemoryBoundaryRequest = {
   action: "do_not_remember" | "do_not_discuss";
   source_ids: string[];
   withhold_historical_retrieval: boolean;
+  subject_changes?: MemorySubjectChanges | null;
+  lift_withhold?: boolean;
 };
 
 type Hit = {
@@ -1091,6 +1121,69 @@ export function parseLifetimeEvidenceIds(value: unknown): string[] {
   return ids;
 }
 
+function parseSubjectRestriction(value: unknown): "do_not_discuss" | "do_not_remember" | null {
+  if (value === "do_not_discuss" || value === "do_not_remember") return value;
+  return null;
+}
+
+export function parseMemorySubjectChanges(value: unknown): MemorySubjectChanges | null {
+  if (value == null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) return null;
+  const row = value as Record<string, unknown>;
+  if (!Array.isArray(row.add) || !Array.isArray(row.lift) || !Array.isArray(row.set_restriction)) {
+    return null;
+  }
+  const add: MemorySubjectChanges["add"] = [];
+  for (const item of row.add) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const subject = item as Record<string, unknown>;
+    const restriction = parseSubjectRestriction(subject.restriction);
+    if (typeof subject.text !== "string" || !restriction) return null;
+    const text = subject.text.trim();
+    if (!text || text.length > 160) return null;
+    add.push({ text, restriction });
+  }
+  const lift: string[] = [];
+  for (const item of row.lift) {
+    if (typeof item !== "string" || !item.trim()) return null;
+    lift.push(item.trim());
+  }
+  const set_restriction: MemorySubjectChanges["set_restriction"] = [];
+  for (const item of row.set_restriction) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const subject = item as Record<string, unknown>;
+    const restriction = parseSubjectRestriction(subject.restriction);
+    if (typeof subject.subject_id !== "string" || !restriction) return null;
+    set_restriction.push({ subject_id: subject.subject_id.trim(), restriction });
+  }
+  return { add, lift, set_restriction };
+}
+
+export function boundaryRequestIsMaterial(request: LifetimeMemoryBoundaryRequest | null): boolean {
+  if (!request) return false;
+  if (request.withhold_historical_retrieval || request.lift_withhold) return true;
+  if (request.source_ids.length > 0) return true;
+  const subjects = request.subject_changes;
+  if (!subjects) return false;
+  return (
+    subjects.add.length > 0 ||
+    subjects.lift.length > 0 ||
+    subjects.set_restriction.length > 0
+  );
+}
+
+/** A do-not-remember turn must not create new standing memory or durable evidence. */
+export function boundaryForgetsNewCapture(request: LifetimeMemoryBoundaryRequest | null): boolean {
+  if (!request) return false;
+  if (request.action === "do_not_remember" || request.withhold_historical_retrieval) return true;
+  const subjects = request.subject_changes;
+  if (!subjects) return false;
+  return (
+    subjects.add.some((item) => item.restriction === "do_not_remember") ||
+    subjects.set_restriction.some((item) => item.restriction === "do_not_remember")
+  );
+}
+
 export function parseMemoryBoundaryRequest(value: unknown): LifetimeMemoryBoundaryRequest | null {
   if (value == null) return null;
   if (typeof value !== "object" || Array.isArray(value)) return null;
@@ -1099,10 +1192,18 @@ export function parseMemoryBoundaryRequest(value: unknown): LifetimeMemoryBounda
   const sourceIds = Array.isArray(row.source_ids)
     ? row.source_ids.filter((item): item is string => typeof item === "string" && item.trim().length > 0).slice(0, 12)
     : [];
+  let subject_changes: MemorySubjectChanges | null = null;
+  if (row.subject_changes != null) {
+    subject_changes = parseMemorySubjectChanges(row.subject_changes);
+    if (!subject_changes) return null;
+  }
+  if (row.lift_withhold != null && typeof row.lift_withhold !== "boolean") return null;
   return {
     action: row.action,
     source_ids: sourceIds.map((item) => item.trim()),
     withhold_historical_retrieval: row.withhold_historical_retrieval === true,
+    subject_changes,
+    lift_withhold: row.lift_withhold === true,
   };
 }
 
@@ -1114,7 +1215,7 @@ export async function persistMemoryBoundary(args: {
   requestId?: string | null;
   turn?: { messageSid: string; token: string } | null;
 }): Promise<"none" | "applied" | "failed" | "account_deletion_blocked"> {
-  if (!args.request) return "none";
+  if (!args.request || !boundaryRequestIsMaterial(args.request)) return "none";
   const clerk = args.clerkUserId.trim();
   if (!clerk) return "failed";
   const allowed = new Set(args.allowedEvidenceIds);
@@ -1131,6 +1232,9 @@ export async function persistMemoryBoundary(args: {
         source_id: source.sourceId,
         reason: args.request?.action,
       })),
+      p_withhold_retrieval: args.request.withhold_historical_retrieval === true,
+      p_subject_changes: args.request.subject_changes ?? null,
+      p_lift_withhold: args.request.lift_withhold === true,
       ...(args.turn?.token
         ? { p_turn_message_sid: args.turn.messageSid, p_turn_token: args.turn.token }
         : {}),
@@ -1139,8 +1243,10 @@ export async function persistMemoryBoundary(args: {
     if (persisted.error) return "failed";
     if (persisted.data === "account_deletion_blocked") return "account_deletion_blocked";
     if (persisted.data === "applied") return "applied";
+    if (persisted.data === "none") return "none";
     return "failed";
-  } catch {
+  } catch (err) {
+    if (err instanceof Error && err.message === "inbound_turn_lost") throw err;
     return "failed";
   }
 }
@@ -1229,13 +1335,18 @@ export async function readLifetimeBoundaryGate(
   if (!requestJob) return gate;
   gate.boundaryMessageSid = requestJob.sid;
   gate.boundaryMessageAt = requestJob.at ?? gate.updatedAt;
-  if (stored.withhold && stored.lastRequestId === requestJob.sid) return gate;
+  if (stored.lastRequestId === requestJob.sid) return gate;
+  if (!boundaryRequestIsMaterial(requestJob.request)) return gate;
   const persisted = await persistMemoryBoundary({
     clerkUserId: clerk,
     request: requestJob.request,
     requestId: requestJob.sid,
     allowedEvidenceIds: requestJob.request.source_ids,
   });
+  if (persisted === "none") {
+    gate.pending = false;
+    return gate;
+  }
   if (persisted === "applied") {
     const again = await readMemoryBoundaryEpoch(clerk);
     gate.ok = again.ok;
@@ -1244,7 +1355,7 @@ export async function readLifetimeBoundaryGate(
     gate.epoch = again.epoch;
     gate.lastRequestId = again.lastRequestId;
     gate.updatedAt = again.updatedAt;
-    gate.pending = !(again.withhold && again.lastRequestId === requestJob.sid);
+    gate.pending = again.lastRequestId !== requestJob.sid;
     return gate;
   }
   gate.pending = persisted !== "account_deletion_blocked";

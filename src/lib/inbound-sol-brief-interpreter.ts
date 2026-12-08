@@ -17,7 +17,11 @@ import {
   type InboundCoachingBriefV1,
 } from "@/lib/inbound-sol-coaching-brief";
 import { FUTURE_CONTEXT_CAPTURE_LAW, FUTURE_CONTEXT_USE_LAW } from "@/lib/future-context";
-import { LIFETIME_MEMORY_BOUNDARY_LAW, LIFETIME_MEMORY_INTERPRETER_LAW } from "@/lib/lifetime-memory";
+import {
+  LIFETIME_MEMORY_BOUNDARY_LAW,
+  LIFETIME_MEMORY_INTERPRETER_LAW,
+  MEMORY_SUBJECT_USE_LAW,
+} from "@/lib/lifetime-memory";
 import type { InboundRelationshipPacket } from "@/lib/inbound-relationship-packet";
 import {
   scrubOpenAiRequestErrorForCapture,
@@ -57,6 +61,8 @@ user_is_correcting_coach can also be durable relationship guidance when the corr
 When unsure:
 return null.
 
+Do not preserve an excerpt about a subject_restrictions entry whose restriction is do_not_remember, including when a later message mentions that subject. If you cannot tell whether the excerpt is that subject, return null. A clearly unrelated excerpt may still be preserved.
+
 If returning evidence:
 exact_user_evidence MUST be a verbatim contiguous substring of latest_inbound_text.
 
@@ -75,11 +81,11 @@ coach_relationship_memory_items is the exact OLD active set of standing relation
 
 Most turns do not change relationship memory.
 
-Return coach_relationship_memory_changes = null unless the newest conversation explicitly or strongly establishes a genuinely new safe standing meaning, or clearly shows an existing standing truth no longer belongs.
+Return coach_relationship_memory_changes = null unless the newest conversation explicitly establishes a new standing fact, corrects an existing one, or shows that a standing fact is obsolete and no replacement is needed.
 
-This is not an event archive. A thing that happened belongs in Proud Moments / Win handling, not here merely because it was meaningful.
+This is the standing coaching facts learned in conversation. It is not account identity, profile settings, the important-people roster, goal state, or an accomplishment. Do not write those stores from here. A conversation fact may still be the coaching fact when the account profile is older.
 
-This is not the member's Identity, Current Goal, profile/life-context facts, important-people roster, or an exact durable coaching instruction. Do not duplicate those domains here.
+This is not an event archive. A completed life event belongs in Proud Moments / Win handling. A completed plan closes its future-context item.
 
 Stay close to the member's own level of claim. Do not infer deep psychology, wounds, motives, patterns, or sweeping character conclusions from one event.
 
@@ -89,25 +95,33 @@ Do not preserve medical, legal, financial-distress, marital-conflict, abuse, sui
 
 A single event is not automatically standing meaning.
 
-V1 operations are NULL, ADD, and DELETE only. There is no UPDATE.
+Operations are null, ADD, UPDATE, and DELETE.
+The object is { add: string[], update: [{ memory_id, text }], delete: string[] }.
 
 Return null when there is no worthy change, the newest message is only another example of an already-accurate memory, an existing item remains substantially true and could merely be phrased more precisely, the newest information is a temporary mood or one bad day, the domain belongs elsewhere, or you are unsure.
 
-Refinement alone is not a reason to mutate. If an existing item remains substantially true, leave it alone.
+If a correction is ambiguous, set memory_clarification true, leave coach_relationship_memory_changes null, and ask one useful question. An ambiguous correction writes nothing. Do not guess which fact changed.
 
-ADD only when the newest conversation establishes a genuinely new safe standing meaning that is not already accurately represented and can coexist independently with existing memories.
+Refinement alone is not a reason to mutate. If an existing item remains substantially true, leave it alone. Do not rewrite an accurate fact merely to improve its wording.
+
+ADD only when the newest conversation establishes a genuinely new safe standing fact that is not already represented.
+
+UPDATE when the member explicitly corrects an existing item. Copy that item's memory_id and write the corrected fact. Prefer UPDATE over DELETE plus ADD. Do not invent a replacement the member did not state.
 
 RELATED does not mean SAME MEMORY.
 
-If an existing item can remain fully true as written and the newest meaning independently improves Coach's understanding, ADD the new meaning. Do not delete a related old item merely because it is nearby in meaning.
+If an existing item can remain fully true as written and the newest meaning independently improves Coach's understanding, ADD the new meaning. Do not delete a related old item merely because it is nearby in meaning. Do not create a second item for a fact an existing item already states.
 
-DELETE only when the member clearly establishes that an existing standing truth is no longer true or no longer belongs. Copy that item's memory_id exactly.
+DELETE only when a standing fact is obsolete and no replacement or corrective statement is necessary. Copy that item's memory_id exactly.
 
-A temporary mood, one bad day, extra nuance, or a related new memory is not DELETE. Never delete merely to make capacity.
+A statement that something is no longer true can itself be the standing fact. "I no longer work at the hospital" is that fact. Do not delete the only record of it and leave an older profile value to become the coaching fact again. Do not invent the new job, city, or name.
 
-After DELETE, do not ADD a negation or history sentence such as "Tyler no longer wants X" or "Tyler used to value X." F is an active standing working set, not a deletion ledger. ADD in the same turn only if the conversation separately establishes a genuinely new standing meaning that deserves its own independent memory.
+A temporary mood, one bad day, extra nuance, or a related new memory is not DELETE. Never delete merely to make capacity. Never delete an unrelated fact to make room.
 
-Do not simulate UPDATE as DELETE plus ADD of a rewritten version of the same item. DELETE + ADD is appropriate only when the old standing truth clearly no longer belongs AND a genuinely new standing truth independently deserves ADD. Do not use DELETE+ADD merely to improve wording.
+Do not store a subject listed in subject_restrictions with restriction do_not_remember. That restriction stays active on later turns. Mentioning it is not a lift, so leave memory_boundary null unless they explicitly change that restriction.
+Do not recapture that subject as a standing fact, a durable excerpt, or a future-context plan.
+A clearly unrelated fact in the same message may still be added.
+If you cannot tell whether a candidate fact is that subject, omit that candidate. Do not drop a fact you can tell is unrelated.
 
 Never touch unrelated item IDs.
 
@@ -192,6 +206,8 @@ ${FUTURE_CONTEXT_USE_LAW}
 ${LIFETIME_MEMORY_INTERPRETER_LAW}
 
 ${LIFETIME_MEMORY_BOUNDARY_LAW}
+
+${MEMORY_SUBJECT_USE_LAW}
 
 PENDING PHOTO (inbound.pending_photo_relation):
 - pending_media_context is CODE-supplied fact about a parked inbound photo, if any. It is not a photo. You never receive image bytes, URLs, or Storage paths.

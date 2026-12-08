@@ -194,11 +194,32 @@ export type InboundRelationshipPacket = {
    */
   historical_evidence: HistoricalEvidenceSlice;
   /**
-   * Standing Coach–member relationship meaning. Null when no row / empty / load fail.
-   * Rendered projection for writers. Same-turn writer must keep this loaded
-   * value even if F mutations persist later in the turn.
+   * Standing coaching facts learned in conversation. Null when empty, unread,
+   * or withheld because subject restrictions could not be read.
+   * After a successful mutation the same-turn writer receives the reloaded text.
    */
   coach_relationship_memory: string | null;
+  /** Confirmed standing facts with the time each fact was saved. */
+  coach_relationship_memory_facts?: Array<{ text: string; updated_at: string | null }>;
+  /** Set after this turn's mutation. The writer uses it as the save receipt. */
+  coach_relationship_memory_receipt?:
+    | "none"
+    | "applied_addition"
+    | "applied_correction"
+    | "applied_removal"
+    | "validation_rejected"
+    | "failed"
+    | "applied_unverified"
+    | "ambiguous";
+  /**
+   * Member subject restrictions. An array was read. Null means the read failed,
+   * so standing memory and profile facts are omitted.
+   */
+  subject_restrictions?: Array<{
+    subject_id: string;
+    text: string;
+    restriction: "do_not_discuss" | "do_not_remember";
+  }> | null;
   /** Active plans and circumstances as of the inbound receive date. A failed read fails the packet. */
   future_context?: FutureContextView;
   /** Historical episodes. The interpreter sees candidates. The writer sees the selection. */
@@ -817,10 +838,13 @@ export async function loadInboundRelationshipPacket(args: {
     },
     recent_accomplishments: recentAccomplishments,
     current_identity: { text: identityText },
-    personal_context: buildPersonalContext({
-      profile: (profile as Record<string, unknown> | null) ?? null,
-      importantPeople,
-    }),
+    personal_context:
+      exclusions.status === "ready"
+        ? buildPersonalContext({
+            profile: (profile as Record<string, unknown> | null) ?? null,
+            importantPeople,
+          })
+        : [],
     hard_state: {
       pending_goal_change: (() => {
         const pendingGoals = coachedGoals.filter((goal) => goal.pending_goal_change);
@@ -831,9 +855,19 @@ export async function loadInboundRelationshipPacket(args: {
     latest_inbound_text: latestInboundText,
     latest_inbound_message_sid: latestInboundMessageSid,
     pending_media_context,
-    coach_relationship_memory: coachRelationshipMemorySnapshot.rendered,
+    coach_relationship_memory:
+      exclusions.status === "ready" ? coachRelationshipMemorySnapshot.rendered : null,
+    coach_relationship_memory_facts:
+      exclusions.status === "ready"
+        ? coachRelationshipMemorySnapshot.items.map((item) => ({
+            text: item.text,
+            updated_at: item.updated_at ?? null,
+          }))
+        : [],
+    subject_restrictions: exclusions.status === "ready" ? exclusions.subjects ?? [] : null,
     future_context: future.view,
-    coach_relationship_memory_items: coachRelationshipMemorySnapshot.items,
+    coach_relationship_memory_items:
+      exclusions.status === "ready" ? coachRelationshipMemorySnapshot.items : [],
     historical_evidence: mergeHistoricalEvidenceChronologically(
       projectDurableUserEvidenceCarriers({
         rows: visibleEvidence,

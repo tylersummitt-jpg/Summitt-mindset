@@ -13,6 +13,7 @@ import {
 import type { WeeklyRelationshipPacket } from "@/lib/weekly-tto-relationship-packet";
 import { HISTORICAL_EVIDENCE_HISTORY_LAW } from "@/lib/historical-evidence";
 import { COACH_RELATIONSHIP_MEMORY_WRITER_USE_LAW } from "@/lib/coach-relationship-memory";
+import { MEMORY_SUBJECT_USE_LAW } from "@/lib/lifetime-memory";
 
 export const WEEKLY_TTO_WRITER_MODEL = "gpt-5.6-sol" as const;
 export const WEEKLY_TTO_WRITER_REASONING_EFFORT = "low" as const;
@@ -79,6 +80,8 @@ HISTORICAL EVIDENCE
 ${HISTORICAL_EVIDENCE_HISTORY_LAW}
 
 ${COACH_RELATIONSHIP_MEMORY_WRITER_USE_LAW}
+
+${MEMORY_SUBJECT_USE_LAW}
 
 SUNDAY CLOCK
 - packet.message_for (local_date, local_weekday, daypart=weekly, timezone, week_start_local_date, week_end_local_date, intended_receive_time_local) is the authoritative clock for this SMS — not the wall-clock time when the draft was generated.

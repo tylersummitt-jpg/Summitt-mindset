@@ -15,7 +15,7 @@ import {
 import { HISTORICAL_EVIDENCE_HISTORY_LAW } from "@/lib/historical-evidence";
 import { COACH_RELATIONSHIP_MEMORY_WRITER_USE_LAW } from "@/lib/coach-relationship-memory";
 import { FUTURE_CONTEXT_USE_LAW } from "@/lib/future-context";
-import { LIFETIME_MEMORY_WRITER_LAW } from "@/lib/lifetime-memory";
+import { LIFETIME_MEMORY_WRITER_LAW, MEMORY_SUBJECT_USE_LAW } from "@/lib/lifetime-memory";
 import type { SolGoalChangeConfirmationAuthorization } from "@/lib/sol-goal-change-confirmation-guard";
 
 export const INBOUND_SOL_WRITER_MODEL = "gpt-5.6-sol" as const;
@@ -141,6 +141,8 @@ ${COACH_RELATIONSHIP_MEMORY_WRITER_USE_LAW}
 ${FUTURE_CONTEXT_USE_LAW}
 
 ${LIFETIME_MEMORY_WRITER_LAW}
+
+${MEMORY_SUBJECT_USE_LAW}
 
 When the SMS asks one question about one coached goal, set question_goal_id to that goal's id from coached_goals. If the SMS has no goal-specific question, set question_goal_id null. Do not choose the newest goal, the first goal, or a goal the question is not about. If outgoing_goal_required is true, ask which current goal should pause. The candidate is not being coached yet. Do not say a goal was paused.
 

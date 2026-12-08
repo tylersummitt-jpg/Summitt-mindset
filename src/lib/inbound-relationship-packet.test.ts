@@ -493,6 +493,9 @@ describe("inbound relationship packet", () => {
     expect(JSON.stringify(loaded.packet.historical_evidence)).not.toContain("Secret excluded fact");
     expect(loaded.packet.preferred_name).toBe("Angel");
     expect(loaded.packet.current_identity.text).toBe("A steady father");
+    expect(loaded.packet.coach_relationship_memory).toBeNull();
+    expect(loaded.packet.personal_context).toEqual([]);
+    expect(loaded.packet.subject_restrictions).toBeNull();
   });
 
   it("exposes member-local current_local_time from the inbound receive clock", async () => {
@@ -1571,7 +1574,7 @@ describe("inbound relationship packet", () => {
         const result = { data: rows, error: null };
         const builder = {
           select: (cols: string) => {
-            expect(cols).toBe("memory_id, memory_text, created_at");
+            expect(cols).toBe("memory_id, memory_text, created_at, updated_at");
             return builder;
           },
           eq: (col: string, val: string) => {

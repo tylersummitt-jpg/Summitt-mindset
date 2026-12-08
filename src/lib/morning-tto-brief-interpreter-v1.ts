@@ -33,7 +33,7 @@ import {
 import { clampProactiveDecision } from "@/lib/sms-proactive-relationship-touch";
 import { HISTORICAL_EVIDENCE_HISTORY_LAW } from "@/lib/historical-evidence";
 import { FUTURE_CONTEXT_USE_LAW } from "@/lib/future-context";
-import { LIFETIME_MEMORY_INTERPRETER_LAW } from "@/lib/lifetime-memory";
+import { LIFETIME_MEMORY_INTERPRETER_LAW, MEMORY_SUBJECT_USE_LAW } from "@/lib/lifetime-memory";
 
 export const ANSWERED_USER_MESSAGE_LINKS_INTERPRETER_LAW = `ANSWERED USER MESSAGE LINKS
 answered_user_message_links is deterministic relationship truth.
@@ -158,6 +158,8 @@ When mechanical.quiet_relationship_eligible is not true: existing live-relations
 ${FUTURE_CONTEXT_USE_LAW}
 
 ${LIFETIME_MEMORY_INTERPRETER_LAW}
+
+${MEMORY_SUBJECT_USE_LAW}
 
 Return a single JSON object with sections: version, confidence, human_situation, truth_and_evidence, conversation_continuity, goal_role_today, coaching_direction, boundaries, lifetime_evidence_ids.
 

@@ -40,21 +40,6 @@ const ID_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const OLD_TEXT = "Quiet one-on-one time with Brooke matters more than elaborate plans.";
 const NEW_TEXT = "Breck initiating time together is especially meaningful to Tyler.";
 
-const CHANGES_SCHEMA = {
-  anyOf: [
-    {
-      type: "object",
-      additionalProperties: false,
-      required: ["add", "delete"],
-      properties: {
-        add: { type: "array", items: { type: "string" } },
-        delete: { type: "array", items: { type: "string" } },
-      },
-    },
-    { type: "null" },
-  ],
-} as const;
-
 function extras(overrides: Record<string, unknown> = {}) {
   return parseInboundSolBriefExtras({
     answer_priority: "normal",
@@ -192,15 +177,19 @@ describe("Coach Relationship Memory schema / parser", () => {
     expect(inbound.required).toContain("coach_relationship_memory_changes");
     expect(inbound.required).not.toContain("coach_relationship_memory_replacement");
     expect(inbound.properties).not.toHaveProperty("coach_relationship_memory_replacement");
-    expect(inbound.properties.coach_relationship_memory_changes).toEqual(CHANGES_SCHEMA);
     const encoded = JSON.stringify(inbound.properties.coach_relationship_memory_changes);
     expect(encoded).not.toContain("maxLength");
     expect(encoded).not.toContain("maxItems");
     expect(encoded).not.toContain('"format":"uuid"');
-    expect(encoded).not.toContain('"update"');
-    expect(CHANGES_SCHEMA.anyOf[0].required).toEqual(["add", "delete"]);
-    expect(CHANGES_SCHEMA.anyOf[0].additionalProperties).toBe(false);
-    expect(CHANGES_SCHEMA.anyOf[0].properties).not.toHaveProperty("update");
+    expect(encoded).toContain('"update"');
+    expect(inbound.properties.coach_relationship_memory_changes.anyOf[0].required).toEqual([
+      "add",
+      "update",
+      "delete",
+    ]);
+    expect(inbound.properties.coach_relationship_memory_changes.anyOf[0].additionalProperties).toBe(
+      false
+    );
   });
 
   it("null changes parse as null", () => {
@@ -220,7 +209,7 @@ describe("Coach Relationship Memory schema / parser", () => {
     expect(
       extras({ coach_relationship_memory_changes: { add: [], delete: [] } })
         ?.coach_relationship_memory_changes
-    ).toEqual({ add: [], delete: [] });
+    ).toEqual({ add: [], update: [], delete: [] });
   });
 
   it("valid add/delete object parses", () => {
@@ -228,12 +217,12 @@ describe("Coach Relationship Memory schema / parser", () => {
       extras({
         coach_relationship_memory_changes: { add: [NEW_TEXT], delete: [] },
       })?.coach_relationship_memory_changes
-    ).toEqual({ add: [NEW_TEXT], delete: [] });
+    ).toEqual({ add: [NEW_TEXT], update: [], delete: [] });
     expect(
       extras({
         coach_relationship_memory_changes: { add: [], delete: [ID_A] },
       })?.coach_relationship_memory_changes
-    ).toEqual({ add: [], delete: [ID_A] });
+    ).toEqual({ add: [], update: [], delete: [ID_A] });
   });
 
   it("wrong root type becomes null without invalidating extras", () => {
@@ -254,7 +243,7 @@ describe("Coach Relationship Memory schema / parser", () => {
     ).toBeNull();
   });
 
-  it("old update-only shape does not become a valid F mutation", () => {
+  it("an explicit update parses as a correction", () => {
     expect(
       extras({
         coach_relationship_memory_changes: {
@@ -263,7 +252,11 @@ describe("Coach Relationship Memory schema / parser", () => {
           delete: [],
         },
       })?.coach_relationship_memory_changes
-    ).toBeNull();
+    ).toEqual({
+      add: [],
+      update: [{ memory_id: ID_A, text: "Quiet time with Brooke matters deeply." }],
+      delete: [],
+    });
   });
 
   it("malformed F does not invalidate an otherwise-valid brief", () => {
@@ -304,28 +297,25 @@ describe("Coach Relationship Memory capture / writer laws", () => {
     expect(WEEKLY_TTO_SYSTEM_PROMPT).not.toContain("coach_relationship_memory_changes");
   });
 
-  it("CAPTURE LAW teaches ADD/DELETE/null only and does not instruct UPDATE", () => {
+  it("CAPTURE LAW teaches ADD, UPDATE, DELETE, and clarification", () => {
     const law = INBOUND_SOL_COACH_RELATIONSHIP_MEMORY_CAPTURE_LAW;
-    expect(law).toContain("V1 operations are NULL, ADD, and DELETE only. There is no UPDATE.");
+    expect(law).toContain("Operations are null, ADD, UPDATE, and DELETE.");
+    expect(law).toContain("Prefer UPDATE over DELETE plus ADD.");
+    expect(law).toContain("I no longer work at the hospital");
+    expect(law).toContain("Do not invent the new job, city, or name.");
+    expect(law).toContain("memory_clarification true");
     expect(law).toContain("Refinement alone is not a reason to mutate.");
-    expect(law).toContain("RELATED does not mean SAME MEMORY.");
-    expect(law).toContain("ADD only when the newest conversation establishes a genuinely new safe standing meaning");
-    expect(law).toContain("DELETE only when the member clearly establishes that an existing standing truth is no longer true");
-    expect(law).toContain("do not ADD a negation or history sentence");
-    expect(law).toContain("Do not simulate UPDATE as DELETE plus ADD");
-    expect(law).toContain("A single bad day does not erase a standing truth.");
-    expect(law).toContain("Do not preserve medical, legal, financial-distress");
-    expect(law).not.toContain("UPDATE only when");
-    expect(law).not.toContain("Would the old item now be meaningfully less accurate");
+    expect(law).toContain("Do not rewrite an accurate fact merely to improve its wording.");
+    expect(law).toContain("Never delete an unrelated fact to make room.");
+    expect(law).toContain("stays active on later turns");
+    expect(law).toContain("A clearly unrelated fact in the same message may still be added.");
+    expect(law).toContain("do_not_remember");
     expect(INBOUND_SOL_INTERPRETER_SYSTEM_PROMPT).toContain(
-      "coach_relationship_memory_changes: null OR { add: string[], delete: string[] }. There is no UPDATE."
-    );
-    expect(INBOUND_SOL_INTERPRETER_SYSTEM_PROMPT).not.toContain(
       "update: [{ memory_id, text }]"
     );
-    expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).not.toContain(
-      "There is no UPDATE."
-    );
+    expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).toContain("coach_relationship_memory_receipt");
+    expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).toContain("validation_rejected or failed");
+    expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).toContain("applied_unverified");
   });
 
   it("writer use law is shared across inbound, Morning/Evening, and Weekly writers", () => {
@@ -407,7 +397,7 @@ describe("inbound interpreter vs writer representation", () => {
   });
 
   it("writer-facing Brief omits coach_relationship_memory_changes", () => {
-    const changes = { add: [NEW_TEXT], delete: [] };
+    const changes = { add: [NEW_TEXT], update: [], delete: [] };
     const brief = parseInboundCoachingBriefV1(
       validBriefRaw({ coach_relationship_memory_changes: changes })
     );
@@ -537,26 +527,25 @@ describe("source search", () => {
     }
     const persist = productionSrc("src/lib/inbound-sol-coach-relationship-memory.ts");
     expect(persist).toContain("v2_apply_coach_relationship_memory_mutations");
-    expect(persist).toContain("p_updates: []");
+    expect(persist).toContain("p_updates:");
     expect(persist).not.toContain("p_updates: validated.changes.update");
     expect(persist).not.toContain('.from("v2_coach_relationship_memory")');
     expect(persist).not.toContain(".insert(");
     expect(persist).not.toContain(".upsert(");
     const types = productionSrc("src/lib/coach-relationship-memory.ts");
     expect(types).toContain("export type CoachRelationshipMemoryChanges");
-    expect(types).not.toContain("update: CoachRelationshipMemoryUpdate");
-    expect(types).not.toContain("changes.update");
-    expect(types).not.toContain("duplicate_update_id");
+    expect(types).toContain("update: CoachRelationshipMemoryUpdate");
+    expect(types).toContain("duplicate_update_id");
     const schema = productionSrc("src/lib/inbound-sol-brief-json-schema.ts");
-    expect(schema).not.toContain('required: ["add", "update", "delete"]');
-    expect(schema).not.toContain("update: [{ memory_id, text }]");
+    expect(schema).toContain('required: ["add", "update", "delete"]');
+    expect(schema).toContain("update: [{ memory_id, text }]");
     const interpreter = productionSrc("src/lib/inbound-sol-brief-interpreter.ts");
     expect(interpreter).not.toContain("UPDATE only when");
-    expect(interpreter).toContain("There is no UPDATE");
+    expect(interpreter).toContain("Prefer UPDATE over DELETE plus ADD.");
     expect(persist).not.toContain(".insert(");
     expect(persist).not.toContain(".upsert(");
     const loader = productionSrc("src/lib/coach-relationship-memory-load.ts");
     expect(loader).toContain('.from("v2_coach_relationship_memory")');
-    expect(loader).toContain("memory_id, memory_text, created_at");
+    expect(loader).toContain("memory_id, memory_text, created_at, updated_at");
   });
 });

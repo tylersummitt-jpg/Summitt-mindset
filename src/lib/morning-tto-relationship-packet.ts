@@ -44,7 +44,7 @@ import {
   fetchHistoricalWinEvidenceSource,
   projectHistoricalWinEvidenceCarriers,
 } from "@/lib/historical-win-evidence-load";
-import { fetchCoachRelationshipMemory } from "@/lib/coach-relationship-memory-load";
+import { fetchCoachRelationshipMemorySnapshot } from "@/lib/coach-relationship-memory-load";
 import type { LifetimeMemoryBoundaryState, LifetimeMemoryInterpreterView } from "@/lib/lifetime-memory";
 import {
   omitExcludedAnsweredLinks,
@@ -319,6 +319,13 @@ export type MorningRelationshipPacket = {
    * Morning / Evening / Weekly read only. Never write F from proactive lanes.
    */
   coach_relationship_memory: string | null;
+  coach_relationship_memory_facts?: Array<{ text: string; updated_at: string | null }>;
+  /** Read restrictions. Null means the restriction list could not be read. */
+  subject_restrictions?: Array<{
+    subject_id: string;
+    text: string;
+    restriction: "do_not_discuss" | "do_not_remember";
+  }> | null;
   exact_thread: {
     window_days: 21;
     max_messages: 30;
@@ -1074,7 +1081,7 @@ export async function loadMorningRelationshipPacket(args: {
       }),
       fetchActiveDurableUserEvidenceRows(args.clerkUserId),
       fetchHistoricalWinEvidenceSource(args.clerkUserId),
-      fetchCoachRelationshipMemory(args.clerkUserId),
+      fetchCoachRelationshipMemorySnapshot(args.clerkUserId),
       readLifetimeSourceExclusions(args.clerkUserId),
     ]);
 
@@ -1130,14 +1137,26 @@ export async function loadMorningRelationshipPacket(args: {
     goal_facts_fingerprint: fingerprint,
     future_context: futureContext,
     current_identity: { text: identityText },
-    personal_context: buildPersonalContext({
-      profile: (profile as Record<string, unknown> | null) ?? null,
-      importantPeople,
-    }),
+    personal_context:
+      exclusions.status === "ready"
+        ? buildPersonalContext({
+            profile: (profile as Record<string, unknown> | null) ?? null,
+            importantPeople,
+          })
+        : [],
     hard_state: {
       pending_goal_change: pendingGoals.length === 1 ? pendingGoals[0]?.pending_change ?? null : null,
     },
-    coach_relationship_memory: coachRelationshipMemory,
+    coach_relationship_memory:
+      exclusions.status === "ready" ? coachRelationshipMemory.rendered : null,
+    coach_relationship_memory_facts:
+      exclusions.status === "ready"
+        ? coachRelationshipMemory.items.map((item) => ({
+            text: item.text,
+            updated_at: item.updated_at ?? null,
+          }))
+        : [],
+    subject_restrictions: exclusions.status === "ready" ? exclusions.subjects ?? [] : null,
     historical_evidence: mergeHistoricalEvidenceChronologically(
       projectDurableUserEvidenceCarriers({
         rows: visibleEvidence,

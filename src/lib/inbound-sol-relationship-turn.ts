@@ -25,9 +25,10 @@ import {
   type InboundCoachingBriefV1,
 } from "@/lib/inbound-sol-coaching-brief";
 import { loadActiveFutureContext, persistFutureContextChanges, presentFutureContext } from "@/lib/future-context";
-import { withoutNamedExactSources } from "@/lib/lifetime-source-exclusions";
+import { readLifetimeSourceExclusions, withoutNamedExactSources } from "@/lib/lifetime-source-exclusions";
 import {
   allowedLifetimeEvidenceIds,
+  boundaryForgetsNewCapture,
   persistMemoryBoundary,
   readMemoryBoundaryEpoch,
   retrieveLifetimeMemory,
@@ -56,6 +57,11 @@ import { applyGoalChangeMachineBodySafety } from "@/lib/sol-goal-change-confirma
 import type { SolGoalChangeConfirmationAuthorization } from "@/lib/sol-goal-change-confirmation-guard";
 import { persistSolInboundUserEvidence } from "@/lib/inbound-sol-user-evidence";
 import { persistSolCoachRelationshipMemory } from "@/lib/inbound-sol-coach-relationship-memory";
+import { readAuthoritativeCoachRelationshipMemory } from "@/lib/coach-relationship-memory-load";
+import {
+  relationshipMemoryReceiptFromCounts,
+  type CoachRelationshipMemoryReceipt,
+} from "@/lib/coach-relationship-memory";
 import { applySolInboundOutcomeSideEffects } from "@/lib/inbound-sol-outcome-side-effects";
 import { evaluateInboundSolBlockOnlyReply } from "@/lib/inbound-sol-reply-validate";
 import { applySolAnsweredOpenCoachQuestion } from "@/lib/v2-commitment-sms-thread-memory";
@@ -954,7 +960,8 @@ export async function runInboundSolRelationshipTurn(args: {
     }
   }
 
-  if (!relationshipBoundaryTurn && !brief.inbound.memory_boundary) try {
+  const forgetRestrictedCapture = boundaryForgetsNewCapture(brief.inbound.memory_boundary);
+  if (!relationshipBoundaryTurn && !forgetRestrictedCapture) try {
     const evidencePersist = await persistSolInboundUserEvidence({
       clerkUserId: args.clerkUserId,
       messageSid: args.messageSid,
@@ -977,13 +984,18 @@ export async function runInboundSolRelationshipTurn(args: {
   const oldMemoryItems = packet.coach_relationship_memory_items ?? [];
   baseForensics.inbound_sol_coach_relationship_memory_old_item_count =
     oldMemoryItems.length;
-  if (!relationshipBoundaryTurn) try {
-    const standingChanges = brief.inbound.memory_boundary
+  let relationshipReceipt: CoachRelationshipMemoryReceipt = brief.inbound.memory_clarification
+    ? "ambiguous"
+    : "none";
+  if (!relationshipBoundaryTurn && !brief.inbound.memory_clarification) try {
+    const proposed = brief.inbound.coach_relationship_memory_changes;
+    const standingChanges = forgetRestrictedCapture
       ? {
           add: [],
-          delete: brief.inbound.coach_relationship_memory_changes?.delete ?? [],
+          update: [],
+          delete: proposed?.delete ?? [],
         }
-      : brief.inbound.coach_relationship_memory_changes;
+      : proposed;
     const memoryPersist = await persistSolCoachRelationshipMemory({
       clerkUserId: args.clerkUserId,
       changes: standingChanges,
@@ -1010,13 +1022,51 @@ export async function runInboundSolRelationshipTurn(args: {
       baseForensics.inbound_sol_coach_relationship_memory_new_total_chars =
         memoryPersist.new_total_chars;
     }
+    if (memoryPersist.status === "validation_rejected") {
+      relationshipReceipt = "validation_rejected";
+    } else if (memoryPersist.status !== "applied") {
+      relationshipReceipt = "failed";
+    } else {
+      const kind = relationshipMemoryReceiptFromCounts({
+        addCount: memoryPersist.add_count,
+        updateCount: memoryPersist.update_count,
+        deleteCount: memoryPersist.delete_count,
+      });
+      if (kind === "none") {
+        relationshipReceipt = "none";
+      } else {
+        const reloaded = await readAuthoritativeCoachRelationshipMemory(args.clerkUserId);
+        if (!reloaded.ok || reloaded.snapshot.items.length !== memoryPersist.new_item_count) {
+          relationshipReceipt = "applied_unverified";
+          packet = {
+            ...packet,
+            coach_relationship_memory: null,
+            coach_relationship_memory_items: [],
+            coach_relationship_memory_facts: [],
+          };
+        } else {
+          relationshipReceipt = kind;
+          packet = {
+            ...packet,
+            coach_relationship_memory: reloaded.snapshot.rendered,
+            coach_relationship_memory_items: reloaded.snapshot.items,
+            coach_relationship_memory_facts: reloaded.snapshot.items.map((item) => ({
+              text: item.text,
+              updated_at: item.updated_at ?? null,
+            })),
+          };
+        }
+      }
+    }
   } catch (err) {
     console.warn("[inbound-sol-coach-relationship-memory-persist-failed]", {
       message_sid: args.messageSid,
       error: err instanceof Error ? err.message.slice(0, 120) : "unknown",
     });
     baseForensics.inbound_sol_coach_relationship_memory_persist_status = "failed";
+    relationshipReceipt = "failed";
   }
+  packet = { ...packet, coach_relationship_memory_receipt: relationshipReceipt };
 
   if (!relationshipBoundaryTurn) {
     const allowedGoalIds = new Set<string>();
@@ -1027,7 +1077,7 @@ export async function runInboundSolRelationshipTurn(args: {
         clerkUserId: args.clerkUserId,
         messageSid: args.messageSid,
         learnedAtIso: loaded.receivedAt.toISOString(),
-        changes: brief.inbound.memory_boundary && brief.inbound.future_context_changes
+        changes: forgetRestrictedCapture && brief.inbound.future_context_changes
           ? { remember: [], update: [], close: brief.inbound.future_context_changes.close }
           : brief.inbound.future_context_changes,
         allowedGoalIds,
@@ -1211,6 +1261,22 @@ export async function runInboundSolRelationshipTurn(args: {
     baseForensics.lifetime_memory_boundary_status = boundary;
     if (boundary === "applied") {
       packet = { ...packet, lifetime_memory: null, lifetime_boundary: { persistence: "applied" } };
+      try {
+        const again = await readLifetimeSourceExclusions(args.clerkUserId);
+        packet =
+          again.status === "ready"
+            ? { ...packet, subject_restrictions: again.subjects }
+            : {
+                ...packet,
+                subject_restrictions: null,
+                personal_context: [],
+                coach_relationship_memory: null,
+                coach_relationship_memory_items: [],
+                coach_relationship_memory_facts: [],
+              };
+      } catch {
+        packet = { ...packet, subject_restrictions: null };
+      }
     } else if (brief.inbound.memory_boundary || boundary === "account_deletion_blocked") {
       packet = { ...packet, lifetime_memory: null, lifetime_boundary: { persistence: "failed" } };
     } else {

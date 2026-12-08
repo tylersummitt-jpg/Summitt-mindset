@@ -21,6 +21,7 @@ const INBOUND_EXTRAS_SCHEMA = {
     "durable_user_evidence",
     "win_presentation",
     "coach_relationship_memory_changes",
+    "memory_clarification",
     "future_context_changes",
     "memory_boundary",
     "likely_all_proactive_sms_stop",
@@ -209,26 +210,89 @@ const INBOUND_EXTRAS_SCHEMA = {
         {
           type: "object",
           additionalProperties: false,
-          required: ["add", "delete"],
+          required: ["add", "update", "delete"],
           properties: {
             add: { type: "array", items: { type: "string" } },
+            update: {
+              type: "array",
+              items: {
+                type: "object",
+                additionalProperties: false,
+                required: ["memory_id", "text"],
+                properties: {
+                  memory_id: { type: "string" },
+                  text: { type: "string" },
+                },
+              },
+            },
             delete: { type: "array", items: { type: "string" } },
           },
         },
         { type: "null" },
       ],
     },
+    memory_clarification: { type: "boolean" },
     memory_boundary: {
       anyOf: [
         { type: "null" },
         {
           type: "object",
           additionalProperties: false,
-          required: ["action", "source_ids", "withhold_historical_retrieval"],
+          required: [
+            "action",
+            "source_ids",
+            "withhold_historical_retrieval",
+            "subject_changes",
+            "lift_withhold",
+          ],
           properties: {
             action: { type: "string", enum: ["do_not_remember", "do_not_discuss"] },
             source_ids: { type: "array", maxItems: 12, items: { type: "string" } },
             withhold_historical_retrieval: { type: "boolean" },
+            lift_withhold: { type: "boolean" },
+            subject_changes: {
+              anyOf: [
+                { type: "null" },
+                {
+                  type: "object",
+                  additionalProperties: false,
+                  required: ["add", "lift", "set_restriction"],
+                  properties: {
+                    add: {
+                      type: "array",
+                      items: {
+                        type: "object",
+                        additionalProperties: false,
+                        required: ["text", "restriction"],
+                        properties: {
+                          text: { type: "string" },
+                          restriction: {
+                            type: "string",
+                            enum: ["do_not_discuss", "do_not_remember"],
+                          },
+                        },
+                      },
+                    },
+                    lift: { type: "array", items: { type: "string" } },
+                    set_restriction: {
+                      type: "array",
+                      items: {
+                        type: "object",
+                        additionalProperties: false,
+                        required: ["subject_id", "restriction"],
+                        properties: {
+                          subject_id: { type: "string" },
+                          restriction: {
+                            type: "string",
+                            enum: ["do_not_discuss", "do_not_remember"],
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              ],
+            },
           },
         },
       ],
@@ -396,10 +460,13 @@ export function buildInboundSolBriefExactContractPromptAppendix(): string {
     "Example: a long inbound that also names a bluegill, a Spider-Man pole, and a release decision → display_title \"Rocky Caught His First Fish\", display_body one short grounded sentence with that extra context. A memorable exact line may still be the quote.",
     "durable_user_evidence: null OR { exact_user_evidence } — one verbatim contiguous substring of latest_inbound_text, or null",
     "Do not paraphrase, summarize, or select from exact_thread. When unsure, null.",
-    "coach_relationship_memory_changes: null OR { add: string[], delete: string[] }. There is no UPDATE.",
-    "Most turns must be null. Return only necessary ADD/DELETE operations. Never rewrite the full memory set. Server validation owns IDs, lengths, and caps.",
-    "memory_boundary: null OR { action, source_ids, withhold_historical_retrieval }. Null on ordinary turns.",
+    "coach_relationship_memory_changes: null OR { add: string[], update: [{ memory_id, text }], delete: string[] }.",
+    "Most turns must be null. UPDATE corrects an existing item. ADD is a new fact. DELETE removes an obsolete fact that needs no replacement. Never rewrite the full memory set. Server validation owns IDs, lengths, and caps.",
+    "memory_clarification: true only when a personal-fact correction is ambiguous. Then changes are null and nothing is saved.",
+    "memory_boundary: null OR { action, source_ids, withhold_historical_retrieval, subject_changes, lift_withhold }. Null on ordinary turns.",
     "action is do_not_remember or do_not_discuss. source_ids copy supplied evidence or thread ids. Do not invent one.",
+    "subject_changes is null or { add: [{ text, restriction }], lift: [subject_id], set_restriction: [{ subject_id, restriction }] }.",
+    "restriction is do_not_discuss or do_not_remember. lift_withhold is true only for an explicit member-wide lift. Do not weaken do_not_remember.",
     "future_context_changes: null OR { remember: [], update: [], close: [] }. Most turns are null.",
     "remember items: meaning, timing_note, local_date, local_date_end, goal_id. A month is a date range, not an invented day. Unclear timing is null dates.",
     "update and close copy context_id and expected_version from future_context. close reason is cancelled, resolved, or do_not_remember.",

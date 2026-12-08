@@ -15,7 +15,7 @@ import {
 import { HISTORICAL_EVIDENCE_HISTORY_LAW } from "@/lib/historical-evidence";
 import { COACH_RELATIONSHIP_MEMORY_WRITER_USE_LAW } from "@/lib/coach-relationship-memory";
 import { FUTURE_CONTEXT_USE_LAW } from "@/lib/future-context";
-import { LIFETIME_MEMORY_WRITER_LAW } from "@/lib/lifetime-memory";
+import { LIFETIME_MEMORY_WRITER_LAW, MEMORY_SUBJECT_USE_LAW } from "@/lib/lifetime-memory";
 
 export const MORNING_TTO_WRITER_MODEL = "gpt-5.6-sol" as const;
 export const MORNING_TTO_WRITER_REASONING_EFFORT = "low" as const;
@@ -89,6 +89,8 @@ ${COACH_RELATIONSHIP_MEMORY_WRITER_USE_LAW}
 ${FUTURE_CONTEXT_USE_LAW}
 
 ${LIFETIME_MEMORY_WRITER_LAW}
+
+${MEMORY_SUBJECT_USE_LAW}
 
 TARGET DATE / TIME
 - packet.message_for.local_date, local_weekday, timezone, and intended_receive_time_local are the authoritative clock for this SMS — not the wall-clock time when the draft was generated.

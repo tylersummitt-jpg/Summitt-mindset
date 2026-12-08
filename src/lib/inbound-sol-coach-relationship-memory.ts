@@ -2,9 +2,8 @@
  * Mechanical persist of Sol Coach Relationship Memory (F) item operations.
  * All semantic writes go through v2_apply_coach_relationship_memory_mutations.
  * No English merge, append, dedupe, or eviction.
- * V1 model contract is ADD + DELETE + null. Live RPC still accepts p_updates;
- * this app always sends p_updates: []. update_count remains on the result as a
- * mechanical RPC field with V1 invariant 0.
+ * The model may ADD, UPDATE, or DELETE. An explicit correction uses UPDATE.
+ * The RPC rejects another member's ids and an over-cap set. It does not evict.
  */
 
 import { supabaseServer } from "@/lib/supabase-server";
@@ -29,7 +28,6 @@ export type PersistSolCoachRelationshipMemoryResult = {
   status: PersistSolCoachRelationshipMemoryStatus;
   reason: string | null;
   add_count: number;
-  /** Mechanical live-RPC field. V1 invariant is 0 because p_updates is always []. */
   update_count: number;
   delete_count: number;
   old_item_count: number;
@@ -48,7 +46,7 @@ function emptyResult(
     status,
     reason,
     add_count: proposal?.add.length ?? 0,
-    update_count: 0,
+    update_count: proposal?.update?.length ?? 0,
     delete_count: proposal?.delete.length ?? 0,
     old_item_count: oldItems.length,
     new_item_count: null,
@@ -123,7 +121,10 @@ export async function persistSolCoachRelationshipMemory(args: {
       {
         p_clerk_user_id: clerkUserId,
         p_adds: validated.changes.add,
-        p_updates: [],
+        p_updates: (validated.changes.update ?? []).map((item) => ({
+          memory_id: item.memory_id,
+          text: item.text,
+        })),
         p_deletes: validated.changes.delete,
         ...(args.turn?.token
           ? { p_turn_message_sid: args.turn.messageSid, p_turn_token: args.turn.token }
@@ -147,6 +148,14 @@ export async function persistSolCoachRelationshipMemory(args: {
     }
 
     const row = firstRpcRow(data);
+    if (row?.result === "account_deletion_blocked") {
+      return emptyResult(
+        "failed",
+        "account_deletion_blocked",
+        oldItems,
+        validated.changes
+      );
+    }
     if (!row || row.result !== "applied") {
       warnPersistFailed(clerkUserId, "malformed_rpc_result");
       return emptyResult(

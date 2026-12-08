@@ -504,6 +504,9 @@ describe("loadMorningRelationshipPacket", () => {
     expect(JSON.stringify(result.packet.future_context)).not.toContain("Keep the Saturday breakfast");
     expect(result.packet.preferred_name).toBe("Pat");
     expect(JSON.stringify(result.packet.coached_goals)).toContain("One hour of focused writing each morning");
+    expect(result.packet.coach_relationship_memory).toBeNull();
+    expect(result.packet.personal_context).toEqual([]);
+    expect(result.packet.subject_restrictions).toBeNull();
   });
 
   it("Evening inherits the same historical_evidence loader as Morning", async () => {

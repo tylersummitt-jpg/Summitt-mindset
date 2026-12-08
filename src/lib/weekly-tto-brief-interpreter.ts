@@ -25,6 +25,7 @@ import {
   parseAndMergeMorningBriefInterpreterResponse,
 } from "@/lib/morning-tto-brief-interpreter-v1";
 import type { MorningCoachingBriefV1 } from "@/lib/morning-tto-coaching-brief-v1";
+import { MEMORY_SUBJECT_USE_LAW } from "@/lib/lifetime-memory";
 import {
   buildMorningBriefExactContractPromptAppendix,
   MORNING_BRIEF_INTERPRETER_RESPONSE_FORMAT,
@@ -148,6 +149,8 @@ If there is no genuinely useful grounded message worth adding this Sunday, and t
 When mechanical.message_required_today is true: intentional_space is unavailable. Choose send and find the best grounded value or conversational move available. Do not mention silence length, cadence, anti-ghost logic, required touch, or internal system decisions.
 
 When mechanical.quiet_relationship_eligible is not true: existing live-relationship laws remain controlling. Continue conversation, answer questions, discuss Current Goal when relevant, challenge appropriately, and ask one useful question when appropriate. Do not convert active coaching into passive inspirational copy. intentional_space is not available.
+
+${MEMORY_SUBJECT_USE_LAW}
 
 OUTPUT CONTRACT
 - Never include keys: body, sms_body, message, final_message, reply, should_send.

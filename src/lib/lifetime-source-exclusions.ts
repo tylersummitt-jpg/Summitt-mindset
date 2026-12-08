@@ -8,14 +8,37 @@
 
 import { supabaseServer } from "@/lib/supabase-server";
 
+export type StoredSubjectRestriction = {
+  subject_id: string;
+  text: string;
+  restriction: "do_not_discuss" | "do_not_remember";
+};
+
 export type LifetimeSourceExclusions =
   | {
       status: "ready";
       withhold: boolean;
       inboundIds: Set<string>;
       outboundIds: Set<string>;
+      subjects: StoredSubjectRestriction[];
     }
   | { status: "unavailable" };
+
+export function parseStoredSubjectRestrictions(value: unknown): StoredSubjectRestriction[] | null {
+  if (!Array.isArray(value)) return null;
+  const subjects: StoredSubjectRestriction[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const row = item as Record<string, unknown>;
+    if (typeof row.subject_id !== "string" || typeof row.text !== "string") return null;
+    if (row.restriction !== "do_not_discuss" && row.restriction !== "do_not_remember") return null;
+    const subject_id = row.subject_id.trim();
+    const text = row.text.trim();
+    if (!subject_id || !text) return null;
+    subjects.push({ subject_id, text, restriction: row.restriction });
+  }
+  return subjects;
+}
 
 function missingRelation(error: { code?: string; message?: string } | null): boolean {
   if (!error) return false;
@@ -116,7 +139,7 @@ export async function readLifetimeSourceExclusions(
     const [boundary, sources] = await Promise.all([
       supabaseServer
         .from("v2_member_memory_boundary")
-        .select("withhold_retrieval")
+        .select("withhold_retrieval, subjects")
         .eq("clerk_user_id", clerk)
         .maybeSingle(),
       supabaseServer
@@ -137,11 +160,16 @@ export async function readLifetimeSourceExclusions(
       if (kind === "inbound") inboundIds.add(sourceId);
       else outboundIds.add(sourceId);
     }
+    const subjects = parseStoredSubjectRestrictions(
+      (boundary.data as { subjects?: unknown } | null)?.subjects ?? []
+    );
+    if (!subjects) return { status: "unavailable" };
     return {
       status: "ready",
       withhold: boundary.data?.withhold_retrieval === true,
       inboundIds,
       outboundIds,
+      subjects,
     };
   } catch {
     return { status: "unavailable" };
@@ -174,7 +202,7 @@ export function exclusionsForNamedSources(sourceIds: readonly string[]): Lifetim
     inboundIds.add(id);
     outboundIds.add(id);
   }
-  return { status: "ready", withhold: false, inboundIds, outboundIds };
+  return { status: "ready", withhold: false, inboundIds, outboundIds, subjects: [] };
 }
 
 export function omitExcludedThreadMessages<

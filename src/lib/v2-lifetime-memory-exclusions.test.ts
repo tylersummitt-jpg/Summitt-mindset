@@ -7,6 +7,10 @@ const MIGRATION = join(
   process.cwd(),
   "supabase/migrations/20261207200000_v2_lifetime_memory_exclusions.sql"
 );
+const D2_MIGRATION = join(
+  process.cwd(),
+  "supabase/migrations/20261207230000_v2_personal_memory_accuracy.sql"
+);
 const HOLD_MIGRATION = join(
   process.cwd(),
   "supabase/migrations/20261203120000_v2_hold_expected_member.sql"
@@ -170,6 +174,7 @@ describe.skipIf(!databaseUrl)("D1 isolated PostgreSQL lifetime exclusions", () =
       )
     );
     await pool.query(readFileSync(MIGRATION, "utf8"));
+    await pool.query(readFileSync(D2_MIGRATION, "utf8"));
   });
 
   afterAll(async () => {
@@ -265,7 +270,7 @@ describe.skipIf(!databaseUrl)("D1 isolated PostgreSQL lifetime exclusions", () =
       "p_clerk_user_id text, p_source_id text, p_occurred_at timestamp with time zone, p_content_hash text, p_embedding_model text, p_embedding vector, p_status text, p_eligibility text, p_not_before timestamp with time zone"
     );
     expect(byName.get("v2_persist_member_memory_boundary")).toBe(
-      "p_clerk_user_id text, p_request_id text, p_sources jsonb, p_turn_message_sid text, p_turn_token uuid"
+      "p_clerk_user_id text, p_request_id text, p_sources jsonb, p_turn_message_sid text, p_turn_token uuid, p_withhold_retrieval boolean, p_subject_changes jsonb, p_lift_withhold boolean"
     );
   });
 

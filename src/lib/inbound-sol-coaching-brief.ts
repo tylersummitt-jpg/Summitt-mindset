@@ -216,6 +216,8 @@ export type InboundSolBriefExtras = {
    * null and do not invalidate extras.
    */
   coach_relationship_memory_changes: CoachRelationshipMemoryChanges | null;
+  /** True when a personal-fact correction is ambiguous and must not be written. */
+  memory_clarification?: boolean;
   /** Null on most turns. Malformed values become null and do not invalidate the brief. */
   future_context_changes: FutureContextChanges | null;
   /** Explicit do-not-remember or do-not-discuss. Malformed values become null. */
@@ -333,6 +335,12 @@ export function parseInboundSolBriefExtras(raw: unknown): InboundSolBriefExtras 
 
   const accomplishments = parseAccomplishments(o.accomplishments);
   if (!accomplishments) return null;
+  if (
+    Object.prototype.hasOwnProperty.call(o, "memory_clarification") &&
+    typeof o.memory_clarification !== "boolean"
+  ) {
+    return null;
+  }
   let text_schedule: TextScheduleDecision | undefined;
   if (Object.prototype.hasOwnProperty.call(o, "text_schedule")) {
     const parsed = parseTextScheduleDecision(o.text_schedule);
@@ -352,6 +360,7 @@ export function parseInboundSolBriefExtras(raw: unknown): InboundSolBriefExtras 
     coach_relationship_memory_changes: parseCoachRelationshipMemoryChanges(
       o.coach_relationship_memory_changes
     ),
+    memory_clarification: o.memory_clarification === true,
     future_context_changes: parseFutureContextChanges(o.future_context_changes),
     memory_boundary: parseMemoryBoundaryRequest(o.memory_boundary),
     likely_all_proactive_sms_stop:
