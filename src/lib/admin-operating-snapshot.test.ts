@@ -61,6 +61,7 @@ describe("operating snapshot", () => {
       freeTrialsStarted: 10,
       trialToPaidRate: 0.25,
       trialsConvertedToPaid: 2,
+      firstEverPayingCustomers: 2,
     });
     const snapshot = buildOperatingSnapshot({ growth: data, ...noExtras });
     expect(snapshot.distribution.visitorToTrial).toBe(

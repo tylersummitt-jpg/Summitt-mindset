@@ -14,6 +14,7 @@ import {
   computeTrialOnboardingFunnel,
   conversionRate,
   checkoutOpenFields,
+  classifyPayingCustomersInRange,
   clerkUserIdFromStripeSub,
   emptyUnknownTrialOnboardingFunnel,
   uniqueClerksWithFirstMeaningfulReply,
@@ -801,6 +802,409 @@ describe("paid churn and reactivation", () => {
     });
     expect(result.period.reactivated).toBe(0);
     expect(result.period.paidFullyEnded).toBe(0);
+  });
+});
+
+describe("payment-dated acquisition", () => {
+  const startMs = (NOW_UNIX - 7 * 86_400) * 1000;
+  const endMs = (NOW_UNIX + 1) * 1000;
+
+  function withPayments(args: {
+    stripeSubs: GrowthStripeSubscription[];
+    invoices: { subscriptionId: string; paidAtUnix: number; paidAtKnown?: boolean }[];
+  }) {
+    return computeGrowthSnapshot({
+      stripeSubs: args.stripeSubs,
+      appleGranting: [],
+      appleCancelRequestedStillActive: [],
+      recognizedPriceIds: RECOGNIZED,
+      nowUnix: NOW_UNIX,
+      startMs,
+      endMs,
+      accountsCreated: null,
+      stripeRevenueCents: 0,
+      stripeListComplete: true,
+      appleQueryComplete: true,
+      invoiceListComplete: true,
+      qualifyingInvoiceListComplete: true,
+      qualifyingPaidInvoices: args.invoices,
+    });
+  }
+
+  it("dates a direct payment and a trial conversion by the invoice, and dedupes one identity", () => {
+    const directAt = NOW_UNIX - 2 * 86_400;
+    const trialPaidAt = NOW_UNIX - 86_400;
+    const result = withPayments({
+      stripeSubs: [
+        stripeSub({
+          id: "direct",
+          status: "active",
+          metadata: { userId: "direct_user" },
+          start_date: directAt,
+          created: directAt,
+        }),
+        stripeSub({
+          id: "trial_a",
+          status: "active",
+          metadata: { userId: "trial_user" },
+          trial_start: NOW_UNIX - 20 * 86_400,
+          trial_end: NOW_UNIX - 13 * 86_400,
+          start_date: NOW_UNIX - 20 * 86_400,
+        }),
+        stripeSub({
+          id: "trial_b",
+          status: "canceled",
+          metadata: { userId: "trial_user" },
+          trial_start: NOW_UNIX - 40 * 86_400,
+          trial_end: NOW_UNIX - 33 * 86_400,
+          canceled_at: NOW_UNIX - 34 * 86_400,
+          ended_at: NOW_UNIX - 34 * 86_400,
+        }),
+      ],
+      invoices: [
+        { subscriptionId: "direct", paidAtUnix: directAt },
+        { subscriptionId: "trial_a", paidAtUnix: trialPaidAt },
+      ],
+    });
+    expect(result.period.firstEverPayingCustomers).toBe(2);
+    expect(result.period.directPaidCustomers).toBe(1);
+    expect(result.period.trialConvertedByPayment).toBe(1);
+    expect(result.period.reactivated).toBe(0);
+    expect(result.notes.payingAcquisitionStripeOnly).toBe(true);
+  });
+
+  it("does not count a renewal or a zero-invoice active subscription as a new payer", () => {
+    const first = NOW_UNIX - 40 * 86_400;
+    const renewal = NOW_UNIX - 2 * 86_400;
+    const result = withPayments({
+      stripeSubs: [
+        stripeSub({
+          id: "renewed",
+          status: "active",
+          start_date: first,
+          created: first,
+        }),
+        stripeSub({
+          id: "status_only",
+          status: "active",
+          metadata: { userId: "no_invoice" },
+          start_date: NOW_UNIX - 86_400,
+        }),
+      ],
+      invoices: [
+        { subscriptionId: "renewed", paidAtUnix: first },
+        { subscriptionId: "renewed", paidAtUnix: renewal },
+      ],
+    });
+    expect(result.period.firstEverPayingCustomers).toBe(0);
+    expect(result.period.directPaidCustomers).toBe(0);
+    expect(result.period.reactivated).toBe(0);
+  });
+
+  it("does not churn or reactivate a member when one overlapping subscription ends", () => {
+    const periodStart = NOW_UNIX - 7 * 86_400;
+    const result = withPayments({
+      stripeSubs: [
+        stripeSub({
+          id: "ended_overlap",
+          status: "canceled",
+          metadata: { userId: "overlap_user" },
+          start_date: periodStart - 80 * 86_400,
+          canceled_at: periodStart + 2 * 86_400,
+          ended_at: periodStart + 2 * 86_400,
+          cancellation_reason: "cancellation_requested",
+        }),
+        stripeSub({
+          id: "still_open",
+          status: "active",
+          metadata: { userId: "overlap_user" },
+          start_date: periodStart - 40 * 86_400,
+        }),
+      ],
+      invoices: [
+        { subscriptionId: "ended_overlap", paidAtUnix: periodStart - 80 * 86_400 },
+        { subscriptionId: "still_open", paidAtUnix: periodStart - 40 * 86_400 },
+        { subscriptionId: "still_open", paidAtUnix: NOW_UNIX - 86_400 },
+      ],
+    });
+    expect(result.period.firstEverPayingCustomers).toBe(0);
+    expect(result.period.reactivated).toBe(0);
+    expect(result.period.paidChurnOpening).toBe(1);
+    expect(result.period.paidChurnEnded).toBe(0);
+    expect(result.asOfNow.activePaid).toBe(1);
+  });
+
+  it("keeps an unresolved trial payment out of the conversion rate", () => {
+    const trialEnd = NOW_UNIX - 3 * 86_400;
+    const result = withPayments({
+      stripeSubs: [
+        stripeSub({
+          id: "converted",
+          status: "active",
+          trial_start: trialEnd - 7 * 86_400,
+          trial_end: trialEnd,
+        }),
+        stripeSub({
+          id: "terminal_unpaid",
+          status: "canceled",
+          trial_start: trialEnd - 7 * 86_400,
+          trial_end: trialEnd,
+          canceled_at: trialEnd + 86_400,
+          ended_at: trialEnd + 86_400,
+        }),
+        stripeSub({
+          id: "active_unpaid",
+          status: "active",
+          trial_start: trialEnd - 7 * 86_400,
+          trial_end: trialEnd,
+        }),
+        stripeSub({
+          id: "past_due_unpaid",
+          status: "past_due",
+          trial_start: trialEnd - 7 * 86_400,
+          trial_end: trialEnd,
+        }),
+      ],
+      invoices: [{ subscriptionId: "converted", paidAtUnix: trialEnd + 3600 }],
+    });
+    expect(result.period.trialsConvertedToPaid).toBe(1);
+    expect(result.period.finishedTrialWithoutPaid).toBe(1);
+    expect(result.period.unresolvedTrialPayments).toBe(2);
+    expect(result.period.trialToPaidRate).toBeCloseTo(0.5);
+  });
+
+  it("does not describe invoice creation time as a confirmed payment time", () => {
+    const paidAt = NOW_UNIX - 2 * 86_400;
+    const known = withPayments({
+      stripeSubs: [stripeSub({ id: "known", status: "active", start_date: paidAt })],
+      invoices: [{ subscriptionId: "known", paidAtUnix: paidAt, paidAtKnown: true }],
+    });
+    expect(known.notes.paymentTimeNote).toBe("Payment dates use Stripe paid_at.");
+    const fallback = withPayments({
+      stripeSubs: [stripeSub({ id: "fallback", status: "active", start_date: paidAt })],
+      invoices: [{ subscriptionId: "fallback", paidAtUnix: paidAt, paidAtKnown: false }],
+    });
+    expect(fallback.period.firstEverPayingCustomers).toBe(1);
+    expect(fallback.notes.paymentTimeNote).toContain("invoice creation time");
+    expect(fallback.notes.paymentTimeNote).toContain("not a confirmed payment time");
+    expect(fallback.notes.paymentTimeNote).not.toContain("Payment dates use Stripe paid_at.");
+  });
+
+  it("counts one identity once when monthly and annual subscriptions are both active", () => {
+    const result = withPayments({
+      stripeSubs: [
+        stripeSub({
+          id: "month_side",
+          status: "active",
+          metadata: { userId: "both_plans" },
+        }),
+        stripeSub({
+          id: "year_side",
+          status: "active",
+          metadata: { userId: "both_plans" },
+          items: {
+            data: [
+              {
+                price: {
+                  id: "price_annual_current",
+                  unit_amount: 12000,
+                  recurring: { interval: "year" },
+                },
+              },
+            ],
+          },
+        }),
+      ],
+      invoices: [
+        { subscriptionId: "month_side", paidAtUnix: NOW_UNIX - 40 * 86_400 },
+        { subscriptionId: "year_side", paidAtUnix: NOW_UNIX - 30 * 86_400 },
+      ],
+    });
+    expect(result.asOfNow.activePaid).toBe(1);
+    expect((result.asOfNow.activeMonthly ?? 0) + (result.asOfNow.activeAnnual ?? 0)).toBe(1);
+    expect(result.asOfNow.activeAnnual).toBe(1);
+    expect(result.asOfNow.stripeMrrCents).toBe(1000);
+  });
+
+  it("counts reactivation only after a paid subscription fully ended", () => {
+    const result = withPayments({
+      stripeSubs: [
+        stripeSub({
+          id: "old",
+          status: "canceled",
+          metadata: { userId: "same_user" },
+          start_date: NOW_UNIX - 80 * 86_400,
+          canceled_at: NOW_UNIX - 40 * 86_400,
+          ended_at: NOW_UNIX - 40 * 86_400,
+          cancellation_reason: "cancellation_requested",
+        }),
+        stripeSub({
+          id: "new",
+          status: "active",
+          metadata: { userId: "same_user" },
+          start_date: NOW_UNIX - 2 * 86_400,
+        }),
+      ],
+      invoices: [
+        { subscriptionId: "old", paidAtUnix: NOW_UNIX - 80 * 86_400 },
+        { subscriptionId: "new", paidAtUnix: NOW_UNIX - 2 * 86_400 },
+      ],
+    });
+    expect(result.period.firstEverPayingCustomers).toBe(0);
+    expect(result.period.reactivated).toBe(1);
+    expect(result.period.paidChurnEnded).toBe(0);
+  });
+
+  it("keeps a running trial out of the conversion rate and a past-due member out of churn", () => {
+    const trialEnd = NOW_UNIX - 3 * 86_400;
+    const result = withPayments({
+      stripeSubs: [
+        stripeSub({
+          id: "mature_paid",
+          status: "active",
+          metadata: { userId: "paid_trial" },
+          trial_start: trialEnd - 7 * 86_400,
+          trial_end: trialEnd,
+        }),
+        stripeSub({
+          id: "running",
+          status: "trialing",
+          metadata: { userId: "running_trial" },
+          trial_start: NOW_UNIX - 86_400,
+          trial_end: NOW_UNIX + 6 * 86_400,
+        }),
+        stripeSub({
+          id: "unpaid_mature",
+          status: "canceled",
+          metadata: { userId: "unpaid_trial" },
+          trial_start: trialEnd - 7 * 86_400,
+          trial_end: trialEnd,
+          canceled_at: trialEnd + 86_400,
+          ended_at: trialEnd + 86_400,
+        }),
+        stripeSub({
+          id: "delinquent",
+          status: "past_due",
+          metadata: { userId: "due_user" },
+          start_date: NOW_UNIX - 60 * 86_400,
+        }),
+      ],
+      invoices: [
+        { subscriptionId: "mature_paid", paidAtUnix: trialEnd + 3600 },
+        { subscriptionId: "delinquent", paidAtUnix: NOW_UNIX - 60 * 86_400 },
+      ],
+    });
+    expect(result.period.trialsConvertedToPaid).toBe(1);
+    expect(result.period.finishedTrialWithoutPaid).toBe(1);
+    expect(result.period.trialToPaidRate).toBeCloseTo(0.5);
+    expect(result.period.freeTrialsStarted).toBe(1);
+    expect(result.period.paidChurnEnded).toBe(0);
+    expect(result.period.paidChurnOpening).toBe(1);
+    expect(result.asOfNow.paymentFailed).toBe(1);
+    expect(result.asOfNow.activePaid).toBe(1);
+  });
+
+  it("leaves payment-dated counts unknown when the invoice history did not finish", () => {
+    const result = computeGrowthSnapshot({
+      stripeSubs: [stripeSub({ id: "paid", status: "active" })],
+      appleGranting: [],
+      appleCancelRequestedStillActive: [],
+      recognizedPriceIds: RECOGNIZED,
+      nowUnix: NOW_UNIX,
+      startMs,
+      endMs,
+      accountsCreated: null,
+      stripeRevenueCents: null,
+      stripeListComplete: true,
+      appleQueryComplete: true,
+      invoiceListComplete: true,
+      qualifyingInvoiceListComplete: false,
+      qualifyingPaidInvoices: [{ subscriptionId: "paid", paidAtUnix: NOW_UNIX - 86_400 }],
+      paidInvoiceSubIds: new Set(["paid"]),
+    });
+    expect(result.period.firstEverPayingCustomers).toBeNull();
+    expect(result.period.trialToPaidRate).toBeNull();
+    expect(result.period.paidChurnRate).toBeNull();
+    expect(result.period.reactivated).toBeNull();
+  });
+
+  it("uses list price for monthly value and does not invent a coupon", () => {
+    const result = snapshot({
+      stripeSubs: [
+        stripeSub({
+          id: "annual",
+          status: "active",
+          metadata: { plan: "annual" },
+          items: {
+            data: [
+              {
+                price: {
+                  id: "price_annual_current",
+                  unit_amount: 12000,
+                  recurring: { interval: "year" },
+                },
+              },
+            ],
+          },
+        }),
+      ],
+    });
+    expect(result.asOfNow.stripeMrrCents).toBe(1000);
+    expect(result.asOfNow.stripeArpuCents).toBe(1000);
+    expect(result.asOfNow.activeAnnual).toBe(1);
+    expect(result.notes.mrrListPriceOnly).toBe(true);
+    expect(result.period.stripeRevenueCents).toBeNull();
+  });
+
+  it("classifies an opening ending without treating pause as churn", () => {
+    const periodStart = NOW_UNIX - 7 * 86_400;
+    const classified = classifyPayingCustomersInRange({
+      subs: [],
+      recognizedPriceIds: RECOGNIZED,
+      paidInvoices: [],
+      startMs: periodStart * 1000,
+      endMs: NOW_UNIX * 1000,
+    });
+    expect(classified.firstEver).toBe(0);
+    const result = withPayments({
+      stripeSubs: [
+        stripeSub({
+          id: "left",
+          status: "canceled",
+          start_date: periodStart - 30 * 86_400,
+          canceled_at: periodStart + 86_400,
+          ended_at: periodStart + 86_400,
+          cancellation_reason: "cancellation_requested",
+        }),
+        stripeSub({
+          id: "paused",
+          status: "active",
+          metadata: { userId: "paused_user" },
+          start_date: periodStart - 20 * 86_400,
+          pause_collection: { behavior: "void" },
+        }),
+        stripeSub({
+          id: "stays",
+          status: "active",
+          metadata: { userId: "stays_user" },
+          start_date: periodStart - 15 * 86_400,
+          cancel_at_period_end: true,
+        }),
+      ],
+      invoices: [
+        { subscriptionId: "left", paidAtUnix: periodStart - 30 * 86_400 },
+        { subscriptionId: "paused", paidAtUnix: periodStart - 20 * 86_400 },
+        { subscriptionId: "stays", paidAtUnix: periodStart - 15 * 86_400 },
+      ],
+    });
+    expect(result.period.paidChurnOpening).toBe(3);
+    expect(result.period.paidChurnEnded).toBe(1);
+    expect(result.period.paidChurnVoluntary).toBe(1);
+    expect(result.period.paidChurnInvoluntary).toBe(0);
+    expect(result.period.paidFullyEnded).toBe(1);
+    expect(result.asOfNow.billingPaused).toBe(1);
+    expect(result.asOfNow.stripeCancelIntentStillActive).toBe(1);
+    expect(result.asOfNow.activePaid).toBe(1);
   });
 });
 

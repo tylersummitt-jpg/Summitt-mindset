@@ -158,15 +158,30 @@ export type OperatingSnapshot = {
   };
   retention: {
     payingMembers: string;
+    payingMonthly: string;
+    payingAnnual: string;
     trialsConverted: string;
+    firstEverPaying: string;
+    directPaid: string;
+    trialPaidByPayment: string;
+    reactivatedPaying: string;
     cancelledDuringTrial: string;
     finishedTrialWithoutPaid: string;
+    unresolvedTrialPayments: string;
     paidMembershipsEnded: string;
     churn: string;
+    churnVoluntary: string;
+    churnInvoluntary: string;
+    churnUnknownReason: string;
     pastDueNow: string;
+    billingPausedNow: string;
+    cancelIntentStillPaid: string;
     paymentFailedInRange: string;
     freeWeekNow: string;
     stripeRevenue: string;
+    stripeMrr: string;
+    stripeArpu: string;
+    paymentHistoryNote: string;
   };
   sources: Array<{
     label: string;
@@ -541,9 +556,12 @@ function buildLimitations(args: {
     "Historical Stripe webhook completion is unverified. Older event rows are kept so they are not processed again. A row from before the completion marker is not proof the event finished successfully.",
     "Apple revenue is not included. Stripe revenue is the existing Stripe total and is gross of refunds.",
     notes.appleCancelRequestedNote,
-    notes.stripeChurnOnly
-      ? "Stripe opening-subscriber churn counts only people who were already paid at the start of the selected range and whose paid membership ended during that range. Apple memberships are not in that rate. It is not the Day 30, Day 60, or Day 90 retention rate."
-      : "Stripe opening-subscriber churn uses the existing calculator.",
+    notes.paymentHistoryComplete
+      ? "Stripe opening-subscriber churn uses qualifying paid invoices, amount greater than zero. The opening set had paid before the range started and had not fully ended. An ending in the range is a terminated paid subscription. Past due and billing pause are not endings. Voluntary is Stripe cancellation_requested. Involuntary is payment_failed or payment_disputed. Other endings are unknown. Apple is not included. This is not the Day 30, Day 60, or Day 90 survival rate."
+      : "The full paid-invoice history was not used for opening-subscriber churn. A missing number is not zero. This is not the Day 30 survival rate.",
+    "First-ever paying customers are Stripe identities whose first amount-greater-than-zero invoice falls in the selected range. Direct paid had no trial. Trial-to-paid by payment date is the rest of that first-ever count. Neither number is the trial-cohort rate. Apple payments are not included.",
+    "The trial-to-paid rate is trials whose trial end is in the range and is already in the past, divided into those with a qualifying paid invoice and those without. A trial that is still running is not a failure. The numerator is not every payment that happened to fall in the range.",
+    "Stripe monthly value is the current list price. Annual prices are divided by 12. Coupons are not on this read, so they are not subtracted. This is not cash collected and it is not Apple revenue. Average value divides that total by Stripe members who have a price.",
     ...args.retentionIntelligence.limitations,
   ].filter((line): line is string => Boolean(line));
   if (notes.sourceTrackingUnavailable) {
@@ -658,7 +676,7 @@ export function formatOperatingReport(snapshot: Omit<OperatingSnapshot, "report"
     `Trial starts: ${snapshot.distribution.trialStarts}`,
     `Visitor-to-trial: ${snapshot.distribution.visitorToTrial}`,
     `Trial-to-paid: ${snapshot.distribution.trialToPaid}`,
-    `New paying members: ${snapshot.distribution.newPayingMembers}`,
+    `First-ever Stripe paying customers: ${snapshot.distribution.newPayingMembers}. Stripe invoices only. Not the trial-cohort conversion count. Apple is not included.`,
     `Accounts created: ${snapshot.distribution.accountsCreated}`,
     `Trials per day in this range: ${snapshot.distribution.trialsPerDay}`,
     "",
@@ -713,16 +731,31 @@ export function formatOperatingReport(snapshot: Omit<OperatingSnapshot, "report"
     ...formatRecoveryOperations(snapshot.recoveryAutomation),
     "",
     "RETENTION",
-    `Current paying members: ${snapshot.retention.payingMembers}`,
-    `Trials that converted to paid: ${snapshot.retention.trialsConverted}`,
+    `Live membership facts observed at: ${snapshot.asOfLabel}`,
+    `Date range for the lines that say this range: ${snapshot.rangeLabel}. Current membership lines do not follow that range.`,
+    `Current paying members: ${snapshot.retention.payingMembers}. Stripe active without billing pause, plus an Apple grant that is currently valid. Past due, billing pause, and a running trial are not included.`,
+    `Paying monthly: ${snapshot.retention.payingMonthly}. Stripe monthly plus Apple. One identity is counted once. Two active Stripe prices use the last listed price. Apple has no annual plan.`,
+    `Paying annual: ${snapshot.retention.payingAnnual}. Stripe annual list price. Not an Apple count.`,
+    `Stripe monthly value: ${snapshot.retention.stripeMrr}. List price. Annual divided by 12. Not cash collected. Coupons are not applied. Apple is not included.`,
+    `Average Stripe monthly value: ${snapshot.retention.stripeArpu}. Stripe members with a price only.`,
+    `Stripe past due now: ${snapshot.retention.pastDueNow}. Not entitled. Not an ending.`,
+    `Stripe billing paused now: ${snapshot.retention.billingPausedNow}. Not entitled. Not an ending.`,
+    `Stripe cancellation requested, access remains: ${snapshot.retention.cancelIntentStillPaid}.`,
+    `First-ever Stripe paying customers in this range: ${snapshot.retention.firstEverPaying}. First amount-greater-than-zero invoice. Not Apple.`,
+    `Direct paid, no trial: ${snapshot.retention.directPaid}.`,
+    `Trial-to-paid by payment date: ${snapshot.retention.trialPaidByPayment}. This is part of the first-ever count. It is not the trial-cohort rate.`,
+    `Trial cohort that converted: ${snapshot.retention.trialsConverted}. Numerator and denominator are the same mature trials with a resolved payment result. A running trial is not a failure. An unresolved payment is not a failure.`,
+    `Reactivated after a paid membership ended: ${snapshot.retention.reactivatedPaying}. A renewal on an open subscription is not this.`,
     `Cancelled during trial: ${snapshot.retention.cancelledDuringTrial}`,
-    `Finished trial without paying: ${snapshot.retention.finishedTrialWithoutPaid}`,
+    `Finished trial without paying: ${snapshot.retention.finishedTrialWithoutPaid}. Terminal unpaid only.`,
+    `Trials with an unresolved payment: ${snapshot.retention.unresolvedTrialPayments}. Not a conversion failure.`,
     `Paid memberships ended: ${snapshot.retention.paidMembershipsEnded}`,
-    `Stripe opening-subscriber churn: ${snapshot.retention.churn}`,
-    `Stripe past due now: ${snapshot.retention.pastDueNow}`,
+    `Stripe opening-subscriber churn: ${snapshot.retention.churn}. Not the Day 30 survival rate.`,
+    `Opening endings, voluntary: ${snapshot.retention.churnVoluntary}. Involuntary: ${snapshot.retention.churnInvoluntary}. Unknown reason: ${snapshot.retention.churnUnknownReason}.`,
     `Stripe payment failures in range: ${snapshot.retention.paymentFailedInRange}`,
     `Free week running now: ${snapshot.retention.freeWeekNow}`,
-    `Stripe revenue: ${snapshot.retention.stripeRevenue}`,
+    `Stripe cash collected: ${snapshot.retention.stripeRevenue}. Gross of refunds. Not monthly value. Apple is not included.`,
+    snapshot.retention.paymentHistoryNote,
     `Retention cohorts calculated at: ${snapshot.retentionCohortCalculatedAt ?? "Not calculated."}`,
     snapshot.retentionGenerationNote ?? "",
     "",
@@ -848,7 +881,7 @@ export function buildOperatingSnapshot(args: {
     retentionReady: retentionIntelligence.status === "ready" && retentionIntelligence.withheld == null,
     trafficRows: args.growth.snapshot.trafficRows,
     rangeTrials: period.freeTrialsStarted,
-    rangePaid: period.trialsConvertedToPaid,
+    rangePaid: period.firstEverPayingCustomers,
     cohorts: retentionIntelligence.cohortBuckets,
   });
   const days = daysInRange(args.growth.range);
@@ -874,7 +907,7 @@ export function buildOperatingSnapshot(args: {
         conversionRate(period.freeTrialsStarted, period.uniqueVisitors)
       ),
       trialToPaid: percentText(period.trialToPaidRate),
-      newPayingMembers: countText(period.trialsConvertedToPaid),
+      newPayingMembers: countText(period.firstEverPayingCustomers),
       accountsCreated: countText(period.accountsCreated),
       trialsPerDay,
       goal: `Goal: ${DAILY_NEW_TRIAL_GOAL} new trials per day. This is a target, not a measured result.`,
@@ -887,15 +920,35 @@ export function buildOperatingSnapshot(args: {
     census: censusText(census),
     retention: {
       payingMembers: countText(now.activePaid),
+      payingMonthly: countText(now.activeMonthly),
+      payingAnnual: countText(now.activeAnnual),
       trialsConverted: countText(period.trialsConvertedToPaid),
+      firstEverPaying: countText(period.firstEverPayingCustomers),
+      directPaid: countText(period.directPaidCustomers),
+      trialPaidByPayment: countText(period.trialConvertedByPayment),
+      reactivatedPaying: countText(period.reactivated),
       cancelledDuringTrial: countText(period.cancelledDuringTrial),
       finishedTrialWithoutPaid: countText(period.finishedTrialWithoutPaid),
+      unresolvedTrialPayments: countText(period.unresolvedTrialPayments),
       paidMembershipsEnded: countText(period.paidFullyEnded),
       churn: formatStripeOpeningChurn(period.paidChurnEnded, period.paidChurnOpening),
+      churnVoluntary: countText(period.paidChurnVoluntary),
+      churnInvoluntary: countText(period.paidChurnInvoluntary),
+      churnUnknownReason: countText(period.paidChurnUnknownReason),
       pastDueNow: countText(now.paymentFailed),
+      billingPausedNow: countText(now.billingPaused),
+      cancelIntentStillPaid: countText(now.stripeCancelIntentStillActive),
       paymentFailedInRange: countText(period.paymentFailed),
       freeWeekNow: countText(args.growth.currentFreeTrials.onFreeWeekNow),
       stripeRevenue: formatUnknownableUsdFromCents(period.stripeRevenueCents),
+      stripeMrr: formatUnknownableUsdFromCents(now.stripeMrrCents),
+      stripeArpu: formatUnknownableUsdFromCents(now.stripeArpuCents),
+      paymentHistoryNote: [
+        args.growth.snapshot.notes.paymentHistoryComplete
+          ? "Payment-dated counts use the full Stripe paid-invoice read. A zero-dollar invoice is not a payment. Apple is not included."
+          : "The full paid-invoice read did not finish. Payment-dated counts are not shown as zero.",
+        args.growth.snapshot.notes.paymentTimeNote,
+      ].join(" "),
     },
     sources: topSources(args.growth.snapshot.trafficRows),
     actions: buildActions({

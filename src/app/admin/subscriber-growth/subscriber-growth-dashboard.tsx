@@ -430,11 +430,12 @@ const GLOSSARY: Array<{ term: string; meaning: string }> = [
   {
     term: "Monthly recurring revenue equivalent",
     meaning:
-      "Current monthly value of Stripe memberships. Yearly plans are divided by 12. This is not cash collected. Apple is not included. Also shown as Monthly value of current Stripe members.",
+      "Stripe list price before coupons, with a yearly plan divided by 12. This is not cash collected and it is not recurring revenue after discounts. Apple is not included. Also shown as Monthly value of current Stripe members.",
   },
   {
     term: "Monthly value of current Stripe members",
-    meaning: "See Monthly recurring revenue equivalent.",
+    meaning:
+      "Stripe list price before coupons. A yearly plan is divided by 12. Coupons are not subtracted, so this is not net recurring revenue. It is not cash collected. Apple is not included.",
   },
   {
     term: "Net new paid subscribers needed per week",
@@ -494,7 +495,8 @@ const GLOSSARY: Array<{ term: string; meaning: string }> = [
   },
   {
     term: "Reactivated subscriber",
-    meaning: "They were a paying Stripe member, fully ended, then paid again.",
+    meaning:
+      "A later Stripe invoice with amount greater than zero arrived after a paid subscription fully ended. A renewal on an open subscription is not this. Past due is not an ending.",
   },
   {
     term: "Recent activity",
@@ -1200,7 +1202,13 @@ export default function SubscriberGrowthDashboard({
           <StatCell
             label="Finished the trial without becoming paid"
             value={formatUnknownableCount(snapshot.period.finishedTrialWithoutPaid)}
-            scope="Selected period · Stripe mature trials"
+            scope="Selected period · Stripe mature trials with a terminal unpaid result"
+          />
+          <StatCell
+            label="Trials with an unresolved payment"
+            value={formatUnknownableCount(snapshot.period.unresolvedTrialPayments)}
+            scope="Selected period · Stripe"
+            note="The trial ended and there is no paid invoice and no terminal unpaid status. This is not a conversion failure."
           />
           <StatCell
             label="Payment failed"
@@ -1222,9 +1230,27 @@ export default function SubscriberGrowthDashboard({
             scope={`Selected period · ${snapshot.notes.paidEndedScope}`}
           />
           <StatCell
+            label="First-ever paying customers"
+            value={formatUnknownableCount(snapshot.period.firstEverPayingCustomers)}
+            scope="Selected period · Stripe paid invoices"
+            note="Identities whose first amount-greater-than-zero invoice is in this range. Direct paid and trial-to-paid by payment date are the two parts. This is not the finished-trial rate above. Apple is not included."
+          />
+          <StatCell
+            label="Direct paid, no trial"
+            value={formatUnknownableCount(snapshot.period.directPaidCustomers)}
+            scope="Selected period · Stripe only"
+          />
+          <StatCell
+            label="Trial-to-paid by payment date"
+            value={formatUnknownableCount(snapshot.period.trialConvertedByPayment)}
+            scope="Selected period · Stripe only"
+            note="Part of first-ever paying customers. Dated by the paid invoice, not by trial end."
+          />
+          <StatCell
             label="Reactivated subscriber"
             value={formatUnknownableCount(snapshot.period.reactivated)}
             scope="Selected period · Stripe only"
+            note="A later paid invoice after a paid subscription fully ended. A renewal on an open subscription is not this. Past due is not an ending."
           />
         </div>
       </section>
@@ -1233,8 +1259,7 @@ export default function SubscriberGrowthDashboard({
         <h2 className="mb-1.5 text-sm font-semibold text-gray-900">Money</h2>
         <p className="mb-1.5 text-[10px] text-gray-500">
           These two numbers are different on purpose: one is actual Stripe cash
-          collected during the period; the other is the current monthly value of
-          Stripe subscriptions.
+          collected during the period; the other is Stripe list price before coupons.
         </p>
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
           <StatCell
@@ -1246,8 +1271,8 @@ export default function SubscriberGrowthDashboard({
           <StatCell
             label="Monthly value of current Stripe members"
             value={formatUnknownableUsdFromCents(snapshot.asOfNow.stripeMrrCents)}
-            scope="Current monthly value of Stripe memberships. Annual plans are divided by 12. This is not cash collected. Apple is not included."
-            note="Also called: Monthly recurring revenue equivalent"
+            scope="Stripe list price before coupons. Annual plans are divided by 12. This is not cash collected and not recurring revenue after discounts. Apple is not included."
+            note="List price. Coupons are not subtracted."
           />
         </div>
       </section>

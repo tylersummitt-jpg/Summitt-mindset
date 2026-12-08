@@ -188,7 +188,7 @@ describe("paid retention cohorts", () => {
     expect(formatRetentionIntelligence(report).join("\n")).toContain("Not a renewal rate");
   });
 
-  it("treats paused and past_due memberships as still entitled", () => {
+  it("keeps past_due and billing pause out of current access and out of churn", () => {
     const paused = spellFromSubscription({
       id: "s1",
       clerkUserId: "user_paused",
@@ -214,9 +214,77 @@ describe("paid retention cohorts", () => {
     const report = buildRetentionIntelligence(
       input({ spells: [paused, pastDue].filter((row) => row != null) })
     );
-    expect(report.milestones[0]?.retained).toBe(2);
+    expect(paused?.accessNow).toBe("billing_paused");
+    expect(pastDue?.accessNow).toBe("past_due");
+    expect(report.currentAccess.entitledMonthly).toBe(0);
+    expect(report.currentAccess.pastDue).toBe(1);
+    expect(report.currentAccess.billingPaused).toBe(1);
+    expect(report.milestones.find((row) => row.days === 30)?.retained).toBe(2);
     expect(report.paymentFailure).toBe(0);
     expect(report.activeCount).toBe(2);
+    const text = formatRetentionIntelligence(report).join("\n");
+    expect(text).not.toContain("still entitled");
+    expect(text).toContain("not entitled");
+    expect(text).toContain("not written backward");
+    expect(text).toContain("not the expected lifetime");
+  });
+
+  it("names invoice creation time when paid_at is missing", () => {
+    const report = buildRetentionIntelligence(
+      input({
+        invoicesWithoutPaidAt: 3,
+        spells: [spell({ id: "s1", clerkUserId: "user_paid" })],
+      })
+    );
+    const text = formatRetentionIntelligence(report).join("\n");
+    expect(text).toContain("3 paid invoices had no Stripe paid_at");
+    expect(text).toContain("not a confirmed payment time");
+    expect(report.milestones.find((row) => row.days === 30)?.retained).toBe(1);
+  });
+
+  it("keeps historical survival when one subscription ended and another is still open", () => {
+    const report = buildRetentionIntelligence(
+      input({
+        spells: [
+          spell({
+            id: "ended",
+            clerkUserId: "user_overlap",
+            paidStartMs: daysAgo(100),
+            endedAtMs: daysAgo(2),
+            open: false,
+          }),
+          spell({
+            id: "open",
+            clerkUserId: "user_overlap",
+            paidStartMs: daysAgo(40),
+          }),
+        ],
+      })
+    );
+    expect(report.milestones.find((row) => row.days === 30)?.retained).toBe(1);
+    expect(report.activeCount).toBe(1);
+  });
+
+  it("keeps remaining paid access after a cancellation request", () => {
+    const built = spellFromSubscription({
+      id: "s1",
+      clerkUserId: "user_cancel",
+      paidAtMs: [daysAgo(40)],
+      status: "active",
+      endedAtMs: null,
+      paused: false,
+      interval: "month",
+      cancellationReason: "cancellation_requested",
+      trialStartMs: null,
+      cancelAtPeriodEnd: true,
+    });
+    const report = buildRetentionIntelligence(input({ spells: built ? [built] : [] }));
+    expect(built?.accessNow).toBe("entitled");
+    expect(built?.open).toBe(true);
+    expect(report.currentAccess.entitledMonthly).toBe(1);
+    expect(report.currentAccess.cancellationIntentStillEntitled).toBe(1);
+    expect(report.memberRequested).toBe(0);
+    expect(report.milestones.find((row) => row.days === 30)?.retained).toBe(1);
   });
 
   it("keeps active tenure out of the completed average and median", () => {

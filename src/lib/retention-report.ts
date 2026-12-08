@@ -4,13 +4,14 @@ import { churnSurveyNotCalculated } from "@/lib/churn-survey-facts";
 import { deletionReasonsNotInReport } from "@/lib/account-deletion/deletion-reason-facts";
 import { youreInVideoNotInReport } from "@/lib/youre-in-video";
 import {
+  currentAccessNotInReport,
   productFactsNotInReport,
   RETENTION_NOT_LOADED,
   unreadableRetentionIntelligence,
   type RetentionIntelligence,
 } from "@/lib/retention-intelligence";
 
-export const RETENTION_REPORT_SCHEMA_VERSION = 1;
+export const RETENTION_REPORT_SCHEMA_VERSION = 2;
 /** A running claim older than this can be taken by the next click. */
 export const RETENTION_REPORT_CLAIM_STALE_MS = 360_000;
 /** Stop unread work before the 300 second function limit. */
@@ -127,12 +128,19 @@ export function interpretRetentionReportRead(args: {
 
   const note = generationNote(args.row, args.nowMs);
   if (args.row.schema_version !== RETENTION_REPORT_SCHEMA_VERSION) {
+    const obsolete =
+      typeof args.row.schema_version === "number" &&
+      args.row.schema_version < RETENTION_REPORT_SCHEMA_VERSION;
     return {
       intelligence: unreadableRetentionIntelligence(
-        "This deployment cannot read the saved retention report. Do not treat that as zero."
+        obsolete
+          ? "This saved report was calculated before the current membership definitions. It is hidden so those numbers are not read as the corrected facts. Generate the report again. Hiding it is not zero retention."
+          : "This deployment cannot read the saved retention report. Do not treat that as zero."
       ),
       cohortCalculatedAt: null,
-      generationNote: note,
+      generationNote: obsolete
+        ? "Generate the report again before using cohort numbers. The hidden report is not zero."
+        : note,
     };
   }
 
@@ -167,6 +175,7 @@ function withStoredSections(intel: RetentionIntelligence): RetentionIntelligence
   const deletionReasons = intel.deletionReasons ?? deletionReasonsNotInReport();
   const youreInVideo = intel.youreInVideo ?? youreInVideoNotInReport();
   const productFacts = intel.productFacts ?? productFactsNotInReport();
+  const currentAccess = intel.currentAccess ?? currentAccessNotInReport();
   if (
     monthlyAchievement === intel.monthlyAchievement &&
     annualAchievement === intel.annualAchievement &&
@@ -175,7 +184,8 @@ function withStoredSections(intel: RetentionIntelligence): RetentionIntelligence
     intel.churnSurvey &&
     intel.deletionReasons &&
     intel.youreInVideo &&
-    intel.productFacts
+    intel.productFacts &&
+    intel.currentAccess
   ) {
     return intel;
   }
@@ -189,6 +199,7 @@ function withStoredSections(intel: RetentionIntelligence): RetentionIntelligence
     deletionReasons,
     youreInVideo,
     productFacts,
+    currentAccess,
   };
 }
 

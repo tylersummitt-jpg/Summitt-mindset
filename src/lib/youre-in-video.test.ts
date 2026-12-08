@@ -179,7 +179,7 @@ describe("You're In video milestones", () => {
       row: {
         report: stored,
         calculated_at: "2026-11-01T15:00:00.000Z",
-        schema_version: 1,
+        schema_version: 2,
         state: "idle",
         started_at: null,
         error: null,

@@ -126,6 +126,7 @@ export async function loadRetentionIntelligence(
         acquisition: [],
         churnSurvey,
         deletionReasons,
+        invoicesWithoutPaidAt: invoices.invoicesWithoutPaidAt,
       });
       return withheld;
     }
@@ -154,6 +155,7 @@ export async function loadRetentionIntelligence(
         interval: row.interval,
         cancellationReason: row.cancellationReason,
         trialStartMs: row.trialStartMs,
+        cancelAtPeriodEnd: row.growth.cancel_at_period_end === true,
       });
       if (!spell) {
         if (
@@ -253,6 +255,7 @@ export async function loadRetentionIntelligence(
       historyRemovedClerkIds: deletedClerkIds,
       unreadableHistoryClerkIds: engagement.unreadableClerkIds,
       productFacts,
+      invoicesWithoutPaidAt: invoices.invoicesWithoutPaidAt,
     });
   } catch (err) {
     console.warn("[retention] billing read failed", {
@@ -294,11 +297,18 @@ function fromGrowthSubscription(sub: GrowthStripeSubscription): ListedSubscripti
 async function listPaidInvoices(
   stripe: Stripe,
   deadlineMs?: number
-): Promise<{ rows: Array<{ subscriptionId: string; paidAtMs: number }>; complete: boolean }> {
+): Promise<{
+  rows: Array<{ subscriptionId: string; paidAtMs: number }>;
+  complete: boolean;
+  invoicesWithoutPaidAt: number;
+}> {
   const rows: Array<{ subscriptionId: string; paidAtMs: number }> = [];
+  let invoicesWithoutPaidAt = 0;
   let startingAfter: string | undefined;
   for (let page = 0; page < MAX_PAGES; page += 1) {
-    if (deadlineMs != null && Date.now() >= deadlineMs) return { rows, complete: false };
+    if (deadlineMs != null && Date.now() >= deadlineMs) {
+      return { rows, complete: false, invoicesWithoutPaidAt };
+    }
     const res = await stripe.invoices.list({
       status: "paid",
       limit: PAGE_SIZE,
@@ -311,15 +321,17 @@ async function listPaidInvoices(
       const paidAt = (
         invoice as { status_transitions?: { paid_at?: number | null } }
       ).status_transitions?.paid_at;
-      const paidAtUnix = typeof paidAt === "number" ? paidAt : invoice.created;
+      const paidAtKnown = typeof paidAt === "number";
+      const paidAtUnix = paidAtKnown ? paidAt : invoice.created;
       if (typeof paidAtUnix !== "number" || !Number.isFinite(paidAtUnix)) continue;
+      if (!paidAtKnown) invoicesWithoutPaidAt += 1;
       rows.push({ subscriptionId, paidAtMs: paidAtUnix * 1000 });
     }
-    if (!res.has_more) return { rows, complete: true };
+    if (!res.has_more) return { rows, complete: true, invoicesWithoutPaidAt };
     startingAfter = res.data[res.data.length - 1]?.id;
-    if (!startingAfter) return { rows, complete: false };
+    if (!startingAfter) return { rows, complete: false, invoicesWithoutPaidAt };
   }
-  return { rows, complete: false };
+  return { rows, complete: false, invoicesWithoutPaidAt };
 }
 
 function invoiceSubscriptionId(invoice: Stripe.Invoice): string | null {

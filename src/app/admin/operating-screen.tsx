@@ -340,9 +340,9 @@ function CheckoutFunnel({ snapshot }: { snapshot: OperatingSnapshot }) {
           note="Stripe subscriptions whose free trial started. Monthly and annual both count. Not a checkout session."
         />
         <Metric
-          label="Paying subscribers"
+          label="First-ever paying customers"
           value={snapshot.distribution.newPayingMembers}
-          note="Trials whose free week ended in this range and became paid. Not every new invoice."
+          note="Stripe identities whose first paid invoice is in this range. Not the trial-cohort rate. Apple is not included."
         />
         <Metric
           label="Account creation"
@@ -654,12 +654,12 @@ function DistributionBody({
         <Metric
           label="Trial-to-paid"
           value={d.trialToPaid}
-          note="Existing rate for trials that already ended in this range."
+          note="Trials whose trial end is in this range and already past, that have a qualifying paid invoice. A running trial is not in the denominator."
         />
         <Metric
-          label="New paying members"
+          label="First-ever paying customers"
           value={d.newPayingMembers}
-          note="Mature trials in this range that converted. Not every new invoice."
+          note="Stripe identities whose first amount-greater-than-zero invoice is in this range. Not the trial-cohort rate. Apple is not included."
         />
         <Metric
           label="Account creation"
@@ -1248,15 +1248,30 @@ function RetentionBody({
     cohortCalculatedAt: snapshot.retentionCohortCalculatedAt,
     generationNote: snapshot.retentionGenerationNote,
     payingMembers: r.payingMembers,
+    payingMonthly: r.payingMonthly,
+    payingAnnual: r.payingAnnual,
     trialsConverted: r.trialsConverted,
+    firstEverPaying: r.firstEverPaying,
+    directPaid: r.directPaid,
+    trialPaidByPayment: r.trialPaidByPayment,
+    reactivatedPaying: r.reactivatedPaying,
     cancelledDuringTrial: r.cancelledDuringTrial,
     finishedTrialWithoutPaid: r.finishedTrialWithoutPaid,
+    unresolvedTrialPayments: r.unresolvedTrialPayments,
     paidMembershipsEnded: r.paidMembershipsEnded,
     churn: r.churn,
+    churnVoluntary: r.churnVoluntary,
+    churnInvoluntary: r.churnInvoluntary,
+    churnUnknownReason: r.churnUnknownReason,
     pastDueNow: r.pastDueNow,
+    billingPausedNow: r.billingPausedNow,
+    cancelIntentStillPaid: r.cancelIntentStillPaid,
     paymentFailedInRange: r.paymentFailedInRange,
     freeWeekNow: r.freeWeekNow,
     stripeRevenue: r.stripeRevenue,
+    stripeMrr: r.stripeMrr,
+    stripeArpu: r.stripeArpu,
+    paymentHistoryNote: r.paymentHistoryNote,
   });
   const generating = snapshot.retentionGenerationNote?.startsWith("Generation is in progress.") === true;
   return (
@@ -1268,37 +1283,123 @@ function RetentionBody({
           Copies the retention facts already on this page. It does not calculate a second report.
         </p>
       </div>
-      <p className="text-sm text-gray-800">
-        The date buttons change only the ten counts in the first grid. Those counts were read at{" "}
-        {snapshot.asOfLabel} for {snapshot.rangeLabel}. The survival rates and member-success
-        sections are the saved report
+      <p className="text-sm text-gray-900">
+        Live membership facts were loaded at {snapshot.asOfLabel}. The date range{" "}
+        {snapshot.rangeLabel} applies to acquisition, trial, churn, and cash lines. It does not
+        apply to current membership or to the saved survival report.
+      </p>
+      <p className="text-sm text-gray-900">
+        Saved survival report:{" "}
         {snapshot.retentionCohortCalculatedAt
-          ? ` calculated at ${snapshot.retentionCohortCalculatedAt}`
-          : ", which has not been calculated"}
-        . They do not follow the date range.
+          ? `generated at ${snapshot.retentionCohortCalculatedAt}. Lifetime cohorts. They do not follow ${snapshot.rangeLabel}.`
+          : "not available under the current definitions. Generate the report again. That is not zero."}
         {snapshot.retentionGenerationNote ? ` ${snapshot.retentionGenerationNote}` : ""}
       </p>
+      <p className="text-sm text-gray-600">{r.paymentHistoryNote}</p>
       <section className="grid gap-3 sm:grid-cols-2">
         <Metric
           label="Current paying members"
           value={r.payingMembers}
-          note="Live count for the selected date range. Apple grants are included when that count is available. The survival rates below are Stripe monthly only."
+          note="Now. Stripe active without billing pause, plus a currently valid Apple grant. Past due, billing pause, and a running trial are not included. The survival rates below are Stripe monthly subscription survival, not this count."
         />
-        <Metric label="Trials that converted to paid" value={r.trialsConverted} />
-        <Metric label="Cancelled during trial" value={r.cancelledDuringTrial} />
+        <Metric
+          label="Paying monthly"
+          value={r.payingMonthly}
+          note="Now. Stripe monthly plus Apple. One identity is counted once. Two active Stripe prices use the last listed price. Apple has no annual plan."
+        />
+        <Metric
+          label="Paying annual"
+          value={r.payingAnnual}
+          note="Now. Stripe annual. Staying inside a prepaid year is not a monthly renewal."
+        />
+        <Metric
+          label="Stripe monthly value"
+          value={r.stripeMrr}
+          note="Now. List price. Annual divided by 12. Not cash collected. Coupons are not applied. Apple is not included."
+        />
+        <Metric
+          label="Average Stripe monthly value"
+          value={r.stripeArpu}
+          note="Now. Stripe monthly value divided by Stripe members who have a price. Not an expected lifetime."
+        />
+        <Metric
+          label="Stripe past due now"
+          value={r.pastDueNow}
+          note="Not entitled. The subscription has not ended. This is not churn."
+        />
+        <Metric
+          label="Billing paused now"
+          value={r.billingPausedNow}
+          note="Stripe pause collection. Not entitled. Not an ending."
+        />
+        <Metric
+          label="Cancellation requested, access remains"
+          value={r.cancelIntentStillPaid}
+          note="Stripe cancel at period end while status is still active. Paid access remains."
+        />
+        <Metric
+          label="First-ever paying customers"
+          value={r.firstEverPaying}
+          note={`${snapshot.rangeLabel}. Stripe identities whose first paid invoice is in this range. Apple is not included.`}
+        />
+        <Metric
+          label="Direct paid, no trial"
+          value={r.directPaid}
+          note={`${snapshot.rangeLabel}. Part of the first-ever count. The paying subscription had no trial.`}
+        />
+        <Metric
+          label="Trial-to-paid by payment date"
+          value={r.trialPaidByPayment}
+          note={`${snapshot.rangeLabel}. Part of the first-ever count. Dated by the paid invoice, not by trial end.`}
+        />
+        <Metric
+          label="Trial cohort that converted"
+          value={r.trialsConverted}
+          note={`${snapshot.rangeLabel}. Same mature trials in the numerator and the denominator. A running trial is not a failure. An unresolved payment is not in this rate.`}
+        />
+        <Metric label="Cancelled during trial" value={r.cancelledDuringTrial} note={snapshot.rangeLabel} />
         <Metric
           label="Finished trial without paying"
           value={r.finishedTrialWithoutPaid}
+          note={`${snapshot.rangeLabel}. Terminal unpaid only. A running trial is not in this count.`}
         />
-        <Metric label="Paid memberships ended" value={r.paidMembershipsEnded} />
-        <Metric label="Stripe opening-subscriber churn" value={r.churn} />
-        <Metric label="Stripe past due now" value={r.pastDueNow} />
-        <Metric label="Payment failures in this range" value={r.paymentFailedInRange} />
-        <Metric label="Free week running now" value={r.freeWeekNow} />
         <Metric
-          label="Stripe revenue"
+          label="Trials with an unresolved payment"
+          value={r.unresolvedTrialPayments}
+          note={`${snapshot.rangeLabel}. The trial ended and Stripe has not recorded a paid invoice or a terminal unpaid status. Not a conversion failure.`}
+        />
+        <Metric
+          label="Reactivated after a real end"
+          value={r.reactivatedPaying}
+          note={`${snapshot.rangeLabel}. A later paid invoice after a paid subscription fully ended. A renewal on an open subscription is not this. Stripe only.`}
+        />
+        <Metric label="Paid memberships ended" value={r.paidMembershipsEnded} note={snapshot.rangeLabel} />
+        <Metric
+          label="Stripe opening-subscriber churn"
+          value={r.churn}
+          note={`${snapshot.rangeLabel}. People already paid at the start whose paid subscription ended in the range. Not the Day 30 survival rate. Apple is not included.`}
+        />
+        <Metric
+          label="Those endings: voluntary"
+          value={r.churnVoluntary}
+          note="Stripe cancellation_requested. Unknown when the invoice history was not used."
+        />
+        <Metric
+          label="Those endings: involuntary"
+          value={r.churnInvoluntary}
+          note="Stripe payment_failed or payment_disputed, and the membership has an end time."
+        />
+        <Metric
+          label="Those endings: unknown reason"
+          value={r.churnUnknownReason}
+          note="The membership ended and Stripe did not record a request or a payment failure."
+        />
+        <Metric label="Payment failures in this range" value={r.paymentFailedInRange} note={snapshot.rangeLabel} />
+        <Metric label="Free week running now" value={r.freeWeekNow} note="Now. Not the selected range." />
+        <Metric
+          label="Stripe cash collected"
           value={r.stripeRevenue}
-          note="Apple revenue is not in this number."
+          note={`${snapshot.rangeLabel}. Gross receipts. Not monthly value. Apple is not included.`}
         />
       </section>
 
@@ -1314,8 +1415,9 @@ function RetentionBody({
           <span className="font-medium text-gray-900">Observed: </span>
           {r.cancelledDuringTrial} cancelled during a trial,{" "}
           {r.finishedTrialWithoutPaid} finished a trial without paying, and{" "}
-          {r.paidMembershipsEnded} paid memberships ended. These are counts, not
-          reasons.
+          {r.unresolvedTrialPayments} still have an unresolved payment. Those unresolved
+          trials are not conversion failures. {r.paidMembershipsEnded} paid memberships
+          ended. These are counts, not reasons.
         </p>
         <p>
           <span className="font-medium text-gray-900">Unknown: </span>
@@ -1335,8 +1437,10 @@ function RetentionBody({
           <summary className="cursor-pointer font-medium text-gray-900">How this works</summary>
           <div className="mt-3 space-y-2">
             <p>
-              Retention here means a person is still entitled to a paid membership a set number
-              of days after their first confirmed payment.
+              Retention here means the paid Stripe subscription had not ended a set number of
+              days after the first confirmed paid invoice. It does not prove product access was
+              on that day. Stripe does not store status history, so today&apos;s past-due or
+              pause is not written backward onto an earlier day.
             </p>
             <p>
               Day 30, 60, 90, 180, and 365 show whether people are still members after a month,
@@ -1361,8 +1465,8 @@ function RetentionBody({
             <p>
               Member-requested means Stripe recorded that the member asked to cancel. Payment
               failure means Stripe recorded a failed payment and the membership has an end time.
-              A canceled status by itself is not a request. Past due and paused memberships are
-              still entitled.
+              A canceled status by itself is not a request. Past due and billing pause are not
+              current product access, and they are not endings.
             </p>
             <p>
               Feature use is compared beside retention. That is an observation. It does not
@@ -1438,9 +1542,10 @@ function RetentionBody({
             <h3 className="font-medium text-gray-900">Annual subscribers</h3>
             <p>
               Annual members: {intel.annual.members}. Continuing: {intel.annual.continuing}. Ended:{" "}
-              {intel.annual.ended}. Unknown outcome:               {intel.annual.unknown}. These members are not in Monthly D30, D60, or D90. Continuing
-              includes past-due and paused subscriptions. Staying inside a prepaid year is not a
-              renewal. This page does not report an annual renewal rate.
+              {intel.annual.ended}. Unknown outcome:               {intel.annual.unknown}. These members are not in Monthly D30, D60, or D90.               Continuing means the annual subscription has not ended. A past-due or paused annual
+              subscription is not current product access and is not counted as ended. Staying
+              inside a prepaid year is not a renewal. This page does not report an annual renewal
+              rate.
             </p>
 
             <h3 className="font-medium text-gray-900">Unclassified</h3>
@@ -1454,8 +1559,8 @@ function RetentionBody({
             <h3 className="font-medium text-gray-900">Monthly membership longevity</h3>
             <p>
               Completed paid periods: {intel.completedCount}. Average {intel.averageCompletedDays}.
-              Median {intel.medianCompletedDays}. Current active memberships are not included in
-              the average or median.
+              Median {intel.medianCompletedDays}. Current open memberships are not included in
+              the average or median. That average is not the expected lifetime of a current member.
             </p>
             <p>
               Longest completed {intel.longestCompletedDays}. Longest active {intel.longestActiveDays}.

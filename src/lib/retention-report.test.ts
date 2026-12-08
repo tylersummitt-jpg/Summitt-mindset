@@ -127,7 +127,7 @@ describe("retention report publication", () => {
       row: {
         report: ready,
         calculated_at: "2026-11-01T15:00:00.000Z",
-        schema_version: 1,
+        schema_version: 2,
         state: "idle",
         started_at: null,
         error: null,
@@ -146,7 +146,7 @@ describe("retention report publication", () => {
       row: {
         report: previous,
         calculated_at: "2026-11-01T15:00:00.000Z",
-        schema_version: 1,
+        schema_version: 2,
         state: "idle",
         started_at: null,
         error: null,
@@ -167,7 +167,7 @@ describe("retention report publication", () => {
       row: {
         report: beforeMobile,
         calculated_at: "2026-11-01T15:00:00.000Z",
-        schema_version: 1,
+        schema_version: 2,
         state: "idle",
         started_at: null,
         error: null,
@@ -217,6 +217,28 @@ describe("retention report publication", () => {
     expect(snapshot.retentionIntelligence.status).toBe("unreadable");
     expect(snapshot.report).toContain("could not be read");
     expect(snapshot.retention.payingMembers).toBeTypeOf("string");
+  });
+
+  it("hides a saved report from the previous membership definitions", () => {
+    const ready = buildRetentionIntelligence(input());
+    const read = interpretRetentionReportRead({
+      error: null,
+      nowMs: NOW,
+      row: {
+        report: ready,
+        calculated_at: "2026-11-01T15:00:00.000Z",
+        schema_version: 1,
+        state: "idle",
+        started_at: null,
+        error: null,
+      },
+    });
+    expect(read.intelligence.status).toBe("unreadable");
+    expect(read.intelligence.milestones).toEqual([]);
+    expect(read.cohortCalculatedAt).toBeNull();
+    expect(read.intelligence.definition).toContain("before the current membership definitions");
+    expect(read.intelligence.definition).toContain("not zero");
+    expect(formatRetentionIntelligence(read.intelligence).join("\n")).not.toContain("50%");
   });
 
   it("keeps the page path, ceilings, and migration inside the approved scope", () => {

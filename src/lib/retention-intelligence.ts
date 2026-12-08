@@ -61,6 +61,19 @@ export const RETENTION_MILESTONES = [
 
 export type RetentionInterval = "month" | "year" | "other";
 
+/**
+ * Today's product access. This is not the historical checkpoint.
+ * `entitled` is Stripe active without billing pause, including cancel-at-period-end.
+ * Past due and billing pause are open subscriptions that do not grant access.
+ */
+export type RetentionAccessNow =
+  | "entitled"
+  | "trialing"
+  | "past_due"
+  | "billing_paused"
+  | "ended"
+  | "unknown";
+
 export type RetentionSpell = {
   id: string;
   clerkUserId: string | null;
@@ -71,6 +84,20 @@ export type RetentionSpell = {
   interval: RetentionInterval;
   cancellationReason: string | null;
   trialStartMs: number | null;
+  /** Omitted on an older in-memory spell. An open spell then counts as entitled. */
+  accessNow?: RetentionAccessNow;
+  cancelAtPeriodEnd?: boolean;
+};
+
+export type CurrentMembershipAccess = {
+  status: "ready" | "not_in_report";
+  entitledMonthly: number | null;
+  entitledAnnual: number | null;
+  entitledUnclassified: number | null;
+  pastDue: number | null;
+  billingPaused: number | null;
+  cancellationIntentStillEntitled: number | null;
+  trialingWithPaidInvoice: number | null;
 };
 
 export type RetentionHit = {
@@ -137,6 +164,8 @@ export type RetentionIntelligenceInput = {
   historyRemovedClerkIds?: string[] | null;
   /** Members left out of behavior comparisons because a product read stopped. */
   unreadableHistoryClerkIds?: string[];
+  /** Paid invoices whose date is invoice creation because Stripe paid_at was missing. */
+  invoicesWithoutPaidAt?: number;
   productFacts?: RetentionProductFacts;
 };
 
@@ -237,6 +266,7 @@ export type RetentionIntelligence = {
   cohortBuckets: AcquisitionCohortBucket[];
   sourceHiddenSmall: number;
   appleNote: string;
+  currentAccess: CurrentMembershipAccess;
   annual: AnnualCohortCounts;
   unclassifiedMembers: number;
   limitations: string[];
@@ -319,7 +349,20 @@ const UNMEASURED_HISTORY =
   "Victory Room visits and Film Room plays are recorded from October 28, 2026. They are not in these comparisons. Earlier time is unmeasured, not zero use. Account deletion removes stored SMS, Ask Pat, wins, and those events for that member. Missing history after deletion is not confirmed inactivity.";
 
 const DEFINITION =
-  "Monthly paid retention. Entry is the first confirmed paid Stripe invoice for a Clerk member whose paid subscriptions are all monthly. Trial time is not counted. A member is continuously retained when that monthly membership, or a later monthly subscription with no gap longer than one day, was still open in Stripe at the milestone. Someone who canceled and paid again later is not counted as continuously retained. Members who are not old enough are left out. Annual subscribers are not in these rates. A member with both intervals, or with a missing interval, is unclassified and is not in these rates. Past-due and paused subscriptions can count as surviving even when product access is off. Interval is the current Stripe price interval, not an older price on the same subscription.";
+  "Monthly subscription survival. Entry is the first confirmed Stripe invoice with amount greater than zero for a Clerk member whose paid subscriptions are all monthly. Trial time is not counted. A member is continuously retained when that monthly subscription, or a later monthly subscription with no gap longer than one day, had not ended in Stripe at the milestone. Retained means the subscription had not ended. It does not prove product access was on that day, because Stripe status history is not stored. A current past-due or billing pause is not an ending and is not current product access. Today's status is not written backward onto an earlier day. Someone who canceled and paid again later is not counted as continuously retained. Members who are not old enough are left out. Annual subscribers are not in these rates. A member with both intervals, or with a missing interval, is unclassified and is not in these rates. Interval is the current Stripe price interval, not an older price on the same subscription.";
+
+export function currentAccessNotInReport(): CurrentMembershipAccess {
+  return {
+    status: "not_in_report",
+    entitledMonthly: null,
+    entitledAnnual: null,
+    entitledUnclassified: null,
+    pastDue: null,
+    billingPaused: null,
+    cancellationIntentStillEntitled: null,
+    trialingWithPaidInvoice: null,
+  };
+}
 
 const EMPTY_ANNUAL: AnnualCohortCounts = { members: 0, continuing: 0, ended: 0, unknown: 0 };
 
@@ -402,6 +445,7 @@ export function spellFromSubscription(input: {
   interval: RetentionInterval;
   cancellationReason: string | null;
   trialStartMs: number | null;
+  cancelAtPeriodEnd?: boolean;
 }): RetentionSpell | null {
   const paid = input.paidAtMs.filter((value) => Number.isFinite(value));
   if (paid.length === 0) return null;
@@ -410,6 +454,12 @@ export function spellFromSubscription(input: {
   const openWithoutEnd = input.paused || ENTITLED_WITHOUT_END.has(input.status);
   const endKnown = endedAtMs != null || openWithoutEnd;
   const open = endedAtMs == null && openWithoutEnd;
+  const accessNow = accessNowFromStatus({
+    status: input.status,
+    paused: input.paused,
+    open,
+    endKnown,
+  });
   return {
     id: input.id,
     clerkUserId: input.clerkUserId?.trim() || null,
@@ -423,7 +473,24 @@ export function spellFromSubscription(input: {
       input.trialStartMs != null && Number.isFinite(input.trialStartMs)
         ? input.trialStartMs
         : null,
+    accessNow,
+    cancelAtPeriodEnd: input.cancelAtPeriodEnd === true && accessNow === "entitled",
   };
+}
+
+function accessNowFromStatus(input: {
+  status: string;
+  paused: boolean;
+  open: boolean;
+  endKnown: boolean;
+}): RetentionAccessNow {
+  if (!input.open && !input.endKnown) return "unknown";
+  if (!input.open) return "ended";
+  if (input.paused) return "billing_paused";
+  if (input.status === "past_due") return "past_due";
+  if (input.status === "trialing") return "trialing";
+  if (input.status === "active") return "entitled";
+  return "unknown";
 }
 
 type Chain = {
@@ -558,7 +625,7 @@ export function buildRetentionIntelligence(
     endTimeUnknown,
     customerFeedbackCount: input.customerFeedbackCount,
     churnNote:
-      "A canceled subscription is not counted as a member request unless Stripe recorded cancellation_requested. A failed payment is counted here only when the paid membership has an end time. Past due and paused memberships are still entitled.",
+      "A canceled subscription is not counted as a member request unless Stripe recorded cancellation_requested. A failed payment is an ending only when the paid membership has an end time. A current past-due or billing pause is not current product access and is not an ending. Stripe does not store the day access stopped, so those checkpoints stay with subscription survival and are not rewritten from today's status. The average of completed periods is not an expected lifetime.",
     engagementReadable: input.engagementReadable,
     engagement,
     trialEngagement,
@@ -629,6 +696,7 @@ export function buildRetentionIntelligence(
     cohortBuckets: input.acquisitionReadable ? cohortBuckets(chainsByClerk, input) : [],
     sourceHiddenSmall: grouped.sources.hiddenSmall,
     appleNote: appleNote(input.appleRows),
+    currentAccess: summarizeCurrentAccess(input.spells),
     annual,
     unclassifiedMembers: partition.unclassifiedMembers,
     limitations,
@@ -687,12 +755,27 @@ export type RetentionFactsContext = {
   trialsConverted: string;
   cancelledDuringTrial: string;
   finishedTrialWithoutPaid: string;
+  unresolvedTrialPayments?: string;
   paidMembershipsEnded: string;
   churn: string;
   pastDueNow: string;
   paymentFailedInRange: string;
   freeWeekNow: string;
   stripeRevenue: string;
+  payingMonthly?: string;
+  payingAnnual?: string;
+  stripeMrr?: string;
+  stripeArpu?: string;
+  billingPausedNow?: string;
+  cancelIntentStillPaid?: string;
+  firstEverPaying?: string;
+  directPaid?: string;
+  trialPaidByPayment?: string;
+  reactivatedPaying?: string;
+  churnVoluntary?: string;
+  churnInvoluntary?: string;
+  churnUnknownReason?: string;
+  paymentHistoryNote?: string;
 };
 
 export function formatCompleteRetentionFacts(
@@ -714,16 +797,30 @@ export function formatCompleteRetentionFacts(
     "",
     "CURRENT PAID COUNTS",
     "These are the counts already shown at the top of Retention. They are not the milestone denominators.",
+    "Current paying members are Stripe active without billing pause, plus an Apple grant that is currently valid. Past due, billing pause, and a running trial are not included.",
     `Current paying members: ${context.payingMembers}`,
-    `Trials that converted to paid: ${context.trialsConverted}`,
+    `Paying monthly: ${context.payingMonthly ?? "Not in this copy."} Stripe monthly plus Apple. One identity is counted once. Two active Stripe prices use the last listed price.`,
+    `Paying annual: ${context.payingAnnual ?? "Not in this copy."} Stripe annual. Not Apple.`,
+    `Stripe monthly value: ${context.stripeMrr ?? "Not in this copy."} List price. Annual divided by 12. Not cash collected. Coupons are not applied. Apple is not included.`,
+    `Average Stripe monthly value: ${context.stripeArpu ?? "Not in this copy."} Stripe members with a price only.`,
+    `Stripe past due now: ${context.pastDueNow}. Not entitled. Not an ending.`,
+    `Stripe billing paused now: ${context.billingPausedNow ?? "Not in this copy."} Not entitled. Not an ending.`,
+    `Stripe cancellation requested, access remains: ${context.cancelIntentStillPaid ?? "Not in this copy."}`,
+    `First-ever Stripe paying customers in this range: ${context.firstEverPaying ?? "Not in this copy."} First amount-greater-than-zero invoice. Not Apple. Not the trial-cohort rate.`,
+    `Direct paid, no trial: ${context.directPaid ?? "Not in this copy."}`,
+    `Trial-to-paid by payment date: ${context.trialPaidByPayment ?? "Not in this copy."} Part of the first-ever count.`,
+    `Trial cohort that converted: ${context.trialsConverted}. Numerator and denominator are the same mature trials with a resolved payment result. A running trial is not a failure. An unresolved payment is not a failure.`,
+    `Reactivated after a paid membership ended: ${context.reactivatedPaying ?? "Not in this copy."} A renewal on an open subscription is not this.`,
     `Cancelled during trial: ${context.cancelledDuringTrial}`,
-    `Finished trial without paying: ${context.finishedTrialWithoutPaid}`,
+    `Finished trial without paying: ${context.finishedTrialWithoutPaid}. Terminal unpaid only.`,
+    `Trials with an unresolved payment: ${context.unresolvedTrialPayments ?? "Not in this copy."} Not a conversion failure.`,
     `Paid memberships ended: ${context.paidMembershipsEnded}`,
-    `Stripe opening-subscriber churn: ${context.churn}`,
-    `Stripe past due now: ${context.pastDueNow}`,
+    `Stripe opening-subscriber churn: ${context.churn}. This is not the Day 30 survival rate.`,
+    `Opening endings, voluntary: ${context.churnVoluntary ?? "Not in this copy."} Involuntary: ${context.churnInvoluntary ?? "Not in this copy."} Unknown reason: ${context.churnUnknownReason ?? "Not in this copy."}`,
     `Stripe payment failures in range: ${context.paymentFailedInRange}`,
     `Free week running now: ${context.freeWeekNow}`,
-    `Stripe revenue: ${context.stripeRevenue}. Apple revenue is not in this number.`,
+    `Stripe cash collected: ${context.stripeRevenue}. Gross of refunds. Not monthly value. Apple revenue is not in this number.`,
+    context.paymentHistoryNote ?? "Payment-dated counts follow the live grid.",
     "",
     ...formatRetentionIntelligence(intel),
   ].join("\n");
@@ -755,6 +852,10 @@ export function formatRetentionIntelligence(intel: RetentionIntelligence): strin
   }
   lines.push("SUBSCRIPTION RETENTION");
   lines.push("Monthly survival is separate from annual membership. Unknown is not churn. Not old enough is not churn.");
+  lines.push(
+    "Retained means the paid subscription had not ended. It is not proof that product access was on that day. Opening-subscriber churn on the live grid is a different window and is not this Day-30 rate."
+  );
+  lines.push(...formatCurrentAccess(intel.currentAccess));
   for (const milestone of intel.milestones) {
     lines.push(
       `Monthly ${milestone.label}: ${milestone.rate}. Continuously retained ${milestone.retained}. Ended ${milestone.ended}. Rejoined ${milestone.rejoined}. Unknown ${milestone.unknown}. Not old enough ${milestone.immature}.`
@@ -769,6 +870,9 @@ export function formatRetentionIntelligence(intel: RetentionIntelligence): strin
   );
   lines.push(
     `Completed monthly paid periods: ${intel.completedCount}. Average ${intel.averageCompletedDays}. Median ${intel.medianCompletedDays}. Longest completed ${intel.longestCompletedDays}. Longest active ${intel.longestActiveDays}.`
+  );
+  lines.push(
+    "The average and median are completed monthly periods only. They are not the expected lifetime of a current member. Longest active is the longest open monthly subscription in this read, not a forecast."
   );
   lines.push(
     `Open monthly memberships in this read: ${intel.activeCount}. Tenure: ${intel.activeByBand
@@ -1315,8 +1419,14 @@ function buildLimitations(args: {
     "Monthly rates include only members whose paid subscriptions are all monthly. Annual members and unclassified members are not in those denominators."
   );
   lines.push(
-    "Billing interval is the current Stripe price interval. An older interval on the same subscription is not reconstructed. Past-due and paused subscriptions can count as surviving even when access is off."
+    "Billing interval is the current Stripe price interval. An older interval on the same subscription is not reconstructed. A past-due or billing-paused subscription can still be not-ended. That is not current product access, and it is not churn."
   );
+  const missingPaidAt = args.input.invoicesWithoutPaidAt ?? 0;
+  if (missingPaidAt > 0) {
+    lines.push(
+      `${missingPaidAt} paid invoices had no Stripe paid_at. Those cohort dates use invoice creation time, which is not a confirmed payment time.`
+    );
+  }
   if (!args.input.engagementReadable) {
     lines.push("First-week product use could not be read. That is not counted as inactivity.");
   }
@@ -1324,6 +1434,77 @@ function buildLimitations(args: {
     lines.push("First-touch source could not be joined to paid members.");
   }
   return lines;
+}
+
+function spellAccess(spell: RetentionSpell): RetentionAccessNow {
+  if (spell.accessNow) return spell.accessNow;
+  if (!spell.open && !spell.endKnown) return "unknown";
+  if (!spell.open) return "ended";
+  return "entitled";
+}
+
+function summarizeCurrentAccess(spells: RetentionSpell[]): CurrentMembershipAccess {
+  const byMember = new Map<string, RetentionSpell[]>();
+  for (const spell of spells) {
+    const key = spell.clerkUserId ?? `subscription:${spell.id}`;
+    const list = byMember.get(key) ?? [];
+    list.push(spell);
+    byMember.set(key, list);
+  }
+  const counts = {
+    entitledMonthly: 0,
+    entitledAnnual: 0,
+    entitledUnclassified: 0,
+    pastDue: 0,
+    billingPaused: 0,
+    cancellationIntentStillEntitled: 0,
+    trialingWithPaidInvoice: 0,
+  };
+  for (const list of byMember.values()) {
+    const open = list.filter((spell) => spell.open && spell.endKnown);
+    if (open.length === 0) continue;
+    const entitled = open.filter((spell) => spellAccess(spell) === "entitled");
+    if (entitled.length > 0) {
+      const intervals = new Set(entitled.map((spell) => spell.interval));
+      if (intervals.size === 1 && intervals.has("month")) counts.entitledMonthly += 1;
+      else if (intervals.size === 1 && intervals.has("year")) counts.entitledAnnual += 1;
+      else counts.entitledUnclassified += 1;
+      if (entitled.some((spell) => spell.cancelAtPeriodEnd === true)) {
+        counts.cancellationIntentStillEntitled += 1;
+      }
+      continue;
+    }
+    if (open.some((spell) => spellAccess(spell) === "past_due")) {
+      counts.pastDue += 1;
+      continue;
+    }
+    if (open.some((spell) => spellAccess(spell) === "billing_paused")) {
+      counts.billingPaused += 1;
+      continue;
+    }
+    if (open.some((spell) => spellAccess(spell) === "trialing")) {
+      counts.trialingWithPaidInvoice += 1;
+    }
+  }
+  return { status: "ready", ...counts };
+}
+
+function formatCurrentAccess(access: CurrentMembershipAccess | undefined): string[] {
+  if (!access || access.status !== "ready") {
+    return [
+      "CURRENT PRODUCT ACCESS",
+      "Current product access is not in this saved report. That is not zero. Generate the report again.",
+    ];
+  }
+  return [
+    "CURRENT PRODUCT ACCESS",
+    "These counts are today's Stripe status on paid subscriptions. They are not the milestone denominators. Apple is not included. A past-due or billing-paused membership is not entitled and is not an ending.",
+    `Entitled now, monthly: ${access.entitledMonthly}. Entitled now, annual: ${access.entitledAnnual}. Entitled now, interval not classified: ${access.entitledUnclassified}.`,
+    `Past due now, not entitled, subscription not ended: ${access.pastDue}.`,
+    `Billing paused now, not entitled, subscription not ended: ${access.billingPaused}.`,
+    `Cancellation requested and paid access remains: ${access.cancellationIntentStillEntitled}.`,
+    `Trialing with an earlier paid invoice: ${access.trialingWithPaidInvoice}.`,
+  ];
 }
 
 function appleNote(appleRows: number | null): string {
@@ -1431,6 +1612,7 @@ function emptyIntelligence(args: {
     cohortBuckets: [],
     sourceHiddenSmall: 0,
     appleNote: args.appleNote ?? "",
+    currentAccess: currentAccessNotInReport(),
     annual: EMPTY_ANNUAL,
     unclassifiedMembers: 0,
     limitations: args.limitations,

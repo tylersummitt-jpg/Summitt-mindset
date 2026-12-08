@@ -189,12 +189,19 @@ export async function loadRetentionSubscriptionInputs(deadlineMs?: number): Prom
 }
 
 function invoiceSubscriptionId(invoice: Stripe.Invoice): string | null {
-  const raw = (invoice as { subscription?: string | { id?: string } | null })
-    .subscription;
+  const raw = (invoice as { subscription?: string | { id?: string } | null }).subscription;
   if (typeof raw === "string" && raw) return raw;
-  if (raw && typeof raw === "object" && typeof raw.id === "string") {
-    return raw.id;
-  }
+  if (raw && typeof raw === "object" && typeof raw.id === "string") return raw.id;
+  const parent = (
+    invoice as {
+      parent?: {
+        subscription_details?: { subscription?: string | { id?: string } | null } | null;
+      } | null;
+    }
+  ).parent;
+  const current = parent?.subscription_details?.subscription;
+  if (typeof current === "string" && current) return current;
+  if (current && typeof current === "object" && typeof current.id === "string") return current.id;
   return null;
 }
 
@@ -333,6 +340,38 @@ async function listPeriodStripeInvoices(args: {
     failedInvoices,
     complete: false,
   };
+}
+
+/** Every amount-greater-than-zero paid invoice. Not limited to the selected range. */
+async function listQualifyingPaidInvoices(args: {
+  stripe: Stripe;
+  endMs: number;
+}): Promise<{ rows: { subscriptionId: string; paidAtUnix: number; paidAtKnown: boolean }[]; complete: boolean }> {
+  const rows: { subscriptionId: string; paidAtUnix: number; paidAtKnown: boolean }[] = [];
+  let startingAfter: string | undefined;
+  for (let page = 0; page < STRIPE_MAX_PAGES; page += 1) {
+    const res = await args.stripe.invoices.list({
+      status: "paid",
+      created: { lt: Math.floor(args.endMs / 1000) },
+      limit: STRIPE_PAGE_SIZE,
+      starting_after: startingAfter,
+    });
+    for (const invoice of res.data) {
+      if (!(invoice.amount_paid > 0)) continue;
+      const subId = invoiceSubscriptionId(invoice);
+      if (!subId) continue;
+      const paidAt = (invoice as { status_transitions?: { paid_at?: number | null } })
+        .status_transitions?.paid_at;
+      const paidAtKnown = typeof paidAt === "number";
+      const paidAtUnix = paidAtKnown ? paidAt : invoice.created;
+      if (typeof paidAtUnix !== "number" || !Number.isFinite(paidAtUnix)) continue;
+      rows.push({ subscriptionId: subId, paidAtUnix, paidAtKnown });
+    }
+    if (!res.has_more) return { rows, complete: true };
+    startingAfter = res.data[res.data.length - 1]?.id;
+    if (!startingAfter) return { rows, complete: false };
+  }
+  return { rows, complete: false };
 }
 
 async function countClerkAccountsCreated(args: {
@@ -1118,6 +1157,8 @@ export async function loadSubscriberGrowthDashboard(args: {
   let stripeFailedIdentities = new Set<string>();
   let failedInvoices: RecentActivityFailedInvoice[] = [];
   let invoiceListComplete = false;
+  let qualifyingPaidInvoices: { subscriptionId: string; paidAtUnix: number }[] = [];
+  let qualifyingInvoiceListComplete = false;
 
   if (!key) {
     warnings.push("Stripe is not configured; Stripe metrics are unavailable.");
@@ -1161,6 +1202,17 @@ export async function loadSubscriberGrowthDashboard(args: {
       failedInvoices = invoices.failedInvoices;
       invoiceListComplete = invoices.complete;
       stripeRevenueCents = invoices.complete ? invoices.revenueCents : null;
+      const qualifying = await listQualifyingPaidInvoices({
+        stripe,
+        endMs: period.endMs,
+      });
+      qualifyingPaidInvoices = qualifying.rows;
+      qualifyingInvoiceListComplete = qualifying.complete;
+      if (!qualifying.complete) {
+        warnings.push(
+          "The full paid-invoice read did not finish. First-ever paying customers, payment-dated trial conversion, and opening-subscriber churn are shown as —."
+        );
+      }
       if (!invoices.complete) {
         warnings.push(
           "Stripe invoice list was truncated. Collected revenue and payment-failed are shown as —."
@@ -1413,6 +1465,8 @@ export async function loadSubscriberGrowthDashboard(args: {
     appleQueryComplete: source === "all" ? appleQueryComplete : true,
     paidInvoiceSubIds,
     invoiceListComplete,
+    qualifyingPaidInvoices,
+    qualifyingInvoiceListComplete,
     uniqueVisitors,
     freeTrialButtonClicks: ctaClicks,
     checkoutSessionsCreated: checkoutSummary?.sessions ?? null,

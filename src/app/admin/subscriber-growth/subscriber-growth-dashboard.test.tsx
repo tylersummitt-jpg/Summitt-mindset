@@ -321,7 +321,7 @@ describe("subscriber growth slice 1 self-explanatory copy", () => {
     expect(screen.getAllByText("Also called: Revenue collected").length).toBeGreaterThan(0);
     expect(screen.getAllByText("Monthly value of current Stripe members").length).toBeGreaterThan(0);
     expect(
-      screen.getAllByText("Also called: Monthly recurring revenue equivalent").length
+      screen.getAllByText("List price. Coupons are not subtracted.").length
     ).toBeGreaterThan(0);
     expect(screen.getAllByText("Spend not entered").length).toBeGreaterThan(0);
     expect(screen.getByText("Definitions & how this dashboard works")).toBeTruthy();

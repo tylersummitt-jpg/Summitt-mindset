@@ -812,6 +812,30 @@ export function finishedTrialWithoutPaid(
   if (becamePaidAfterTrial(sub, hadPaidInvoice)) return false;
   if (cancelledDuringFreeTrial(sub)) return false;
   if (sub.status === "trialing") return false;
+  if (trialPaymentOutcomeUnresolved(sub, hadPaidInvoice)) return false;
+  return true;
+}
+
+/**
+ * The trial has ended and there is no qualifying paid invoice, but the
+ * subscription is not in a terminal unpaid state. That is not a conversion
+ * and it is not a finished-without-paying failure.
+ */
+export function trialPaymentOutcomeUnresolved(
+  sub: GrowthStripeSubscription,
+  hadPaidInvoice = false
+): boolean {
+  if (sub.trial_end == null) return false;
+  if (becamePaidAfterTrial(sub, hadPaidInvoice)) return false;
+  if (cancelledDuringFreeTrial(sub)) return false;
+  if (sub.status === "trialing") return false;
+  if (
+    sub.status === "canceled" ||
+    sub.status === "incomplete_expired" ||
+    sub.status === "unpaid"
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -1020,6 +1044,7 @@ export function stripeOpeningChurn(args: {
   if (args.periodStartUnix == null) return { rate: null, ended: null, opening: null };
   const opening = new Set<string>();
   const endedInRange = new Set<string>();
+  const coveredAtEnd = new Set<string>();
   for (const sub of args.subs) {
     const paidInvoice = args.paidInvoiceSubIds.has(sub.id);
     const identity = stripeSubscriberIdentity(sub);
@@ -1027,13 +1052,21 @@ export function stripeOpeningChurn(args: {
       opening.add(identity);
     }
     const end = paidTerminalEndUnix(sub, paidInvoice);
+    const start = paidStartUnix(sub, paidInvoice);
+    if (
+      start != null &&
+      start < args.periodEndUnix &&
+      (end == null || end >= args.periodEndUnix)
+    ) {
+      coveredAtEnd.add(identity);
+    }
     if (end != null && end >= args.periodStartUnix && end < args.periodEndUnix) {
       endedInRange.add(identity);
     }
   }
   let ended = 0;
   for (const identity of endedInRange) {
-    if (opening.has(identity)) ended += 1;
+    if (opening.has(identity) && !coveredAtEnd.has(identity)) ended += 1;
   }
   if (opening.size === 0) return { rate: null, ended: 0, opening: 0 };
   return { rate: ended / opening.size, ended, opening: opening.size };
@@ -1051,6 +1084,204 @@ export function stripeChurnRate(args: {
 export function formatStripeOpeningChurn(ended: number | null, opening: number | null): string {
   if (opening == null || opening <= 0 || ended == null) return UNKNOWN_METRIC;
   return `${formatUnknownablePercent(ended / opening)} (${ended} of ${opening})`;
+}
+
+export type QualifyingPaidInvoice = {
+  subscriptionId: string;
+  paidAtUnix: number;
+  /** False when this time is invoice creation, because Stripe paid_at was missing. */
+  paidAtKnown?: boolean;
+};
+
+export type PayingCustomerBreakdown = {
+  /** Identities whose earliest amount-greater-than-zero payment falls in the range. */
+  firstEver: number;
+  /** First-ever payers whose paying subscription had no trial. */
+  directPaid: number;
+  /** First-ever payers whose paying subscription had a trial. Dated by the payment, not trial end. */
+  trialConvertedByPayment: number;
+  /** A later qualifying payment after a paid subscription fully ended. A renewal on an open subscription is not this. */
+  reactivated: number;
+};
+
+/**
+ * A payment after every earlier paid subscription has already ended.
+ * A renewal, or a payment while another paid subscription is still open, is not one.
+ */
+function earliestReactivationUnix(
+  subs: readonly GrowthStripeSubscription[],
+  paymentsBySub: ReadonlyMap<string, number[]>
+): number | null {
+  const times: number[] = [];
+  for (const sub of subs) {
+    for (const at of paymentsBySub.get(sub.id) ?? []) times.push(at);
+  }
+  times.sort((a, b) => a - b);
+  for (const at of times) {
+    let priorCoverageEnded = false;
+    let stillCovered = false;
+    for (const other of subs) {
+      const prior = (paymentsBySub.get(other.id) ?? []).filter((time) => time < at);
+      if (prior.length === 0) continue;
+      const terminal = paidTerminalEndUnix(other, true);
+      if (terminal == null || terminal >= at) {
+        stillCovered = true;
+        break;
+      }
+      priorCoverageEnded = true;
+    }
+    if (priorCoverageEnded && !stillCovered) return at;
+  }
+  return null;
+}
+
+/**
+ * Stripe identities only. A payment counts when the caller already kept
+ * amount_paid > 0. Trial end, start_date, and a zero-dollar invoice are not
+ * payments. The same identity is one person. Apple is not in this count.
+ */
+export function classifyPayingCustomersInRange(args: {
+  subs: readonly GrowthStripeSubscription[];
+  recognizedPriceIds: ReadonlySet<string>;
+  paidInvoices: readonly QualifyingPaidInvoice[];
+  startMs: number | null;
+  endMs: number;
+}): PayingCustomerBreakdown {
+  const paymentsBySub = new Map<string, number[]>();
+  for (const invoice of args.paidInvoices) {
+    if (!invoice.subscriptionId || !Number.isFinite(invoice.paidAtUnix)) continue;
+    const list = paymentsBySub.get(invoice.subscriptionId) ?? [];
+    list.push(invoice.paidAtUnix);
+    paymentsBySub.set(invoice.subscriptionId, list);
+  }
+  const byIdentity = new Map<string, GrowthStripeSubscription[]>();
+  for (const sub of args.subs) {
+    if (!isLikelySummittStripeSubscription(sub, args.recognizedPriceIds)) continue;
+    if (isOwnerCanaryStripeSubscription(sub)) continue;
+    const list = byIdentity.get(stripeSubscriberIdentity(sub)) ?? [];
+    list.push(sub);
+    byIdentity.set(stripeSubscriberIdentity(sub), list);
+  }
+  let firstEver = 0;
+  let directPaid = 0;
+  let trialConvertedByPayment = 0;
+  let reactivated = 0;
+  for (const subs of byIdentity.values()) {
+    const payments: Array<{ at: number; sub: GrowthStripeSubscription }> = [];
+    for (const sub of subs) {
+      for (const at of paymentsBySub.get(sub.id) ?? []) {
+        payments.push({ at, sub });
+      }
+    }
+    if (payments.length === 0) continue;
+    payments.sort((a, b) => a.at - b.at || a.sub.id.localeCompare(b.sub.id));
+    const first = payments[0];
+    if (unixSecondsInPeriod(first.at, args.startMs, args.endMs)) {
+      firstEver += 1;
+      if (first.sub.trial_start != null || first.sub.trial_end != null) {
+        trialConvertedByPayment += 1;
+      } else {
+        directPaid += 1;
+      }
+    }
+    const reactivationAt = earliestReactivationUnix(subs, paymentsBySub);
+    if (reactivationAt == null) continue;
+    if (unixSecondsInPeriod(reactivationAt, args.startMs, args.endMs)) reactivated += 1;
+  }
+  return { firstEver, directPaid, trialConvertedByPayment, reactivated };
+}
+
+/**
+ * Opening-subscriber churn from qualifying payment times.
+ * Past due and billing pause are not endings. This is not a Day-30 rate.
+ * Apple is not included. A missing period start returns unknown.
+ */
+export function stripeOpeningChurnFromPayments(args: {
+  subs: readonly GrowthStripeSubscription[];
+  recognizedPriceIds: ReadonlySet<string>;
+  paidInvoices: readonly QualifyingPaidInvoice[];
+  periodStartUnix: number | null;
+  periodEndUnix: number;
+}): {
+  rate: MetricNumber;
+  ended: number | null;
+  opening: number | null;
+  voluntary: number | null;
+  involuntary: number | null;
+  unknownReason: number | null;
+} {
+  const unknown = {
+    rate: null,
+    ended: null,
+    opening: null,
+    voluntary: null,
+    involuntary: null,
+    unknownReason: null,
+  };
+  if (args.periodStartUnix == null) return unknown;
+  const paymentsBySub = new Map<string, number[]>();
+  for (const invoice of args.paidInvoices) {
+    if (!invoice.subscriptionId || !Number.isFinite(invoice.paidAtUnix)) continue;
+    const list = paymentsBySub.get(invoice.subscriptionId) ?? [];
+    list.push(invoice.paidAtUnix);
+    paymentsBySub.set(invoice.subscriptionId, list);
+  }
+  const byIdentity = new Map<string, GrowthStripeSubscription[]>();
+  for (const sub of args.subs) {
+    if (!isLikelySummittStripeSubscription(sub, args.recognizedPriceIds)) continue;
+    if (isOwnerCanaryStripeSubscription(sub)) continue;
+    const list = byIdentity.get(stripeSubscriberIdentity(sub)) ?? [];
+    list.push(sub);
+    byIdentity.set(stripeSubscriberIdentity(sub), list);
+  }
+  let opening = 0;
+  let ended = 0;
+  let voluntary = 0;
+  let involuntary = 0;
+  let unknownReason = 0;
+  for (const subs of byIdentity.values()) {
+    let openAtStart = false;
+    let coveredAtEnd = false;
+    let endInRange: { at: number; reason: string | null } | null = null;
+    for (const sub of subs) {
+      const pays = paymentsBySub.get(sub.id) ?? [];
+      if (pays.length === 0) continue;
+      const firstPay = Math.min(...pays);
+      const terminal = paidTerminalEndUnix(sub, true);
+      const endedBeforeStart = terminal != null && terminal <= args.periodStartUnix;
+      if (firstPay < args.periodStartUnix && !endedBeforeStart) openAtStart = true;
+      if (firstPay < args.periodEndUnix && (terminal == null || terminal >= args.periodEndUnix)) {
+        coveredAtEnd = true;
+      }
+      if (
+        terminal != null &&
+        terminal >= args.periodStartUnix &&
+        terminal < args.periodEndUnix &&
+        (endInRange == null || terminal > endInRange.at)
+      ) {
+        endInRange = { at: terminal, reason: sub.cancellation_reason ?? null };
+      }
+    }
+    if (!openAtStart) continue;
+    opening += 1;
+    if (!endInRange || coveredAtEnd) continue;
+    ended += 1;
+    if (endInRange.reason === "cancellation_requested") voluntary += 1;
+    else if (endInRange.reason === "payment_failed" || endInRange.reason === "payment_disputed") {
+      involuntary += 1;
+    } else unknownReason += 1;
+  }
+  if (opening === 0) {
+    return { rate: null, ended: 0, opening: 0, voluntary: 0, involuntary: 0, unknownReason: 0 };
+  }
+  return {
+    rate: ended / opening,
+    ended,
+    opening,
+    voluntary,
+    involuntary,
+    unknownReason,
+  };
 }
 
 export function reactivatedIdentityCount(args: {
@@ -1798,6 +2029,10 @@ export type GrowthDashboardSnapshot = {
     appleCancelRequestedStillActive: MetricNumber;
     paymentFailed: MetricNumber;
     stripeMrrCents: MetricNumber;
+    /** List-price MRR divided by Stripe members who have a price. Null when a price is missing or there are no such members. Apple is not in the denominator. */
+    stripeArpuCents: MetricNumber;
+    billingPaused: MetricNumber;
+    stripeCancelIntentStillActive: MetricNumber;
     appleGrantingIncluded: boolean;
   };
   period: {
@@ -1805,6 +2040,14 @@ export type GrowthDashboardSnapshot = {
     paidChurnRate: MetricNumber;
     paidChurnEnded: number | null;
     paidChurnOpening: number | null;
+    /** Endings inside the opening-subscriber count. Null when payment history was not used. */
+    paidChurnVoluntary: number | null;
+    paidChurnInvoluntary: number | null;
+    paidChurnUnknownReason: number | null;
+    /** Stripe identities whose first amount-greater-than-zero payment is in the range. Not the trial-cohort count. */
+    firstEverPayingCustomers: MetricNumber;
+    directPaidCustomers: MetricNumber;
+    trialConvertedByPayment: MetricNumber;
     costPerPaid: MetricNumber;
     costPerTrial: MetricNumber;
     paidAdTrialsStarted: MetricNumber;
@@ -1820,6 +2063,8 @@ export type GrowthDashboardSnapshot = {
     trialsConvertedToPaid: MetricNumber;
     cancelledDuringTrial: MetricNumber;
     finishedTrialWithoutPaid: MetricNumber;
+    /** Mature trials whose payment result is not yet terminal. Not a conversion failure. */
+    unresolvedTrialPayments: MetricNumber;
     paidFullyEnded: MetricNumber;
     reactivated: MetricNumber;
     stripeRevenueCents: MetricNumber;
@@ -1844,6 +2089,14 @@ export type GrowthDashboardSnapshot = {
     stripeChurnOnly: true;
     stripeReactivatedOnly: true;
     revenueGrossOfRefunds: true;
+    /** Monthly value uses the Stripe price, not cash collected. Coupons are not on the subscription read. */
+    mrrListPriceOnly: true;
+    /** First-ever, direct, trial-by-payment, and reactivation counts are Stripe invoices. Apple is not included. */
+    payingAcquisitionStripeOnly: true;
+    /** True when opening churn and new-payer counts used the full qualifying-invoice read. */
+    paymentHistoryComplete: boolean;
+    /** Says whether a date is Stripe paid_at or invoice creation time. */
+    paymentTimeNote: string;
     paymentFailedScope: string;
     paidEndedScope: string;
   };
@@ -1902,12 +2155,31 @@ export type SubscriberGrowthDashboardData = {
   };
 };
 
+function paymentTimestampNote(
+  invoices: readonly QualifyingPaidInvoice[] | undefined,
+  complete: boolean | undefined
+): string {
+  const missing = (invoices ?? []).filter((invoice) => invoice.paidAtKnown === false).length;
+  if (missing > 0) {
+    const label = missing === 1 ? "invoice" : "invoices";
+    return `${missing} paid ${label} had no Stripe paid_at. Those dates use invoice creation time, which is not a confirmed payment time.`;
+  }
+  if (complete === true) return "Payment dates use Stripe paid_at.";
+  return "Payment dates are not available until the paid-invoice read finishes.";
+}
+
 export function emptyUnknownPeriod(): GrowthDashboardSnapshot["period"] {
   return {
     trialToPaidRate: null,
     paidChurnRate: null,
     paidChurnEnded: null,
     paidChurnOpening: null,
+    paidChurnVoluntary: null,
+    paidChurnInvoluntary: null,
+    paidChurnUnknownReason: null,
+    firstEverPayingCustomers: null,
+    directPaidCustomers: null,
+    trialConvertedByPayment: null,
     costPerPaid: null,
     costPerTrial: null,
     paidAdTrialsStarted: null,
@@ -1923,6 +2195,7 @@ export function emptyUnknownPeriod(): GrowthDashboardSnapshot["period"] {
     trialsConvertedToPaid: null,
     cancelledDuringTrial: null,
     finishedTrialWithoutPaid: null,
+    unresolvedTrialPayments: null,
     paidFullyEnded: null,
     reactivated: null,
     stripeRevenueCents: null,
@@ -1944,6 +2217,9 @@ export function emptyUnknownSnapshot(): GrowthDashboardSnapshot {
       appleCancelRequestedStillActive: null,
       paymentFailed: null,
       stripeMrrCents: null,
+      stripeArpuCents: null,
+      billingPaused: null,
+      stripeCancelIntentStillActive: null,
       appleGrantingIncluded: true,
     },
     period: emptyUnknownPeriod(),
@@ -1960,6 +2236,11 @@ export function emptyUnknownSnapshot(): GrowthDashboardSnapshot {
       stripeChurnOnly: true,
       stripeReactivatedOnly: true,
       revenueGrossOfRefunds: true,
+      mrrListPriceOnly: true,
+      payingAcquisitionStripeOnly: true,
+      paymentHistoryComplete: false,
+      paymentTimeNote:
+        "Payment dates are not available until the paid-invoice read finishes.",
       paymentFailedScope: "Stripe invoices in selected period",
       paidEndedScope: "Stripe",
     },
@@ -1995,6 +2276,13 @@ export function computeGrowthSnapshot(input: {
   paidInvoiceSubIds?: ReadonlySet<string>;
   /** False when the invoice list is truncated. Defaults to complete. */
   invoiceListComplete?: boolean;
+  /**
+   * Amount-greater-than-zero invoices for the whole history, not only this range.
+   * Omitted: keep the older range-scoped payment set. This is for tests of that path.
+   * False: the full read did not finish, so payment-dated counts stay unknown.
+   */
+  qualifyingPaidInvoices?: readonly QualifyingPaidInvoice[];
+  qualifyingInvoiceListComplete?: boolean;
   uniqueVisitors?: MetricNumber;
   freeTrialButtonClicks?: MetricNumber;
   checkoutSessionsCreated?: MetricNumber;
@@ -2035,6 +2323,13 @@ export function computeGrowthSnapshot(input: {
     stripeChurnOnly: true as const,
     stripeReactivatedOnly: true as const,
     revenueGrossOfRefunds: true as const,
+    mrrListPriceOnly: true as const,
+    payingAcquisitionStripeOnly: true as const,
+    paymentHistoryComplete: input.qualifyingInvoiceListComplete === true,
+    paymentTimeNote: paymentTimestampNote(
+      input.qualifyingPaidInvoices,
+      input.qualifyingInvoiceListComplete
+    ),
     paymentFailedScope:
       input.paymentFailedScope ?? "Stripe invoices in selected period",
     paidEndedScope: input.paidEndedScope ?? "Stripe",
@@ -2077,6 +2372,7 @@ export function computeGrowthSnapshot(input: {
   let activeMonthly = 0;
   let activeAnnual = 0;
   let stripeMrrTotal = 0;
+  let stripePricedMembers = 0;
   let stripeMrrKnown = true;
 
   for (const identity of activeIdentities) {
@@ -2087,7 +2383,10 @@ export function computeGrowthSnapshot(input: {
       else if (interval === "month") activeMonthly += 1;
       const mrr = mrrCentsFromStripePriceAmount(stripeSub);
       if (mrr == null) stripeMrrKnown = false;
-      else stripeMrrTotal += mrr;
+      else {
+        stripeMrrTotal += mrr;
+        stripePricedMembers += 1;
+      }
       continue;
     }
     activeMonthly += 1;
@@ -2096,18 +2395,40 @@ export function computeGrowthSnapshot(input: {
   const mix = computePlanMixPercents(activeMonthly, activeAnnual);
 
   const pastDueIdentities = new Set<string>();
+  const billingPausedIdentities = new Set<string>();
+  const cancelIntentIdentities = new Set<string>();
   for (const sub of summitSubs) {
-    if (sub.status !== "past_due") continue;
-    pastDueIdentities.add(stripeSubscriberIdentity(sub));
+    const identity = stripeSubscriberIdentity(sub);
+    if (sub.status === "past_due") pastDueIdentities.add(identity);
+    if (hasPauseCollection(sub)) billingPausedIdentities.add(identity);
+    if (isStripePaidActive(sub) && sub.cancel_at_period_end === true) {
+      cancelIntentIdentities.add(identity);
+    }
   }
+  for (const identity of paidStripeByIdentity.keys()) billingPausedIdentities.delete(identity);
+
+  const paymentHistoryReady = input.qualifyingInvoiceListComplete === true;
+  const paymentHistoryWithheld = input.qualifyingInvoiceListComplete === false;
+  const lifetimePaidIds = new Set(
+    (input.qualifyingPaidInvoices ?? [])
+      .map((invoice) => invoice.subscriptionId)
+      .filter((id) => id.length > 0)
+  );
+  const trialPaidIds = paymentHistoryReady ? lifetimePaidIds : paidInvoiceSubIds;
 
   const matureTrials = summitSubs.filter((sub) => {
     if (sub.trial_end == null) return false;
     if (sub.trial_end > input.nowUnix) return false;
     return unixSecondsInPeriod(sub.trial_end, input.startMs, input.endMs);
   });
-  const converted = matureTrials.filter((sub) =>
-    becamePaidAfterTrial(sub, paidInvoiceSubIds.has(sub.id))
+  const resolvedTrials = matureTrials.filter(
+    (sub) => !trialPaymentOutcomeUnresolved(sub, trialPaidIds.has(sub.id))
+  );
+  const unresolvedTrials = matureTrials.filter((sub) =>
+    trialPaymentOutcomeUnresolved(sub, trialPaidIds.has(sub.id))
+  );
+  const converted = resolvedTrials.filter((sub) =>
+    becamePaidAfterTrial(sub, trialPaidIds.has(sub.id))
   );
 
   const trialsStarted = summitSubs.filter((sub) =>
@@ -2121,39 +2442,77 @@ export function computeGrowthSnapshot(input: {
   );
 
   const finishedUnpaid = matureTrials.filter((sub) =>
-    finishedTrialWithoutPaid(sub, paidInvoiceSubIds.has(sub.id))
+    finishedTrialWithoutPaid(sub, trialPaidIds.has(sub.id))
   );
 
-  const paidEndedFromStripe = summitSubs.filter((sub) =>
-    paidSubscriptionFullyEnded(sub, paidInvoiceSubIds.has(sub.id)) &&
-    unixSecondsInPeriod(endedAtUnix(sub), input.startMs, input.endMs)
+  const paidEndedFromStripe = summitSubs.filter(
+    (sub) =>
+      paidSubscriptionFullyEnded(sub, trialPaidIds.has(sub.id)) &&
+      unixSecondsInPeriod(endedAtUnix(sub), input.startMs, input.endMs)
   );
 
   const stripeOk = input.stripeListComplete;
   const appleOk = input.appleQueryComplete;
   const snapshotOk = stripeOk && appleOk;
-  const paymentsOk = stripeOk && input.invoiceListComplete !== false;
+  const paymentsOk =
+    stripeOk && input.invoiceListComplete !== false && !paymentHistoryWithheld;
   const periodStartUnix =
     input.startMs == null ? null : Math.floor(input.startMs / 1000);
   const periodEndUnix = Math.floor(input.endMs / 1000);
+  const payingCustomers =
+    paymentHistoryReady && paymentsOk
+      ? classifyPayingCustomersInRange({
+          subs: summitSubs,
+          recognizedPriceIds: input.recognizedPriceIds,
+          paidInvoices: input.qualifyingPaidInvoices ?? [],
+          startMs: input.startMs,
+          endMs: input.endMs,
+        })
+      : null;
+  const paymentChurn =
+    paymentHistoryReady && paymentsOk
+      ? stripeOpeningChurnFromPayments({
+          subs: summitSubs,
+          recognizedPriceIds: input.recognizedPriceIds,
+          paidInvoices: input.qualifyingPaidInvoices ?? [],
+          periodStartUnix,
+          periodEndUnix,
+        })
+      : null;
 
-  const churn = paymentsOk
-    ? stripeOpeningChurn({
-        subs: summitSubs,
-        periodStartUnix,
-        periodEndUnix,
-        paidInvoiceSubIds,
-      })
-    : { rate: null, ended: null, opening: null };
+  const churn = paymentChurn
+    ? paymentChurn
+    : paymentsOk
+      ? {
+          ...stripeOpeningChurn({
+            subs: summitSubs,
+            periodStartUnix,
+            periodEndUnix,
+            paidInvoiceSubIds,
+          }),
+          voluntary: null,
+          involuntary: null,
+          unknownReason: null,
+        }
+      : {
+          rate: null,
+          ended: null,
+          opening: null,
+          voluntary: null,
+          involuntary: null,
+          unknownReason: null,
+        };
 
-  const reactivated = paymentsOk
-    ? reactivatedIdentityCount({
-        subs: summitSubs,
-        startMs: input.startMs,
-        endMs: input.endMs,
-        paidInvoiceSubIds,
-      })
-    : null;
+  const reactivated = payingCustomers
+    ? payingCustomers.reactivated
+    : paymentsOk
+      ? reactivatedIdentityCount({
+          subs: summitSubs,
+          startMs: input.startMs,
+          endMs: input.endMs,
+          paidInvoiceSubIds,
+        })
+      : null;
 
   const paidEndedCount = paymentsOk
     ? input.paidFullyEnded != null
@@ -2188,12 +2547,18 @@ export function computeGrowthSnapshot(input: {
 
   const period: GrowthDashboardSnapshot["period"] = {
     trialToPaidRate: unknownIfIncomplete(
-      conversionRate(converted.length, matureTrials.length),
+      conversionRate(converted.length, resolvedTrials.length),
       paymentsOk
     ),
     paidChurnRate: churn.rate,
     paidChurnEnded: churn.ended,
     paidChurnOpening: churn.opening,
+    paidChurnVoluntary: churn.voluntary,
+    paidChurnInvoluntary: churn.involuntary,
+    paidChurnUnknownReason: churn.unknownReason,
+    firstEverPayingCustomers: payingCustomers ? payingCustomers.firstEver : null,
+    directPaidCustomers: payingCustomers ? payingCustomers.directPaid : null,
+    trialConvertedByPayment: payingCustomers ? payingCustomers.trialConvertedByPayment : null,
     costPerPaid: blendedCostPerPaidCents(
       input.advertisingSpend ?? null,
       attributedNewPaid
@@ -2221,6 +2586,7 @@ export function computeGrowthSnapshot(input: {
       finishedUnpaid.length,
       paymentsOk
     ),
+    unresolvedTrialPayments: unknownIfIncomplete(unresolvedTrials.length, paymentsOk),
     paidFullyEnded: paidEndedCount,
     reactivated,
     stripeRevenueCents: input.stripeRevenueCents,
@@ -2251,6 +2617,14 @@ export function computeGrowthSnapshot(input: {
         stripeMrrKnown ? stripeMrrTotal : null,
         stripeOk
       ),
+      stripeArpuCents: unknownIfIncomplete(
+        stripeMrrKnown && stripePricedMembers > 0
+          ? Math.round(stripeMrrTotal / stripePricedMembers)
+          : null,
+        stripeOk
+      ),
+      billingPaused: unknownIfIncomplete(billingPausedIdentities.size, stripeOk),
+      stripeCancelIntentStillActive: unknownIfIncomplete(cancelIntentIdentities.size, stripeOk),
       appleGrantingIncluded: true,
     },
     period,
