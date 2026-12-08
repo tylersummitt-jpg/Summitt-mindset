@@ -1535,6 +1535,33 @@ describe("schema-adaptive notebook fetch safety net", () => {
     expect(brief.build_telemetry.daily_brief_thread_weekly_candidate_count).toBe(1);
   });
 
+  it("uses the weekly row id as the exact-thread evidence id", async () => {
+    const weeklyId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    setupSchemaAdaptiveSupabase({
+      sms_weekly_send_events: {
+        fallbackRows: [
+          {
+            id: weeklyId,
+            status: "sent",
+            message_sid: "SM_WEEKLY_SID",
+            metadata: {
+              sent_at: "2026-06-20T16:00:00.000Z",
+              sms_body: "Weekly body keyed by the row.",
+            },
+          },
+        ],
+      },
+    });
+    const brief = await buildRecentExactThreadForBrief({
+      clerkUserId: "user_weekly_id",
+      timezone: TZ,
+      now: NOW_BRIEF,
+    });
+    const weekly = brief.messages.find((message) => /Weekly body keyed by the row/i.test(message.body));
+    expect(weekly?.message_sid).toBe(weeklyId);
+    expect(weekly?.message_sid).not.toBe("SM_WEEKLY_SID");
+  });
+
   it("primary failure on one table uses schema fallback safety net and records fetch errors", async () => {
     setupSchemaAdaptiveSupabase({
       sms_send_events: {

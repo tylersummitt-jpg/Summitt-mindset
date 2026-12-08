@@ -36,7 +36,7 @@ describe("Slice B — identity edit integrity wire", () => {
     const fn = sliceBetween(
       routeSrc(),
       "async function processV2NormalInboundOutcome",
-      "async function processV2BlockerCapture"
+      "async function processV2ContractProposalConsent"
     );
     expect(fn).toContain("detectSmsIdentityEditIntent");
     expect(fn).toContain("applyIdentityEditGatedOverride");
@@ -53,7 +53,7 @@ describe("Slice B — identity edit integrity wire", () => {
     const fn = sliceBetween(
       routeSrc(),
       "async function processV2NormalInboundOutcome",
-      "async function processV2BlockerCapture"
+      "async function processV2ContractProposalConsent"
     );
     expect(fn).toContain('"identity_edit_integrity"');
     const g = applyIdentityEditGatedOverride(
@@ -68,7 +68,7 @@ describe("Slice B — identity edit integrity wire", () => {
     const fn = sliceBetween(
       routeSrc(),
       "async function processV2NormalInboundOutcome",
-      "async function processV2BlockerCapture"
+      "async function processV2ContractProposalConsent"
     );
     expect(fn).toContain("identityEditLaneActive");
     expect(fn).toMatch(
@@ -80,7 +80,7 @@ describe("Slice B — identity edit integrity wire", () => {
     const fn = sliceBetween(
       routeSrc(),
       "async function processV2NormalInboundOutcome",
-      "async function processV2BlockerCapture"
+      "async function processV2ContractProposalConsent"
     );
     expect(fn).not.toContain("applyWave11ConfirmedProfileUpdates");
     expect(fn).not.toContain("persistOnboardingIdentity");
@@ -109,7 +109,7 @@ describe("Slice B — identity edit integrity wire", () => {
     const fn = sliceBetween(
       routeSrc(),
       "async function processV2NormalInboundOutcome",
-      "async function processV2BlockerCapture"
+      "async function processV2ContractProposalConsent"
     );
     expect(fn).not.toContain("openCommitmentChangeHandoff");
     expect(fn).toContain("runSolGoalChangePendingOpenForInbound");
@@ -137,7 +137,7 @@ describe("Slice B — identity edit integrity wire", () => {
     const fn = sliceBetween(
       routeSrc(),
       "async function processV2NormalInboundOutcome",
-      "async function processV2BlockerCapture"
+      "async function processV2ContractProposalConsent"
     );
     expect(fn).toContain("detectSmsRelationshipExitIntent");
     expect(fn.indexOf("relationshipExitLaneActive")).toBeLessThan(fn.indexOf("identityEditLaneActive"));

@@ -364,6 +364,9 @@ export function assembleMorningBriefInterpreterInputFromPacket(args: {
       ? { existingSavedText: packet.existing_saved_text }
       : {}),
     ...(packet.sunday_coaching ? { sundayCoaching: packet.sunday_coaching } : {}),
+    ...("subject_restrictions" in packet
+      ? { subjectRestrictions: packet.subject_restrictions ?? null }
+      : {}),
   };
   const packetSlot = packet.message_for.intended_receive_time_local;
   if (typeof packetSlot === "string" && packetSlot.length > 0) {

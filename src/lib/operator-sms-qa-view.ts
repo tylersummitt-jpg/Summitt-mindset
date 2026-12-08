@@ -540,9 +540,13 @@ export type SmsOperationsFacts = {
   uncertainNote: string | null;
   memoryNote: string;
   indexed: number | null;
+  indexedBySpeaker: string;
   pending: number | null;
+  queueMix: string;
   oldestPending: string | null;
+  oldestEligible: string | null;
   attempts: number | null;
+  deferred: number | null;
   review: string;
   retrievalSample: string;
 };
@@ -695,7 +699,17 @@ export async function loadSmsOperationsFacts(): Promise<SmsOperationsFacts> {
 async function loadMemoryHealth(): Promise<
   Pick<
     SmsOperationsFacts,
-    "memoryNote" | "indexed" | "pending" | "oldestPending" | "attempts" | "review" | "retrievalSample"
+    | "memoryNote"
+    | "indexed"
+    | "indexedBySpeaker"
+    | "pending"
+    | "queueMix"
+    | "oldestPending"
+    | "oldestEligible"
+    | "attempts"
+    | "deferred"
+    | "review"
+    | "retrievalSample"
   >
 > {
   const pendingCount = await supabaseServer
@@ -705,9 +719,13 @@ async function loadMemoryHealth(): Promise<
     return {
       memoryNote: "Lifetime-memory tables are not available yet. These are not zeros.",
       indexed: null,
+      indexedBySpeaker: "Not available.",
       pending: null,
+      queueMix: "Not available.",
       oldestPending: null,
+      oldestEligible: null,
       attempts: null,
+      deferred: null,
       review: "Not available.",
       retrievalSample: "Not available.",
     };
@@ -716,13 +734,41 @@ async function loadMemoryHealth(): Promise<
     .from("v2_member_memory_embedding")
     .select("*", { count: "exact", head: true })
     .eq("status", "active");
+  const indexedMember = await supabaseServer
+    .from("v2_member_memory_embedding")
+    .select("*", { count: "exact", head: true })
+    .eq("status", "active")
+    .eq("source_kind", "inbound");
+  const indexedCoach = await supabaseServer
+    .from("v2_member_memory_embedding")
+    .select("*", { count: "exact", head: true })
+    .eq("status", "active")
+    .eq("source_kind", "outbound");
   const attempts = await supabaseServer
     .from("v2_member_memory_index_queue")
     .select("*", { count: "exact", head: true })
     .gt("attempts", 0);
+  const incrementalQueue = await supabaseServer
+    .from("v2_member_memory_index_queue")
+    .select("*", { count: "exact", head: true })
+    .eq("eligibility", "incremental");
+  const historicalQueue = await supabaseServer
+    .from("v2_member_memory_index_queue")
+    .select("*", { count: "exact", head: true })
+    .eq("eligibility", "reviewed_historical");
+  const deferred = await supabaseServer
+    .from("v2_member_memory_index_queue")
+    .select("*", { count: "exact", head: true })
+    .gt("claimed_until", new Date(Date.now() + 10 * 60 * 1000).toISOString());
   const oldest = await supabaseServer
     .from("v2_member_memory_index_queue")
     .select("enqueued_at")
+    .order("enqueued_at", { ascending: true })
+    .limit(1);
+  const oldestEligibleRow = await supabaseServer
+    .from("v2_member_memory_index_queue")
+    .select("enqueued_at")
+    .lt("attempts", 5)
     .order("enqueued_at", { ascending: true })
     .limit(1);
   const reviewRows = await Promise.all(
@@ -753,20 +799,36 @@ async function loadMemoryHealth(): Promise<
     const status = (retrieval as { status?: unknown }).status;
     if (failure || status === "failed" || status === "boundary_excluded") failed += 1;
   }
+  const countOf = (row: { error: { message?: string } | null; count: number | null }) =>
+    row.error ? null : row.count ?? 0;
+  const stampOf = (row: { error: { message?: string } | null; data: unknown[] | null }) => {
+    const first = row.data?.[0] as { enqueued_at?: unknown } | undefined;
+    return row.error || !first || typeof first.enqueued_at !== "string" ? null : first.enqueued_at;
+  };
+  const memberCount = countOf(indexedMember);
+  const coachCount = countOf(indexedCoach);
+  const incrementalCount = countOf(incrementalQueue);
+  const historicalCount = countOf(historicalQueue);
   return {
     memoryNote:
-      LIFETIME_INCREMENTAL_INDEX_NOT_BEFORE == null
+      (LIFETIME_INCREMENTAL_INDEX_NOT_BEFORE == null
         ? "Eligible historical messages are not counted until the indexing floor is set. Pending work below is the queue that exists now."
-        : "Eligible historical messages use the configured indexing floor.",
+        : "Eligible historical messages use the configured indexing floor.") +
+      " Embedding latency and remaining indexing time are aggregate worker logs. This view does not include message text.",
     indexed: indexed.error ? null : indexed.count ?? 0,
+    indexedBySpeaker:
+      memberCount == null || coachCount == null
+        ? "Not available."
+        : `Member ${memberCount}, coach ${coachCount}.`,
     pending: pendingCount.error ? null : pendingCount.count ?? 0,
-    oldestPending:
-      oldest.error || !oldest.data?.[0]
-        ? null
-        : typeof (oldest.data[0] as { enqueued_at?: unknown }).enqueued_at === "string"
-          ? (oldest.data[0] as { enqueued_at: string }).enqueued_at
-          : null,
+    queueMix:
+      incrementalCount == null || historicalCount == null
+        ? "Not available."
+        : `Incremental ${incrementalCount}, reviewed historical ${historicalCount}.`,
+    oldestPending: stampOf(oldest),
+    oldestEligible: stampOf(oldestEligibleRow),
     attempts: attempts.error ? null : attempts.count ?? 0,
+    deferred: deferred.error ? null : deferred.count ?? 0,
     review,
     retrievalSample: sample.error
       ? "Retrieval sample could not be read. That is not zero."

@@ -364,8 +364,9 @@ describe("Phase 2.1g-A pending resolution — engagement-on-no-send cleanup", ()
     expect(pendingBlock).toContain("pendingNoSendTruthPolicy");
   });
 
-  it("18: blocker unchanged", () => {
-    expect(src).toContain("const unifiedGuardBlockerAck = await applyUnifiedSmsFinalProductLawGuard");
+  it("18: retired blocker capture is not an inbound path", () => {
+    expect(src).not.toContain("async function processV2BlockerCapture");
+    expect(src).not.toContain("processV2BlockerCapture(");
   });
 
   it("19: weekly wired to outbound_weekly; daily C1 only for outbound_daily", () => {

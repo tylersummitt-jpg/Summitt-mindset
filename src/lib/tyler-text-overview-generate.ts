@@ -23,8 +23,7 @@ import {
 import {
   readMemoryBoundaryEpoch,
   retrieveLifetimeMemory,
-  selectLifetimeMemoryForWriter,
-  writerLifetimeEvidenceUnavailable,
+  writerLifetimeDelivery,
   type LifetimeMemoryInterpreterView,
 } from "@/lib/lifetime-memory";
 import {
@@ -2270,18 +2269,14 @@ export async function runObservationalMorningBriefInterpreter(args: {
       meta.fallback_brief_used = true;
     }
     const requestedLifetimeIds = result.brief?.lifetime_evidence_ids ?? [];
-    const selected = selectLifetimeMemoryForWriter({
-      interpreter: lifetime.interpreter,
-      selectedIds: requestedLifetimeIds,
-    });
-    const lifetimeMoveUnavailable = writerLifetimeEvidenceUnavailable({
+    const delivery = writerLifetimeDelivery({
       requestedIds: requestedLifetimeIds,
-      supplied: selected,
+      interpreter: lifetime.interpreter,
     });
-    if (lifetimeMoveUnavailable) meta.fallback_brief_used = true;
+    if (delivery.withholdHistoricalClaims) meta.fallback_brief_used = true;
     const morningBrief = !result.brief
       ? buildLowConfidenceUnknownBriefFromCanonical(input)
-      : lifetimeMoveUnavailable
+      : delivery.withholdHistoricalClaims
         ? withholdCoachingMoveWithoutLifetimeEvidence(result.brief)
         : result.brief;
     return {
@@ -2292,11 +2287,9 @@ export async function runObservationalMorningBriefInterpreter(args: {
       },
       morning_coaching_brief_v1: {
         ...morningBrief,
-        lifetime_evidence_ids: lifetimeMoveUnavailable
-          ? []
-          : (selected?.episodes.map((episode) => episode.evidence_id) ?? []),
+        lifetime_evidence_ids: delivery.evidenceIds,
       },
-      lifetime_memory_for_writer: lifetimeMoveUnavailable ? null : selected,
+      lifetime_memory_for_writer: delivery.memory,
     };
   } catch (e) {
     return {

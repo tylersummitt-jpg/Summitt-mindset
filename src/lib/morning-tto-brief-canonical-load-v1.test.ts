@@ -265,6 +265,55 @@ describe("morning-tto-brief-canonical-load-v1", () => {
     expect(input.available_life_context.some((x) => x.type === "important_person")).toBe(false);
   });
 
+  it("gives the morning, evening, and Sunday interpreter the packet subject restrictions", () => {
+    const restrictions = [
+      { subject_id: "move", text: "the move", restriction: "do_not_discuss" as const },
+    ];
+    const packet = samplePacket();
+    packet.subject_restrictions = restrictions;
+    const input = assembleMorningBriefInterpreterInputFromPacket({
+      packet,
+      extras: {
+        importantPeople: [],
+        outcomeSpine: {
+          latestOutcome: null,
+          latestOutcomeAt: null,
+          latestOutcomeMessage: null,
+          matchingOutcomeCount: 0,
+          hasVerifiedProofMetadata: false,
+        },
+        threadMemoryHint: null,
+      },
+    });
+    if ("ok" in input) throw new Error("unexpected");
+    expect(input.subject_restrictions).toEqual(restrictions);
+    const unread = samplePacket();
+    unread.subject_restrictions = null;
+    const blocked = assembleMorningBriefInterpreterInputFromPacket({
+      packet: unread,
+      extras: {
+        importantPeople: [],
+        outcomeSpine: {
+          latestOutcome: null,
+          latestOutcomeAt: null,
+          latestOutcomeMessage: null,
+          matchingOutcomeCount: 0,
+          hasVerifiedProofMetadata: false,
+        },
+        threadMemoryHint: null,
+      },
+    });
+    if ("ok" in blocked) throw new Error("unexpected");
+    expect(blocked.subject_restrictions).toBeNull();
+    const generate = readFileSync(
+      path.join(process.cwd(), "src/lib/tyler-text-overview-generate.ts"),
+      "utf8"
+    );
+    const calls = generate.match(/runObservationalMorningBriefInterpreter\(/g) ?? [];
+    expect(calls.length).toBeGreaterThanOrEqual(2);
+    expect(generate).toContain("attachSundayCoachingContext");
+  });
+
   it("copies answered_user_message_links from the packet into interpreter input", () => {
     const links = [
       {

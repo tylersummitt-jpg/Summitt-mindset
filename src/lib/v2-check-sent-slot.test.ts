@@ -87,9 +87,8 @@ describe("phase 2C-1 migration", () => {
     expect(migration).toMatch(/EXCEPTION[\s\S]*WHEN OTHERS THEN/);
   });
 
-  it("morning outbound bookkeeping includes send_slot in buildStandardCheckSentPayload", () => {
-    const src = readFileSync("src/lib/daily-sms-build.ts", "utf8");
-    expect(src).toMatch(/send_slot:\s*sendSlot/);
-    expect(src).toMatch(/sendSlot\s*=\s*args\.sendSlot\s*\?\?\s*SMS_DAILY_PRODUCTION_SEND_SLOT/);
+  it("morning outbound bookkeeping includes the production send slot", () => {
+    const src = readFileSync("src/lib/morning-tto-post-send-bookkeeping.ts", "utf8");
+    expect(src).toMatch(/p_send_slot:\s*SMS_DAILY_PRODUCTION_SEND_SLOT/);
   });
 });

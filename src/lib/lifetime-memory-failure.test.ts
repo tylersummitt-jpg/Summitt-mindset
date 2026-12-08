@@ -26,6 +26,12 @@ describe("lifetime embedding failure classification", () => {
     failure.name = "APIError";
     expect(classifyLifetimeEmbeddingFailure(failure)).toBe("embedding_unavailable");
   });
+
+  it("classifies a rate limit as unavailable without treating it as success", () => {
+    expect(classifyLifetimeEmbeddingFailure({ status: 429, name: "RateLimitError" })).toBe(
+      "embedding_unavailable"
+    );
+  });
 });
 
 describe("member memory upsert disposition", () => {

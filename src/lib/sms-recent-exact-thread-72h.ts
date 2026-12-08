@@ -186,7 +186,7 @@ export const SMS_SEND_EVENTS_THREAD_SELECT =
 
 /** Schema-safe columns for sms_weekly_send_events — no optional top-level sent_at/processed_at/updated_at. */
 export const SMS_WEEKLY_SEND_EVENTS_THREAD_SELECT =
-  "body, sms_body, final_body, body_preview, created_at, metadata, status, message_sid, outbound_message_sid";
+  "id, body, sms_body, final_body, body_preview, created_at, metadata, status, message_sid, outbound_message_sid";
 const PER_MESSAGE_SAFETY_CAP = 8000;
 const COACHING_OUTBOUND_KINDS = new Set(["coach", "question", "quote", "nudge", "weekly"]);
 
@@ -1492,13 +1492,20 @@ async function buildRecentExactThreadWithWindowMs(
 
     sendBodiesByTime.set(ts, bodyRaw);
     const { body, body_truncated } = safeBody(stripComplianceFooter(bodyRaw));
+    const weeklyRowId = source_table === "sms_weekly_send_events" ? row.id : null;
+    const weeklyEvidenceId =
+      typeof weeklyRowId === "string"
+        ? weeklyRowId.trim()
+        : typeof weeklyRowId === "number" && Number.isFinite(weeklyRowId)
+          ? String(weeklyRowId)
+          : "";
     rich.push({
       t: ts,
       role: "coach",
       body,
       source_table,
       message_kind,
-      message_sid: messageSidFromSendEventRow(row),
+      message_sid: weeklyEvidenceId || messageSidFromSendEventRow(row),
       delivery_status: "sent",
       is_exact_body: true,
       body_truncated,

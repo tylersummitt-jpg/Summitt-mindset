@@ -234,10 +234,6 @@ describe("Phase 2.1g-B1 contract consent — engagement-on-no-send cleanup", () 
   const contractFnStart = src.indexOf("async function processV2ContractProposalConsent");
   const contractFnEnd = src.indexOf("async function fetchPreferredNameForInboundLane");
   const contractFnBlock = src.slice(contractFnStart, contractFnEnd);
-  const blockerFnStart = src.indexOf("async function processV2BlockerCapture");
-  const blockerFnEnd = src.indexOf("async function processV2ContractProposalConsent");
-  const blockerFnBlock = src.slice(blockerFnStart, blockerFnEnd);
-
   function engagementIfBody(sendVar: string): string {
     const idx = contractFnBlock.indexOf(`if (${sendVar}.ok)`);
     expect(idx).toBeGreaterThan(-1);
@@ -364,50 +360,8 @@ describe("Phase 2.1g-B1 contract consent — engagement-on-no-send cleanup", () 
     );
   });
 
-  it("8: Blocker ack visibleSent=false → no engagement outside if (blocker)", () => {
-    const insertIdx = blockerFnBlock.indexOf('event_type: "blocker_captured"');
-    const clearIdx = blockerFnBlock.indexOf("clearBlockerCapturePending", insertIdx);
-    const gateIdx = blockerFnBlock.indexOf("if (visibleSent)", clearIdx);
-    expect(gateIdx).toBeGreaterThan(-1);
-    const preGate = blockerFnBlock.slice(clearIdx, gateIdx);
-    expect(preGate).not.toContain("recordV2SendTimeProfileInboundEngagement");
-    const braceStart = blockerFnBlock.indexOf("{", gateIdx);
-    const braceEnd = blockerFnBlock.indexOf("}", braceStart);
-    const ifBody = blockerFnBlock.slice(gateIdx, braceEnd + 1);
-    expect(ifBody).toContain("recordV2SendTimeProfileInboundEngagement");
-  });
-
-  it("9: Blocker ack visibleSent=true → engagement inside if (blocker)", () => {
-    const ifBody = blockerFnBlock.slice(
-      blockerFnBlock.indexOf("if (visibleSent)"),
-      blockerFnBlock.indexOf("if (visibleSent)") + 120
-    );
-    expect(ifBody).toContain("recordV2SendTimeProfileInboundEngagement");
-  });
-
-  it("10: blocker_captured still persists when ack no-sends", () => {
-    expect(blockerFnBlock).toContain('event_type: "blocker_captured"');
-    expect(blockerFnBlock).toContain("visibleSent");
-    const insertIdx = blockerFnBlock.indexOf('event_type: "blocker_captured"');
-    const gateIdx = blockerFnBlock.indexOf("if (visibleSent)");
-    expect(insertIdx).toBeLessThan(gateIdx);
-  });
-
-  it("11: blocker ack no-send truth observability unchanged", () => {
-    expect(blockerFnBlock).toContain("buildBlockerCapturedAckObservability");
-    expect(blockerFnBlock).toContain("blocker_ack_no_send_truth_persisted: true");
-  });
-
-  it("12: blocker pivot engagement unchanged", () => {
-    const pivotEngIdx = blockerFnBlock.indexOf("recordV2SendTimeProfileInboundEngagement");
-    expect(pivotEngIdx).toBeGreaterThan(-1);
-    expect(blockerFnBlock.indexOf("central_brain_blocker_pivot")).toBeLessThan(pivotEngIdx);
-  });
-
-  it("13: blocker pivot no-send unchanged", () => {
-    expect(blockerFnBlock).toContain("blocker_pivot_unified_final_guard_blocked");
-    const idx = blockerFnBlock.indexOf("blocker_pivot_unified_final_guard_blocked");
-    const block = blockerFnBlock.slice(idx - 400, idx + 200);
-    expect(block).toContain("return;");
+  it("8: retired blocker capture is not called from the inbound route", () => {
+    expect(src).not.toContain("async function processV2BlockerCapture");
+    expect(src).not.toContain("processV2BlockerCapture(");
   });
 });

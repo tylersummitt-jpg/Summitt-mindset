@@ -15,11 +15,19 @@ export const LIFETIME_MEMORY_INTERPRETER_TOKEN_BUDGET = 1200 as const;
 export const LIFETIME_MEMORY_WRITER_TOKEN_BUDGET = 500 as const;
 export const LIFETIME_MEMORY_MAX_EPISODES = 4 as const;
 export const LIFETIME_MEMORY_NEIGHBOR_RADIUS = 3 as const;
-export const LIFETIME_MEMORY_INDEX_BATCH = 2 as const;
+/** Database claim ceiling. A worker asks for fewer rows when less time remains. */
+export const LIFETIME_MEMORY_INDEX_BATCH = 20 as const;
+/** Leave this much of the worker deadline for the response after an embedding call. */
+export const LIFETIME_MEMORY_INDEX_RESERVE_MS = 3_000 as const;
+/** Temporary pause for a source we will not send. Not a failure and not a retrieval withhold. */
+export const LIFETIME_MEMORY_INDEX_DEFER_MS = 60 * 60 * 1000;
 export const LIFETIME_MEMORY_RETRIEVAL_DEADLINE_MS = 3500 as const;
 export const LIFETIME_MEMORY_EMBED_TIMEOUT_MS = 2000 as const;
 export const LIFETIME_MEMORY_DISCUSSED_LOOKBACK_DAYS = 180 as const;
-/** Live coaching window. Cron repair stays inside it. Older history waits for the reviewed backfill. */
+/**
+ * Not an eligibility cutoff. A post-cutover message stays incrementally eligible
+ * after this many days. Messages before the indexing floor stay on reviewed history.
+ */
 export const LIFETIME_MEMORY_RECONCILE_LOOKBACK_DAYS = 21 as const;
 
 /**
@@ -278,9 +286,24 @@ export function classifyLifetimeEmbeddingFailure(
   signal?: AbortSignal
 ): EmbeddingFailure {
   if (signal?.aborted) return "embedding_timeout";
+  const status =
+    err && typeof err === "object" && "status" in err && typeof err.status === "number" ? err.status : null;
+  if (status === 429) return "embedding_unavailable";
   const name = err instanceof Error ? err.name : "";
   if (/timeout|abort/i.test(name)) return "embedding_timeout";
   return "embedding_unavailable";
+}
+
+/**
+ * How many queue rows one invocation can claim and still finish inside the remaining
+ * worker time. One embedding request is budgeted at the provider timeout. Zero means
+ * do not claim. This is a planning bound, not a measured production rate.
+ */
+export function indexClaimLimitForRemainingMs(remainingMs: number): number {
+  if (!Number.isFinite(remainingMs)) return 0;
+  const usable = remainingMs - LIFETIME_MEMORY_INDEX_RESERVE_MS - LIFETIME_MEMORY_EMBED_TIMEOUT_MS;
+  if (usable < 500) return 0;
+  return Math.min(LIFETIME_MEMORY_INDEX_BATCH, Math.floor(usable / 250));
 }
 
 async function embedTexts(
@@ -303,12 +326,27 @@ async function embedTexts(
       },
       { signal }
     );
-    const vectors = response.data
-      .slice()
-      .sort((a, b) => a.index - b.index)
-      .map((item) => item.embedding);
-    if (vectors.length !== texts.length || vectors.some((item) => item.length !== 1536)) {
+    const byIndex = new Map<number, number[]>();
+    for (const item of response.data) {
+      if (!Number.isInteger(item.index) || item.index < 0 || item.index >= texts.length) {
+        return { vectors: null, promptTokens: null, failure: "embedding_unavailable" };
+      }
+      if (byIndex.has(item.index)) {
+        return { vectors: null, promptTokens: null, failure: "embedding_unavailable" };
+      }
+      if (!Array.isArray(item.embedding) || item.embedding.length !== 1536) {
+        return { vectors: null, promptTokens: null, failure: "embedding_unavailable" };
+      }
+      byIndex.set(item.index, item.embedding);
+    }
+    if (byIndex.size !== texts.length) {
       return { vectors: null, promptTokens: null, failure: "embedding_unavailable" };
+    }
+    const vectors: number[][] = [];
+    for (let index = 0; index < texts.length; index += 1) {
+      const vector = byIndex.get(index);
+      if (!vector) return { vectors: null, promptTokens: null, failure: "embedding_unavailable" };
+      vectors.push(vector);
     }
     const promptTokens =
       typeof response.usage?.prompt_tokens === "number" ? response.usage.prompt_tokens : null;
@@ -849,6 +887,18 @@ export async function retrieveLifetimeMemory(args: {
     };
   }
   try {
+    const deletion = await establishAccountDeletion(clerk);
+    if (deletion !== "clear") {
+      return {
+        status: "failed",
+        diagnostics: {
+          ...diagnostics,
+          failure: deletion === "blocked" ? "account_deletion_blocked" : "deletion_check_failed",
+          latency_ms: Date.now() - started,
+        },
+        interpreter: null,
+      };
+    }
     const boundary = await readLifetimeBoundaryGate(clerk, signal);
     if (!boundary.ok) {
       return {
@@ -1144,14 +1194,52 @@ export function selectLifetimeMemoryForWriter(args: {
   selectedIds: string[];
 }): LifetimeMemoryInterpreterView | null {
   if (!args.interpreter) return null;
-  const allowed = new Set(args.interpreter.episodes.map((episode) => episode.evidence_id));
-  const chosen = args.selectedIds.filter((id) => allowed.has(id));
-  const episodes = args.interpreter.episodes.filter((episode) => chosen.includes(episode.evidence_id));
-  if (episodes.length === 0) return null;
-  if (episodes.length === 1) return { episodes };
-  const tokens = episodes.reduce((sum, episode) => sum + episodeTokens(episode), 0);
-  if (tokens > LIFETIME_MEMORY_WRITER_TOKEN_BUDGET) return null;
-  return { episodes };
+  const byId = new Map(args.interpreter.episodes.map((episode) => [episode.evidence_id, episode]));
+  const ordered: LifetimeMemoryEpisode[] = [];
+  const seen = new Set<string>();
+  for (const id of args.selectedIds) {
+    if (seen.has(id)) continue;
+    const episode = byId.get(id);
+    if (!episode) continue;
+    seen.add(id);
+    ordered.push(episode);
+  }
+  if (ordered.length === 0) return null;
+  const kept: LifetimeMemoryEpisode[] = [];
+  let tokens = 0;
+  for (const episode of ordered) {
+    const cost = episodeTokens(episode);
+    if (tokens + cost > LIFETIME_MEMORY_WRITER_TOKEN_BUDGET) continue;
+    kept.push(episode);
+    tokens += cost;
+  }
+  return kept.length > 0 ? { episodes: kept } : null;
+}
+
+/**
+ * Highest-priority episodes that fit the writer budget.
+ * Omitted evidence ids are not returned. Callers clear historical claims when any requested id is omitted.
+ */
+export function writerLifetimeDelivery(args: {
+  requestedIds: string[];
+  interpreter: LifetimeMemoryInterpreterView | null;
+}): {
+  memory: LifetimeMemoryInterpreterView | null;
+  evidenceIds: string[];
+  withholdHistoricalClaims: boolean;
+} {
+  const memory = selectLifetimeMemoryForWriter({
+    interpreter: args.interpreter,
+    selectedIds: args.requestedIds,
+  });
+  const evidenceIds = memory?.episodes.map((episode) => episode.evidence_id) ?? [];
+  const omitted = args.requestedIds.filter((id) => !evidenceIds.includes(id));
+  const noneRetained = args.requestedIds.length > 0 && evidenceIds.length === 0;
+  return {
+    memory: noneRetained ? null : memory,
+    evidenceIds: noneRetained ? [] : evidenceIds,
+    withholdHistoricalClaims: omitted.length > 0,
+  };
 }
 
 export function parseLifetimeEvidenceIds(value: unknown): string[] {
@@ -1408,76 +1496,284 @@ export async function readLifetimeBoundaryGate(
   return gate;
 }
 
-async function indexOneSource(
-  clerkUserId: string,
-  sourceKind: "inbound" | "outbound",
-  sourceId: string,
-  eligibility: string,
-  notBefore: string
-): Promise<"indexed" | "skipped" | "failed" | "blocked"> {
-  const blocked = await supabaseServer.rpc("sms_account_deletion_member_blocked", {
-    p_clerk_user_id: clerkUserId,
+type AccountDeletionEstablishment = "clear" | "blocked" | "unknown";
+
+/** True, false, or unknown. Anything other than an explicit false blocks transmission. */
+async function establishAccountDeletion(clerkUserId: string): Promise<AccountDeletionEstablishment> {
+  try {
+    const blocked = await supabaseServer.rpc("sms_account_deletion_member_blocked", {
+      p_clerk_user_id: clerkUserId,
+    });
+    if (blocked.error) return "unknown";
+    if (blocked.data === true) return "blocked";
+    if (blocked.data === false) return "clear";
+    return "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+type IndexDisposition = "indexed" | "skipped" | "failed" | "blocked" | "deferred";
+
+type ClaimedMemoryJob = {
+  clerkUserId: string;
+  sourceKind: "inbound" | "outbound";
+  sourceId: string;
+  eligibility: string;
+  attempts: number;
+  claimedUntil: string | null;
+};
+
+type PreparedMemoryIndex =
+  | { kind: "done"; job: ClaimedMemoryJob; disposition: IndexDisposition }
+  | {
+      kind: "embed";
+      job: ClaimedMemoryJob;
+      embedInput: string;
+      contentHash: string;
+      occurredAt: string;
+    };
+
+export type MemberMemoryIndexBatchResult = {
+  processed: number;
+  indexed: number;
+  skipped: number;
+  blocked: number;
+  deferred: number;
+  failed: number;
+  embedRequests: number;
+  embedLatencyMs: number | null;
+};
+
+function emptyIndexResult(): MemberMemoryIndexBatchResult {
+  return {
+    processed: 0,
+    indexed: 0,
+    skipped: 0,
+    blocked: 0,
+    deferred: 0,
+    failed: 0,
+    embedRequests: 0,
+    embedLatencyMs: null,
+  };
+}
+
+function leaseStamp(value: unknown): string | null {
+  if (typeof value === "string" && value.trim()) return value;
+  if (value instanceof Date && !Number.isNaN(value.getTime())) return value.toISOString();
+  return null;
+}
+
+/**
+ * Exact source ids are deterministic: they are stored as a local zero vector and are not sent.
+ * An active do_not_remember subject does not name every affected message. No keyword list and
+ * no extra model call can prove an unnamed source is unrelated, so that source is deferred.
+ * do_not_discuss does not by itself defer indexing. A withhold already set on the boundary
+ * defers indexing without writing a new exclusion. A request already sent cannot be withdrawn.
+ */
+function rememberRestrictionBlocksUnnamedSource(
+  subjects: { restriction: string }[]
+): boolean {
+  return subjects.some((subject) => subject.restriction === "do_not_remember");
+}
+
+async function storeIndexedSource(args: {
+  job: ClaimedMemoryJob;
+  occurredAt: string;
+  contentHash: string;
+  preparedText: string;
+  status: "active" | "excluded";
+  embedding: number[];
+  notBefore: string;
+}): Promise<IndexDisposition> {
+  const stored = await supabaseServer.rpc("v2_upsert_member_memory_embedding", {
+    p_clerk_user_id: args.job.clerkUserId,
+    p_source_id: args.job.sourceId,
+    p_occurred_at: args.occurredAt,
+    p_content_hash: args.contentHash,
+    p_embedding_model: LIFETIME_MEMORY_EMBEDDING_MODEL,
+    p_embedding: vectorLiteral(args.embedding),
+    p_status: args.status,
+    p_eligibility: args.job.eligibility === "reviewed_historical" ? "reviewed_historical" : "incremental",
+    p_not_before: args.job.eligibility === "reviewed_historical" ? null : args.notBefore,
+    p_source_kind: args.job.sourceKind,
+    p_claimed_until: args.job.claimedUntil,
+    p_prepared_text: args.preparedText,
   });
-  if (!blocked.error && blocked.data === true) return "blocked";
-  const resolved = await supabaseServer.rpc("v2_member_memory_accepted_messages", {
-    p_clerk_user_id: clerkUserId,
-    p_source_kind: sourceKind,
-    p_source_id: sourceId,
-  });
-  if (resolved.error || !Array.isArray(resolved.data)) return "failed";
-  const row = resolved.data[0] as
-    | { resolution?: unknown; body?: unknown; occurred_at?: unknown }
-    | undefined;
-  if (!row) return "skipped";
-  if (row.resolution === "conflict") return "skipped";
-  if (row.resolution !== "ready") return "skipped";
-  const body = typeof row.body === "string" ? row.body.trim() : "";
-  const occurredAt = typeof row.occurred_at === "string" ? row.occurred_at : "";
-  if (!body || !occurredAt) return "skipped";
+  if (stored.error) return "failed";
+  return memberMemoryUpsertDisposition(typeof stored.data === "string" ? stored.data : null);
+}
+
+async function exactSourceExcludedNow(job: ClaimedMemoryJob): Promise<boolean | null> {
   const exclusion = await supabaseServer
     .from("v2_member_memory_boundary_source")
     .select("source_id")
-    .eq("clerk_user_id", clerkUserId)
-    .eq("source_kind", sourceKind)
-    .eq("source_id", sourceId)
+    .eq("clerk_user_id", job.clerkUserId)
+    .eq("source_kind", job.sourceKind)
+    .eq("source_id", job.sourceId)
     .maybeSingle();
-  if (exclusion.error) return "failed";
-  const embedInput = lifetimeSpeakerEmbeddingText(sourceKind, body);
-  const contentHash = sha256(embedInput);
-  const store = async (
-    status: "active" | "excluded",
-    embedding: number[]
-  ): Promise<"indexed" | "skipped" | "failed" | "blocked"> => {
-    const stored = await supabaseServer.rpc("v2_upsert_member_memory_embedding", {
-      p_clerk_user_id: clerkUserId,
-      p_source_id: sourceId,
-      p_occurred_at: occurredAt,
-      p_content_hash: status === "excluded" ? sha256(embedInput) : contentHash,
-      p_embedding_model: LIFETIME_MEMORY_EMBEDDING_MODEL,
-      p_embedding: vectorLiteral(embedding),
-      p_status: status,
-      p_eligibility: eligibility === "reviewed_historical" ? "reviewed_historical" : "incremental",
-      p_not_before: eligibility === "reviewed_historical" ? null : notBefore,
-      p_source_kind: sourceKind,
-    });
-    if (stored.error) return "failed";
-    return memberMemoryUpsertDisposition(typeof stored.data === "string" ? stored.data : null);
-  };
-  if (exclusion.data?.source_id) return store("excluded", new Array(1536).fill(0));
+  if (exclusion.error) return null;
+  return Boolean(exclusion.data?.source_id);
+}
+
+async function authoritativeIndexText(job: ClaimedMemoryJob): Promise<{
+  contentHash: string;
+  occurredAt: string;
+} | null> {
+  const resolved = await supabaseServer.rpc("v2_member_memory_accepted_messages", {
+    p_clerk_user_id: job.clerkUserId,
+    p_source_kind: job.sourceKind,
+    p_source_id: job.sourceId,
+  });
+  if (resolved.error || !Array.isArray(resolved.data)) return null;
+  const row = resolved.data[0] as
+    | { resolution?: unknown; body?: unknown; occurred_at?: unknown; clerk_user_id?: unknown; source_kind?: unknown; source_id?: unknown }
+    | undefined;
+  if (!row || row.resolution !== "ready") return null;
+  if (typeof row.clerk_user_id === "string" && row.clerk_user_id !== job.clerkUserId) return null;
+  if (
+    (row.source_kind === "inbound" || row.source_kind === "outbound") &&
+    row.source_kind !== job.sourceKind
+  ) {
+    return null;
+  }
+  if (typeof row.source_id === "string" && row.source_id !== job.sourceId) return null;
+  const body = typeof row.body === "string" ? row.body.trim() : "";
+  const occurredAt = typeof row.occurred_at === "string" ? row.occurred_at : "";
+  if (!body || !occurredAt) return null;
+  return { contentHash: sha256(lifetimeSpeakerEmbeddingText(job.sourceKind, body)), occurredAt };
+}
+
+async function storedEmbeddingHash(job: ClaimedMemoryJob): Promise<
+  { status: string; contentHash: string } | null | "error"
+> {
   const existing = await supabaseServer
     .from("v2_member_memory_embedding")
     .select("content_hash, status")
-    .eq("clerk_user_id", clerkUserId)
-    .eq("source_kind", sourceKind)
-    .eq("source_id", sourceId)
+    .eq("clerk_user_id", job.clerkUserId)
+    .eq("source_kind", job.sourceKind)
+    .eq("source_id", job.sourceId)
     .maybeSingle();
-  if (existing.error) return "failed";
-  if (existing.data?.status === "excluded") return "skipped";
-  if (existing.data?.content_hash === contentHash && existing.data.status === "active") return "indexed";
-  const embedded = await embedTexts([embedInput]);
-  const vector = embedded.vectors?.[0];
-  if (embedded.failure || !vector) return "failed";
-  return store("active", vector);
+  if (existing.error) return "error";
+  if (!existing.data) return null;
+  const contentHash = typeof existing.data.content_hash === "string" ? existing.data.content_hash : "";
+  const status = typeof existing.data.status === "string" ? existing.data.status : "";
+  if (!contentHash || !status) return "error";
+  return { status, contentHash };
+}
+
+async function prepareMemoryIndex(
+  job: ClaimedMemoryJob,
+  notBefore: string
+): Promise<PreparedMemoryIndex> {
+  const done = (disposition: IndexDisposition): PreparedMemoryIndex => ({ kind: "done", job, disposition });
+  const deletion = await establishAccountDeletion(job.clerkUserId);
+  if (deletion === "blocked") return done("blocked");
+  if (deletion !== "clear") return done("failed");
+  const resolved = await supabaseServer.rpc("v2_member_memory_accepted_messages", {
+    p_clerk_user_id: job.clerkUserId,
+    p_source_kind: job.sourceKind,
+    p_source_id: job.sourceId,
+  });
+  if (resolved.error || !Array.isArray(resolved.data)) return done("failed");
+  const row = resolved.data[0] as
+    | { resolution?: unknown; body?: unknown; occurred_at?: unknown; clerk_user_id?: unknown; source_kind?: unknown; source_id?: unknown }
+    | undefined;
+  if (!row) return done("skipped");
+  if (row.resolution === "conflict" || row.resolution !== "ready") return done("skipped");
+  if (
+    (typeof row.clerk_user_id === "string" && row.clerk_user_id !== job.clerkUserId) ||
+    (row.source_kind === "inbound" || row.source_kind === "outbound"
+      ? row.source_kind !== job.sourceKind
+      : false) ||
+    (typeof row.source_id === "string" && row.source_id !== job.sourceId)
+  ) {
+    return done("failed");
+  }
+  const body = typeof row.body === "string" ? row.body.trim() : "";
+  const occurredAt = typeof row.occurred_at === "string" ? row.occurred_at : "";
+  if (!body || !occurredAt) return done("skipped");
+  if (job.eligibility === "reviewed_historical") {
+    const review = await supabaseServer
+      .from("v2_member_memory_review")
+      .select("status, confirmed_at")
+      .eq("clerk_user_id", job.clerkUserId)
+      .maybeSingle();
+    if (review.error) return done("failed");
+    const confirmedAt = review.data?.confirmed_at;
+    const confirmed =
+      review.data?.status === "confirmed" &&
+      ((typeof confirmedAt === "string" && confirmedAt.trim().length > 0) || confirmedAt instanceof Date);
+    if (!confirmed) return done("skipped");
+  } else if (job.eligibility !== "incremental") {
+    return done("failed");
+  }
+  const named = await exactSourceExcludedNow(job);
+  if (named == null) return done("failed");
+  const restrictions = await readLifetimeSourceExclusions(job.clerkUserId);
+  if (restrictions.status !== "ready") return done("failed");
+  const boundary = await readMemoryBoundaryEpoch(job.clerkUserId);
+  if (!boundary.ok) return done("failed");
+  const sourceExcluded =
+    named ||
+    (job.sourceKind === "inbound"
+      ? restrictions.inboundIds.has(job.sourceId)
+      : restrictions.outboundIds.has(job.sourceId));
+  const embedInput = lifetimeSpeakerEmbeddingText(job.sourceKind, body);
+  const contentHash = sha256(embedInput);
+  if (sourceExcluded) {
+    const stored = await storeIndexedSource({
+      job,
+      occurredAt,
+      contentHash,
+      preparedText: embedInput,
+      status: "excluded",
+      embedding: new Array(1536).fill(0),
+      notBefore,
+    });
+    return done(stored);
+  }
+  if (boundary.withhold || restrictions.withhold) return done("deferred");
+  if (rememberRestrictionBlocksUnnamedSource(restrictions.subjects)) return done("deferred");
+  const existing = await supabaseServer
+    .from("v2_member_memory_embedding")
+    .select("content_hash, status")
+    .eq("clerk_user_id", job.clerkUserId)
+    .eq("source_kind", job.sourceKind)
+    .eq("source_id", job.sourceId)
+    .maybeSingle();
+  if (existing.error) return done("failed");
+  if (existing.data?.status === "excluded") return done("skipped");
+  if (existing.data?.content_hash === contentHash && existing.data.status === "active") return done("indexed");
+  return { kind: "embed", job, embedInput, contentHash, occurredAt };
+}
+
+async function settleClaimedJob(
+  job: ClaimedMemoryJob,
+  action: "complete" | "retry" | "defer" | "release"
+): Promise<void> {
+  const table = supabaseServer.from("v2_member_memory_index_queue");
+  if (action === "complete") {
+    const removed = table
+      .delete()
+      .eq("clerk_user_id", job.clerkUserId)
+      .eq("source_kind", job.sourceKind)
+      .eq("source_id", job.sourceId);
+    await (job.claimedUntil ? removed.eq("claimed_until", job.claimedUntil) : removed);
+    return;
+  }
+  const patch =
+    action === "retry"
+      ? { attempts: job.attempts + 1 }
+      : action === "defer"
+        ? { claimed_until: new Date(Date.now() + LIFETIME_MEMORY_INDEX_DEFER_MS).toISOString() }
+        : { claimed_until: null };
+  const updated = table
+    .update(patch)
+    .eq("clerk_user_id", job.clerkUserId)
+    .eq("source_kind", job.sourceKind)
+    .eq("source_id", job.sourceId);
+  await (job.claimedUntil ? updated.eq("claimed_until", job.claimedUntil) : updated);
 }
 
 export function memberMemoryUpsertDisposition(
@@ -1523,12 +1819,17 @@ export async function enqueueMemberMemoryIndex(
 export async function processMemberMemoryIndexQueue(
   limit: number,
   /** Test-only cutoff. Production callers omit this and keep the null floor. */
-  notBefore?: string | null
-): Promise<{ processed: number }> {
+  notBefore?: string | null,
+  /** Worker deadline. Omitted only by tests. Indexing stops before this instant. */
+  deadlineMs?: number
+): Promise<MemberMemoryIndexBatchResult> {
   const cutoff = notBefore === undefined ? LIFETIME_INCREMENTAL_INDEX_NOT_BEFORE : notBefore;
-  if (!cutoff) return { processed: 0 };
-  const cap = Math.max(0, Math.min(limit, LIFETIME_MEMORY_INDEX_BATCH));
-  if (cap === 0) return { processed: 0 };
+  if (!cutoff) return emptyIndexResult();
+  const remainingMs = deadlineMs == null ? Number.POSITIVE_INFINITY : deadlineMs - Date.now();
+  const budget = deadlineMs == null ? LIFETIME_MEMORY_INDEX_BATCH : indexClaimLimitForRemainingMs(remainingMs);
+  const cap = Math.max(0, Math.min(limit, budget));
+  if (cap === 0) return emptyIndexResult();
+  const result = emptyIndexResult();
   try {
     const claimed = await supabaseServer.rpc("v2_claim_member_memory_index", {
       p_limit: cap,
@@ -1536,36 +1837,225 @@ export async function processMemberMemoryIndexQueue(
     });
     const data = claimed.data;
     const error = claimed.error;
-    if (error || !Array.isArray(data)) return { processed: 0 };
-    let processed = 0;
-    for (const row of data) {
-      const clerk = typeof row.clerk_user_id === "string" ? row.clerk_user_id : "";
+    if (error || !Array.isArray(data)) return result;
+    const jobs: ClaimedMemoryJob[] = [];
+    for (const row of data as Array<Record<string, unknown>>) {
+      const clerkUserId = typeof row.clerk_user_id === "string" ? row.clerk_user_id : "";
       const sourceId = typeof row.source_id === "string" ? row.source_id : "";
-      const sourceKind = row.source_kind === "outbound" ? "outbound" : "inbound";
-      if (!clerk || !sourceId) continue;
-      const eligibility = typeof row.eligibility === "string" ? row.eligibility : "incremental";
-      const result = await indexOneSource(clerk, sourceKind, sourceId, eligibility, cutoff);
-      if (result === "indexed" || result === "skipped" || result === "blocked") {
-        await supabaseServer
-          .from("v2_member_memory_index_queue")
-          .delete()
-          .eq("clerk_user_id", clerk)
-          .eq("source_kind", sourceKind)
-          .eq("source_id", sourceId);
-      } else {
-        await supabaseServer
-          .from("v2_member_memory_index_queue")
-          .update({ attempts: (typeof row.attempts === "number" ? row.attempts : 0) + 1 })
-          .eq("clerk_user_id", clerk)
-          .eq("source_kind", sourceKind)
-          .eq("source_id", sourceId);
-      }
-      processed += 1;
+      if (!clerkUserId || !sourceId) continue;
+      jobs.push({
+        clerkUserId,
+        sourceId,
+        sourceKind: row.source_kind === "outbound" ? "outbound" : "inbound",
+        eligibility: typeof row.eligibility === "string" ? row.eligibility : "incremental",
+        attempts: typeof row.attempts === "number" ? row.attempts : 0,
+        claimedUntil: leaseStamp(row.claimed_until),
+      });
     }
-    return { processed };
+    const outOfTime = () =>
+      indexingPastDeadline(deadlineMs, LIFETIME_MEMORY_EMBED_TIMEOUT_MS + LIFETIME_MEMORY_INDEX_RESERVE_MS);
+    const prepared: PreparedMemoryIndex[] = [];
+    for (const job of jobs) {
+      if (outOfTime()) {
+        await settleClaimedJob(job, "release");
+        result.processed += 1;
+        continue;
+      }
+      prepared.push(await prepareMemoryIndex(job, cutoff));
+    }
+    const embeddable: Array<Extract<PreparedMemoryIndex, { kind: "embed" }>> = [];
+    for (const item of prepared) {
+      if (item.kind === "done") {
+        await finishPrepared(item.job, item.disposition, result);
+        continue;
+      }
+      embeddable.push(item);
+    }
+    if (embeddable.length === 0 || outOfTime()) {
+      for (const item of embeddable) {
+        await settleClaimedJob(item.job, "release");
+        result.processed += 1;
+      }
+      logIndexBatch(result, deadlineMs);
+      return result;
+    }
+    const sending: typeof embeddable = [];
+    const deletionByClerk = new Map<string, "clear" | "blocked" | "unknown">();
+    for (const item of embeddable) {
+      if (outOfTime()) {
+        await settleClaimedJob(item.job, "release");
+        result.processed += 1;
+        continue;
+      }
+      let deletion = deletionByClerk.get(item.job.clerkUserId);
+      if (!deletion) {
+        deletion = await establishAccountDeletion(item.job.clerkUserId);
+        deletionByClerk.set(item.job.clerkUserId, deletion);
+      }
+      if (deletion !== "clear") {
+        await finishPrepared(item.job, deletion === "blocked" ? "blocked" : "failed", result);
+        continue;
+      }
+      const named = await exactSourceExcludedNow(item.job);
+      if (named == null) {
+        await finishPrepared(item.job, "failed", result);
+        continue;
+      }
+      if (named) {
+        const stored = await storeIndexedSource({
+          job: item.job,
+          occurredAt: item.occurredAt,
+          contentHash: item.contentHash,
+          preparedText: item.embedInput,
+          status: "excluded",
+          embedding: new Array(1536).fill(0),
+          notBefore: cutoff,
+        });
+        await finishPrepared(item.job, stored, result);
+        continue;
+      }
+      const current = await authoritativeIndexText(item.job);
+      if (!current || current.contentHash !== item.contentHash) {
+        await finishPrepared(item.job, "failed", result);
+        continue;
+      }
+      sending.push(item);
+    }
+    if (sending.length === 0 || outOfTime()) {
+      for (const item of sending) {
+        await settleClaimedJob(item.job, "release");
+        result.processed += 1;
+      }
+      logIndexBatch(result, deadlineMs);
+      return result;
+    }
+    const started = Date.now();
+    const remaining = deadlineMs == null ? LIFETIME_MEMORY_EMBED_TIMEOUT_MS : deadlineMs - Date.now() - LIFETIME_MEMORY_INDEX_RESERVE_MS;
+    const signal = AbortSignal.timeout(Math.max(1, Math.min(LIFETIME_MEMORY_EMBED_TIMEOUT_MS, remaining)));
+    const embedded = await embedTexts(
+      sending.map((item) => item.embedInput),
+      signal
+    );
+    result.embedRequests = 1;
+    result.embedLatencyMs = Date.now() - started;
+    const vectors = embedded.vectors;
+    if (embedded.failure || !vectors || vectors.length !== sending.length) {
+      for (const item of sending) await finishPrepared(item.job, "failed", result);
+      logIndexBatch(result, deadlineMs);
+      return result;
+    }
+    const deletionAfter = new Map<string, "clear" | "blocked" | "unknown">();
+    let persistStopped = false;
+    for (let index = 0; index < sending.length; index += 1) {
+      const item = sending[index];
+      const vector = vectors[index];
+      if (!item) continue;
+      if (persistStopped || indexingPastDeadline(deadlineMs, LIFETIME_MEMORY_INDEX_RESERVE_MS)) {
+        persistStopped = true;
+        await settleClaimedJob(item.job, "release");
+        result.processed += 1;
+        continue;
+      }
+      if (!vector || vector.length !== 1536) {
+        await finishPrepared(item.job, "failed", result);
+        continue;
+      }
+      let deletion = deletionAfter.get(item.job.clerkUserId);
+      if (!deletion) {
+        deletion = await establishAccountDeletion(item.job.clerkUserId);
+        deletionAfter.set(item.job.clerkUserId, deletion);
+      }
+      if (deletion !== "clear") {
+        await finishPrepared(item.job, deletion === "blocked" ? "blocked" : "failed", result);
+        continue;
+      }
+      const named = await exactSourceExcludedNow(item.job);
+      if (named == null) {
+        await finishPrepared(item.job, "failed", result);
+        continue;
+      }
+      const current = await authoritativeIndexText(item.job);
+      if (!current || current.contentHash !== item.contentHash) {
+        await finishPrepared(item.job, "failed", result);
+        continue;
+      }
+      const storedHash = await storedEmbeddingHash(item.job);
+      if (storedHash === "error") {
+        await finishPrepared(item.job, "failed", result);
+        continue;
+      }
+      if (storedHash?.status === "excluded") {
+        await finishPrepared(item.job, "skipped", result);
+        continue;
+      }
+      if (storedHash?.status === "active" && storedHash.contentHash === current.contentHash) {
+        await finishPrepared(item.job, "indexed", result);
+        continue;
+      }
+      const stored = await storeIndexedSource({
+        job: item.job,
+        occurredAt: current.occurredAt,
+        contentHash: item.contentHash,
+        preparedText: item.embedInput,
+        status: named ? "excluded" : "active",
+        embedding: named ? new Array(1536).fill(0) : vector,
+        notBefore: cutoff,
+      });
+      await finishPrepared(item.job, stored, result);
+    }
+    logIndexBatch(result, deadlineMs);
+    return result;
   } catch {
-    return { processed: 0 };
+    return result;
   }
+}
+
+async function finishPrepared(
+  job: ClaimedMemoryJob,
+  disposition: IndexDisposition,
+  result: MemberMemoryIndexBatchResult
+): Promise<void> {
+  if (disposition === "deferred") await settleClaimedJob(job, "defer");
+  else if (disposition === "failed") await settleClaimedJob(job, "retry");
+  else await settleClaimedJob(job, "complete");
+  result.processed += 1;
+  if (disposition === "indexed") result.indexed += 1;
+  else if (disposition === "skipped") result.skipped += 1;
+  else if (disposition === "blocked") result.blocked += 1;
+  else if (disposition === "deferred") result.deferred += 1;
+  else result.failed += 1;
+}
+
+function logIndexBatch(result: MemberMemoryIndexBatchResult, deadlineMs?: number): void {
+  console.info("[lifetime-memory-index]", {
+    claimed: result.processed,
+    indexed: result.indexed,
+    skipped: result.skipped,
+    blocked: result.blocked,
+    deferred: result.deferred,
+    failed: result.failed,
+    embed_requests: result.embedRequests,
+    embed_latency_ms: result.embedLatencyMs,
+    remaining_ms: deadlineMs == null ? null : Math.max(0, deadlineMs - Date.now()),
+  });
+}
+
+/** Spare worker time. Does not claim a job or send message text. */
+export function logIndexingSpareTime(deadlineMs: number): number {
+  const remainingMs = Math.max(0, deadlineMs - Date.now());
+  const indexBudget = indexClaimLimitForRemainingMs(remainingMs);
+  console.info("[lifetime-memory-index]", {
+    indexing_enabled: LIFETIME_INCREMENTAL_INDEX_NOT_BEFORE != null,
+    remaining_ms: remainingMs,
+    index_budget: indexBudget,
+    claimed: 0,
+    embed_requests: 0,
+  });
+  return indexBudget;
+}
+
+function indexingPastDeadline(deadlineMs: number | undefined, minimumRemainingMs: number): boolean {
+  return deadlineMs != null && deadlineMs - Date.now() < minimumRemainingMs;
 }
 
 /**
@@ -1578,6 +2068,8 @@ export async function backfillMemberLifetimeMemory(args: {
   afterReceivedAt?: string | null;
   afterMessageSid?: string | null;
   afterSourceKind?: "inbound" | "outbound" | null;
+  /** Global continuation only. Per-member pages ignore it and keep the three-part cursor. */
+  afterClerkUserId?: string | null;
   /** Required. Historical rows are indexed only after that member's boundary review is confirmed. */
   historicalReviewConfirmed?: boolean;
 }): Promise<{
@@ -1620,6 +2112,7 @@ export async function backfillMemberLifetimeMemory(args: {
     p_not_before: null,
     p_source_kinds: "both",
     p_after_kind: args.afterSourceKind ?? "inbound",
+    p_after_clerk: args.afterClerkUserId ?? null,
   });
   if (page.error || !Array.isArray(page.data)) return { ...empty, done: false };
   let enqueued = 0;
@@ -1653,32 +2146,61 @@ export async function backfillMemberLifetimeMemory(args: {
   };
 }
 
-/** Enqueue recent accepted messages missing an index row. Historical messages stay on the reviewed backfill. Does not embed them. */
-export async function reconcileMissingMemberMemoryIndex(limit: number): Promise<{ enqueued: number }> {
-  const cap = Math.max(0, Math.min(limit, 4));
-  const floor = LIFETIME_INCREMENTAL_INDEX_NOT_BEFORE;
+/**
+ * Enqueue accepted messages missing an index row. Does not embed them.
+ * The indexing floor is the lower bound. A message after that instant stays eligible
+ * even when it has waited longer than 21 days. Messages before the floor stay on reviewed history.
+ * One failed row does not stop the rest of the page. The pass stops at the cleanup reserve.
+ */
+export async function reconcileMissingMemberMemoryIndex(
+  limit: number,
+  /** Test-only cutoff. Production callers omit this and keep the null floor. */
+  notBefore?: string | null,
+  deadlineMs?: number
+): Promise<{ enqueued: number }> {
+  const floor = notBefore === undefined ? LIFETIME_INCREMENTAL_INDEX_NOT_BEFORE : notBefore;
+  const cap = Math.max(0, Math.min(limit, LIFETIME_MEMORY_INDEX_BATCH));
   if (cap === 0 || !floor) return { enqueued: 0 };
-  const lookback = new Date(
-    Date.now() - LIFETIME_MEMORY_RECONCILE_LOOKBACK_DAYS * 24 * 60 * 60 * 1000
-  ).toISOString();
-  const notBefore = Date.parse(floor) > Date.parse(lookback) ? floor : lookback;
-  const page = await supabaseServer.rpc("v2_member_memory_backfill_page", {
-    p_clerk_user_id: null,
-    p_after: null,
-    p_after_sid: null,
-    p_limit: cap,
-    p_not_before: notBefore,
-    p_source_kinds: "both",
-  });
-  if (page.error || !Array.isArray(page.data)) return { enqueued: 0 };
   let enqueued = 0;
-  for (const row of page.data as Array<Record<string, unknown>>) {
-    const clerk = typeof row.clerk_user_id === "string" ? row.clerk_user_id : "";
-    const sid = typeof row.message_sid === "string" ? row.message_sid : "";
-    const kind = row.source_kind === "outbound" ? "outbound" : "inbound";
-    if (!clerk || !sid) continue;
-    const received = typeof row.received_at === "string" ? row.received_at : null;
-    if (await enqueueMemberMemoryIndex(clerk, sid, received, undefined, kind)) enqueued += 1;
+  let after: string | null = null;
+  let afterSid: string | null = null;
+  let afterKind: "inbound" | "outbound" = "inbound";
+  let afterClerk: string | null = null;
+  try {
+    for (let pageNumber = 0; pageNumber < 3 && enqueued < cap; pageNumber += 1) {
+      if (indexingPastDeadline(deadlineMs, LIFETIME_MEMORY_INDEX_RESERVE_MS)) break;
+      const pageLimit = cap - enqueued;
+      const page: { data: unknown; error: { message?: string } | null } = await supabaseServer.rpc(
+        "v2_member_memory_backfill_page",
+        {
+        p_clerk_user_id: null,
+        p_after: after,
+        p_after_sid: afterSid,
+        p_limit: pageLimit,
+        p_not_before: floor,
+        p_source_kinds: "both",
+        p_after_kind: afterKind,
+        p_after_clerk: afterClerk,
+      });
+      if (page.error || !Array.isArray(page.data) || page.data.length === 0) break;
+      for (const row of page.data as Array<Record<string, unknown>>) {
+        if (indexingPastDeadline(deadlineMs, LIFETIME_MEMORY_INDEX_RESERVE_MS)) break;
+        const clerk = typeof row.clerk_user_id === "string" ? row.clerk_user_id : "";
+        const sid = typeof row.message_sid === "string" ? row.message_sid : "";
+        const kind = row.source_kind === "outbound" ? "outbound" : "inbound";
+        const received = typeof row.received_at === "string" ? row.received_at : null;
+        if (clerk && sid && received) {
+          after = received;
+          afterSid = sid;
+          afterKind = kind;
+          afterClerk = clerk;
+          if (await enqueueMemberMemoryIndex(clerk, sid, received, floor, kind)) enqueued += 1;
+        }
+      }
+      if (!Array.isArray(page.data) || page.data.length < pageLimit) break;
+    }
+  } catch {
+    return { enqueued };
   }
   return { enqueued };
 }

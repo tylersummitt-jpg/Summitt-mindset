@@ -1,6 +1,7 @@
 /**
  * Phase 2.2.0 — server-owned route decision when blocker capture is pending.
- * OpenAI/TU advises; this module decides capture vs normal inbound before processV2BlockerCapture.
+ * OpenAI/TU advises; this module decides capture vs normal inbound.
+ * processV2BlockerCapture has been removed. A capture decision is not a send path.
  */
 
 import { inboundContainsRealBlockerCaptureSignal } from "@/lib/blocker-capture-proposal-ack-bypass";
@@ -247,8 +248,8 @@ function actualBlockerResult(
 }
 
 /**
- * Decide whether inbound with blocker capture pending should invoke processV2BlockerCapture.
- * Never defaults to capture solely because blocker pending is active.
+ * Decide whether an inbound with blocker capture pending is still a capture turn.
+ * The retired capture function is not invoked. Never defaults to capture solely because blocker pending is active.
  */
 export function evaluateBlockerPendingRouteDecision(
   args: EvaluateBlockerPendingRouteDecisionArgs

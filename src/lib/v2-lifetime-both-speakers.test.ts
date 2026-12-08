@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 const D1 = join(process.cwd(), "supabase/migrations/20261207200000_v2_lifetime_memory_exclusions.sql");
 const D2 = join(process.cwd(), "supabase/migrations/20261207230000_v2_personal_memory_accuracy.sql");
 const D3 = join(process.cwd(), "supabase/migrations/20261208060000_v2_lifetime_both_speakers.sql");
+const D4 = join(process.cwd(), "supabase/migrations/20261208120000_v2_lifetime_memory_correctness.sql");
 const HOLD = join(process.cwd(), "supabase/migrations/20261203120000_v2_hold_expected_member.sql");
 const databaseUrl = process.env.D3_DATABASE_URL;
 
@@ -182,6 +183,7 @@ describe.skipIf(!databaseUrl)("D3 isolated PostgreSQL both speakers", () => {
     await pool.query(readFileSync(D1, "utf8"));
     await pool.query(readFileSync(D2, "utf8"));
     await pool.query(readFileSync(D3, "utf8"));
+    await pool.query(readFileSync(D4, "utf8"));
   }, 120000);
 
   afterAll(async () => {
@@ -1088,7 +1090,7 @@ describe.skipIf(!databaseUrl)("D3 isolated PostgreSQL both speakers", () => {
     const claimed = await pool.query(
       `SELECT source_kind, source_id FROM public.v2_claim_member_memory_index(10, 120)`
     );
-    expect(claimed.rows).toHaveLength(4);
+    expect(claimed.rows).toHaveLength(5);
     expect(claimed.rows.every((row) => row.source_kind === "inbound" || row.source_kind === "outbound")).toBe(true);
     const outbound = claimed.rows.find((row) => row.source_kind === "outbound" && row.source_id === "SM_Q");
     const inbound = claimed.rows.find((row) => row.source_kind === "inbound" && row.source_id === "SM_Q");
@@ -1117,6 +1119,429 @@ describe.skipIf(!databaseUrl)("D3 isolated PostgreSQL both speakers", () => {
     );
     expect(retried.rows).toEqual([
       expect.objectContaining({ source_kind: "outbound", source_id: "SM_STALE", attempts: 0 }),
+    ]);
+  });
+
+  it("caps a claim at 20, reserves historical progress, and ignores a stale lease", async () => {
+    await pool.query(`DELETE FROM public.v2_member_memory_index_queue`);
+    for (let n = 0; n < 21; n += 1) {
+      await pool.query(
+        `INSERT INTO public.v2_member_memory_index_queue
+           (clerk_user_id, source_kind, source_id, eligibility, occurred_at)
+         VALUES ('user_cap', 'inbound', $1, 'incremental', '2026-08-01T00:00:00Z')`,
+        [`SM_CAP_${n}`]
+      );
+    }
+    const first = await pool.query(`SELECT source_id FROM public.v2_claim_member_memory_index(100, 120)`);
+    expect(first.rows).toHaveLength(20);
+    const second = await pool.query(`SELECT source_id FROM public.v2_claim_member_memory_index(100, 120)`);
+    expect(second.rows).toHaveLength(1);
+
+    await pool.query(`DELETE FROM public.v2_member_memory_index_queue`);
+    for (let n = 0; n < 3; n += 1) {
+      await pool.query(
+        `INSERT INTO public.v2_member_memory_index_queue
+           (clerk_user_id, source_kind, source_id, eligibility, enqueued_at, occurred_at)
+         VALUES ('user_fair', 'inbound', $1, 'incremental', now(), '2026-08-01T00:00:00Z')`,
+        [`SM_INC_${n}`]
+      );
+    }
+    await pool.query(
+      `INSERT INTO public.v2_member_memory_index_queue
+         (clerk_user_id, source_kind, source_id, eligibility, enqueued_at, occurred_at)
+       VALUES ('user_fair', 'inbound', 'SM_HIST', 'reviewed_historical', now() - interval '2 days', '2026-01-01T00:00:00Z')`
+    );
+    const mixed = await pool.query(
+      `SELECT eligibility FROM public.v2_claim_member_memory_index(4, 120)`
+    );
+    expect(mixed.rows.filter((row) => row.eligibility === "incremental")).toHaveLength(3);
+    expect(mixed.rows.filter((row) => row.eligibility === "reviewed_historical")).toHaveLength(1);
+
+    await pool.query(`DELETE FROM public.v2_member_memory_index_queue`);
+    await pool.query(
+      `INSERT INTO public.v2_member_memory_index_queue
+         (clerk_user_id, source_kind, source_id, occurred_at)
+       VALUES
+         ('user_lock', 'inbound', 'SM_LOCK_A', '2026-08-01T00:00:00Z'),
+         ('user_lock', 'inbound', 'SM_LOCK_B', '2026-08-01T00:00:00Z')`
+    );
+    const left = await pool.connect();
+    const right = await pool.connect();
+    try {
+      await left.query("BEGIN");
+      await right.query("BEGIN");
+      const leftClaim = await left.query(`SELECT source_id FROM public.v2_claim_member_memory_index(1, 120)`);
+      const rightClaim = await right.query(`SELECT source_id FROM public.v2_claim_member_memory_index(1, 120)`);
+      expect(leftClaim.rows).toHaveLength(1);
+      expect(rightClaim.rows).toHaveLength(1);
+      expect(leftClaim.rows[0]?.source_id).not.toBe(rightClaim.rows[0]?.source_id);
+      await left.query("COMMIT");
+      await right.query("COMMIT");
+    } finally {
+      await left.query("ROLLBACK").catch(() => undefined);
+      await right.query("ROLLBACK").catch(() => undefined);
+      left.release();
+      right.release();
+    }
+
+    await pool.query(`DELETE FROM public.v2_member_memory_index_queue`);
+    await pool.query(
+      `INSERT INTO public.v2_member_memory_index_queue
+         (clerk_user_id, source_kind, source_id, occurred_at)
+       VALUES ('user_fence', 'inbound', 'SM_FENCE', '2026-08-01T00:00:00Z')`
+    );
+    const leased = await pool.query(`SELECT claimed_until FROM public.v2_claim_member_memory_index(1, 120)`);
+    await pool.query(
+      `UPDATE public.v2_member_memory_index_queue
+       SET claimed_until = now() + interval '5 minutes'
+       WHERE source_id = 'SM_FENCE'`
+    );
+    const stale = await pool.query(
+      `DELETE FROM public.v2_member_memory_index_queue
+       WHERE clerk_user_id = 'user_fence' AND source_kind = 'inbound' AND source_id = 'SM_FENCE'
+         AND claimed_until = $1`,
+      [leased.rows[0]?.claimed_until]
+    );
+    expect(stale.rowCount).toBe(0);
+    const stillThere = await pool.query(
+      `SELECT source_id FROM public.v2_member_memory_index_queue WHERE source_id = 'SM_FENCE'`
+    );
+    expect(stillThere.rows).toHaveLength(1);
+  });
+
+  it("leaves a deleted member out of a global backfill page", async () => {
+    await pool.query(`INSERT INTO public.account_deletion_requests (clerk_user_id) VALUES ('user_deleted_page')`);
+    await pool.query(
+      `INSERT INTO public.sms_inbound_messages (clerk_user_id, message_sid, received_at, raw_body)
+       VALUES
+         ('user_deleted_page', 'SM_GONE', '2099-06-02T00:00:00Z', 'deleted harbor'),
+         ('user_live_page', 'SM_LIVE', '2099-06-02T00:00:00Z', 'live harbor')`
+    );
+    const page = await pool.query(
+      `SELECT clerk_user_id FROM public.v2_member_memory_backfill_page(
+         NULL, '2099-06-01T00:00:00Z', '', 20, NULL, 'both', 'inbound', ''
+       )`
+    );
+    const clerks = page.rows.map((row) => row.clerk_user_id);
+    expect(clerks).toContain("user_live_page");
+    expect(clerks).not.toContain("user_deleted_page");
+  });
+
+  it("keeps a post-cutover message eligible after 22 days and fills unused claim slots", async () => {
+    await pool.query(
+      `INSERT INTO public.sms_inbound_messages (clerk_user_id, message_sid, received_at, raw_body)
+       VALUES
+         ('user_outage', 'SM_KEEP', now() - interval '22 days', 'still eligible harbor'),
+         ('user_outage', 'SM_BEFORE', now() - interval '40 days', 'before the floor')`
+    );
+    const kept = await pool.query(
+      `SELECT message_sid
+       FROM public.v2_member_memory_backfill_page(
+         'user_outage', NULL, NULL, 20, now() - interval '30 days', 'both', 'inbound', NULL
+       )`
+    );
+    expect(kept.rows.map((row) => row.message_sid)).toEqual(["SM_KEEP"]);
+
+    await pool.query(`DELETE FROM public.v2_member_memory_index_queue`);
+    await pool.query(
+      `INSERT INTO public.v2_member_memory_index_queue
+         (clerk_user_id, source_kind, source_id, eligibility, occurred_at)
+       VALUES ('user_slots', 'inbound', 'SM_ONE', 'incremental', '2026-08-01T00:00:00Z')`
+    );
+    for (let n = 0; n < 5; n += 1) {
+      await pool.query(
+        `INSERT INTO public.v2_member_memory_index_queue
+           (clerk_user_id, source_kind, source_id, eligibility, occurred_at)
+         VALUES ('user_slots', 'inbound', $1, 'reviewed_historical', '2026-01-01T00:00:00Z')`,
+        [`SM_H${n}`]
+      );
+    }
+    const mixed = await pool.query(
+      `SELECT eligibility FROM public.v2_claim_member_memory_index(4, 120)`
+    );
+    expect(mixed.rows.filter((row) => row.eligibility === "incremental")).toHaveLength(1);
+    expect(mixed.rows.filter((row) => row.eligibility === "reviewed_historical")).toHaveLength(3);
+
+    await pool.query(`DELETE FROM public.v2_member_memory_index_queue`);
+    for (let n = 0; n < 5; n += 1) {
+      await pool.query(
+        `INSERT INTO public.v2_member_memory_index_queue
+           (clerk_user_id, source_kind, source_id, eligibility, occurred_at)
+         VALUES ('user_slots', 'inbound', $1, 'reviewed_historical', '2026-01-01T00:00:00Z')`,
+        [`SM_ONLY_H${n}`]
+      );
+    }
+    const historyOnly = await pool.query(
+      `SELECT eligibility FROM public.v2_claim_member_memory_index(4, 120)`
+    );
+    expect(historyOnly.rows).toHaveLength(4);
+    expect(historyOnly.rows.every((row) => row.eligibility === "reviewed_historical")).toBe(true);
+
+    await pool.query(`DELETE FROM public.v2_member_memory_index_queue`);
+    for (let n = 0; n < 5; n += 1) {
+      await pool.query(
+        `INSERT INTO public.v2_member_memory_index_queue
+           (clerk_user_id, source_kind, source_id, eligibility, occurred_at)
+         VALUES ('user_slots', 'inbound', $1, 'incremental', '2026-08-01T00:00:00Z')`,
+        [`SM_ONLY_I${n}`]
+      );
+    }
+    const incrementalOnly = await pool.query(
+      `SELECT eligibility FROM public.v2_claim_member_memory_index(4, 120)`
+    );
+    expect(incrementalOnly.rows).toHaveLength(4);
+    expect(incrementalOnly.rows.every((row) => row.eligibility === "incremental")).toBe(true);
+  });
+
+  it("rejects a superseded worker inside the embedding write", async () => {
+    const vectorA = await vector(0.2);
+    const vectorB = await vector(0.8);
+    await pool.query(
+      `INSERT INTO public.sms_inbound_messages (clerk_user_id, message_sid, received_at, raw_body)
+       VALUES ('user_lease_race', 'SM_LEASE_RACE', '2026-08-01T00:00:00Z', 'current harbor')`
+    );
+    await pool.query(
+      `INSERT INTO public.v2_member_memory_index_queue
+         (clerk_user_id, source_kind, source_id, occurred_at, claimed_until)
+       VALUES (
+         'user_lease_race', 'inbound', 'SM_LEASE_RACE', '2026-08-01T00:00:00Z',
+         date_trunc('milliseconds', clock_timestamp()) + interval '30 minutes'
+       )`
+    );
+    const seenLease = await pool.query(
+      `SELECT claimed_until FROM public.v2_member_memory_index_queue WHERE source_id = 'SM_LEASE_RACE'`
+    );
+    const leaseA = seenLease.rows[0]?.claimed_until;
+    const workerA = await pool.connect();
+    const workerB = await pool.connect();
+    try {
+      await workerA.query("BEGIN");
+      const checked = await workerA.query(
+        `SELECT body FROM public.v2_member_memory_accepted_messages('user_lease_race', 'inbound', 'SM_LEASE_RACE')`
+      );
+      expect(checked.rows[0]?.body).toBe("current harbor");
+      const held = await workerA.query(
+        `SELECT claimed_until FROM public.v2_member_memory_index_queue WHERE source_id = 'SM_LEASE_RACE'`
+      );
+      expect(new Date(String(held.rows[0]?.claimed_until)).toISOString()).toBe(new Date(String(leaseA)).toISOString());
+
+      await workerB.query("BEGIN");
+      await workerB.query(
+        `UPDATE public.v2_member_memory_index_queue
+         SET claimed_until = date_trunc('milliseconds', clock_timestamp()) + interval '45 minutes'
+         WHERE source_id = 'SM_LEASE_RACE'`
+      );
+      const claimed = await workerB.query(
+        `SELECT claimed_until FROM public.v2_member_memory_index_queue WHERE source_id = 'SM_LEASE_RACE'`
+      );
+      const wrote = await workerB.query(
+        `SELECT public.v2_upsert_member_memory_embedding(
+           'user_lease_race', 'SM_LEASE_RACE', '2026-08-01T00:00:00Z', 'hash-b',
+           'text-embedding-3-small', $1::vector(1536), 'active', 'incremental',
+           '2026-01-01T00:00:00Z', 'inbound', $2::timestamptz, 'member: current harbor'
+         ) AS result`,
+        [vectorB, claimed.rows[0]?.claimed_until]
+      );
+      expect(wrote.rows[0]?.result).toBe("indexed");
+      await workerB.query("COMMIT");
+
+      const rejected = await workerA.query(
+        `SELECT public.v2_upsert_member_memory_embedding(
+           'user_lease_race', 'SM_LEASE_RACE', '2026-08-01T00:00:00Z', 'hash-a',
+           'text-embedding-3-small', $1::vector(1536), 'active', 'incremental',
+           '2026-01-01T00:00:00Z', 'inbound', $2::timestamptz, 'member: current harbor'
+         ) AS result`,
+        [vectorA, leaseA]
+      );
+      expect(rejected.rows[0]?.result).toBe("lease_lost");
+      await workerA.query("COMMIT");
+    } finally {
+      await workerA.query("ROLLBACK").catch(() => undefined);
+      await workerB.query("ROLLBACK").catch(() => undefined);
+      workerA.release();
+      workerB.release();
+    }
+
+    const stored = await pool.query(
+      `SELECT content_hash, status,
+              embedding = $1::vector(1536) AS current_vector
+       FROM public.v2_member_memory_embedding
+       WHERE clerk_user_id = 'user_lease_race' AND source_id = 'SM_LEASE_RACE'`,
+      [vectorB]
+    );
+    expect(stored.rows[0]).toMatchObject({ content_hash: "hash-b", status: "active", current_vector: true });
+
+    await pool.query(
+      `UPDATE public.sms_inbound_messages SET raw_body = 'replaced harbor' WHERE message_sid = 'SM_LEASE_RACE'`
+    );
+    const currentLease = await pool.query(
+      `SELECT claimed_until FROM public.v2_member_memory_index_queue WHERE source_id = 'SM_LEASE_RACE'`
+    );
+    const stale = await pool.query(
+      `SELECT public.v2_upsert_member_memory_embedding(
+         'user_lease_race', 'SM_LEASE_RACE', '2026-08-01T00:00:00Z', 'hash-a',
+         'text-embedding-3-small', $1::vector(1536), 'active', 'incremental',
+         '2026-01-01T00:00:00Z', 'inbound', $2::timestamptz, 'member: current harbor'
+       ) AS result`,
+      [vectorA, currentLease.rows[0]?.claimed_until]
+    );
+    expect(stale.rows[0]?.result).toBe("stale");
+    const unchanged = await pool.query(
+      `SELECT content_hash, embedding = $1::vector(1536) AS current_vector
+       FROM public.v2_member_memory_embedding WHERE source_id = 'SM_LEASE_RACE'`,
+      [vectorB]
+    );
+    expect(unchanged.rows[0]).toMatchObject({ content_hash: "hash-b", current_vector: true });
+
+    await pool.query(
+      `INSERT INTO public.sms_inbound_messages (clerk_user_id, message_sid, received_at, raw_body)
+       VALUES ('user_lease_ok', 'SM_LEASE_OK', '2026-08-02T00:00:00Z', 'fresh harbor')`
+    );
+    await pool.query(
+      `INSERT INTO public.v2_member_memory_index_queue
+         (clerk_user_id, source_kind, source_id, occurred_at, claimed_until)
+       VALUES (
+         'user_lease_ok', 'inbound', 'SM_LEASE_OK', '2026-08-02T00:00:00Z',
+         date_trunc('milliseconds', clock_timestamp()) + interval '30 minutes'
+       )`
+    );
+    const okLease = await pool.query(
+      `SELECT claimed_until FROM public.v2_member_memory_index_queue WHERE source_id = 'SM_LEASE_OK'`
+    );
+    const current = await pool.query(
+      `SELECT public.v2_upsert_member_memory_embedding(
+         'user_lease_ok', 'SM_LEASE_OK', '2026-08-02T00:00:00Z', 'hash-ok',
+         'text-embedding-3-small', $1::vector(1536), 'active', 'incremental',
+         '2026-01-01T00:00:00Z', 'inbound', $2::timestamptz, 'member: fresh harbor'
+       ) AS result`,
+      [vectorB, okLease.rows[0]?.claimed_until]
+    );
+    expect(current.rows[0]?.result).toBe("indexed");
+
+    await pool.query(
+      `INSERT INTO public.sms_inbound_messages (clerk_user_id, message_sid, received_at, raw_body)
+       VALUES ('user_lease_tomb', 'SM_LEASE_TOMB', '2026-08-03T00:00:00Z', 'tomb harbor')`
+    );
+    await pool.query(
+      `INSERT INTO public.v2_member_memory_boundary_source
+         (clerk_user_id, source_kind, source_id, reason)
+       VALUES ('user_lease_tomb', 'inbound', 'SM_LEASE_TOMB', 'do_not_remember')`
+    );
+    await pool.query(
+      `INSERT INTO public.v2_member_memory_index_queue
+         (clerk_user_id, source_kind, source_id, occurred_at, claimed_until)
+       VALUES (
+         'user_lease_tomb', 'inbound', 'SM_LEASE_TOMB', '2026-08-03T00:00:00Z',
+         date_trunc('milliseconds', clock_timestamp()) + interval '30 minutes'
+       )`
+    );
+    const tombLease = await pool.query(
+      `SELECT claimed_until FROM public.v2_member_memory_index_queue WHERE source_id = 'SM_LEASE_TOMB'`
+    );
+    const tomb = await pool.query(
+      `SELECT public.v2_upsert_member_memory_embedding(
+         'user_lease_tomb', 'SM_LEASE_TOMB', '2026-08-03T00:00:00Z', 'hash-tomb',
+         'text-embedding-3-small', $1::vector(1536), 'active', 'incremental',
+         '2026-01-01T00:00:00Z', 'inbound', $2::timestamptz, 'member: tomb harbor'
+       ) AS result`,
+      [vectorB, tombLease.rows[0]?.claimed_until]
+    );
+    expect(tomb.rows[0]?.result).toBe("excluded");
+    const tombstone = await pool.query(
+      `SELECT status, embedding = array_fill(0::real, ARRAY[1536])::vector(1536) AS zeroed
+       FROM public.v2_member_memory_embedding WHERE source_id = 'SM_LEASE_TOMB'`
+    );
+    expect(tombstone.rows[0]).toMatchObject({ status: "excluded", zeroed: true });
+
+    await pool.query(
+      `INSERT INTO public.account_deletion_requests (clerk_user_id) VALUES ('user_lease_deleted')`
+    );
+    await pool.query(
+      `INSERT INTO public.sms_inbound_messages (clerk_user_id, message_sid, received_at, raw_body)
+       VALUES ('user_lease_deleted', 'SM_LEASE_DELETED', '2026-08-04T00:00:00Z', 'deleted harbor')`
+    );
+    await pool.query(
+      `INSERT INTO public.v2_member_memory_index_queue
+         (clerk_user_id, source_kind, source_id, occurred_at, claimed_until)
+       VALUES (
+         'user_lease_deleted', 'inbound', 'SM_LEASE_DELETED', '2026-08-04T00:00:00Z',
+         date_trunc('milliseconds', clock_timestamp()) + interval '30 minutes'
+       )`
+    );
+    const deletedLease = await pool.query(
+      `SELECT claimed_until FROM public.v2_member_memory_index_queue WHERE source_id = 'SM_LEASE_DELETED'`
+    );
+    const blocked = await pool.query(
+      `SELECT public.v2_upsert_member_memory_embedding(
+         'user_lease_deleted', 'SM_LEASE_DELETED', '2026-08-04T00:00:00Z', 'hash-deleted',
+         'text-embedding-3-small', $1::vector(1536), 'active', 'incremental',
+         '2026-01-01T00:00:00Z', 'inbound', $2::timestamptz, 'member: deleted harbor'
+       ) AS result`,
+      [vectorA, deletedLease.rows[0]?.claimed_until]
+    );
+    expect(blocked.rows[0]?.result).toBe("blocked");
+    const noDeletedEmbedding = await pool.query(
+      `SELECT count(*)::int AS n FROM public.v2_member_memory_embedding WHERE source_id = 'SM_LEASE_DELETED'`
+    );
+    expect(noDeletedEmbedding.rows[0]?.n).toBe(0);
+
+    await pool.query(
+      `INSERT INTO public.sms_inbound_messages (clerk_user_id, message_sid, received_at, raw_body)
+       VALUES ('user_lease_review', 'SM_LEASE_REVIEW', '2026-08-05T00:00:00Z', 'review harbor')`
+    );
+    await pool.query(
+      `INSERT INTO public.v2_member_memory_index_queue
+         (clerk_user_id, source_kind, source_id, eligibility, occurred_at, claimed_until)
+       VALUES (
+         'user_lease_review', 'inbound', 'SM_LEASE_REVIEW', 'reviewed_historical',
+         '2026-08-05T00:00:00Z', date_trunc('milliseconds', clock_timestamp()) + interval '30 minutes'
+       )`
+    );
+    const reviewLease = await pool.query(
+      `SELECT claimed_until FROM public.v2_member_memory_index_queue WHERE source_id = 'SM_LEASE_REVIEW'`
+    );
+    const unreviewed = await pool.query(
+      `SELECT public.v2_upsert_member_memory_embedding(
+         'user_lease_review', 'SM_LEASE_REVIEW', '2026-08-05T00:00:00Z', 'hash-review',
+         'text-embedding-3-small', $1::vector(1536), 'active', 'reviewed_historical',
+         NULL, 'inbound', $2::timestamptz, 'member: review harbor'
+       ) AS result`,
+      [vectorB, reviewLease.rows[0]?.claimed_until]
+    );
+    expect(unreviewed.rows[0]?.result).toBe("not_eligible");
+    const noReviewEmbedding = await pool.query(
+      `SELECT count(*)::int AS n FROM public.v2_member_memory_embedding WHERE source_id = 'SM_LEASE_REVIEW'`
+    );
+    expect(noReviewEmbedding.rows[0]?.n).toBe(0);
+  });
+
+  it("recognizes a weekly body when sms_body is blank and rejects preview-only rows", async () => {
+    await pool.query(
+      `INSERT INTO public.sms_weekly_send_events (id, clerk_user_id, status, message_sid, created_at, metadata)
+       VALUES
+         ('abababab-abab-4aba-8aba-abababababab', 'user_blank_weekly', 'sent', NULL, '2026-04-01T09:00:00Z',
+           '{"sms_body":"   ","body":"the real weekly body","body_preview":"preview weekly"}'),
+         ('bcbcbcbc-bcbc-4bcb-8bcb-bcbcbcbcbcbc', 'user_blank_weekly', 'accepted', 'SM_WEEK_FINAL', '2026-04-02T09:00:00Z',
+           '{"sms_body":"","final_body":"final weekly body","candidate_body":"candidate weekly"}'),
+         ('cdcdcdcd-cdcd-4cdc-8cdc-cdcdcdcdcdcd', 'user_blank_weekly', 'sent', NULL, '2026-04-03T09:00:00Z',
+           '{"body_preview":"preview only","candidate_body":"reconstructed weekly"}')`
+    );
+    const accepted = await pool.query(
+      `SELECT source_id, body, resolution
+       FROM public.v2_member_memory_accepted_messages('user_blank_weekly', 'outbound', NULL)
+       ORDER BY source_id`
+    );
+    expect(accepted.rows).toEqual([
+      expect.objectContaining({
+        source_id: "abababab-abab-4aba-8aba-abababababab",
+        body: "the real weekly body",
+        resolution: "ready",
+      }),
+      expect.objectContaining({
+        source_id: "bcbcbcbc-bcbc-4bcb-8bcb-bcbcbcbcbcbc",
+        body: "final weekly body",
+        resolution: "ready",
+      }),
     ]);
   });
 
@@ -1164,6 +1589,41 @@ describe.skipIf(!databaseUrl)("D3 isolated PostgreSQL both speakers", () => {
     );
     expect(legacyPage.rows.every((row) => row.source_kind === "inbound")).toBe(true);
     expect(legacyPage.rows).toHaveLength(3);
+  });
+
+  it("pages a global tie across members when the cursor includes clerk_user_id", async () => {
+    const at = "2099-01-01T12:00:00Z";
+    await pool.query(
+      `INSERT INTO public.sms_inbound_messages (clerk_user_id, message_sid, received_at, raw_body)
+       VALUES
+         ('user_tie_b', 'SM_TIE', $1, 'second member harbor'),
+         ('user_tie_a', 'SM_TIE', $1, 'first member harbor')`,
+      [at]
+    );
+    const first = await pool.query(
+      `SELECT clerk_user_id, message_sid, source_kind, received_at
+       FROM public.v2_member_memory_backfill_page(NULL, '2098-12-31T00:00:00Z', '', 1, NULL, 'both', 'inbound', '')`
+    );
+    expect(first.rows).toHaveLength(1);
+    expect(first.rows[0]).toMatchObject({
+      clerk_user_id: "user_tie_a",
+      message_sid: "SM_TIE",
+      source_kind: "inbound",
+    });
+    const received = first.rows[0]?.received_at;
+    const cursor = received instanceof Date ? received.toISOString() : String(received);
+    const second = await pool.query(
+      `SELECT clerk_user_id, message_sid
+       FROM public.v2_member_memory_backfill_page(NULL, $1::timestamptz, $2, 1, NULL, 'both', 'inbound', $3)`,
+      [cursor, "SM_TIE", "user_tie_a"]
+    );
+    expect(second.rows).toEqual([
+      expect.objectContaining({ clerk_user_id: "user_tie_b", message_sid: "SM_TIE" }),
+    ]);
+    const memberPage = await pool.query(
+      `SELECT clerk_user_id FROM public.v2_member_memory_backfill_page('user_tie_b', NULL, NULL, 50, NULL, 'inbound')`
+    );
+    expect(memberPage.rows).toEqual([{ clerk_user_id: "user_tie_b" }]);
   });
 
   it("serializes an outbound exclusion against an embedding write", async () => {

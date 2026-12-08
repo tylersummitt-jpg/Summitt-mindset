@@ -133,6 +133,11 @@ export type MorningBriefInterpreterInputV1 = {
   existing_saved_text?: MorningRelationshipPacket["existing_saved_text"];
   /** Omitted Monday–Saturday. Present only for an intended Sunday delivery. */
   sunday_coaching?: MorningRelationshipPacket["sunday_coaching"];
+  /**
+   * Present when the packet carried the field.
+   * An array is the member's restrictions. Null means they could not be read.
+   */
+  subject_restrictions?: MorningRelationshipPacket["subject_restrictions"];
 };
 
 /** Canonical merge/fail-soft input. Slot time is unused here; Weekly views omit it. */
@@ -301,6 +306,8 @@ export type AssembleMorningBriefInterpreterInputArgs = {
   answeredUserMessageLinks?: AnsweredUserMessageLink[];
   /** Copied from packet.sunday_coaching. Do not load separately. */
   sundayCoaching?: MorningRelationshipPacket["sunday_coaching"];
+  /** Copied from packet.subject_restrictions. Null means the list could not be read. */
+  subjectRestrictions?: MorningRelationshipPacket["subject_restrictions"];
   /**
    * Live Morning/Evening: omit to derive from lane-window start, or pass packet HH:MM.
    * `false` omits the field (Weekly compatibility views — do not invent Morning 07:00).
@@ -494,6 +501,9 @@ export function assembleMorningBriefInterpreterInputV1(
       ? { existing_saved_text: args.existingSavedText }
       : {}),
     ...(args.sundayCoaching ? { sunday_coaching: args.sundayCoaching } : {}),
+    ...(args.subjectRestrictions !== undefined
+      ? { subject_restrictions: args.subjectRestrictions }
+      : {}),
   };
   if (args.intendedReceiveTimeLocal === false) {
     return {

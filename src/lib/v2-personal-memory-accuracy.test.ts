@@ -15,6 +15,10 @@ const D3 = join(
   process.cwd(),
   "supabase/migrations/20261208060000_v2_lifetime_both_speakers.sql"
 );
+const D4 = join(
+  process.cwd(),
+  "supabase/migrations/20261208120000_v2_lifetime_memory_correctness.sql"
+);
 const HOLD_MIGRATION = join(
   process.cwd(),
   "supabase/migrations/20261203120000_v2_hold_expected_member.sql"
@@ -198,6 +202,7 @@ describe.skipIf(!databaseUrl)("D2 isolated PostgreSQL personal memory", () => {
     await pool.query(readFileSync(D1, "utf8"));
     await pool.query(readFileSync(MIGRATION, "utf8"));
     await pool.query(readFileSync(D3, "utf8"));
+    await pool.query(readFileSync(D4, "utf8"));
   }, 120000);
 
   afterAll(async () => {

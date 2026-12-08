@@ -1350,23 +1350,25 @@ export async function runInboundSolRelationshipTurn(args: {
   }
 
   const requestedLifetimeIds = brief.lifetime_evidence_ids ?? [];
-  const suppliedLifetime =
-    packet.lifetime_boundary || !packet.lifetime_memory ? null : packet.lifetime_memory;
-  const lifetimeMoveUnavailable =
+  const retainedIds =
+    packet.lifetime_boundary || !packet.lifetime_memory
+      ? []
+      : packet.lifetime_memory.episodes.map((episode) => episode.evidence_id);
+  const omittedLifetimeIds = requestedLifetimeIds.filter((id) => !retainedIds.includes(id));
+  const noneOfRequestedLifetime =
     packet.lifetime_boundary != null ||
-    writerLifetimeEvidenceUnavailable({
-      requestedIds: requestedLifetimeIds,
-      supplied: suppliedLifetime,
-    });
-  const groundedBrief = lifetimeMoveUnavailable
-    ? withholdCoachingMoveWithoutLifetimeEvidence(brief)
-    : brief;
+    (requestedLifetimeIds.length > 0 && retainedIds.length === 0);
+  const groundedBrief =
+    noneOfRequestedLifetime || omittedLifetimeIds.length > 0
+      ? withholdCoachingMoveWithoutLifetimeEvidence(brief)
+      : brief;
   const writerBrief = {
     ...groundedBrief,
-    lifetime_evidence_ids: lifetimeMoveUnavailable
-      ? []
-      : (suppliedLifetime?.episodes.map((episode) => episode.evidence_id) ?? []),
+    lifetime_evidence_ids: noneOfRequestedLifetime ? [] : retainedIds,
   };
+  if (noneOfRequestedLifetime) {
+    packet = { ...packet, lifetime_memory: null };
+  }
   if (args.memberTurnToken) {
     const held = await supabaseServer.rpc("v2_hold_inbound_member_turn", {
       p_message_sid: args.messageSid,

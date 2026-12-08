@@ -419,20 +419,10 @@ describe("applyUnifiedSmsFinalProductLawGuard", () => {
 describe("PR 2.1b route wiring invariants", () => {
   const src = fs.readFileSync(ROUTE, "utf8");
 
-  it("10: blocker_capture_ack uses applyUnifiedSmsFinalProductLawGuard", () => {
-    const idx = src.indexOf("const unifiedGuardBlockerAck = await applyUnifiedSmsFinalProductLawGuard");
-    expect(idx).toBeGreaterThan(0);
-    const block = src.slice(idx, idx + 800);
-    expect(block).toContain('routePurpose: "blocker_capture_ack"');
-    expect(block).toContain('mode: "transactional_coaching_limited"');
-  });
-
-  it("11: central_brain_blocker_pivot uses applyUnifiedSmsFinalProductLawGuard", () => {
-    const idx = src.indexOf("const unifiedGuardBlockerPivot = await applyUnifiedSmsFinalProductLawGuard");
-    expect(idx).toBeGreaterThan(0);
-    const block = src.slice(idx, idx + 800);
-    expect(block).toContain('routePurpose: "central_brain_blocker_pivot"');
-    expect(block).toContain('mode: "transactional_coaching_limited"');
+  it("10: retired blocker capture is not an inbound path", () => {
+    expect(src).not.toContain("async function processV2BlockerCapture");
+    expect(src).not.toContain("const unifiedGuardBlockerAck = await applyUnifiedSmsFinalProductLawGuard");
+    expect(src).not.toContain("const unifiedGuardBlockerPivot = await applyUnifiedSmsFinalProductLawGuard");
   });
 
   it("12: blocker ack no longer calls applyRapidNearDuplicateCoachReplyGuard directly", () => {
@@ -509,24 +499,9 @@ describe("PR 2.1b route wiring invariants", () => {
     );
   });
 
-  it("22: no-send includes unified_final_guard metadata and persists blocker truth", () => {
-    expect(src).toContain(
-      "blockerAckUnifiedGuardTelemetry = compactUnifiedFinalGuardForTelemetry(unifiedGuardBlockerAck)"
-    );
-    const idx = src.indexOf("blocker_ack_unified_final_guard_blocked");
-    expect(idx).toBeGreaterThan(0);
-    const block = src.slice(idx - 200, idx + 200);
-    expect(block).toContain("blocker_ack_no_send_truth_persisted: true");
-    expect(block).not.toMatch(/blocker_ack_unified_final_guard_blocked[\s\S]{0,120}\s*return;/);
-    const insertIdx = src.indexOf('event_type: "blocker_captured"', idx);
-    expect(insertIdx).toBeGreaterThan(idx);
-  });
-
-  it("23: reply_body equals unified guard body on blocker ack send", () => {
-    const idx = src.indexOf("gatedAckBody = unifiedGuardBlockerAck.body");
-    expect(idx).toBeGreaterThan(0);
-    const block = src.slice(idx, idx + 400);
-    expect(block).toContain("reply_body: gatedAckBody");
+  it("22: retired blocker capture does not persist a blocker_captured row", () => {
+    expect(src).not.toContain("async function processV2BlockerCapture");
+    expect(src).not.toContain("blockerAckUnifiedGuardTelemetry");
   });
 
   it("24: PR 2.1a five full paths still use normal_coaching_full", () => {
@@ -545,12 +520,9 @@ describe("PR 2.1b route wiring invariants", () => {
     }
   });
 
-  it("31: no Twilio/send wiring changes in blocker paths", () => {
-    const pivotIdx = src.indexOf("commitAndSendInboundRelationshipCoachReply(freshPv, userId, blockerPivotThreadMemoryCtx)");
-    expect(pivotIdx).toBeGreaterThan(0);
-    const pivotBlock = src.slice(pivotIdx - 2000, pivotIdx + 200);
-    expect(pivotBlock).toContain("unifiedGuardBlockerPivot");
-    expect(pivotBlock).not.toContain("twilio");
+  it("31: retired blocker pivot is not a send path", () => {
+    expect(src).not.toContain("blockerPivotThreadMemoryCtx");
+    expect(src).not.toContain("processV2BlockerCapture(");
   });
 
   it("32: proposal ack bypass unaffected", () => {

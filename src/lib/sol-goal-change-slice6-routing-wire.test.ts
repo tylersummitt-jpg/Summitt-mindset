@@ -34,7 +34,7 @@ describe("Slice 6 — dead saved Goal Change routing retired", () => {
   const normalStart = src.indexOf("async function processV2NormalInboundOutcome");
   const normalBlock = src.slice(
     normalStart,
-    src.indexOf("async function processV2BlockerCapture")
+    src.indexOf("async function processV2ContractProposalConsent")
   );
 
   it("1: persistCommitmentChangeHandoffLaneAndSend is no longer production-defined or called", () => {

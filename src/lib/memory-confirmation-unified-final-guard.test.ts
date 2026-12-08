@@ -196,10 +196,9 @@ describe("PR 2.1b-pr2a memory confirmation unified guard — route wiring", () =
     }
   });
 
-  it("25: PR 2.1b blocker ack/pivot unchanged", () => {
-    expect(src).toContain("const unifiedGuardBlockerAck = await applyUnifiedSmsFinalProductLawGuard");
-    expect(src).toContain("const unifiedGuardBlockerPivot = await applyUnifiedSmsFinalProductLawGuard");
-    expect(src).toContain("blocker_ack_no_send_truth_persisted: true");
+  it("25: retired blocker capture is not an inbound path", () => {
+    expect(src).not.toContain("async function processV2BlockerCapture");
+    expect(src).not.toContain("processV2BlockerCapture(");
   });
 
   it("decline no-send persists resolution with visible_sent=false", () => {
@@ -515,9 +514,9 @@ describe("Phase 2.1g-A memory confirmation — engagement-on-no-send cleanup", (
     expect(memoryBlock).toContain("memoryNoSendTruthPolicy:");
   });
 
-  it("18: blocker unchanged", () => {
-    expect(src).toContain("const unifiedGuardBlockerAck = await applyUnifiedSmsFinalProductLawGuard");
-    expect(src).toContain("blocker_ack_no_send_truth_persisted: true");
+  it("18: retired blocker capture is not an inbound path", () => {
+    expect(src).not.toContain("async function processV2BlockerCapture");
+    expect(src).not.toContain("processV2BlockerCapture(");
   });
 
   it("19: weekly wired to outbound_weekly; daily C1 only for outbound_daily", () => {

@@ -268,71 +268,13 @@ describe("tyler-text-overview writer capture helpers", () => {
   });
 });
 
-describe("buildDailySmsContent draft mode side effects", () => {
-  let produceLaneMock: MockInstance;
-
-  beforeEach(async () => {
-    vi.clearAllMocks();
-    buildRecentExactThreadForBriefMock.mockResolvedValue(EMPTY_BRIEF_THREAD_MOCK);
-    getActiveCommitmentMock.mockResolvedValue(ACTIVE_COMMITMENT);
-    const lane = await import("@/lib/v3-daily-relationship-lane");
-    produceLaneMock = vi.spyOn(lane, "produceDailyV3RelationshipSms").mockResolvedValue({
-      body: "Did the two hours happen before noon?",
-      shouldSend: true,
-      noSendReason: null,
-      replySource: "v3_daily_relationship_lane",
-      turnPurpose: "daily_accountability",
-      voiceConfidence: 0.8,
-      usedFacts: [],
-      safetyNotes: [],
-      metadata: { daily_v3_lane_used: true },
-      openAiOk: true,
-      writerOpenAiCapture: WRITER_CAPTURE,
-    });
-  });
-
-  afterEach(() => {
-    produceLaneMock?.mockRestore();
-  });
-
-  it("draft mode skips bookkeeping and commitment mutation side effects", async () => {
-    const { buildDailySmsContent } = await import("@/lib/daily-sms-build");
-
-    const built = await buildDailySmsContent(
-      "user_tyler_phase2",
-      { timezone: "America/New_York" },
-      "2026-07-02",
-      "America/New_York",
-      { mode: "draft" }
-    );
-
-    expect(clearStaleMock).not.toHaveBeenCalled();
-    expect(reconcileCheckSentMock).not.toHaveBeenCalled();
-    expect(reconcileRefreshMock).not.toHaveBeenCalled();
-    expect(abandonRefreshMock).not.toHaveBeenCalled();
-    expect(clearPendingMock).not.toHaveBeenCalled();
-    expect(sendSmsMock).not.toHaveBeenCalled();
-
-    if (built.ok) {
-      expect(built.writerOpenAiCapture?.messages).toEqual(WRITER_CAPTURE.messages);
-      expect(built.writerOpenAiCapture?.notebook_hash).toBe(WRITER_CAPTURE.notebook_hash);
-    }
-  });
-
-  it("send mode runs opening bookkeeping side effects", async () => {
-    const { buildDailySmsContent } = await import("@/lib/daily-sms-build");
-
-    await buildDailySmsContent(
-      "user_tyler_phase2",
-      { timezone: "America/New_York" },
-      "2026-07-02",
-      "America/New_York",
-      { mode: "send" }
-    );
-
-    expect(clearStaleMock).toHaveBeenCalled();
-    expect(reconcileCheckSentMock).toHaveBeenCalled();
-    expect(reconcileRefreshMock).toHaveBeenCalled();
+describe("retired daily builder is not a production path", () => {
+  it("does not export or call buildDailySmsContent", () => {
+    const builder = readFileSync(join(process.cwd(), "src/lib/daily-sms-build.ts"), "utf8");
+    const route = readFileSync(join(process.cwd(), "src/app/api/cron/daily-sms/route.ts"), "utf8");
+    expect(builder).not.toContain("function buildDailySmsContent");
+    expect(route).not.toContain("buildDailySmsContent(");
+    expect(route).toContain("deliverScheduledDailyCoaching");
   });
 });
 

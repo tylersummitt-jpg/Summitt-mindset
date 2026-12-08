@@ -203,12 +203,9 @@ describe("inbound Win recognition — specialized lane coverage", () => {
     expect(arc).toContain("winRecognition: inboundWinRecognitionBundle.facts");
   });
 
-  it("blocker capture runs its own Win recognition before draft", () => {
-    const blkStart = src.indexOf("async function processV2BlockerCapture");
-    const nextFn = src.indexOf("\nasync function ", blkStart + 10);
-    const blk = src.slice(blkStart, nextFn > blkStart ? nextFn : blkStart + 50000);
-    expect(blk).toContain("blockerWinRecognition = await runInboundWinRecognitionForCoachTurn");
-    expect(blk).toContain("winRecognition: blockerWinRecognition.facts");
+  it("retired blocker capture is not a win-recognition path", () => {
+    expect(src).not.toContain("async function processV2BlockerCapture");
+    expect(src).not.toContain("processV2BlockerCapture(");
   });
 
   it("safety/STOP/tapback still skip Win recognition via eligibility helpers", () => {

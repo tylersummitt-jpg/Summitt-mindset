@@ -124,8 +124,7 @@ describe("inbound turn understanding route invariants", () => {
     expect(src).toContain('branch: "decline"');
     expect(src).toContain('branch: "yes"');
 
-    expect(src).toContain("const unifiedGuardBlockerAck = await applyUnifiedSmsFinalProductLawGuard");
-    expect(src).toContain("const unifiedGuardBlockerPivot = await applyUnifiedSmsFinalProductLawGuard");
+    expect(src).not.toContain("async function processV2BlockerCapture");
     expect(src).not.toContain("const nearDupAckGuard = await applyRapidNearDuplicateCoachReplyGuard");
     expect(src).not.toContain("applyRapidNearDuplicateCoachReplyGuard");
   });
@@ -263,7 +262,7 @@ describe("inbound turn understanding route invariants", () => {
 describe("Phase 2.1g-B2 normal coaching — engagement-on-no-send cleanup", () => {
   const src = fs.readFileSync(ROUTE, "utf8");
   const normalFnStart = src.indexOf("async function processV2NormalInboundOutcome");
-  const normalFnEnd = src.indexOf("async function processV2BlockerCapture");
+  const normalFnEnd = src.indexOf("async function processV2ContractProposalConsent");
   const normalBlock = src.slice(normalFnStart, normalFnEnd);
 
   it("1: main outcome path does not call engagement inside spineInsertSucceeded before FVG", () => {
@@ -481,13 +480,11 @@ describe("Phase 2.1g-B2 normal coaching — engagement-on-no-send cleanup", () =
     expect(memoryBlock).toContain("applyWave11ConfirmedProfileUpdates");
   });
 
-  it("23: contract/blocker B1 behavior unchanged", () => {
+  it("23: contract consent stays, and retired blocker capture is not called", () => {
     expect(src).toContain("const sendContractYes = await persistContractConsentInboundLaneAckAndSend");
     expect(src).toContain("if (sendContractYes.ok)");
-    const blockerFnStart = src.indexOf("async function processV2BlockerCapture");
-    const blockerFnEnd = src.indexOf("async function processV2ContractProposalConsent");
-    const blockerBlock = src.slice(blockerFnStart, blockerFnEnd);
-    expect(blockerBlock).toContain("if (visibleSent)");
+    expect(src).not.toContain("async function processV2BlockerCapture");
+    expect(src).not.toContain("processV2BlockerCapture(");
   });
 
   it("24: refresh B1/B2 behavior unchanged", () => {
@@ -531,11 +528,8 @@ describe("Phase 2.1g-B2.1 duplicate reply_ready engagement micro-gaps", () => {
   const dailySrc = fs.readFileSync(DAILY_ROUTE, "utf8");
   const weeklySrc = fs.readFileSync(WEEKLY_ROUTE, "utf8");
   const normalFnStart = src.indexOf("async function processV2NormalInboundOutcome");
-  const normalFnEnd = src.indexOf("async function processV2BlockerCapture");
+  const normalFnEnd = src.indexOf("async function processV2ContractProposalConsent");
   const normalBlock = src.slice(normalFnStart, normalFnEnd);
-  const blockerFnStart = src.indexOf("async function processV2BlockerCapture");
-  const blockerFnEnd = src.indexOf("async function processV2ContractProposalConsent");
-  const blockerBlock = src.slice(blockerFnStart, blockerFnEnd);
 
   it("1: Open Question duplicate reply_ready records engagement after commitAndSend", () => {
     const sendIdx = src.indexOf(
@@ -565,31 +559,9 @@ describe("Phase 2.1g-B2.1 duplicate reply_ready engagement micro-gaps", () => {
     expect(engIdx - sendIdx).toBeLessThan(120);
   });
 
-  it("4: blocker pivot duplicate reply_ready records engagement after commitAndSend", () => {
-    const sendIdx = blockerBlock.indexOf(
-      "await commitAndSendInboundRelationshipCoachReply(j2, userId, blockerPivotThreadMemoryCtx)"
-    );
-    expect(sendIdx).toBeGreaterThan(-1);
-    const engIdx = blockerBlock.indexOf("recordV2SendTimeProfileInboundEngagement", sendIdx);
-    expect(engIdx).toBeGreaterThan(sendIdx);
-    expect(engIdx - sendIdx).toBeLessThan(120);
-  });
-
-  it("5: blocker pivot unified guard no-send does not record engagement", () => {
-    const idx = blockerBlock.indexOf("blocker_pivot_unified_final_guard_blocked");
-    const guardIdx = blockerBlock.lastIndexOf("if (!unifiedGuardBlockerPivot.shouldSend)", idx);
-    const noSendBlock = blockerBlock.slice(guardIdx, idx + 200);
-    expect(noSendBlock).not.toContain("recordV2SendTimeProfileInboundEngagement");
-  });
-
-  it("6: blocker pivot fresh path remains post-send engagement", () => {
-    const sendIdx = blockerBlock.indexOf(
-      "await commitAndSendInboundRelationshipCoachReply(freshPv, userId, blockerPivotThreadMemoryCtx)"
-    );
-    expect(sendIdx).toBeGreaterThan(-1);
-    const engIdx = blockerBlock.indexOf("recordV2SendTimeProfileInboundEngagement", sendIdx);
-    expect(engIdx).toBeGreaterThan(sendIdx);
-    expect(engIdx - sendIdx).toBeLessThan(120);
+  it("4: retired blocker capture is not a live inbound path", () => {
+    expect(src).not.toContain("async function processV2BlockerCapture");
+    expect(src).not.toContain("processV2BlockerCapture(");
   });
 
   it("7: B2 normal main / pivot / arc / legacy engagement ordering unchanged", () => {
@@ -621,7 +593,7 @@ describe("Phase 2.1g-B2.1 duplicate reply_ready engagement micro-gaps", () => {
 
   it("8: contract/adaptive/pending/memory/handoff/refresh/blocker ack untouched", () => {
     expect(src).toContain("if (sendContractYes.ok)");
-    expect(src).toContain("if (visibleSent)");
+    expect(src).not.toContain("async function processV2BlockerCapture");
     const memoryStart = src.indexOf("async function processV2MemoryConfirmationInbound");
     const memoryBlock = src.slice(memoryStart, src.indexOf("async function processV2SmsInboundPendingResolution"));
     expect(memoryBlock).not.toContain("sendAmb");
@@ -639,20 +611,12 @@ describe("Phase 2.1g-B2.1 duplicate reply_ready engagement micro-gaps", () => {
 
   it("10: no Twilio/send mechanics changes in B2.1 scope", () => {
     expect(src).toContain("sendSMSChunked");
-    expect(blockerBlock).not.toContain("async function commitAndSendInboundCoachReply");
+    expect(normalBlock).not.toContain("async function commitAndSendInboundCoachReply");
   });
 
-  it("11: no persistence enum changes in blocker pivot duplicate/fresh slice", () => {
-    const pivotSliceStart = blockerBlock.indexOf("const blockerPivotThreadMemoryCtx");
-    const pivotSlice = blockerBlock.slice(pivotSliceStart, pivotSliceStart + 1200);
-    expect(pivotSlice).not.toMatch(/event_type:\s*"/);
-  });
-
-  it("12: no hard-coded SMS in OQ/pivot duplicate paths", () => {
+  it("12: no hard-coded SMS in the open-question duplicate path", () => {
     const oqDupIdx = src.indexOf("openQuestionThreadMemoryCtx");
     const oqSlice = src.slice(oqDupIdx, oqDupIdx + 2500);
     expect(oqSlice).not.toContain('reply_body: "');
-    const pivotDupIdx = blockerBlock.indexOf("blockerPivotThreadMemoryCtx");
-    expect(blockerBlock.slice(pivotDupIdx, pivotDupIdx + 800)).not.toContain('reply_body: "');
   });
 });

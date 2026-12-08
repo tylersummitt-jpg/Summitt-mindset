@@ -23,7 +23,11 @@ import {
   resolveQuietRelationshipMechanicalFacts,
 } from "@/lib/sms-proactive-relationship-touch";
 import { supabaseServer } from "@/lib/supabase-server";
-import { processMemberMemoryIndexQueue, readMemoryBoundaryEpoch } from "@/lib/lifetime-memory";
+import {
+  logIndexingSpareTime,
+  processMemberMemoryIndexQueue,
+  readMemoryBoundaryEpoch,
+} from "@/lib/lifetime-memory";
 import {
   draftRecordsRestrictedSource,
   readLifetimeSourceExclusions,
@@ -6079,8 +6083,9 @@ export async function runAutomaticScheduledGeneration(args: {
     chunkUserCap: Math.max(0, remainingCap - recovered),
   });
   try {
-    if (Date.now() + 5_000 < deadlineMs) {
-      await processMemberMemoryIndexQueue(1);
+    const indexBudget = logIndexingSpareTime(deadlineMs);
+    if (indexBudget > 0) {
+      await processMemberMemoryIndexQueue(indexBudget, undefined, deadlineMs);
     }
   } catch {
     // Indexing is optional and must not change generation.

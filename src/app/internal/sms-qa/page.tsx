@@ -103,10 +103,12 @@ export default async function OperatorSmsQaPage({
       </Card>
       <Card title="Lifetime-memory operations" subtitle="Infrastructure only. Not a retention result.">
         <p>{operations.memoryNote}</p>
-        <p>Indexed active messages: {operations.indexed ?? "Not available"}.</p>
-        <p>Pending indexing work: {operations.pending ?? "Not available"}.</p>
+        <p>Indexed active messages: {operations.indexed ?? "Not available"} ({operations.indexedBySpeaker}).</p>
+        <p>Pending indexing work: {operations.pending ?? "Not available"} ({operations.queueMix}).</p>
         <p>Oldest pending item: {operations.oldestPending ?? "Not available"}.</p>
+        <p>Oldest eligible pending item: {operations.oldestEligible ?? "Not available"}.</p>
         <p>Rows with a failed or recoverable attempt: {operations.attempts ?? "Not available"}.</p>
+        <p>Intentionally deferred: {operations.deferred ?? "Not available"}.</p>
         <p>Historical review: {operations.review}</p>
         <p>{operations.retrievalSample}</p>
       </Card>

@@ -15,6 +15,10 @@ const D3_MIGRATION = join(
   process.cwd(),
   "supabase/migrations/20261208060000_v2_lifetime_both_speakers.sql"
 );
+const D4_MIGRATION = join(
+  process.cwd(),
+  "supabase/migrations/20261208120000_v2_lifetime_memory_correctness.sql"
+);
 const HOLD_MIGRATION = join(
   process.cwd(),
   "supabase/migrations/20261203120000_v2_hold_expected_member.sql"
@@ -194,6 +198,7 @@ describe.skipIf(!databaseUrl)("D1 isolated PostgreSQL lifetime exclusions", () =
     await pool.query(readFileSync(MIGRATION, "utf8"));
     await pool.query(readFileSync(D2_MIGRATION, "utf8"));
     await pool.query(readFileSync(D3_MIGRATION, "utf8"));
+    await pool.query(readFileSync(D4_MIGRATION, "utf8"));
   });
 
   afterAll(async () => {
@@ -284,7 +289,7 @@ describe.skipIf(!databaseUrl)("D1 isolated PostgreSQL lifetime exclusions", () =
       "p_clerk_user_id text, p_anchor_source_id text, p_at timestamp with time zone, p_radius integer, p_anchor_source_kind text"
     );
     expect(byName.get("v2_upsert_member_memory_embedding")).toBe(
-      "p_clerk_user_id text, p_source_id text, p_occurred_at timestamp with time zone, p_content_hash text, p_embedding_model text, p_embedding vector, p_status text, p_eligibility text, p_not_before timestamp with time zone, p_source_kind text"
+      "p_clerk_user_id text, p_source_id text, p_occurred_at timestamp with time zone, p_content_hash text, p_embedding_model text, p_embedding vector, p_status text, p_eligibility text, p_not_before timestamp with time zone, p_source_kind text, p_claimed_until timestamp with time zone, p_prepared_text text"
     );
     const retired = await pool.query(
       `SELECT count(*)::int AS n FROM pg_proc
