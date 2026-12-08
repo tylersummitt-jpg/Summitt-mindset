@@ -36,7 +36,7 @@ export const LIFETIME_MEMORY_RECONCILE_LOOKBACK_DAYS = 21 as const;
  * Set it at cutover, after that member's historical boundary review, to the
  * instant new messages become eligible. Reviewed backfill is the only path for older messages.
  */
-export const LIFETIME_INCREMENTAL_INDEX_NOT_BEFORE: string | null = null;
+export const LIFETIME_INCREMENTAL_INDEX_NOT_BEFORE: string | null = "2026-12-08T15:39:22.000Z";
 
 export const LIFETIME_MEMORY_CONCEPTS = [
   {

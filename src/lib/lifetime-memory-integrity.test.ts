@@ -32,8 +32,8 @@ describe("lifetime exclusion reads fail closed", () => {
     from.mockReset();
   });
 
-  it("keeps automatic lifetime indexing disabled", () => {
-    expect(LIFETIME_INCREMENTAL_INDEX_NOT_BEFORE).toBeNull();
+  it("activates ongoing indexing at the approved cutover", () => {
+    expect(LIFETIME_INCREMENTAL_INDEX_NOT_BEFORE).toBe("2026-12-08T15:39:22.000Z");
   });
 
   it("does not treat a failed boundary read as an empty restriction list", async () => {

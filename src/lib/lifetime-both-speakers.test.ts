@@ -61,16 +61,19 @@ describe("both sides of lifetime memory", () => {
     expect(lifetimeSpeakerEmbeddingText("inbound", "edited advice")).not.toContain("coach:");
   });
 
-  it("keeps indexing dormant and does not call the queue while the floor is null", async () => {
-    expect(LIFETIME_INCREMENTAL_INDEX_NOT_BEFORE).toBeNull();
+  it("indexes only at or after the approved cutover and stays closed when the floor is null", async () => {
+    expect(LIFETIME_INCREMENTAL_INDEX_NOT_BEFORE).toBe("2026-12-08T15:39:22.000Z");
     expect(LIFETIME_MEMORY_INDEX_BATCH).toBe(20);
     expect(indexClaimLimitForRemainingMs(4_000)).toBe(0);
     expect(indexClaimLimitForRemainingMs(10_000)).toBe(20);
-    await expect(enqueueMemberMemoryIndex("user_1", "SM1", new Date().toISOString(), undefined, "outbound")).resolves.toBe(
-      false
-    );
-    await expect(processMemberMemoryIndexQueue(4)).resolves.toMatchObject({ processed: 0, embedRequests: 0 });
-    await expect(reconcileMissingMemberMemoryIndex(4)).resolves.toEqual({ enqueued: 0 });
+    await expect(
+      enqueueMemberMemoryIndex("user_1", "SM1", "2026-12-08T15:39:21.000Z", undefined, "outbound")
+    ).resolves.toBe(false);
+    await expect(
+      enqueueMemberMemoryIndex("user_1", "SM1", "2026-12-08T15:39:22.000Z", null, "outbound")
+    ).resolves.toBe(false);
+    await expect(processMemberMemoryIndexQueue(4, null)).resolves.toMatchObject({ processed: 0, embedRequests: 0 });
+    await expect(reconcileMissingMemberMemoryIndex(4, null)).resolves.toEqual({ enqueued: 0 });
     expect(rpc).not.toHaveBeenCalled();
     expect(memberMemoryUpsertDisposition("conflict")).toBe("skipped");
     expect(memberMemoryUpsertDisposition("lease_lost")).toBe("failed");
