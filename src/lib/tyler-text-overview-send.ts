@@ -36,7 +36,11 @@ import {
 } from "@/lib/morning-tto-relationship-packet";
 import { classifyTwilioSendFailure, isTwilioReady, sendSMS } from "@/lib/twilio";
 import { recordedInstantsMatch, successfulConsiderationEvidence } from "@/lib/tyler-text-overview-generate";
-import { acceptedSendLifetimeEvidencePatch, readLifetimeBoundaryGate } from "@/lib/lifetime-memory";
+import {
+  acceptedSendLifetimeEvidencePatch,
+  enqueueMemberMemoryIndex,
+  readLifetimeBoundaryGate,
+} from "@/lib/lifetime-memory";
 import {
   draftRecordsRestrictedSource,
   readLifetimeSourceExclusions,
@@ -2267,6 +2271,17 @@ async function repairSentOccurrenceQuestion(args: {
   });
 }
 
+async function enqueueAcceptedScheduledMemory(clerkUserId: string, messageSid: string): Promise<void> {
+  try {
+    await enqueueMemberMemoryIndex(clerkUserId, messageSid, new Date().toISOString(), undefined, "outbound");
+  } catch (error) {
+    console.warn("[scheduled-daily] lifetime index enqueue failed; send remains accepted", {
+      clerk_user_id: clerkUserId,
+      message: error instanceof Error ? error.message.slice(0, 120) : "unknown",
+    });
+  }
+}
+
 async function recoverUnfinalizedAcceptance(
   ready: ScheduledDailyReady
 ): Promise<ScheduledDailyDeliveryResult | null> {
@@ -2305,6 +2320,7 @@ async function recoverUnfinalizedAcceptance(
   if (finalized.error || finalizedRow?.outcome !== "sent") {
     return { outcome: "sent", reason: "accepted_unfinalized" };
   }
+  await enqueueAcceptedScheduledMemory(ready.clerkUserId, sid);
   if (ready.occurrence) {
     try {
       await recordScheduledDeliveryOccurrence({
@@ -2550,6 +2566,7 @@ async function submitScheduledDailyDelivery(
     });
     return { outcome: "sent", reason: "accepted_unfinalized" };
   }
+  await enqueueAcceptedScheduledMemory(ready.clerkUserId, messageSid);
   if (ready.occurrence) {
     try {
       await recordScheduledDeliveryOccurrence({

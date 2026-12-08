@@ -11,6 +11,10 @@ const D2_MIGRATION = join(
   process.cwd(),
   "supabase/migrations/20261207230000_v2_personal_memory_accuracy.sql"
 );
+const D3_MIGRATION = join(
+  process.cwd(),
+  "supabase/migrations/20261208060000_v2_lifetime_both_speakers.sql"
+);
 const HOLD_MIGRATION = join(
   process.cwd(),
   "supabase/migrations/20261203120000_v2_hold_expected_member.sql"
@@ -60,7 +64,8 @@ CREATE TABLE public.sms_send_events (
   message_sid text,
   status text,
   created_at timestamptz,
-  sms_body text
+  sms_body text,
+  metadata jsonb
 );
 CREATE TABLE public.sms_inbound_coach_jobs (
   message_sid text,
@@ -77,6 +82,7 @@ CREATE TABLE public.sms_weekly_send_events (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   clerk_user_id text NOT NULL,
   status text,
+  message_sid text,
   created_at timestamptz,
   metadata jsonb
 );
@@ -93,6 +99,18 @@ CREATE TABLE public.v2_member_memory_embedding (
   embedding vector(1536) NOT NULL,
   status text NOT NULL CHECK (status IN ('active', 'excluded')),
   updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (clerk_user_id, source_kind, source_id)
+);
+CREATE TABLE public.v2_member_memory_index_queue (
+  clerk_user_id text NOT NULL,
+  source_kind text NOT NULL CHECK (source_kind = 'inbound'),
+  source_id text NOT NULL,
+  enqueued_at timestamptz NOT NULL DEFAULT now(),
+  attempts integer NOT NULL DEFAULT 0,
+  claimed_until timestamptz,
+  eligibility text NOT NULL DEFAULT 'incremental'
+    CHECK (eligibility IN ('incremental', 'reviewed_historical')),
+  occurred_at timestamptz,
   PRIMARY KEY (clerk_user_id, source_kind, source_id)
 );
 CREATE TABLE public.v2_member_memory_boundary (
@@ -175,6 +193,7 @@ describe.skipIf(!databaseUrl)("D1 isolated PostgreSQL lifetime exclusions", () =
     );
     await pool.query(readFileSync(MIGRATION, "utf8"));
     await pool.query(readFileSync(D2_MIGRATION, "utf8"));
+    await pool.query(readFileSync(D3_MIGRATION, "utf8"));
   });
 
   afterAll(async () => {
@@ -231,8 +250,6 @@ describe.skipIf(!databaseUrl)("D1 isolated PostgreSQL lifetime exclusions", () =
       "v2_search_member_memory_embedding",
       "v2_persist_member_memory_boundary",
       "v2_upsert_member_memory_embedding",
-      "v2_member_memory_preceding_outbound",
-      "v2_member_memory_exclude_derived",
     ];
     const rows = await pool.query(
       `SELECT p.proname,
@@ -258,17 +275,22 @@ describe.skipIf(!databaseUrl)("D1 isolated PostgreSQL lifetime exclusions", () =
     }
     const byName = new Map(rows.rows.map((row) => [String(row.proname), String(row.args)]));
     expect(byName.get("v2_search_member_memory_embedding")).toBe(
-      "p_clerk_user_id text, p_query vector, p_limit integer, p_after timestamp with time zone, p_before timestamp with time zone"
+      "p_clerk_user_id text, p_query vector, p_limit integer, p_after timestamp with time zone, p_before timestamp with time zone, p_source_kinds text"
     );
     expect(byName.get("v2_member_memory_text_hits")).toBe(
-      "p_clerk_user_id text, p_query text, p_limit integer, p_after timestamp with time zone"
+      "p_clerk_user_id text, p_query text, p_limit integer, p_after timestamp with time zone, p_source_kinds text"
     );
     expect(byName.get("v2_member_memory_window")).toBe(
-      "p_clerk_user_id text, p_anchor_source_id text, p_at timestamp with time zone, p_radius integer"
+      "p_clerk_user_id text, p_anchor_source_id text, p_at timestamp with time zone, p_radius integer, p_anchor_source_kind text"
     );
     expect(byName.get("v2_upsert_member_memory_embedding")).toBe(
-      "p_clerk_user_id text, p_source_id text, p_occurred_at timestamp with time zone, p_content_hash text, p_embedding_model text, p_embedding vector, p_status text, p_eligibility text, p_not_before timestamp with time zone"
+      "p_clerk_user_id text, p_source_id text, p_occurred_at timestamp with time zone, p_content_hash text, p_embedding_model text, p_embedding vector, p_status text, p_eligibility text, p_not_before timestamp with time zone, p_source_kind text"
     );
+    const retired = await pool.query(
+      `SELECT count(*)::int AS n FROM pg_proc
+       WHERE proname IN ('v2_member_memory_preceding_outbound', 'v2_member_memory_exclude_derived')`
+    );
+    expect(retired.rows[0]?.n).toBe(0);
     expect(byName.get("v2_persist_member_memory_boundary")).toBe(
       "p_clerk_user_id text, p_request_id text, p_sources jsonb, p_turn_message_sid text, p_turn_token uuid, p_withhold_retrieval boolean, p_subject_changes jsonb, p_lift_withhold boolean"
     );
@@ -486,36 +508,37 @@ describe.skipIf(!databaseUrl)("D1 isolated PostgreSQL lifetime exclusions", () =
     ).toBe("excluded");
   });
 
-  it("invalidates an embedding that incorporated an excluded preceding coach text", async () => {
+  it("tombstones only the excluded coach message and leaves the member's own embedding active", async () => {
     await inbound("user_d", "SM_MEMBER", "2026-09-01T12:00:00Z", "the harbor plan");
     await pool.query(
-      `INSERT INTO public.sms_send_events (clerk_user_id, message_sid, status, created_at, sms_body)
-       VALUES ('user_d', 'SM_SEND', 'sent', '2026-09-01T11:00:00Z', 'coach context')`
+      `INSERT INTO public.sms_send_events (clerk_user_id, message_sid, status, created_at, sms_body, metadata)
+       VALUES ('user_d', 'SM_SEND', 'sent', '2026-09-01T10:00:00Z', 'coach context', '{"sent_at":"2026-09-01T11:00:00Z"}')`
     );
     await pool.query(
       `INSERT INTO public.sms_inbound_coach_jobs
          (clerk_user_id, status, outbound_message_sid, sent_at, reply_body)
-       VALUES ('user_d', 'sent', 'SM_JOB', '2026-09-01T11:00:00Z', 'later job loses the tie')`
+       VALUES ('user_d', 'sent', 'SM_JOB', '2026-09-01T11:00:00Z', 'a different accepted reply')`
     );
     expect(await upsert({ clerk: "user_d", sid: "SM_MEMBER", at: "2026-09-01T12:00:00Z" })).toBe(
       "indexed"
     );
-    const tie = await pool.query(
-      `SELECT public.v2_member_memory_preceding_outbound('user_d', '2026-09-01T12:00:00Z') AS sid`
+    const embedding = await vector(0.4);
+    const coach = await pool.query(
+      `SELECT public.v2_upsert_member_memory_embedding(
+         'user_d', 'SM_SEND', '2026-09-01T11:00:00Z', 'hash', 'text-embedding-3-small',
+         $1::vector(1536), 'active', 'incremental', '2026-01-01T00:00:00Z', 'outbound'
+       ) AS result`,
+      [embedding]
     );
-    expect(tie.rows[0]?.sid).toBe("SM_SEND");
-    await pool.query(
-      `SELECT public.v2_persist_member_memory_boundary(
-         'user_d', 'req-job',
-         '[{"source_kind":"outbound","source_id":"SM_JOB","reason":"do_not_discuss"}]'::jsonb,
-         NULL, NULL
-       )`
+    expect(coach.rows[0]?.result).toBe("indexed");
+    const job = await pool.query(
+      `SELECT public.v2_upsert_member_memory_embedding(
+         'user_d', 'SM_JOB', '2026-09-01T11:00:00Z', 'hash', 'text-embedding-3-small',
+         $1::vector(1536), 'active', 'incremental', '2026-01-01T00:00:00Z', 'outbound'
+       ) AS result`,
+      [embedding]
     );
-    const stillActive = await pool.query(
-      `SELECT status FROM public.v2_member_memory_embedding
-       WHERE clerk_user_id = 'user_d' AND source_id = 'SM_MEMBER'`
-    );
-    expect(stillActive.rows[0]?.status).toBe("active");
+    expect(job.rows[0]?.result).toBe("indexed");
     await pool.query(
       `SELECT public.v2_persist_member_memory_boundary(
          'user_d', 'req-send',
@@ -523,12 +546,22 @@ describe.skipIf(!databaseUrl)("D1 isolated PostgreSQL lifetime exclusions", () =
          NULL, NULL
        )`
     );
+    const member = await pool.query(
+      `SELECT status FROM public.v2_member_memory_embedding
+       WHERE clerk_user_id = 'user_d' AND source_kind = 'inbound' AND source_id = 'SM_MEMBER'`
+    );
     const excluded = await pool.query(
       `SELECT status, embedding = array_fill(0::real, ARRAY[1536])::vector(1536) AS zeroed
        FROM public.v2_member_memory_embedding
-       WHERE clerk_user_id = 'user_d' AND source_id = 'SM_MEMBER'`
+       WHERE clerk_user_id = 'user_d' AND source_kind = 'outbound' AND source_id = 'SM_SEND'`
     );
+    const otherCoach = await pool.query(
+      `SELECT status FROM public.v2_member_memory_embedding
+       WHERE clerk_user_id = 'user_d' AND source_kind = 'outbound' AND source_id = 'SM_JOB'`
+    );
+    expect(member.rows[0]?.status).toBe("active");
     expect(excluded.rows[0]).toMatchObject({ status: "excluded", zeroed: true });
+    expect(otherCoach.rows[0]?.status).toBe("active");
   });
 
   it("blocks indexing during account deletion and enforces historical and incremental eligibility", async () => {

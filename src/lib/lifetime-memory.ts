@@ -1,6 +1,6 @@
 /**
- * Member lifetime memory. One index of original inbound SMS.
- * Embeddings find candidates. The existing interpreters decide meaning.
+ * Member lifetime memory. One index of accepted member and Coach Pat messages.
+ * Each vector is one speaker. Embeddings find candidates. The existing interpreters decide meaning.
  * Retrieval is optional. A failure leaves the Hallway unchanged.
  */
 
@@ -181,11 +181,28 @@ export type LifetimeMemoryBoundaryRequest = {
 };
 
 type Hit = {
+  source_kind: "inbound" | "outbound";
   source_id: string;
   occurred_at: string;
   distance: number;
   embedding: number[] | null;
 };
+
+export function lifetimeSpeakerEmbeddingText(
+  sourceKind: "inbound" | "outbound",
+  body: string
+): string {
+  const text = body.trim();
+  return sourceKind === "outbound" ? `coach: ${text}` : `member: ${text}`;
+}
+
+function hitEvidence(hit: Pick<Hit, "source_kind" | "source_id">): string {
+  return lifetimeEvidenceId(hit.source_kind, hit.source_id);
+}
+
+function sameHit(a: Pick<Hit, "source_kind" | "source_id">, b: Pick<Hit, "source_kind" | "source_id">): boolean {
+  return a.source_kind === b.source_kind && a.source_id === b.source_id;
+}
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -436,20 +453,28 @@ async function cachedOrEmbed(
   return { vector, promptTokens: embedded.promptTokens, failure: null };
 }
 
+function sourceKindFromRow(value: unknown): "inbound" | "outbound" | null {
+  if (value === "outbound" || value === "inbound") return value;
+  return null;
+}
+
 async function searchVectors(args: {
   clerkUserId: string;
   vector: number[];
   limit: number;
   after?: string | null;
   before?: string | null;
+  sourceKinds?: "inbound" | "outbound" | "both";
   signal?: AbortSignal;
 }): Promise<Hit[]> {
+  const sourceKinds = args.sourceKinds ?? "both";
   const { data, error } = await withSignal(supabaseServer.rpc("v2_search_member_memory_embedding", {
     p_clerk_user_id: args.clerkUserId,
     p_query: vectorLiteral(args.vector),
     p_limit: args.limit,
     p_after: args.after ?? null,
     p_before: args.before ?? null,
+    p_source_kinds: sourceKinds,
   }), args.signal);
   if (error || !Array.isArray(data)) return [];
   const hits: Hit[] = [];
@@ -457,8 +482,10 @@ async function searchVectors(args: {
     const sourceId = typeof row.source_id === "string" ? row.source_id : "";
     const occurredAt = typeof row.occurred_at === "string" ? row.occurred_at : "";
     const distance = typeof row.distance === "number" ? row.distance : Number(row.distance);
+    const sourceKind = sourceKindFromRow(row.source_kind) ?? (sourceKinds === "outbound" ? "outbound" : "inbound");
     if (!sourceId || !occurredAt || !Number.isFinite(distance)) continue;
     hits.push({
+      source_kind: sourceKind,
       source_id: sourceId,
       occurred_at: occurredAt,
       distance,
@@ -472,7 +499,8 @@ async function searchText(
   clerkUserId: string,
   query: string,
   after?: string | null,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  sourceKinds: "inbound" | "outbound" | "both" = "both"
 ): Promise<Hit[]> {
   const trimmed = query.trim().slice(0, 200);
   if (trimmed.length < 3) return [];
@@ -481,14 +509,22 @@ async function searchText(
     p_query: trimmed,
     p_limit: 4,
     p_after: after ?? null,
+    p_source_kinds: sourceKinds,
   }), signal);
   if (error || !Array.isArray(data)) return [];
   const hits: Hit[] = [];
   for (const row of data as Array<Record<string, unknown>>) {
     const sourceId = typeof row.source_id === "string" ? row.source_id : "";
     const occurredAt = typeof row.occurred_at === "string" ? row.occurred_at : "";
+    const sourceKind = sourceKindFromRow(row.source_kind) ?? (sourceKinds === "outbound" ? "outbound" : "inbound");
     if (!sourceId || !occurredAt) continue;
-    hits.push({ source_id: sourceId, occurred_at: occurredAt, distance: 0.5, embedding: null });
+    hits.push({
+      source_kind: sourceKind,
+      source_id: sourceId,
+      occurred_at: occurredAt,
+      distance: 0.5,
+      embedding: null,
+    });
   }
   return hits;
 }
@@ -542,7 +578,7 @@ function diversify(hits: Hit[], limit: number): Hit[] {
   for (const hit of hits) {
     if (chosen.length >= limit) break;
     const near = chosen.some((item) => {
-      if (item.source_id === hit.source_id) return true;
+      if (sameHit(item, hit)) return true;
       if (item.embedding && hit.embedding) return cosineDistance(item.embedding, hit.embedding) < 0.12;
       return false;
     });
@@ -554,6 +590,7 @@ function diversify(hits: Hit[], limit: number): Hit[] {
 
 async function loadWindow(args: {
   clerkUserId: string;
+  anchorSourceKind: "inbound" | "outbound";
   anchorSourceId: string;
   occurredAt: string;
   signal?: AbortSignal;
@@ -563,6 +600,7 @@ async function loadWindow(args: {
     p_anchor_source_id: args.anchorSourceId,
     p_at: args.occurredAt,
     p_radius: LIFETIME_MEMORY_NEIGHBOR_RADIUS,
+    p_anchor_source_kind: args.anchorSourceKind,
   }), args.signal);
   if (error || !Array.isArray(data)) return [];
   const turns: LifetimeMemoryTurn[] = [];
@@ -594,6 +632,7 @@ async function laterStatements(args: {
   vector: number[] | null;
   anchorBody: string;
   after: string;
+  anchorSourceKind: "inbound" | "outbound";
   anchorSourceId: string;
   signal?: AbortSignal;
 }): Promise<LifetimeMemoryEpisode["later_member_statements"]> {
@@ -604,18 +643,19 @@ async function laterStatements(args: {
           vector: args.vector,
           limit: 4,
           after: args.after,
+          sourceKinds: "inbound",
           signal: args.signal,
         })
       : Promise.resolve([] as Hit[]),
-    searchText(args.clerkUserId, args.anchorBody, args.after, args.signal),
+    searchText(args.clerkUserId, args.anchorBody, args.after, args.signal, "inbound"),
   ]);
   const ranked = new Map<string, { at: string; rank: number }>();
   semantic.forEach((hit, index) => {
-    if (hit.source_id === args.anchorSourceId) return;
+    if (hit.source_kind === args.anchorSourceKind && hit.source_id === args.anchorSourceId) return;
     ranked.set(hit.source_id, { at: hit.occurred_at, rank: index });
   });
   lexical.forEach((hit, index) => {
-    if (hit.source_id === args.anchorSourceId) return;
+    if (hit.source_kind === args.anchorSourceKind && hit.source_id === args.anchorSourceId) return;
     const existing = ranked.get(hit.source_id);
     ranked.set(hit.source_id, { at: hit.occurred_at, rank: Math.min(existing?.rank ?? 9, index) });
   });
@@ -894,12 +934,10 @@ export async function retrieveLifetimeMemory(args: {
     })();
     await Promise.all([contextualWork, spontaneousWork]);
     const allowDiscussed = (hit: Hit) => {
-      if (!discussed.has(lifetimeEvidenceId("inbound", hit.source_id))) return true;
+      if (!discussed.has(hitEvidence(hit))) return true;
       return args.mode === "reactive";
     };
-    const freshSpontaneous = spontaneous.filter(
-      (hit) => !discussed.has(lifetimeEvidenceId("inbound", hit.source_id))
-    );
+    const freshSpontaneous = spontaneous.filter((hit) => !discussed.has(hitEvidence(hit)));
     const day = args.localDate?.trim() || new Date().toISOString().slice(0, 10);
     const variedSpontaneous = [...freshSpontaneous].sort((a, b) => {
       const close = Math.abs(a.distance - b.distance) <= 0.05;
@@ -909,8 +947,8 @@ export async function retrieveLifetimeMemory(args: {
     const picked: Hit[] = [];
     const take = (pool: Hit[], count: number) => {
       for (const hit of diversify([...picked, ...pool], picked.length + count)) {
-        if (picked.some((item) => item.source_id === hit.source_id)) continue;
-        if (excluded.has(lifetimeEvidenceId("inbound", hit.source_id))) continue;
+        if (picked.some((item) => sameHit(item, hit))) continue;
+        if (excluded.has(hitEvidence(hit))) continue;
         picked.push(hit);
         if (picked.filter((item) => pool.includes(item)).length >= count) break;
       }
@@ -919,8 +957,8 @@ export async function retrieveLifetimeMemory(args: {
     take(variedSpontaneous, 2);
     for (const hit of [...contextual.filter(allowDiscussed), ...variedSpontaneous, ...contextual]) {
       if (picked.length >= 8) break;
-      if (picked.some((item) => item.source_id === hit.source_id)) continue;
-      if (excluded.has(lifetimeEvidenceId("inbound", hit.source_id))) continue;
+      if (picked.some((item) => sameHit(item, hit))) continue;
+      if (excluded.has(hitEvidence(hit))) continue;
       if (picked.some((item) => item.embedding && hit.embedding && cosineDistance(item.embedding, hit.embedding) < 0.12)) {
         continue;
       }
@@ -928,12 +966,12 @@ export async function retrieveLifetimeMemory(args: {
     }
     const unique = picked;
     diagnostics.candidate_count = unique.length;
-    diagnostics.candidate_source_ids = unique.map((hit) =>
-      lifetimeEvidenceId("inbound", hit.source_id)
-    );
+    diagnostics.candidate_source_ids = unique.map((hit) => hitEvidence(hit));
     diagnostics.embedding_prompt_tokens = promptTokens;
     const episodes: LifetimeMemoryEpisode[] = [];
-    const futureIds = unique.map((hit) => hit.source_id);
+    const futureIds = unique
+      .filter((hit) => hit.source_kind === "inbound")
+      .map((hit) => hit.source_id);
     const futureBySid = new Map<string, { id: string; version: number }>();
     if (futureIds.length > 0) {
       const future = await withSignal(
@@ -961,6 +999,7 @@ export async function retrieveLifetimeMemory(args: {
           ? []
           : await loadWindow({
               clerkUserId: clerk,
+              anchorSourceKind: hit.source_kind,
               anchorSourceId: hit.source_id,
               occurredAt: hit.occurred_at,
               signal,
@@ -969,7 +1008,7 @@ export async function retrieveLifetimeMemory(args: {
     );
     const classified: Array<{ item: (typeof windows)[number]; routine: boolean }> = [];
     for (const window of windows) {
-      const evidenceId = lifetimeEvidenceId("inbound", window.hit.source_id);
+      const evidenceId = hitEvidence(window.hit);
       if (excluded.has(evidenceId) || window.turns.length === 0) continue;
       const item = {
         ...window,
@@ -991,7 +1030,7 @@ export async function retrieveLifetimeMemory(args: {
     const orderedWindows: typeof windows = [];
     for (const entry of [...classified.filter((row) => !row.routine), ...classified.filter((row) => row.routine)]) {
       if (entry.routine && hasMeaningful) continue;
-      const anchorId = lifetimeEvidenceId("inbound", entry.item.hit.source_id);
+      const anchorId = hitEvidence(entry.item.hit);
       if (seenTurns.has(anchorId)) continue;
       const turns = entry.item.turns.filter(
         (turn) => turn.source_id === anchorId || !seenTurns.has(turn.source_id)
@@ -1003,7 +1042,10 @@ export async function retrieveLifetimeMemory(args: {
     const turnSids = [
       ...new Set(
         orderedWindows.flatMap((item) =>
-          item.turns.map((turn) => parseLifetimeEvidenceId(turn.source_id)?.sourceId ?? "").filter(Boolean)
+          item.turns.flatMap((turn) => {
+            const parsed = parseLifetimeEvidenceId(turn.source_id);
+            return parsed?.sourceKind === "inbound" ? [parsed.sourceId] : [];
+          })
         )
       ),
     ];
@@ -1029,7 +1071,7 @@ export async function retrieveLifetimeMemory(args: {
     for (const item of orderedWindows) {
       if (episodes.length >= LIFETIME_MEMORY_MAX_EPISODES) break;
       if (expired()) break;
-      const evidenceId = lifetimeEvidenceId("inbound", item.hit.source_id);
+      const evidenceId = hitEvidence(item.hit);
       const anchor = item.turns.find((turn) => turn.source_id === evidenceId);
       if (!anchor) continue;
       let vector = item.hit.embedding;
@@ -1042,14 +1084,18 @@ export async function retrieveLifetimeMemory(args: {
         vector,
         anchorBody: anchor.body,
         after: item.hit.occurred_at,
+        anchorSourceKind: item.hit.source_kind,
         anchorSourceId: item.hit.source_id,
         signal,
       })).filter((statement) => !excluded.has(statement.evidence_id));
-      const turnSids = item.turns.map((turn) => {
+      const turnSids = item.turns.flatMap((turn) => {
         const parsed = parseLifetimeEvidenceId(turn.source_id);
-        return parsed?.sourceId ?? "";
-      }).filter(Boolean);
-      const linked = futureBySid.get(item.hit.source_id) ?? turnSids.map((sid) => futureBySid.get(sid)).find(Boolean) ?? null;
+        return parsed?.sourceKind === "inbound" ? [parsed.sourceId] : [];
+      });
+      const linked =
+        (item.hit.source_kind === "inbound" ? futureBySid.get(item.hit.source_id) : undefined) ??
+        turnSids.map((sid) => futureBySid.get(sid)).find(Boolean) ??
+        null;
       const episode = shapeEpisode({
         evidenceId,
         anchor,
@@ -1362,51 +1408,9 @@ export async function readLifetimeBoundaryGate(
   return gate;
 }
 
-async function precedingCoachTurn(
+async function indexOneSource(
   clerkUserId: string,
-  beforeIso: string
-): Promise<{ sourceId: string; body: string } | { error: true } | null> {
-  const [send, job] = await Promise.all([
-    supabaseServer
-      .from("sms_send_events")
-      .select("message_sid, sms_body, created_at")
-      .eq("clerk_user_id", clerkUserId)
-      .eq("status", "sent")
-      .lt("created_at", beforeIso)
-      .order("created_at", { ascending: false })
-      .limit(1)
-      .maybeSingle(),
-    supabaseServer
-      .from("sms_inbound_coach_jobs")
-      .select("outbound_message_sid, reply_body, sent_at")
-      .eq("clerk_user_id", clerkUserId)
-      .eq("status", "sent")
-      .not("outbound_message_sid", "is", null)
-      .lt("sent_at", beforeIso)
-      .order("sent_at", { ascending: false })
-      .limit(1)
-      .maybeSingle(),
-  ]);
-  if (send.error || job.error) return { error: true };
-  const sendAt = send.data?.created_at ? Date.parse(String(send.data.created_at)) : 0;
-  const jobAt = job.data?.sent_at ? Date.parse(String(job.data.sent_at)) : 0;
-  const sendBody = typeof send.data?.sms_body === "string" ? send.data.sms_body.trim() : "";
-  const jobBody = typeof job.data?.reply_body === "string" ? job.data.reply_body.trim() : "";
-  const useJob = jobAt > sendAt;
-  const body = (useJob ? jobBody : sendBody).slice(0, 480);
-  const sourceId = useJob
-    ? typeof job.data?.outbound_message_sid === "string"
-      ? job.data.outbound_message_sid.trim()
-      : ""
-    : typeof send.data?.message_sid === "string"
-      ? send.data.message_sid.trim()
-      : "";
-  if (!body || !sourceId) return null;
-  return { sourceId, body };
-}
-
-async function indexOneInbound(
-  clerkUserId: string,
+  sourceKind: "inbound" | "outbound",
   sourceId: string,
   eligibility: string,
   notBefore: string
@@ -1415,61 +1419,56 @@ async function indexOneInbound(
     p_clerk_user_id: clerkUserId,
   });
   if (!blocked.error && blocked.data === true) return "blocked";
-  const message = await supabaseServer
-    .from("sms_inbound_messages")
-    .select("raw_body, received_at, clerk_user_id")
-    .eq("clerk_user_id", clerkUserId)
-    .eq("message_sid", sourceId)
-    .maybeSingle();
-  if (message.error || !message.data) return "failed";
-  if (message.data.clerk_user_id !== clerkUserId) return "failed";
-  const body = typeof message.data.raw_body === "string" ? message.data.raw_body.trim() : "";
-  const occurredAt = typeof message.data.received_at === "string" ? message.data.received_at : "";
+  const resolved = await supabaseServer.rpc("v2_member_memory_accepted_messages", {
+    p_clerk_user_id: clerkUserId,
+    p_source_kind: sourceKind,
+    p_source_id: sourceId,
+  });
+  if (resolved.error || !Array.isArray(resolved.data)) return "failed";
+  const row = resolved.data[0] as
+    | { resolution?: unknown; body?: unknown; occurred_at?: unknown }
+    | undefined;
+  if (!row) return "skipped";
+  if (row.resolution === "conflict") return "skipped";
+  if (row.resolution !== "ready") return "skipped";
+  const body = typeof row.body === "string" ? row.body.trim() : "";
+  const occurredAt = typeof row.occurred_at === "string" ? row.occurred_at : "";
   if (!body || !occurredAt) return "skipped";
   const exclusion = await supabaseServer
     .from("v2_member_memory_boundary_source")
     .select("source_id")
     .eq("clerk_user_id", clerkUserId)
-    .eq("source_kind", "inbound")
+    .eq("source_kind", sourceKind)
     .eq("source_id", sourceId)
     .maybeSingle();
   if (exclusion.error) return "failed";
-  const storeExcluded = async (): Promise<"indexed" | "skipped" | "failed" | "blocked"> => {
+  const embedInput = lifetimeSpeakerEmbeddingText(sourceKind, body);
+  const contentHash = sha256(embedInput);
+  const store = async (
+    status: "active" | "excluded",
+    embedding: number[]
+  ): Promise<"indexed" | "skipped" | "failed" | "blocked"> => {
     const stored = await supabaseServer.rpc("v2_upsert_member_memory_embedding", {
       p_clerk_user_id: clerkUserId,
       p_source_id: sourceId,
       p_occurred_at: occurredAt,
-      p_content_hash: sha256(body),
+      p_content_hash: status === "excluded" ? sha256(embedInput) : contentHash,
       p_embedding_model: LIFETIME_MEMORY_EMBEDDING_MODEL,
-      p_embedding: vectorLiteral(new Array(1536).fill(0)),
-      p_status: "excluded",
+      p_embedding: vectorLiteral(embedding),
+      p_status: status,
       p_eligibility: eligibility === "reviewed_historical" ? "reviewed_historical" : "incremental",
       p_not_before: eligibility === "reviewed_historical" ? null : notBefore,
+      p_source_kind: sourceKind,
     });
     if (stored.error) return "failed";
     return memberMemoryUpsertDisposition(typeof stored.data === "string" ? stored.data : null);
   };
-  if (exclusion.data?.source_id) return storeExcluded();
-  const coach = await precedingCoachTurn(clerkUserId, occurredAt);
-  if (coach && "error" in coach) return "failed";
-  if (coach?.sourceId) {
-    const outbound = await supabaseServer
-      .from("v2_member_memory_boundary_source")
-      .select("source_id")
-      .eq("clerk_user_id", clerkUserId)
-      .eq("source_kind", "outbound")
-      .eq("source_id", coach.sourceId)
-      .maybeSingle();
-    if (outbound.error) return "failed";
-    if (outbound.data?.source_id) return storeExcluded();
-  }
-  const embedInput = coach ? `coach: ${coach.body}\nmember: ${body}` : `member: ${body}`;
-  const contentHash = sha256(embedInput);
+  if (exclusion.data?.source_id) return store("excluded", new Array(1536).fill(0));
   const existing = await supabaseServer
     .from("v2_member_memory_embedding")
     .select("content_hash, status")
     .eq("clerk_user_id", clerkUserId)
-    .eq("source_kind", "inbound")
+    .eq("source_kind", sourceKind)
     .eq("source_id", sourceId)
     .maybeSingle();
   if (existing.error) return "failed";
@@ -1478,43 +1477,34 @@ async function indexOneInbound(
   const embedded = await embedTexts([embedInput]);
   const vector = embedded.vectors?.[0];
   if (embedded.failure || !vector) return "failed";
-  const stored = await supabaseServer.rpc("v2_upsert_member_memory_embedding", {
-    p_clerk_user_id: clerkUserId,
-    p_source_id: sourceId,
-    p_occurred_at: occurredAt,
-    p_content_hash: contentHash,
-    p_embedding_model: LIFETIME_MEMORY_EMBEDDING_MODEL,
-    p_embedding: vectorLiteral(vector),
-    p_status: "active",
-    p_eligibility: eligibility === "reviewed_historical" ? "reviewed_historical" : "incremental",
-    p_not_before: eligibility === "reviewed_historical" ? null : notBefore,
-  });
-  if (stored.error) return "failed";
-  return memberMemoryUpsertDisposition(typeof stored.data === "string" ? stored.data : null);
+  return store("active", vector);
 }
 
 export function memberMemoryUpsertDisposition(
   data: string | null
 ): "indexed" | "skipped" | "blocked" | "failed" {
   if (data === "blocked") return "blocked";
-  if (data === "not_eligible" || data === "excluded" || data === "missing") return "skipped";
+  if (data === "not_eligible" || data === "excluded" || data === "missing" || data === "conflict") {
+    return "skipped";
+  }
   return data === "indexed" ? "indexed" : "failed";
 }
 
 export async function enqueueMemberMemoryIndex(
   clerkUserId: string,
   sourceId: string,
-  receivedAt?: string | null,
+  occurredAt?: string | null,
   /** Test-only cutoff. Production callers omit this and keep the null floor. */
-  notBefore?: string | null
+  notBefore?: string | null,
+  sourceKind: "inbound" | "outbound" = "inbound"
 ): Promise<boolean> {
   const clerk = clerkUserId.trim();
   const id = sourceId.trim();
   if (!clerk || !id) return false;
   const floor = notBefore === undefined ? LIFETIME_INCREMENTAL_INDEX_NOT_BEFORE : notBefore;
   if (!floor) return false;
-  const received = receivedAt?.trim() || "";
-  if (!received || Number.isNaN(Date.parse(received)) || Date.parse(received) < Date.parse(floor)) {
+  const occurred = occurredAt?.trim() || "";
+  if (!occurred || Number.isNaN(Date.parse(occurred)) || Date.parse(occurred) < Date.parse(floor)) {
     return false;
   }
   try {
@@ -1522,6 +1512,7 @@ export async function enqueueMemberMemoryIndex(
       p_clerk_user_id: clerk,
       p_source_id: id,
       p_not_before: floor,
+      p_source_kind: sourceKind,
     });
     return !inserted.error && inserted.data === "enqueued";
   } catch {
@@ -1550,22 +1541,23 @@ export async function processMemberMemoryIndexQueue(
     for (const row of data) {
       const clerk = typeof row.clerk_user_id === "string" ? row.clerk_user_id : "";
       const sourceId = typeof row.source_id === "string" ? row.source_id : "";
+      const sourceKind = row.source_kind === "outbound" ? "outbound" : "inbound";
       if (!clerk || !sourceId) continue;
       const eligibility = typeof row.eligibility === "string" ? row.eligibility : "incremental";
-      const result = await indexOneInbound(clerk, sourceId, eligibility, cutoff);
+      const result = await indexOneSource(clerk, sourceKind, sourceId, eligibility, cutoff);
       if (result === "indexed" || result === "skipped" || result === "blocked") {
         await supabaseServer
           .from("v2_member_memory_index_queue")
           .delete()
           .eq("clerk_user_id", clerk)
-          .eq("source_kind", "inbound")
+          .eq("source_kind", sourceKind)
           .eq("source_id", sourceId);
       } else {
         await supabaseServer
           .from("v2_member_memory_index_queue")
           .update({ attempts: (typeof row.attempts === "number" ? row.attempts : 0) + 1 })
           .eq("clerk_user_id", clerk)
-          .eq("source_kind", "inbound")
+          .eq("source_kind", sourceKind)
           .eq("source_id", sourceId);
       }
       processed += 1;
@@ -1585,6 +1577,7 @@ export async function backfillMemberLifetimeMemory(args: {
   clerkUserId?: string;
   afterReceivedAt?: string | null;
   afterMessageSid?: string | null;
+  afterSourceKind?: "inbound" | "outbound" | null;
   /** Required. Historical rows are indexed only after that member's boundary review is confirmed. */
   historicalReviewConfirmed?: boolean;
 }): Promise<{
@@ -1592,10 +1585,18 @@ export async function backfillMemberLifetimeMemory(args: {
   processed: number;
   nextReceivedAt: string | null;
   nextMessageSid: string | null;
+  nextSourceKind: "inbound" | "outbound" | null;
   done: boolean;
 }> {
   const cap = Math.max(0, Math.min(args.limit, 50));
-  const empty = { enqueued: 0, processed: 0, nextReceivedAt: null, nextMessageSid: null, done: true };
+  const empty = {
+    enqueued: 0,
+    processed: 0,
+    nextReceivedAt: null,
+    nextMessageSid: null,
+    nextSourceKind: null,
+    done: true,
+  };
   const clerk = args.clerkUserId?.trim() || "";
   if (cap === 0 || !clerk || args.historicalReviewConfirmed !== true) return { ...empty, done: false };
   const review = await supabaseServer
@@ -1617,21 +1618,27 @@ export async function backfillMemberLifetimeMemory(args: {
     p_after_sid: args.afterMessageSid ?? null,
     p_limit: cap,
     p_not_before: null,
+    p_source_kinds: "both",
+    p_after_kind: args.afterSourceKind ?? "inbound",
   });
   if (page.error || !Array.isArray(page.data)) return { ...empty, done: false };
   let enqueued = 0;
   let nextReceivedAt: string | null = null;
   let nextMessageSid: string | null = null;
+  let nextSourceKind: "inbound" | "outbound" | null = null;
   for (const row of page.data as Array<Record<string, unknown>>) {
-    const clerk = typeof row.clerk_user_id === "string" ? row.clerk_user_id : "";
+    const rowClerk = typeof row.clerk_user_id === "string" ? row.clerk_user_id : "";
     const sid = typeof row.message_sid === "string" ? row.message_sid : "";
     const at = typeof row.received_at === "string" ? row.received_at : "";
-    if (!clerk || !sid) continue;
+    const kind = row.source_kind === "outbound" ? "outbound" : "inbound";
+    if (!rowClerk || !sid) continue;
     nextReceivedAt = at || nextReceivedAt;
     nextMessageSid = sid;
+    nextSourceKind = kind;
     const inserted = await supabaseServer.rpc("v2_enqueue_reviewed_member_memory_index", {
-      p_clerk_user_id: clerk,
+      p_clerk_user_id: rowClerk,
       p_source_id: sid,
+      p_source_kind: kind,
     });
     if (!inserted.error && inserted.data === "enqueued") enqueued += 1;
   }
@@ -1641,11 +1648,12 @@ export async function backfillMemberLifetimeMemory(args: {
     processed: processed.processed,
     nextReceivedAt,
     nextMessageSid,
+    nextSourceKind,
     done: page.data.length === 0,
   };
 }
 
-/** Enqueue recent inbound messages missing an index row. Historical messages stay on the reviewed backfill. Does not embed them. */
+/** Enqueue recent accepted messages missing an index row. Historical messages stay on the reviewed backfill. Does not embed them. */
 export async function reconcileMissingMemberMemoryIndex(limit: number): Promise<{ enqueued: number }> {
   const cap = Math.max(0, Math.min(limit, 4));
   const floor = LIFETIME_INCREMENTAL_INDEX_NOT_BEFORE;
@@ -1660,15 +1668,17 @@ export async function reconcileMissingMemberMemoryIndex(limit: number): Promise<
     p_after_sid: null,
     p_limit: cap,
     p_not_before: notBefore,
+    p_source_kinds: "both",
   });
   if (page.error || !Array.isArray(page.data)) return { enqueued: 0 };
   let enqueued = 0;
   for (const row of page.data as Array<Record<string, unknown>>) {
     const clerk = typeof row.clerk_user_id === "string" ? row.clerk_user_id : "";
     const sid = typeof row.message_sid === "string" ? row.message_sid : "";
+    const kind = row.source_kind === "outbound" ? "outbound" : "inbound";
     if (!clerk || !sid) continue;
     const received = typeof row.received_at === "string" ? row.received_at : null;
-    if (await enqueueMemberMemoryIndex(clerk, sid, received)) enqueued += 1;
+    if (await enqueueMemberMemoryIndex(clerk, sid, received, undefined, kind)) enqueued += 1;
   }
   return { enqueued };
 }

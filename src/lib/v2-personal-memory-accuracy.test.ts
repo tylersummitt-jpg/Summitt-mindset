@@ -11,6 +11,10 @@ const D1 = join(
   process.cwd(),
   "supabase/migrations/20261207200000_v2_lifetime_memory_exclusions.sql"
 );
+const D3 = join(
+  process.cwd(),
+  "supabase/migrations/20261208060000_v2_lifetime_both_speakers.sql"
+);
 const HOLD_MIGRATION = join(
   process.cwd(),
   "supabase/migrations/20261203120000_v2_hold_expected_member.sql"
@@ -60,7 +64,8 @@ CREATE TABLE public.sms_send_events (
   message_sid text,
   status text,
   created_at timestamptz,
-  sms_body text
+  sms_body text,
+  metadata jsonb
 );
 CREATE TABLE public.sms_inbound_coach_jobs (
   message_sid text,
@@ -77,6 +82,7 @@ CREATE TABLE public.sms_weekly_send_events (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   clerk_user_id text NOT NULL,
   status text,
+  message_sid text,
   created_at timestamptz,
   metadata jsonb
 );
@@ -93,6 +99,18 @@ CREATE TABLE public.v2_member_memory_embedding (
   embedding vector(1536) NOT NULL,
   status text NOT NULL CHECK (status IN ('active', 'excluded')),
   updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (clerk_user_id, source_kind, source_id)
+);
+CREATE TABLE public.v2_member_memory_index_queue (
+  clerk_user_id text NOT NULL,
+  source_kind text NOT NULL CHECK (source_kind = 'inbound'),
+  source_id text NOT NULL,
+  enqueued_at timestamptz NOT NULL DEFAULT now(),
+  attempts integer NOT NULL DEFAULT 0,
+  claimed_until timestamptz,
+  eligibility text NOT NULL DEFAULT 'incremental'
+    CHECK (eligibility IN ('incremental', 'reviewed_historical')),
+  occurred_at timestamptz,
   PRIMARY KEY (clerk_user_id, source_kind, source_id)
 );
 CREATE TABLE public.v2_member_memory_boundary (
@@ -179,6 +197,7 @@ describe.skipIf(!databaseUrl)("D2 isolated PostgreSQL personal memory", () => {
     );
     await pool.query(readFileSync(D1, "utf8"));
     await pool.query(readFileSync(MIGRATION, "utf8"));
+    await pool.query(readFileSync(D3, "utf8"));
   }, 120000);
 
   afterAll(async () => {

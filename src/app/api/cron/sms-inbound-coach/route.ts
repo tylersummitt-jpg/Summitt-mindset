@@ -12881,6 +12881,17 @@ export async function commitAndSendInboundCoachReply(
     return;
   }
 
+  if (sid) {
+    try {
+      await enqueueMemberMemoryIndex(userId, sid, acceptedAt, undefined, "outbound");
+    } catch (indexErr) {
+      console.warn("[sms-inbound-coach] lifetime_index_enqueue_failed", {
+        message_sid: job.message_sid,
+        message: indexErr instanceof Error ? indexErr.message.slice(0, 120) : "unknown",
+      });
+    }
+  }
+
   await recordReactiveAccountabilityQuestionIfAttributed({
     messageSid: job.message_sid,
     clerkUserId: userId,
