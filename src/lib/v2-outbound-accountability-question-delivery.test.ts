@@ -11,6 +11,26 @@ import { sha256Utf8 } from "@/lib/v2-outbound-accountability-question";
 
 vi.mock("server-only", () => ({}));
 
+vi.mock("@/lib/clerk-rest", () => ({
+  getClerkUser: async (id: string) => {
+    controls.clerkCalls += 1;
+    if (controls.clerkMode === "throw") throw new Error("clerk_down");
+    return { id, public_metadata: clerkMetadata() };
+  },
+  getClerkUserOrNull: async (id: string) => {
+    controls.clerkCalls += 1;
+    if (controls.clerkMode === "throw") throw new Error("clerk_down");
+    return { id, public_metadata: clerkMetadata() };
+  },
+  listClerkUsersByIds: async () => [],
+}));
+
+function clerkMetadata(): Record<string, unknown> {
+  if (controls.clerkMode === "monthly") return { summittSubscribed: false, summittPlan: "monthly" };
+  if (controls.clerkMode === "unentitled") return { summittSubscribed: false };
+  return { summittSubscribed: true, timezone: "America/New_York" };
+}
+
 const BODY = "Did you walk?";
 const GOAL = "11111111-1111-4111-8111-111111111111";
 const CLERK = "user_scheduled_a3";
@@ -31,6 +51,8 @@ const controls = vi.hoisted(() => ({
   morningCalls: [] as Array<Record<string, unknown>>,
   memoryCalls: [] as Array<Record<string, unknown>>,
   tables: {} as Record<string, Array<Record<string, unknown>>>,
+  clerkMode: "entitled" as "entitled" | "unentitled" | "monthly" | "throw",
+  clerkCalls: 0,
 }));
 
 function resetTables() {
@@ -338,6 +360,8 @@ describe("scheduled acceptance through the live delivery path", () => {
     controls.questionCalls = 0;
     controls.morningCalls = [];
     controls.memoryCalls = [];
+    controls.clerkMode = "entitled";
+    controls.clerkCalls = 0;
     resetTables();
   });
 
@@ -453,5 +477,52 @@ describe("scheduled acceptance through the live delivery path", () => {
     expect(result).toEqual({ outcome: "missed", reason: "occurrence_sent" });
     expect(controls.sends).toEqual([]);
     expect(controls.questionCalls).toBe(1);
+  });
+
+  it("does not send when the Clerk projection is unentitled even if the replica is true", async () => {
+    controls.clerkMode = "unentitled";
+    seedDraft(SMS_DAILY_PRODUCTION_SEND_SLOT);
+    const result = await deliverScheduledDailyCoaching({
+      clerkUserId: CLERK,
+      sendSlot: SMS_DAILY_PRODUCTION_SEND_SLOT,
+    });
+    expect(result).toEqual({ outcome: "blocked", reason: "membership_ineligible" });
+    expect(controls.sends).toEqual([]);
+    expect(controls.tables.sms_audience?.[0]?.summitt_subscribed).toBe(true);
+  });
+
+  it("keeps a plan-only entitled member eligible for delivery", async () => {
+    controls.clerkMode = "monthly";
+    seedDraft(SMS_DAILY_PRODUCTION_SEND_SLOT);
+    const result = await deliverScheduledDailyCoaching({
+      clerkUserId: CLERK,
+      sendSlot: SMS_DAILY_PRODUCTION_SEND_SLOT,
+    });
+    expect(result).toEqual({ outcome: "sent", reason: "SMsched" });
+    expect(controls.sends).toEqual([BODY]);
+  });
+
+  it("retries a Clerk lookup failure without treating it as cancellation", async () => {
+    controls.clerkMode = "throw";
+    seedDraft(SMS_DAILY_PRODUCTION_SEND_SLOT);
+    const result = await deliverScheduledDailyCoaching({
+      clerkUserId: CLERK,
+      sendSlot: SMS_DAILY_PRODUCTION_SEND_SLOT,
+    });
+    expect(result).toEqual({ outcome: "unresolved", reason: "membership_unresolved" });
+    expect(controls.sends).toEqual([]);
+    expect(controls.tables.sms_audience?.[0]?.summitt_subscribed).toBe(true);
+  });
+
+  it("still blocks a false replica without asking Clerk to authorize it", async () => {
+    controls.tables.sms_audience![0]!.summitt_subscribed = false;
+    seedDraft(SMS_DAILY_PRODUCTION_SEND_SLOT);
+    const result = await deliverScheduledDailyCoaching({
+      clerkUserId: CLERK,
+      sendSlot: SMS_DAILY_PRODUCTION_SEND_SLOT,
+    });
+    expect(result).toEqual({ outcome: "blocked", reason: "membership_ineligible" });
+    expect(controls.clerkCalls).toBe(0);
+    expect(controls.sends).toEqual([]);
   });
 });

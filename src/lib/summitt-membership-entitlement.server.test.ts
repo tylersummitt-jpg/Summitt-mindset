@@ -43,7 +43,7 @@ import {
   resolveAppleMembershipGrantForUser,
 } from "./summitt-membership-entitlement.server";
 
-const FUTURE = "2026-12-01T00:00:00.000Z";
+const FUTURE = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
 const APPLE_PRODUCT = "com.summittmindset.ios.membership.monthly";
 
 function stripeActive() {

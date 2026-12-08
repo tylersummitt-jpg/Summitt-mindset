@@ -32,7 +32,7 @@ describe("POST /api/v2/wins/manual", () => {
     authMock.mockResolvedValue({ userId: "user_1" });
     currentUserMock.mockResolvedValue({
       id: "user_1",
-      publicMetadata: { timezone: "America/New_York" },
+      publicMetadata: { timezone: "America/New_York", summittSubscribed: true },
     });
     persistMock.mockResolvedValue({
       ok: true,
@@ -232,5 +232,46 @@ describe("POST /api/v2/wins/manual", () => {
     expect(src).not.toContain("v2_commitment_event");
     expect(src).not.toContain("user_yes");
     expect(src).not.toContain("persistInboundWinsWithAccountability");
+  });
+
+  it("returns 403 and does not persist when the member is unentitled", async () => {
+    currentUserMock.mockResolvedValue({
+      id: "user_1",
+      publicMetadata: { summittSubscribed: false },
+    });
+    const { POST } = await import("./route");
+    const res = await POST(
+      new Request("http://localhost/api/v2/wins/manual", {
+        method: "POST",
+        body: JSON.stringify({
+          client_request_id: REQ,
+          title: "Done",
+          occurred_on: "2026-08-01",
+          win_kind: "proud_moment",
+        }),
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+    expect(res.status).toBe(403);
+    expect(persistMock).not.toHaveBeenCalled();
+  });
+
+  it("returns 503 and does not persist when membership cannot be confirmed", async () => {
+    currentUserMock.mockRejectedValue(new Error("clerk_down"));
+    const { POST } = await import("./route");
+    const res = await POST(
+      new Request("http://localhost/api/v2/wins/manual", {
+        method: "POST",
+        body: JSON.stringify({
+          client_request_id: REQ,
+          title: "Done",
+          occurred_on: "2026-08-01",
+          win_kind: "proud_moment",
+        }),
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+    expect(res.status).toBe(503);
+    expect(persistMock).not.toHaveBeenCalled();
   });
 });

@@ -31,4 +31,12 @@ describe("sms-inbound-coach — backup safety guard wire", () => {
     expect(fnSlice).toContain("!job.sent_at");
     expect(fnSlice).toContain("!job.outbound_message_sid");
   });
+
+  it("requires the current membership projection before an ordinary coaching send", () => {
+    const sendStart = src.indexOf("export async function commitAndSendInboundCoachReply");
+    const membership = src.indexOf("readClerkMembershipProjection", sendStart);
+    const twilio = src.indexOf("await sendSMSChunked", sendStart);
+    expect(membership).toBeGreaterThan(sendStart);
+    expect(twilio).toBeGreaterThan(membership);
+  });
 });

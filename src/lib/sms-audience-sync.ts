@@ -1,6 +1,7 @@
 import { supabaseServer } from "./supabase-server";
 import { getClerkPublicMetadata } from "./clerk-rest";
 import { hasUnresolvedAccountDeletionRequest } from "./account-deletion/deletion-guards";
+import { isSubscribedFromPublicMetadata } from "./onboarding-subscription-metadata";
 
 type SyncParams = {
   userId: string;
@@ -18,26 +19,27 @@ type SyncParams = {
   summittSubscribed?: boolean | null;
 };
 
-function isTruthySubscribed(raw: unknown): boolean {
-  return raw === true || raw === "true";
-}
-
+/**
+ * Explicit true/false is written as given.
+ * An omitted flag is read from Clerk with the shared entitlement rule.
+ * A failed read is omitted so a temporary Clerk failure does not stamp the replica false.
+ */
 async function resolveSummittSubscribedFlag(
   userId: string,
   summittSubscribed: boolean | null | undefined
-): Promise<boolean> {
+): Promise<boolean | undefined> {
   if (summittSubscribed === true || summittSubscribed === false) {
     return summittSubscribed;
   }
   try {
     const md = await getClerkPublicMetadata(userId);
-    return isTruthySubscribed(md?.summittSubscribed);
+    return isSubscribedFromPublicMetadata(md);
   } catch (e) {
     console.error(
       "[syncSmsAudience] could not read Clerk for summittSubscribed",
       e
     );
-    return false;
+    return undefined;
   }
 }
 
@@ -105,9 +107,11 @@ export async function syncSmsAudience(params: SyncParams): Promise<void> {
       summittSubscribed
     );
     const updatePayload: Record<string, unknown> = {
-      summitt_subscribed: resolvedSubscribed,
       sms_enabled: false,
     };
+    if (resolvedSubscribed !== undefined) {
+      updatePayload.summitt_subscribed = resolvedSubscribed;
+    }
     if (stoppedAt !== undefined) {
       applyStoppedAtToAudiencePayload(updatePayload, stoppedAt);
     }
@@ -135,14 +139,17 @@ export async function syncSmsAudience(params: SyncParams): Promise<void> {
   const resolvedPhone = await resolveAudiencePhoneNumber(userId, phoneNumber);
 
   if (!resolvedPhone) {
-    const updatePayload: Record<string, unknown> = {
-      summitt_subscribed: resolvedSubscribed,
-    };
+    const updatePayload: Record<string, unknown> = {};
+    if (resolvedSubscribed !== undefined) {
+      updatePayload.summitt_subscribed = resolvedSubscribed;
+    }
     if (smsEnabled != null) updatePayload.sms_enabled = smsEnabled;
     applyStoppedAtToAudiencePayload(updatePayload, stoppedAt);
     if (timezone != null) updatePayload.timezone = timezone;
     if (smsTimePreference != null)
       updatePayload.sms_time_preference = smsTimePreference;
+
+    if (Object.keys(updatePayload).length === 0) return;
 
     const { error } = await supabaseServer
       .from("sms_audience")
@@ -158,8 +165,10 @@ export async function syncSmsAudience(params: SyncParams): Promise<void> {
   const payload: Record<string, unknown> = {
     clerk_user_id: userId,
     phone_number: resolvedPhone,
-    summitt_subscribed: resolvedSubscribed,
   };
+  if (resolvedSubscribed !== undefined) {
+    payload.summitt_subscribed = resolvedSubscribed;
+  }
 
   if (smsEnabled != null) payload.sms_enabled = smsEnabled;
   applyStoppedAtToAudiencePayload(payload, stoppedAt);

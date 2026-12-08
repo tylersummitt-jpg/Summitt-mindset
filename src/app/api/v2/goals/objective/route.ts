@@ -1,5 +1,6 @@
 import { auth } from "@clerk/nextjs/server";
 import { NextResponse } from "next/server";
+import { readSessionMembershipEntitlement } from "@/lib/member-entitlement-gate";
 import { isUnsafeSmsGoalCandidateText } from "@/lib/sms-inbound-safety";
 import { applyGoalObjective } from "@/lib/v2-goal-objective";
 
@@ -16,6 +17,19 @@ export async function POST(req: Request) {
   const { userId } = await auth();
   if (!userId) {
     return NextResponse.json({ ok: false, error: "Please sign in again." }, { status: 401 });
+  }
+  const entitlement = await readSessionMembershipEntitlement(userId);
+  if (entitlement.status === "lookup_failed") {
+    return NextResponse.json(
+      { ok: false, error: "We couldn't confirm membership. Please try again." },
+      { status: 503 }
+    );
+  }
+  if (entitlement.status !== "entitled") {
+    return NextResponse.json(
+      { ok: false, error: "An active membership is required." },
+      { status: 403 }
+    );
   }
   const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
   if (!body) {

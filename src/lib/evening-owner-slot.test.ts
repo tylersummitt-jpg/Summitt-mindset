@@ -113,6 +113,18 @@ const query = vi.hoisted(() => {
   };
 });
 
+vi.mock("@/lib/clerk-rest", () => ({
+  getClerkUser: async (id: string) => ({
+    id,
+    public_metadata: { summittSubscribed: true, timezone: "America/New_York" },
+  }),
+  getClerkUserOrNull: async (id: string) => ({
+    id,
+    public_metadata: { summittSubscribed: true, timezone: "America/New_York" },
+  }),
+  listClerkUsersByIds: async () => [],
+}));
+
 vi.mock("@/lib/twilio", () => ({
   isTwilioReady: () => false,
   sendSMS: sendSms,

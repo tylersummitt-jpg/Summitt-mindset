@@ -51,7 +51,10 @@ describe("goal report intent", () => {
     coverageMock.mockReset();
     coverageMock.mockResolvedValue(new Set());
     authMock.mockResolvedValue({ userId: "user_1" });
-    currentUserMock.mockResolvedValue({ publicMetadata: { timezone: ZONE } });
+    currentUserMock.mockResolvedValue({
+      id: "user_1",
+      publicMetadata: { timezone: ZONE, summittSubscribed: true },
+    });
     readGoalMock.mockResolvedValue({
       ok: true,
       goal: { status: "active", behaviorStatement: "Walk the block", title: "Walk" },
@@ -324,5 +327,48 @@ describe("goal report intent", () => {
     );
     expect(unreadable.status).toBe(409);
     expect(recordMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("returns 401 before any report write when signed out", async () => {
+    authMock.mockResolvedValue({ userId: null });
+    const response = await POST(
+      request({
+        kind: "goal_win",
+        commitmentId: GOAL,
+        accomplishmentId: "55555555-5555-4555-8555-555555555555",
+      })
+    );
+    expect(response.status).toBe(401);
+    expect(recordMock).not.toHaveBeenCalled();
+  });
+
+  it("returns 403 and does not write when the member is unentitled", async () => {
+    currentUserMock.mockResolvedValue({
+      id: "user_1",
+      publicMetadata: { summittSubscribed: false, summittPlan: "paused" },
+    });
+    const response = await POST(
+      request({
+        kind: "goal_win",
+        commitmentId: GOAL,
+        accomplishmentId: "55555555-5555-4555-8555-555555555555",
+      })
+    );
+    expect(response.status).toBe(403);
+    expect(recordMock).not.toHaveBeenCalled();
+    expect(readGoalMock).not.toHaveBeenCalled();
+  });
+
+  it("returns 503 and does not write when membership cannot be confirmed", async () => {
+    currentUserMock.mockRejectedValue(new Error("clerk_down"));
+    const response = await POST(
+      request({
+        kind: "goal_win",
+        commitmentId: GOAL,
+        accomplishmentId: "55555555-5555-4555-8555-555555555555",
+      })
+    );
+    expect(response.status).toBe(503);
+    expect(recordMock).not.toHaveBeenCalled();
   });
 });

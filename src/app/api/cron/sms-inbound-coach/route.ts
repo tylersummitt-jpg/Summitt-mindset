@@ -7,6 +7,7 @@ import {
 import { recordReactiveAccountabilityQuestionIfAttributed } from "@/lib/v2-outbound-accountability-question";
 import { supabaseServer } from "@/lib/supabase-server";
 import { getClerkPublicMetadata } from "@/lib/clerk-rest";
+import { readClerkMembershipProjection } from "@/lib/member-entitlement-gate";
 import { checkInboundCoachSmsEligibility } from "@/lib/account-deletion/inbound-coach-send-eligibility";
 import {
   dispositionInboundCoachDeletionSendError,
@@ -11689,6 +11690,30 @@ export async function commitAndSendInboundCoachReply(
       messageSid: job.message_sid,
       status: "cancelled",
       lastError: eligibility.lastErrorCode,
+      nextRetry: farFutureIso(),
+    });
+    return;
+  }
+
+  const membership = await readClerkMembershipProjection(userId);
+  if (membership.status === "lookup_failed") {
+    await supabaseServer
+      .from("sms_inbound_coach_jobs")
+      .update({
+        status: "reply_ready",
+        next_retry_at: new Date(Date.now() + 60_000).toISOString(),
+        updated_at: new Date().toISOString(),
+        last_error: "membership_lookup_failed",
+      })
+      .eq("message_sid", job.message_sid)
+      .eq("status", "sending");
+    return;
+  }
+  if (membership.status !== "entitled") {
+    await markJobFinal({
+      messageSid: job.message_sid,
+      status: "cancelled",
+      lastError: "not_subscribed",
       nextRetry: farFutureIso(),
     });
     return;

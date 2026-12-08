@@ -32,8 +32,12 @@ vi.mock("@/lib/supabase-server", () => ({
   },
 }));
 
+const clerkMetaMock = vi.hoisted(() =>
+  vi.fn(async () => ({ summittSubscribed: true as unknown }))
+);
+
 vi.mock("@/lib/clerk-rest", () => ({
-  getClerkPublicMetadata: vi.fn(async () => ({ summittSubscribed: true })),
+  getClerkPublicMetadata: (...args: unknown[]) => clerkMetaMock(...args),
 }));
 
 vi.mock("server-only", () => ({}));
@@ -124,5 +128,30 @@ describe("syncSmsAudience START clears stopped_at", () => {
       summitt_subscribed: false,
     });
     expect(payload).not.toHaveProperty("stopped_at");
+  });
+
+  it("reads plan-only entitlement when the subscribed flag is omitted", async () => {
+    clerkMetaMock.mockResolvedValueOnce({ summittSubscribed: false, summittPlan: "monthly" });
+    await syncSmsAudience({
+      userId: "user_shelly",
+      phoneNumber: "+15551234567",
+      smsEnabled: true,
+      stoppedAt: null,
+    });
+    const [payload] = upsertMock.mock.calls[0]!;
+    expect(payload).toMatchObject({ summitt_subscribed: true, stopped_at: null });
+  });
+
+  it("does not stamp the replica false when Clerk cannot be read", async () => {
+    clerkMetaMock.mockRejectedValueOnce(new Error("clerk_down"));
+    await syncSmsAudience({
+      userId: "user_shelly",
+      phoneNumber: "+15551234567",
+      smsEnabled: true,
+      stoppedAt: null,
+    });
+    const [payload] = upsertMock.mock.calls[0]!;
+    expect(payload).toMatchObject({ sms_enabled: true, stopped_at: null });
+    expect(payload).not.toHaveProperty("summitt_subscribed");
   });
 });

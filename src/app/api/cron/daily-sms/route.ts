@@ -5,6 +5,7 @@
 import crypto from "crypto";
 import { NextResponse } from "next/server";
 import { getClerkUser } from "@/lib/clerk-rest";
+import { isSubscribedFromPublicMetadata } from "@/lib/onboarding-subscription-metadata";
 import { loadEnabledSubscribedSmsAudience, syncSmsAudience } from "@/lib/sms-audience-sync";
 import { supabaseServer } from "@/lib/supabase-server";
 import { getDateKeyInTimezone } from "@/lib/timezone";
@@ -770,7 +771,7 @@ async function mergeEligibleAudienceFromIdentities(
     }
 
     const md = user.public_metadata || {};
-    if (md.summittSubscribed !== true) continue;
+    if (!isSubscribedFromPublicMetadata(md)) continue;
     if (md.smsEnabled !== true) continue;
 
     await syncSmsAudience({

@@ -16,6 +16,7 @@ import {
   sanitizeModelOutput,
 } from "@/lib/ai-safety";
 import { persistAskPatAnswerWithRetries } from "@/lib/ask-pat/persist-ask-pat-answer";
+import { readSessionMembershipEntitlement } from "@/lib/member-entitlement-gate";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -129,6 +130,24 @@ export async function POST(req: NextRequest) {
         outcome: "401_unauthorized",
       });
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const entitlement = await readSessionMembershipEntitlement(userId);
+    if (entitlement.status !== "entitled") {
+      const lookupFailed = entitlement.status === "lookup_failed";
+      logAskPatTotal({
+        requestId,
+        duration_ms: Date.now() - requestStart,
+        outcome: lookupFailed ? "503_membership_unresolved" : "403_unentitled",
+      });
+      return NextResponse.json(
+        {
+          error: lookupFailed
+            ? "We couldn't confirm membership. Please try again."
+            : "An active membership is required.",
+        },
+        { status: lookupFailed ? 503 : 403 }
+      );
     }
 
     const body = await req.json().catch(() => ({}));

@@ -1,5 +1,6 @@
 import { auth, currentUser } from "@clerk/nextjs/server";
 import { NextResponse } from "next/server";
+import { readSessionMembershipEntitlement } from "@/lib/member-entitlement-gate";
 import { resolveUserTimezone } from "@/lib/timezone";
 import { readGoalForMember } from "@/lib/v2-goal-operations";
 import { parseManualWinKind, persistManualV2Win } from "@/lib/v2-win-manual-persist";
@@ -16,6 +17,19 @@ export async function POST(req: Request) {
     const { userId } = await auth();
     if (!userId) {
       return NextResponse.json({ ok: false, error: UI_SESSION }, { status: 401 });
+    }
+    const entitlement = await readSessionMembershipEntitlement(userId);
+    if (entitlement.status === "lookup_failed") {
+      return NextResponse.json(
+        { ok: false, error: "We couldn't confirm membership. Please try again." },
+        { status: 503 }
+      );
+    }
+    if (entitlement.status !== "entitled") {
+      return NextResponse.json(
+        { ok: false, error: "An active membership is required." },
+        { status: 403 }
+      );
     }
 
     const user = await currentUser();

@@ -8,7 +8,9 @@ const getActiveCommitmentMock = vi.hoisted(() =>
   vi.fn(async () => ({ id: "cmt_1" }))
 );
 const exactThreadMock = vi.hoisted(() => vi.fn());
-const clerkMetaMock = vi.hoisted(() => vi.fn(async () => ({ timezone: "America/New_York" })));
+const clerkMetaMock = vi.hoisted(() =>
+  vi.fn(async () => ({ timezone: "America/New_York", summittSubscribed: true }))
+);
 const rpcMock = vi.hoisted(() =>
   vi.fn(async (_name?: string, _args?: unknown) => ({ data: null, error: null }))
 );
@@ -147,6 +149,10 @@ vi.mock("@/lib/sms-recent-exact-thread-72h", async () => {
 
 vi.mock("@/lib/clerk-rest", () => ({
   getClerkPublicMetadata: (...args: unknown[]) => clerkMetaMock(...args),
+  getClerkUserOrNull: async () => ({
+    id: "user_brooke",
+    public_metadata: await clerkMetaMock(),
+  }),
 }));
 
 vi.mock("@/lib/supabase-server", () => ({
@@ -420,6 +426,29 @@ describe("admin manual Pat answers", () => {
     expect(db.jobs[0]?.reply_body).toBe("Keep this draft.");
     expect(db.jobs[0]?.sent_at).toBeNull();
     expect(sendSMSChunked).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not send a manual reply after membership has ended", async () => {
+    seedJob({ reply_body: "Yes." });
+    clerkMetaMock.mockResolvedValueOnce({ summittSubscribed: false, summittPlan: "paused" });
+    const result = await sendManualPatCoachReply("SMpark1");
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.status).toBe(409);
+    expect(sendSMSChunked).not.toHaveBeenCalled();
+    expect(db.jobs[0]?.status).toBe("cancelled");
+    expect(db.jobs[0]?.last_error).toBe("not_subscribed");
+    expect(db.jobs[0]?.reply_body).toBe("Yes.");
+  });
+
+  it("keeps a manual reply waiting when membership cannot be confirmed", async () => {
+    seedJob({ reply_body: "Yes." });
+    clerkMetaMock.mockRejectedValueOnce(new Error("clerk_down"));
+    const result = await sendManualPatCoachReply("SMpark1");
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.status).toBe(503);
+    expect(sendSMSChunked).not.toHaveBeenCalled();
+    expect(db.jobs[0]?.status).toBe("awaiting_manual_pat_answer");
+    expect(db.jobs[0]?.reply_body).toBe("Yes.");
   });
 
   it("20: sent job has strong Coach delivery evidence; awaiting draft does not", () => {

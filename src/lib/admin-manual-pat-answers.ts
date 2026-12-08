@@ -6,6 +6,7 @@ import {
   isAccountDeletionOutboundSmsError,
 } from "@/lib/account-deletion/deletion-guards";
 import { getClerkPublicMetadata } from "@/lib/clerk-rest";
+import { readClerkMembershipProjection } from "@/lib/member-entitlement-gate";
 import { supabaseServer } from "@/lib/supabase-server";
 import { buildRecentExactThread72h } from "@/lib/sms-recent-exact-thread-72h";
 import { isTwilioReady, sendSMSChunked } from "@/lib/twilio";
@@ -325,6 +326,20 @@ export async function sendManualPatCoachReply(messageSid: string): Promise<
   });
   if (!eligibility.ok) {
     await cancelJob(sid, eligibility.lastErrorCode);
+    return { ok: false, status: 409, error: SMS_NO_LONGER_ELIGIBLE_ERROR };
+  }
+
+  const membership = await readClerkMembershipProjection(userId);
+  if (membership.status === "lookup_failed") {
+    await revertSendingToAwaiting(sid);
+    return {
+      ok: false,
+      status: 503,
+      error: "Membership could not be confirmed. Please try again.",
+    };
+  }
+  if (membership.status !== "entitled") {
+    await cancelJob(sid, "not_subscribed");
     return { ok: false, status: 409, error: SMS_NO_LONGER_ELIGIBLE_ERROR };
   }
 

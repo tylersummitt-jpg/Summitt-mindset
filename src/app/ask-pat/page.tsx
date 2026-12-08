@@ -5,6 +5,7 @@ import { UsableScreenMarker } from "@/components/mobile-measurement-client";
 import { MemberSurfaceVisit } from "@/components/member-surface-visit";
 import { isNativeSummittMindsetAppRequest, detectSummittMindsetPlatformRequest } from "@/lib/native-app/is-native-summitt-mindset-app-request";
 import { signInPathForClient } from "@/lib/native-app/membership-paths";
+import { isSubscribedFromPublicMetadata } from "@/lib/onboarding-subscription-metadata";
 
 export default async function AskPatPage() {
   const user = await currentUser();
@@ -15,8 +16,7 @@ export default async function AskPatPage() {
     redirect(signInPathForClient(isNativeApp));
   }
 
-  const publicMetadata = user.publicMetadata as any;
-  const isSubscribed = publicMetadata?.summittSubscribed === true;
+  const isSubscribed = isSubscribedFromPublicMetadata(user.publicMetadata);
 
   return (
     <>

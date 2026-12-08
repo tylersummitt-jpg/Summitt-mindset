@@ -2,6 +2,17 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("server-only", () => ({}));
 
+vi.mock("@/lib/clerk-rest", () => ({
+  getClerkPublicMetadata: async () => {
+    if (controls.clerkThrows) throw new Error("clerk_down");
+    return controls.metadata;
+  },
+  getClerkUserOrNull: async () => {
+    if (controls.clerkThrows) throw new Error("clerk_down");
+    return { id: "user_reactive_a3", public_metadata: controls.metadata };
+  },
+}));
+
 const PROVIDER_AT = "2020-01-01T00:00:00.000Z";
 const CLERK = "user_reactive_a3";
 const TOKEN = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -40,6 +51,8 @@ const controls = vi.hoisted(() => ({
     acceptedAt?: string | null;
   },
   sendError: null as Error | null,
+  metadata: { summittSubscribed: true, smsEnabled: true } as Record<string, unknown>,
+  clerkThrows: false,
 }));
 
 function futureLease(): string {
@@ -194,6 +207,8 @@ describe("reactive acceptance finalization", () => {
     controls.questionError = null;
     controls.sendError = null;
     controls.lookup = { result: "accepted", messageStatus: "sent", acceptedAt: PROVIDER_AT };
+    controls.metadata = { summittSubscribed: true, smsEnabled: true };
+    controls.clerkThrows = false;
   });
 
   it("stamps the worker acceptance time only after this worker receives a SID", async () => {
@@ -357,5 +372,31 @@ describe("reactive acceptance finalization", () => {
     expect(controls.jobs[0]?.status).toBe("provider_uncertain");
     expect(controls.jobs[0]?.sent_at).toBeNull();
     expect(controls.questionCalls).toEqual([]);
+  });
+
+  it("does not send an ordinary reply when membership expires before delivery", async () => {
+    controls.metadata = { summittSubscribed: false };
+    controls.jobs.push(job());
+    await commitAndSendInboundCoachReply(job(), CLERK);
+    expect(controls.sends).toEqual([]);
+    expect(controls.jobs[0]?.status).toBe("cancelled");
+    expect(controls.jobs[0]?.last_error).toBe("not_subscribed");
+  });
+
+  it("retries a membership lookup failure without cancelling the reply", async () => {
+    controls.clerkThrows = true;
+    controls.jobs.push(job());
+    await commitAndSendInboundCoachReply(job(), CLERK);
+    expect(controls.sends).toEqual([]);
+    expect(controls.jobs[0]?.status).toBe("reply_ready");
+    expect(controls.jobs[0]?.last_error).toBe("membership_lookup_failed");
+  });
+
+  it("still sends when the member remains entitled at delivery", async () => {
+    controls.metadata = { summittSubscribed: false, summittPlan: "annual" };
+    controls.jobs.push(job());
+    await commitAndSendInboundCoachReply(job(), CLERK);
+    expect(controls.sends).toEqual(["Did you walk?"]);
+    expect(controls.jobs[0]?.status).toBe("sent");
   });
 });

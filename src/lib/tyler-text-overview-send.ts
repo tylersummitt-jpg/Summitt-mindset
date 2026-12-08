@@ -1,5 +1,6 @@
 import { evaluateOutboundSmsForAccountDeletion } from "@/lib/account-deletion/deletion-guards";
 import { getClerkUser, listClerkUsersByIds } from "@/lib/clerk-rest";
+import { readClerkMembershipProjection } from "@/lib/member-entitlement-gate";
 import type { DailySmsBuilt } from "@/lib/daily-sms-build";
 import { evaluateScheduledDeliveryGrace } from "@/lib/daily-sms-scheduling";
 import { hasAwaitingManualPatAnswer } from "@/lib/has-awaiting-manual-pat-answer";
@@ -1772,6 +1773,11 @@ async function prepareScheduledDailyDelivery(args: {
     .maybeSingle();
   if (audience.error || !audience.data) return { outcome: "unresolved", reason: "audience_unresolved" };
   if (audience.data.summitt_subscribed !== true) return { outcome: "blocked", reason: "membership_ineligible" };
+  const membership = await readClerkMembershipProjection(clerkUserId);
+  if (membership.status === "lookup_failed") {
+    return { outcome: "unresolved", reason: "membership_unresolved" };
+  }
+  if (membership.status !== "entitled") return { outcome: "blocked", reason: "membership_ineligible" };
 
   const prefs = await readV2UserSmsCommsPreferences(clerkUserId);
   if (!prefs.ok) return { outcome: "unresolved", reason: "preference_unresolved" };
@@ -1779,12 +1785,7 @@ async function prepareScheduledDailyDelivery(args: {
   let clerkTimezone: unknown = null;
   const explicitZone = row?.schedule_timezone?.trim() ?? "";
   if (!explicitZone) {
-    try {
-      const user = await getClerkUser(clerkUserId);
-      clerkTimezone = (user.public_metadata as { timezone?: unknown } | null)?.timezone ?? null;
-    } catch {
-      return { outcome: "unresolved", reason: "timezone_unresolved" };
-    }
+    clerkTimezone = membership.metadata.timezone ?? null;
   }
   const zone = resolveAccountSmsTimezone({
     scheduleTimezone: explicitZone || null,
