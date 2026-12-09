@@ -279,10 +279,10 @@ const FEATURES: FeatureSpec[] = [
   },
   {
     id: "initial_goal",
-    label: "Recorded goal created",
+    label: "Newer goal_created event",
     floor: null,
     source: "product",
-    note: "This is a goal-created event. Today's active-goal count is a separate current fact.",
+    note: "This is goal_created_active or goal_created_saved. It is not an activated event and it is not onboarding completion. The goal cycle uses this same event. Today's active-goal count is a separate current fact.",
   },
   {
     id: "goal_win",
@@ -980,8 +980,61 @@ function platformLines(input: DerivedRetentionInput): string[] {
   return [
     "Platform rows are events already loaded. Victory Room and Film Room count from October 28, 2026. Surface visits count from October 31, 2026. Same-day dedupe already happened. A member with no row is not listed as a platform. A play is not minutes watched.",
     `Monthly members with a recorded platform: iOS only ${groups.ios.length}, Android only ${groups.android.length}, web only ${groups.web.length}, two or more known platforms ${groups.several.length}, unknown platform only ${groups.unknown.length}. Median distinct UTC days among members with a row: ${medianText(dayValues)}. Distinct recorded member-days: web ${memberDays.web.size}, iOS ${memberDays.ios.size}, Android ${memberDays.android.size}. One member on one UTC day on one platform is one day. It is not a session and it is not a heartbeat.`,
-    `Day 60 among members still subscribed at day 30 who have a recorded platform: iOS only ${platformRate(groups.ios, input.nowMs)}. Android only ${platformRate(groups.android, input.nowMs)}. Web only ${platformRate(groups.web, input.nowMs)}. Two or more ${platformRate(groups.several, input.nowMs)}. This is not a comparison with members who have no recorded visit.`,
+    earlyPlatformSentence(input),
   ];
+}
+
+function earlyPlatformSentence(input: DerivedRetentionInput): string {
+  const groups = {
+    ios: [] as DerivedMembership[],
+    android: [] as DerivedMembership[],
+    web: [] as DerivedMembership[],
+    several: [] as DerivedMembership[],
+    unknown: [] as DerivedMembership[],
+  };
+  let noRecorded = 0;
+  let insufficient = 0;
+  let endedBefore = 0;
+  let notYet = 0;
+  let unknownEnd = 0;
+  for (const member of activityMembers(input)) {
+    if (!member.endKnown) {
+      unknownEnd += 1;
+      continue;
+    }
+    if (!subscribedAt(member, 30)) {
+      if (!member.open && member.endMs != null && member.endMs < member.startMs + 30 * DAY_MS) endedBefore += 1;
+      continue;
+    }
+    if (member.startMs < SURFACE_TRACKING_START_MS) {
+      insufficient += 1;
+      continue;
+    }
+    const outcome = outcomeAt(member, input.nowMs, 60);
+    if (outcome === "immature") {
+      notYet += 1;
+      continue;
+    }
+    if (outcome !== "retained" && outcome !== "ended" && outcome !== "rejoined") continue;
+    const seen = new Set<string>();
+    for (const row of input.platformRows) {
+      if (row.clerkUserId !== member.clerkUserId) continue;
+      const floor = row.signal === "surface" ? SURFACE_TRACKING_START_MS : V2_EVENT_TRACKING_START_MS;
+      if (row.atMs < floor || row.atMs < member.startMs || row.atMs >= member.startMs + 30 * DAY_MS) continue;
+      seen.add(row.platform);
+    }
+    if (seen.size === 0) {
+      noRecorded += 1;
+      continue;
+    }
+    const known = [...seen].filter((platform) => platform !== "unknown");
+    if (known.length >= 2) groups.several.push(member);
+    else if (known.length === 1 && known[0] === "ios") groups.ios.push(member);
+    else if (known.length === 1 && known[0] === "android") groups.android.push(member);
+    else if (known.length === 1 && known[0] === "web") groups.web.push(member);
+    else groups.unknown.push(member);
+  }
+  return `Day 60 platform comparison uses monthly members only. Annual members are not in these rates. The class uses platform events from paid start until day 30, and only when that window begins on or after October 31, 2026, the member was subscribed through day 30, and the day-60 outcome is mature. Victory Room and Film Room count from October 28, 2026. Surface visits count from October 31, 2026. An event on day 30 or later does not change the class. iOS only ${platformRate(groups.ios, input.nowMs)}. Android only ${platformRate(groups.android, input.nowMs)}. Web only ${platformRate(groups.web, input.nowMs)}. Two or more ${platformRate(groups.several, input.nowMs)}. Unknown platform only ${platformRate(groups.unknown, input.nowMs)}. No recorded platform event in that covered window: ${noRecorded}. That is not web-only. Insufficient platform coverage: ${insufficient}. A window that begins before October 31, 2026 is not classified. Not yet day 60: ${notYet}. Unknown end: ${unknownEnd}. Ended before day 30: ${endedBefore}. Removed or unreadable history is not in this comparison. This is not a comparison with members who have no recorded visit.`;
 }
 
 function preferenceTenureLines(input: DerivedRetentionInput, hits: HitIndex): string[] {
@@ -1241,6 +1294,7 @@ function acquisitionLines(input: DerivedRetentionInput, hits: HitIndex): string[
   const sourceByClerk = acquisitionMap(input);
   const lines = [
     "Source, campaign, content, and landing page use the first stored attribution row for a member. A higher rate is an observation. It is not an experiment result. Missing attribution stays Unknown. A failed attribution read is not labeled Unknown.",
+    "Conversion rates by source describe attempts with recorded attribution. Missing attribution may not be random, and attribution coverage may differ by trial outcome. Recorded conversions for one source are not proof that every attempt from that source converted.",
   ];
   lines.push(...groupedAcquisition(input, hits, sourceByClerk, "source", true));
   lines.push(...groupedAcquisition(input, hits, sourceByClerk, "campaign", true));

@@ -25,7 +25,9 @@ export const JOURNEY_PERIODS = [
 
 export const JOURNEY_SIGNALS = [
   { id: "onboarding", label: "Onboarding completion" },
-  { id: "initial_goal", label: "Recorded goal created" },
+  { id: "first_recorded_activation", label: "First recorded goal activation" },
+  { id: "new_active_goal", label: "New active goal creation" },
+  { id: "new_saved_goal", label: "New saved goal creation" },
   { id: "welcome_video", label: "Welcome video engagement" },
   { id: "coaching", label: "Accepted coaching text" },
   { id: "reply", label: "Non-compliance inbound message" },
@@ -42,6 +44,53 @@ export const JOURNEY_SIGNALS = [
 ] as const;
 
 const EARLY_COMPARISON_IDS = JOURNEY_SIGNALS.map((signal) => signal.id);
+
+/**
+ * Journey milestones from goal events already loaded.
+ * initial_goal stays goal_created_active and goal_created_saved so the goal cycle does not change.
+ * activated is a first-activation milestone only. It is not labeled as onboarding.
+ */
+export function goalEstablishmentHits(events: Array<{
+  clerkUserId: string;
+  atMs: number;
+  eventType: string;
+  commitmentId?: string | null;
+}>): Array<{ clerkUserId: string; atMs: number; signal: string; commitmentId: string | null }> {
+  const hits: Array<{ clerkUserId: string; atMs: number; signal: string; commitmentId: string | null }> = [];
+  const first = new Map<string, { atMs: number; commitmentId: string | null }>();
+  for (const event of events) {
+    if (!event.clerkUserId || !Number.isFinite(event.atMs)) continue;
+    const commitmentId = event.commitmentId ?? null;
+    if (event.eventType === "goal_created_active" || event.eventType === "goal_created_saved") {
+      hits.push({
+        clerkUserId: event.clerkUserId,
+        atMs: event.atMs,
+        signal: "initial_goal",
+        commitmentId,
+      });
+    }
+    if (event.eventType === "goal_created_active") {
+      hits.push({ clerkUserId: event.clerkUserId, atMs: event.atMs, signal: "new_active_goal", commitmentId });
+    } else if (event.eventType === "goal_created_saved") {
+      hits.push({ clerkUserId: event.clerkUserId, atMs: event.atMs, signal: "new_saved_goal", commitmentId });
+    }
+    if (event.eventType === "activated" || event.eventType === "goal_created_active") {
+      const current = first.get(event.clerkUserId);
+      if (!current || event.atMs < current.atMs) {
+        first.set(event.clerkUserId, { atMs: event.atMs, commitmentId });
+      }
+    }
+  }
+  for (const [clerkUserId, activation] of first) {
+    hits.push({
+      clerkUserId,
+      atMs: activation.atMs,
+      signal: "first_recorded_activation",
+      commitmentId: activation.commitmentId,
+    });
+  }
+  return hits;
+}
 
 export type JourneyPopulation = "monthly_paid" | "annual_paid" | "trial";
 
@@ -115,6 +164,7 @@ export function buildCustomerJourney(args: {
     "Each checkpoint lists its own eligible, immature, ended, converted, and unobservable counts. Those counts are not added across days.",
     "Trial rows are attempts, not people. An earlier attempt does not inherit a later payment. Paid rows use the first continuous paid period.",
     "Deleted, missing Clerk id, unread history, and a feature before it was instrumented are unobservable, not inactivity. Goal Wins and later Proud Moments are active rows. Onboarding Proud Moments are separate. Hidden wins are excluded.",
+    "Onboarding completion is the recorded intake time. It is not a goal event. First recorded goal activation is the earliest activated or goal_created_active event. It is not proof that event was onboarding. New active goal creation is goal_created_active. New saved goal creation is goal_created_saved. A created event without one of those is not counted. A goal event before this clock is not a new event in this period. Trial activation stays on the trial attempt. Active state already established at paid entry is in the simultaneous-goal lines, not as a new paid-period activation.",
     "These comparisons do not show that a feature caused someone to stay or to pay.",
   ];
   const withheld = new Set(args.withheldSignals ?? []);

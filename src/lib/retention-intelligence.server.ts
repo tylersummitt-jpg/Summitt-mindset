@@ -309,7 +309,9 @@ export async function loadRetentionIntelligence(
     }));
     const journeyWithheld = [
       ...(youreInVideo.status === "ready" ? [] : ["welcome_video"]),
-      ...(productFacts.status === "unavailable" ? ["initial_goal", "goal_completed"] : []),
+      ...(productFacts.status === "unavailable"
+        ? ["initial_goal", "first_recorded_activation", "new_active_goal", "new_saved_goal", "goal_completed"]
+        : []),
     ];
     const { journeyHits: productJourneyHits, preferenceClasses, goalTransitions, ...productFactFields } = productFacts;
     const feedbackCounts = await loadFeedbackCountFacts(deadlineMs);

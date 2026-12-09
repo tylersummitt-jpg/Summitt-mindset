@@ -4,6 +4,7 @@ import {
   MULTI_GOAL_INDEX_MIGRATION_MS,
   buildGoalCountTimelines,
   describeGoalCounts,
+  goalCountKind,
   replayGoalCount,
   type GoalCountEvent,
   type GoalCountMember,
@@ -357,6 +358,152 @@ describe("goal-count history", () => {
     expect(text).toContain("Reached three during the first 30 paid days: members 1.");
     expect(text).toContain("Still below three at day 30: members 1.");
     expect(text).toContain("already reached day 30");
+  });
+
+  it("reconstructs the clean recent two-goal history and leaves a non-paying person out", () => {
+    const activatedAt = Date.parse("2026-12-09T00:41:20.000Z");
+    const secondAt = Date.parse("2026-12-09T17:48:30.000Z");
+    expect(goalCountKind("created")).toBeNull();
+    expect(goalCountKind("goal_refined")).toBeNull();
+    expect(goalCountKind("activated")).toBe("activate");
+    expect(goalCountKind("goal_created_active")).toBe("activate");
+    expect(goalCountKind("goal_created_saved")).toBe("saved");
+    expect(goalCountKind("goal_reactivated")).toBe("reactivate");
+    expect(goalCountKind("goal_completed_by_member")).toBe("complete");
+    expect(goalCountKind("goal_soft_deleted")).toBe("delete");
+    expect(goalCountKind("goal_replaced")).toBe("replace");
+    expect(secondAt).toBeGreaterThanOrEqual(MULTI_GOAL_INDEX_MIGRATION_MS);
+    const timeline = replayGoalCount("clean", [
+      transition("clean", "first", activatedAt, "activate", "activated"),
+      transition("clean", "second", secondAt, "activate", "created-active"),
+    ]);
+    expect(timeline.status).toBe("known");
+    expect(timeline.samples.map((sample) => sample.count)).toEqual([1, 2]);
+    const report = describeGoalCounts({
+      nowMs: activatedAt + 10 * DAY,
+      monthly: [member("clean", { startMs: activatedAt })],
+      annual: [],
+      hits: [],
+      transitions: [
+        transition("clean", "first", activatedAt, "activate", "activated"),
+        transition("clean", "second", secondAt, "activate", "created-active"),
+        transition("unpaid", "first", activatedAt, "activate", "unpaid-a"),
+        transition("unpaid", "second", secondAt, "activate", "unpaid-b"),
+      ],
+    });
+    const text = report.behavior.join("\n");
+    expect(text).toContain("Reached two simultaneous 1.");
+    expect(text).toContain("1 goals 0.7 days");
+    expect(text).toContain("2 goals 9.3 days");
+    expect(text).toContain("not in these paid cohorts");
+  });
+
+  it("carries a valid trial activation into the paid window without treating it as a new paid creation", () => {
+    const paidStart = MULTI_GOAL_INDEX_MIGRATION_MS + 20 * DAY;
+    const report = describeGoalCounts({
+      nowMs: paidStart + 30 * DAY,
+      monthly: [member("entered", { startMs: paidStart })],
+      annual: [],
+      hits: [],
+      transitions: [
+        transition("entered", "a", paidStart - 2 * DAY, "activate", "trial"),
+        transition("entered", "b", paidStart - DAY, "activate", "second"),
+      ],
+    });
+    const text = report.behavior.join("\n");
+    expect(text).toContain("already known at paid start");
+    expect(text).toContain("Consistently two: members 1.");
+    expect(text).toContain("2 goals 30.0 days");
+  });
+
+  it("keeps later valid events out of a timeline that already stopped on a missing deactivation", () => {
+    const may = Date.parse("2026-05-25T12:00:00.000Z");
+    const august = Date.parse("2026-08-08T12:00:00.000Z");
+    const september = Date.parse("2026-09-16T12:00:00.000Z");
+    const october = Date.parse("2026-10-31T12:00:00.000Z");
+    const december = Date.parse("2026-12-07T18:00:00.000Z");
+    const timeline = replayGoalCount("older", [
+      transition("older", "a", may, "activate", "may"),
+      transition("older", "b", august, "activate", "aug"),
+      transition("older", "c", september, "activate", "sep"),
+      transition("older", "d", october, "activate", "oct"),
+      transition("older", "e", december, "activate", "dec-active"),
+      transition("older", "e", december + DAY, "pause", "pause"),
+      transition("older", "e", december + 2 * DAY, "reactivate", "resume"),
+      transition("older", "a", december + 3 * DAY, "replace", "out"),
+      { ...transition("older", "f", december + 3 * DAY, "replace", "in"), replacementRole: "incoming" },
+      transition("older", "e", december + 4 * DAY, "complete", "done"),
+      transition("older", "f", december + 5 * DAY, "delete", "deleted"),
+      transition("older", "g", december + 6 * DAY, "saved", "saved"),
+    ]);
+    expect(timeline.status).toBe("partial");
+    expect(timeline.maxCount).toBe(1);
+    expect(timeline.replacements).toBe(0);
+    expect(timeline.knownFromMs).toBe(may);
+    expect(timeline.knownUntilMs).toBe(august);
+    expect(timeline.samples).toEqual([{ atMs: may, count: 1 }]);
+    const report = describeGoalCounts({
+      nowMs: december + 30 * DAY,
+      monthly: [member("older", { startMs: may })],
+      annual: [],
+      hits: [],
+      transitions: [
+        transition("older", "a", may, "activate", "may"),
+        transition("older", "b", august, "activate", "aug"),
+      ],
+    });
+    const text = report.behavior.join("\n");
+    expect(text).toContain("Monthly timelines: known 0, partial 1, unknown 0.");
+    expect(text).toContain("Reached two simultaneous 0.");
+    expect(text).toContain("stops at the inconsistent event");
+    expect(text).toContain("Later events for that member are not reconstructed");
+    expect(text).toContain("not written backward");
+  });
+
+  it("applies production lifecycle names and a replacement role in either order", () => {
+    const base = START;
+    const timeline = replayGoalCount("life", [
+      transition("life", "a", base, "activate", "a"),
+      transition("life", "b", base + DAY, "activate", "b"),
+      transition("life", "b", base + 2 * DAY, "pause", "pause"),
+      transition("life", "b", base + 3 * DAY, "reactivate", "resume"),
+      transition("life", "a", base + 4 * DAY, "replace", "out"),
+      { ...transition("life", "c", base + 4 * DAY, "replace", "in"), replacementRole: "incoming" },
+      transition("life", "b", base + 5 * DAY, "complete", "done"),
+      transition("life", "c", base + 6 * DAY, "delete", "deleted"),
+      transition("life", "d", base + 7 * DAY, "saved", "saved"),
+    ]);
+    expect(timeline.status).toBe("known");
+    expect(timeline.maxCount).toBe(2);
+    expect(timeline.replacements).toBe(1);
+    expect(timeline.completions).toBe(1);
+    expect(timeline.distinctSaved).toBe(1);
+    expect(timeline.distinctActivated).toBe(3);
+    expect(timeline.samples.map((sample) => sample.count)).toEqual([1, 2, 1, 2, 1, 0]);
+    for (const incomingId of ["aaa", "zzz"]) {
+      const ordered = replayGoalCount("order", [
+        transition("order", "old", base, "activate", "start"),
+        { ...transition("order", "new", base + DAY, "replace", incomingId), replacementRole: "incoming" },
+        transition("order", "old", base + DAY, "replace", incomingId === "aaa" ? "zzz" : "aaa"),
+      ]);
+      expect(ordered.status).toBe("known");
+      expect(ordered.samples.map((sample) => sample.count)).toEqual([1]);
+      expect(ordered.replacements).toBe(1);
+    }
+  });
+
+  it("does not put an ineligible member's second goal into the paid comparison", () => {
+    const report = describeGoalCounts({
+      nowMs: NOW,
+      monthly: [member("hidden", { activityEligible: false })],
+      annual: [],
+      hits: [],
+      transitions: [
+        transition("hidden", "a", START, "activate", "a"),
+        transition("hidden", "b", START + DAY, "activate", "b"),
+      ],
+    });
+    expect(report.behavior.join("\n")).toContain("Reached two simultaneous 0.");
   });
 
   it("states when the read was not supplied or did not finish", () => {

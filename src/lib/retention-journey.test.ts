@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildCustomerJourney,
   formatCustomerJourney,
+  goalEstablishmentHits,
   type JourneyMember,
 } from "@/lib/retention-journey";
 
@@ -194,6 +195,45 @@ describe("customer journey clocks", () => {
     const feature = report.lines.find((line) => line.startsWith("Trial-start, Onboarding completion:"));
     expect(feature).toContain("2 members, 2 events");
     expect(text).toContain("1 events fell during more than one trial attempt");
+  });
+
+  it("separates onboarding completion from activation and the two goal-created events", () => {
+    const activatedAt = START - DAY;
+    const createdActiveAt = START + 2 * DAY;
+    const savedAt = START + 3 * DAY;
+    const hits = goalEstablishmentHits([
+      { clerkUserId: "user_paid", atMs: activatedAt, eventType: "created", commitmentId: "draft" },
+      { clerkUserId: "user_paid", atMs: activatedAt, eventType: "activated", commitmentId: "first" },
+      { clerkUserId: "user_paid", atMs: createdActiveAt, eventType: "goal_created_active", commitmentId: "second" },
+      { clerkUserId: "user_paid", atMs: savedAt, eventType: "goal_created_saved", commitmentId: "saved" },
+      { clerkUserId: "user_paid", atMs: savedAt, eventType: "goal_refined", commitmentId: "first" },
+      { clerkUserId: "user_paid", atMs: START + 4 * DAY, eventType: "activated", commitmentId: "later" },
+    ]);
+    expect(hits.filter((hit) => hit.signal === "first_recorded_activation")).toEqual([
+      { clerkUserId: "user_paid", atMs: activatedAt, signal: "first_recorded_activation", commitmentId: "first" },
+    ]);
+    expect(hits.filter((hit) => hit.signal === "new_active_goal")).toHaveLength(1);
+    expect(hits.filter((hit) => hit.signal === "new_saved_goal")).toHaveLength(1);
+    expect(hits.filter((hit) => hit.signal === "initial_goal")).toHaveLength(2);
+    expect(hits.some((hit) => hit.signal === "onboarding")).toBe(false);
+    const report = buildCustomerJourney({
+      nowMs: NOW,
+      members: [paid()],
+      hits,
+      sms: { accepted: null, delivered: null, failedOrUndelivered: null, nonComplianceInbound: null },
+      trialOmittedByCeiling: 0,
+    });
+    const text = report.lines.join("\n");
+    expect(text).toContain("Onboarding completion is the recorded intake time");
+    expect(text).toContain("not proof that event was onboarding");
+    expect(text).toContain("not as a new paid-period activation");
+    const first = report.lines.find((line) => line.startsWith("First recorded goal activation. Day 0 cumulative:"));
+    const created = report.lines.find((line) => line.startsWith("New active goal creation. Day 0 cumulative:"));
+    expect(first).toContain("0 of 1");
+    expect(created).toContain("0 of 1");
+    const createdLater = report.lines.find((line) => line.startsWith("New active goal creation. Day 7 cumulative:"));
+    expect(createdLater).toContain("1 of 1");
+    expect(text).not.toContain("Recorded goal created");
   });
 
   it("reports each checkpoint separately and withholds an old summed coverage line", () => {

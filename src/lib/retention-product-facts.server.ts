@@ -13,7 +13,7 @@ import {
   type RetentionProductFacts,
 } from "@/lib/retention-intelligence";
 import { goalCountKind, type GoalCountEvent } from "@/lib/retention-goal-count";
-import { JOURNEY_MEMORY_INDEX_FLOOR_MS } from "@/lib/retention-journey";
+import { goalEstablishmentHits, JOURNEY_MEMORY_INDEX_FLOOR_MS } from "@/lib/retention-journey";
 import { supabaseServer } from "@/lib/supabase-server";
 import { isSmsComplianceOnlyInbound } from "@/lib/v2-commitment-sms-thread-memory";
 
@@ -190,12 +190,6 @@ export async function loadRetentionProductFacts(args: {
     const commitmentId = text(row.commitment_id);
     if (
       Number.isFinite(occurredAt) &&
-      (eventType === "goal_created_active" || eventType === "goal_created_saved")
-    ) {
-      journeyHits.push({ clerkUserId: clerk, atMs: occurredAt, signal: "initial_goal", commitmentId });
-    }
-    if (
-      Number.isFinite(occurredAt) &&
       (eventType === "goal_completed_by_member" || eventType === "completed")
     ) {
       journeyHits.push({ clerkUserId: clerk, atMs: occurredAt, signal: "goal_completed", commitmentId });
@@ -233,6 +227,13 @@ export async function loadRetentionProductFacts(args: {
       goalsByMember.set(clerk, goalsForMember);
     }
   }
+  journeyHits.push(...goalEstablishmentHits(events.rows.flatMap((row) => {
+    const clerkUserId = text(row.clerk_user_id);
+    const eventType = text(row.event_type);
+    const atMs = Date.parse(text(row.occurred_at) ?? "");
+    if (!clerkUserId || !eventType || !Number.isFinite(atMs)) return [];
+    return [{ clerkUserId, atMs, eventType, commitmentId: text(row.commitment_id) }];
+  })));
   let several = 0;
   for (const goalsForMember of goalsByMember.values()) {
     if (goalsForMember.size > 1) several += 1;

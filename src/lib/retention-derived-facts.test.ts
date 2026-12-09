@@ -16,6 +16,7 @@ import {
 } from "@/lib/retention-intelligence";
 import { defaultWeeklySchedule } from "@/lib/sms-account-schedule";
 import { V2_EVENT_TRACKING_START_MS } from "@/lib/retention-activity-periods";
+import { SURFACE_TRACKING_START_MS } from "@/lib/mobile-measurement";
 
 const NOW = Date.parse("2027-02-01T00:00:00.000Z");
 const DAY = 86_400_000;
@@ -460,5 +461,88 @@ describe("report wiring", () => {
     const older = formatRetentionIntelligence({ ...report, derivedFacts: undefined }).join("\n");
     expect(older).toContain("Additional measured facts are not in this saved report. That is not zero.");
     expect(formatDerivedRetentionFacts(undefined).join("\n")).toContain("not in this saved report");
+  });
+});
+
+describe("platform day-60 window and attribution qualification", () => {
+  it("keeps a later platform event out of the first-30-day class", () => {
+    const start = Date.parse("2026-11-15T00:00:00.000Z");
+    const now = start + 120 * DAY;
+    const text = section(
+      "accomplishments",
+      base({
+        nowMs: now,
+        platformStatus: "ready",
+        monthly: [
+          member({ clerkUserId: "later", startMs: start }),
+          member({ clerkUserId: "during", startMs: start }),
+          member({ clerkUserId: "boundary", startMs: start }),
+          member({ clerkUserId: "none", startMs: start }),
+          member({ clerkUserId: "early", startMs: Date.parse("2026-10-01T00:00:00.000Z") }),
+          member({ clerkUserId: "young", startMs: now - 40 * DAY }),
+          member({
+            clerkUserId: "ended",
+            startMs: start,
+            open: false,
+            anyOpen: false,
+            endMs: start + 10 * DAY,
+          }),
+          member({ clerkUserId: "removed", startMs: start, activityEligible: false }),
+          member({
+            clerkUserId: "unknown-end",
+            startMs: start,
+            endKnown: false,
+            open: false,
+            anyUnknown: true,
+          }),
+        ],
+        annual: [member({ clerkUserId: "annual", startMs: start })],
+        platformRows: [
+          { clerkUserId: "later", atMs: start + 10 * DAY, signal: "film_play", platform: "web" },
+          { clerkUserId: "later", atMs: start + 100 * DAY, signal: "film_play", platform: "ios" },
+          { clerkUserId: "during", atMs: start + 10 * DAY, signal: "film_play", platform: "web" },
+          { clerkUserId: "during", atMs: start + 25 * DAY, signal: "victory_room", platform: "ios" },
+          { clerkUserId: "boundary", atMs: start + 10 * DAY, signal: "film_play", platform: "web" },
+          { clerkUserId: "boundary", atMs: start + 30 * DAY, signal: "film_play", platform: "ios" },
+          {
+            clerkUserId: "early",
+            atMs: Date.parse("2026-10-01T00:00:00.000Z") + 10 * DAY,
+            signal: "film_play",
+            platform: "web",
+          },
+          { clerkUserId: "removed", atMs: start + DAY, signal: "film_play", platform: "ios" },
+          { clerkUserId: "annual", atMs: start + DAY, signal: "film_play", platform: "android" },
+          { clerkUserId: "ended", atMs: start + DAY, signal: "film_play", platform: "web" },
+        ],
+      })
+    );
+    expect(start).toBeGreaterThanOrEqual(SURFACE_TRACKING_START_MS);
+    expect(text).toContain("two or more known platforms 3");
+    expect(text).toContain("web only 1,");
+    expect(text).toContain("Web only 2 reached day 30.");
+    expect(text).toContain("Two or more 1 reached day 30.");
+    expect(text).toContain("iOS only 0 reached day 30.");
+    expect(text).toContain("No recorded platform event in that covered window: 1.");
+    expect(text).toContain("That is not web-only.");
+    expect(text).toContain("Insufficient platform coverage: 1.");
+    expect(text).toContain("Not yet day 60: 1.");
+    expect(text).toContain("Unknown end: 1.");
+    expect(text).toContain("Ended before day 30: 1.");
+    expect(text).toContain("Annual members are not in these rates.");
+    expect(text).toContain("An event on day 30 or later does not change the class.");
+  });
+
+  it("says recorded source conversion is not every attempt from that source", () => {
+    const text = section(
+      "acquisition",
+      base({
+        trials: [{ clerkUserId: "meta", clockMs: Date.parse("2026-11-01T00:00:00.000Z"), outcome: "converted" }],
+        acquisition: [{ clerkUserId: "meta", source: "meta", campaign: null, content: null, landing: null }],
+      })
+    );
+    expect(text).toContain("meta: attempts 1. Converted 1.");
+    expect(text).toContain("Conversion rates by source describe attempts with recorded attribution.");
+    expect(text).toContain("attribution coverage may differ by trial outcome.");
+    expect(text).toContain("not proof that every attempt from that source converted.");
   });
 });
