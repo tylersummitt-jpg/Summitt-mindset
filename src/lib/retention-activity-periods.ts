@@ -176,24 +176,27 @@ export function formatMemberActivity(activity: MemberActivity): string[] {
   if (activity.periods.length === 0) {
     return [`${activity.population} activity over time: no finished or current period in this read.`];
   }
-  const lines = [`${activity.population.toUpperCase()} ACTIVITY OVER TIME`];
+  const lines = [
+    `${activity.population.toUpperCase()} ACTIVITY OVER TIME`,
+    "period | state | ended_during | signal | used/eligible | total | average | note",
+  ];
   for (const note of activity.notes) lines.push(note);
   for (const period of activity.periods) {
-    const state = period.status === "in_progress" ? "in progress" : "finished";
-    lines.push(
-      `${period.label}, ${state}. Members whose subscription ended during this period: ${period.endedDuring}.`
-    );
+    const state = period.status === "in_progress" ? "in_progress" : "finished";
+    let wrotePeriod = false;
     for (const cell of period.cells) {
       if (cell.status === "unavailable" && cell.eligible === 0 && !cell.warning) continue;
-      if (cell.status === "unavailable") {
-        lines.push(
-          `${period.label}, ${state}. ${cell.label}: Unavailable.${cell.warning ? ` ${cell.warning}` : ""}`
-        );
-      } else {
-        lines.push(
-          `${period.label}, ${state}. ${cell.label}: ${cell.used} of ${cell.eligible} members. Total ${cell.total}. Average ${cell.average}.${cell.warning ? ` ${cell.warning}` : ""}`
-        );
-      }
+      const ended = wrotePeriod ? "" : String(period.endedDuring);
+      const warning = cell.warning ? ` ${cell.warning}` : "";
+      lines.push(
+        cell.status === "unavailable"
+          ? `${period.label} | ${state} | ${ended} | ${cell.label} | unavailable | | |${warning}`
+          : `${period.label} | ${state} | ${ended} | ${cell.label} | ${cell.used}/${cell.eligible} | ${cell.total} | ${cell.average} |${warning}`
+      );
+      wrotePeriod = true;
+    }
+    if (!wrotePeriod) {
+      lines.push(`${period.label} | ${state} | ${period.endedDuring} | | | | |`);
     }
   }
   return lines;

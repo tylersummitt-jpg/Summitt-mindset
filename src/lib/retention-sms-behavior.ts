@@ -57,7 +57,7 @@ export function smsBehaviorFromRows(args: {
     for (const row of args.sends) {
       if (text(row.message_sid) == null) continue;
       const status = text(row.status);
-      if (status === "failed" || status === "undelivered") failedOrUndelivered += 1;
+      if (isDeliveryFailure(status)) failedOrUndelivered += 1;
       else {
         accepted += 1;
         if (status === "delivered") delivered += 1;
@@ -140,9 +140,12 @@ export function smsBehaviorFromRows(args: {
   };
 }
 
+function isDeliveryFailure(status: string | null): boolean {
+  return status === "failed" || status === "undelivered" || status === "send_failed";
+}
+
 function isAcceptedSend(row: Record<string, unknown>): boolean {
-  const status = text(row.status);
-  return text(row.message_sid) != null && status !== "failed" && status !== "undelivered";
+  return text(row.message_sid) != null && !isDeliveryFailure(text(row.status));
 }
 
 function text(value: unknown): string | null {

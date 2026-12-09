@@ -149,11 +149,13 @@ export async function loadOperatingSnapshot(args: {
 
   let retentionIntelligence: RetentionIntelligence = RETENTION_NOT_LOADED;
   let retentionCohortCalculatedAt: string | null = null;
+  let retentionCohortCalculatedAtIso: string | null = null;
   let retentionGenerationNote: string | null = null;
   try {
     const saved = await readSavedRetentionReport(args.now?.getTime());
     retentionIntelligence = saved.intelligence;
     retentionCohortCalculatedAt = saved.cohortCalculatedAt;
+    retentionCohortCalculatedAtIso = saved.cohortCalculatedAtIso;
     retentionGenerationNote = saved.generationNote;
   } catch (err) {
     console.warn("[operating] retention report read failed", {
@@ -235,6 +237,7 @@ export async function loadOperatingSnapshot(args: {
     landingExperiments,
     retentionIntelligence,
     retentionCohortCalculatedAt,
+    retentionCohortCalculatedAtIso,
     retentionGenerationNote,
     recoveryAutomation,
     personalVideos,

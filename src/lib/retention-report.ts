@@ -75,6 +75,144 @@ export function retentionReportHasPrivateContent(value: unknown): boolean {
   );
 }
 
+function reportInstantMs(value: string | null): number | null {
+  if (!value) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/** The page is showing the report from this generation, allowing a timestamp format difference. */
+export function displayedReportMatchesGeneration(
+  awaitingCalculatedAt: string | null,
+  displayedCalculatedAt: string | null
+): boolean {
+  if (!awaitingCalculatedAt) return true;
+  const awaiting = reportInstantMs(awaitingCalculatedAt);
+  const displayed = reportInstantMs(displayedCalculatedAt);
+  if (awaiting == null || displayed == null) return awaitingCalculatedAt === displayedCalculatedAt;
+  return displayed + 2000 >= awaiting;
+}
+
+/** Copy uses the snapshot on the page. It stays off until that snapshot is the report that just finished. */
+export function retentionCopyState(args: {
+  pending: boolean;
+  awaitingCalculatedAt: string | null;
+  displayedCalculatedAt: string | null;
+}): { canCopy: boolean; reason: string | null } {
+  if (args.pending) {
+    return {
+      canCopy: false,
+      reason: "Generation is still running. Copy stays off so the previous report is not copied as the new one.",
+    };
+  }
+  if (!displayedReportMatchesGeneration(args.awaitingCalculatedAt, args.displayedCalculatedAt)) {
+    return {
+      canCopy: false,
+      reason: "The new report is saved. Copy waits until this page shows that report.",
+    };
+  }
+  return { canCopy: true, reason: null };
+}
+
+/** How long to wait for the page to show a report that just saved, before offering a reload. */
+export const SAVED_REPORT_LOAD_TIMEOUT_MS = 15_000;
+
+export type RetentionReportControlPhase = "idle" | "generating" | "loading_saved" | "saved_not_on_page";
+
+export type RetentionReportControl = {
+  phase: RetentionReportControlPhase;
+  canGenerate: boolean;
+  canCopy: boolean;
+  canReloadSaved: boolean;
+  generateLabel: string;
+  message: string | null;
+};
+
+/**
+ * Generating a report and loading the saved snapshot are different waits.
+ * A newer timestamp already on the page, including one saved by another admin session, is authoritative.
+ * An older timestamp is never treated as the report that just finished.
+ */
+export function retentionReportControl(args: {
+  pending: boolean;
+  serverBusy: boolean;
+  awaitingCalculatedAt: string | null;
+  displayedCalculatedAt: string | null;
+  loadStartedAtMs: number | null;
+  nowMs: number;
+}): RetentionReportControl {
+  if (args.pending) {
+    return {
+      phase: "generating",
+      canGenerate: false,
+      canCopy: false,
+      canReloadSaved: false,
+      generateLabel: "Generating",
+      message:
+        "Generation is still running. Copy stays off so the previous report is not copied as the new one.",
+    };
+  }
+
+  if (
+    args.awaitingCalculatedAt &&
+    displayedReportMatchesGeneration(args.awaitingCalculatedAt, args.displayedCalculatedAt)
+  ) {
+    return {
+      phase: "idle",
+      canGenerate: !args.serverBusy,
+      canCopy: true,
+      canReloadSaved: false,
+      generateLabel: args.serverBusy ? "Generating" : "Generate Report",
+      message: null,
+    };
+  }
+
+  if (args.awaitingCalculatedAt) {
+    const started = args.loadStartedAtMs ?? args.nowMs;
+    const timedOut = args.nowMs - started >= SAVED_REPORT_LOAD_TIMEOUT_MS;
+    if (!timedOut) {
+      return {
+        phase: "loading_saved",
+        canGenerate: false,
+        canCopy: false,
+        canReloadSaved: false,
+        generateLabel: "Loading saved report",
+        message:
+          "The report was saved. This page is loading it. Copy stays off until that saved report is shown.",
+      };
+    }
+    return {
+      phase: "saved_not_on_page",
+      canGenerate: !args.serverBusy,
+      canCopy: false,
+      canReloadSaved: true,
+      generateLabel: args.serverBusy ? "Generating" : "Generate Report",
+      message:
+        "The report was saved, but this page has not updated. Reload the saved report. Copy stays off so the previous report is not copied as the new one.",
+    };
+  }
+
+  if (args.serverBusy) {
+    return {
+      phase: "generating",
+      canGenerate: false,
+      canCopy: true,
+      canReloadSaved: false,
+      generateLabel: "Generating",
+      message: null,
+    };
+  }
+
+  return {
+    phase: "idle",
+    canGenerate: true,
+    canCopy: true,
+    canReloadSaved: false,
+    generateLabel: "Generate Report",
+    message: null,
+  };
+}
+
 export function retentionReportError(message: string): string {
   const trimmed = message.replace(/\s+/g, " ").trim();
   return trimmed.slice(0, 240);
@@ -107,6 +245,7 @@ export function interpretRetentionReportRead(args: {
 }): {
   intelligence: RetentionIntelligence;
   cohortCalculatedAt: string | null;
+  cohortCalculatedAtIso: string | null;
   generationNote: string | null;
 } {
   if (args.error) {
@@ -115,6 +254,7 @@ export function interpretRetentionReportRead(args: {
         "The saved retention report could not be read. Do not treat that as zero."
       ),
       cohortCalculatedAt: null,
+      cohortCalculatedAtIso: null,
       generationNote: null,
     };
   }
@@ -122,6 +262,7 @@ export function interpretRetentionReportRead(args: {
     return {
       intelligence: RETENTION_NOT_LOADED,
       cohortCalculatedAt: null,
+      cohortCalculatedAtIso: null,
       generationNote: null,
     };
   }
@@ -138,6 +279,7 @@ export function interpretRetentionReportRead(args: {
           : "This deployment cannot read the saved retention report. Do not treat that as zero."
       ),
       cohortCalculatedAt: null,
+      cohortCalculatedAtIso: null,
       generationNote: obsolete
         ? "Generate the report again before using cohort numbers. The hidden report is not zero."
         : note,
@@ -151,6 +293,7 @@ export function interpretRetentionReportRead(args: {
         "This deployment cannot read the saved retention report. Do not treat that as zero."
       ),
       cohortCalculatedAt: null,
+      cohortCalculatedAtIso: null,
       generationNote: note,
     };
   }
@@ -158,6 +301,7 @@ export function interpretRetentionReportRead(args: {
   return {
     intelligence: stored ? withStoredSections(stored) : RETENTION_NOT_LOADED,
     cohortCalculatedAt: stored ? formatRetentionCohortTime(args.row.calculated_at) : null,
+    cohortCalculatedAtIso: stored ? args.row.calculated_at : null,
     generationNote: note,
   };
 }

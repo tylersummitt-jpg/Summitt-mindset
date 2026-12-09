@@ -100,9 +100,11 @@ describe("POST /api/admin/retention-report", () => {
     const saved = await POST();
     expect(saved.status).toBe(200);
     expect(loadMock).toHaveBeenCalledTimes(1);
-    expect(publishMock).toHaveBeenCalledWith(expect.any(String), ready);
+    expect(publishMock).toHaveBeenCalledWith(expect.any(String), ready, expect.any(Number));
     const savedBody = await saved.json();
-    expect(savedBody).toEqual({ ok: true });
+    expect(savedBody.ok).toBe(true);
+    expect(savedBody.calculatedAt).toEqual(expect.any(String));
+    expect(Number.isNaN(Date.parse(savedBody.calculatedAt))).toBe(false);
 
     publishMock.mockResolvedValue("lost");
     const lost = await POST();

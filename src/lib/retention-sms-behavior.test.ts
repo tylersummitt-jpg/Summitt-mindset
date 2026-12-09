@@ -109,4 +109,26 @@ describe("sms behavior facts", () => {
     expect(result.hits.filter((hit) => hit.signal === "reply")).toEqual([]);
     expect(result.hits.filter((hit) => hit.signal === "coaching")).toHaveLength(1);
   });
+
+  it("counts sent as accepted, delivered only when the status is delivered, and send_failed as a failure", () => {
+    const result = smsBehaviorFromRows({
+      sends: [
+        { message_sid: "SM1", status: "sent", clerk_user_id: "user_a", send_slot: "morning", created_at: SENT_AT },
+        { message_sid: "SM2", status: "accepted", clerk_user_id: "user_a", send_slot: "morning", created_at: SENT_AT },
+        { message_sid: "SM3", status: "delivered", clerk_user_id: "user_a", send_slot: "morning", created_at: SENT_AT },
+        { message_sid: "SM4", status: "send_failed", clerk_user_id: "user_a", send_slot: "morning", created_at: SENT_AT },
+        { message_sid: "SM5", status: "undelivered", clerk_user_id: "user_a", send_slot: "morning", created_at: SENT_AT },
+        { status: "send_failed", clerk_user_id: "user_a", send_slot: "morning", created_at: SENT_AT },
+      ],
+      inbound: [],
+      weekly: [],
+    });
+    expect(result.delivery).toEqual({
+      accepted: 3,
+      delivered: 1,
+      failedOrUndelivered: 2,
+      nonComplianceInbound: 0,
+    });
+    expect(result.hits.filter((hit) => hit.signal === "coaching")).toHaveLength(3);
+  });
 });

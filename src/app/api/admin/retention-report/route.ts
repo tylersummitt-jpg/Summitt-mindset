@@ -61,7 +61,8 @@ export async function POST() {
         await failRetentionReport(token, reason);
         return NextResponse.json({ ok: false, error: retentionReportError(reason) }, { status: 422 });
       }
-      const published = await publishRetentionReport(token, intel);
+      const calculatedAtMs = Date.now();
+      const published = await publishRetentionReport(token, intel, calculatedAtMs);
       if (published === "refused") {
         await failRetentionReport(token, "The report was not saved.");
         return NextResponse.json(
@@ -79,7 +80,10 @@ export async function POST() {
           { status: 409 }
         );
       }
-      return NextResponse.json({ ok: true });
+      return NextResponse.json({
+        ok: true,
+        calculatedAt: new Date(calculatedAtMs).toISOString(),
+      });
     } catch (err) {
       console.warn("[retention-report] generation failed", {
         reason: err instanceof Error ? err.name : "retention_report_failed",

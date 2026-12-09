@@ -136,7 +136,24 @@ describe("retention intelligence on the admin pages", () => {
     expect(retention.container.textContent).toContain(
       "Milestone retention is in the sections below. A quiet member is not an incident."
     );
-    expect(retention.container.textContent).toContain("Monthly D30");
+    const text = retention.container.textContent ?? "";
+    const headings = [
+      "1. Business health and current membership",
+      "2. Subscription retention and longevity",
+      "3. Customer journey and early activation",
+      "4. Feature engagement and customer accomplishments",
+      "5. Behaviors associated with later retention",
+      "6. Cancellation reasons and behavior before leaving",
+      "7. Acquisition observations",
+      "8. Technical diagnostics and measurement limitations",
+    ];
+    let cursor = -1;
+    for (const heading of headings) {
+      const at = text.indexOf(heading);
+      expect(at).toBeGreaterThan(cursor);
+      cursor = at;
+    }
+    expect(text).toContain("Monthly D30");
     expect(retention.container.textContent).toContain("Annual subscribers");
     expect(retention.container.textContent).toContain("Unclassified members");
     expect(retention.container.textContent).not.toContain("Subscriber stops — all time");

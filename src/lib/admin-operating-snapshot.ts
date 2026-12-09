@@ -197,6 +197,7 @@ export type OperatingSnapshot = {
   landingExperiments: ProudTestReport[];
   retentionIntelligence: RetentionIntelligence;
   retentionCohortCalculatedAt: string | null;
+  retentionCohortCalculatedAtIso: string | null;
   retentionGenerationNote: string | null;
   distributionIntelligence: DistributionIntelligence;
   personalVideos: PersonalVideoDistribution;
@@ -854,6 +855,7 @@ export function buildOperatingSnapshot(args: {
   landingExperiments?: ProudTestReport[];
   retentionIntelligence?: RetentionIntelligence;
   retentionCohortCalculatedAt?: string | null;
+  retentionCohortCalculatedAtIso?: string | null;
   retentionGenerationNote?: string | null;
   recoveryAutomation?: RecoveryAttention;
   personalVideos?: PersonalVideoDistribution;
@@ -874,6 +876,7 @@ export function buildOperatingSnapshot(args: {
   const landingExperiments = args.landingExperiments ?? [EMPTY_PROUD_TEST_REPORT];
   const retentionIntelligence = args.retentionIntelligence ?? RETENTION_NOT_LOADED;
   const retentionCohortCalculatedAt = args.retentionCohortCalculatedAt ?? null;
+  const retentionCohortCalculatedAtIso = args.retentionCohortCalculatedAtIso ?? null;
   const retentionGenerationNote = args.retentionGenerationNote ?? null;
   const distributionIntelligence = buildDistributionIntelligence({
     trackingReadable: !args.growth.snapshot.notes.sourceTrackingUnavailable,
@@ -967,6 +970,7 @@ export function buildOperatingSnapshot(args: {
     landingExperiments,
     retentionIntelligence,
     retentionCohortCalculatedAt,
+    retentionCohortCalculatedAtIso,
     retentionGenerationNote,
     distributionIntelligence,
     personalVideos:

@@ -41,17 +41,7 @@ export const JOURNEY_SIGNALS = [
   { id: "program_complete", label: "Program completion" },
 ] as const;
 
-const CUMULATIVE_IDS = [
-  "onboarding",
-  "initial_goal",
-  "welcome_video",
-  "coaching",
-  "coaching_reply",
-  "goal_win",
-  "proud_moment",
-] as const;
-
-const EARLY_COMPARISON_IDS = ["onboarding", "initial_goal", "welcome_video", "coaching"] as const;
+const EARLY_COMPARISON_IDS = JOURNEY_SIGNALS.map((signal) => signal.id);
 
 export type JourneyPopulation = "monthly_paid" | "annual_paid" | "trial";
 
@@ -121,18 +111,10 @@ export function buildCustomerJourney(args: {
   withheldSignals?: string[];
 }): CustomerJourney {
   const notes = [
-    "Day 0 is the first 24 hours from the clock. Day 1 is the next 24 hours. A cumulative day includes every event from the clock through the end of that day.",
-    "A period count is only the events inside that slice. Cumulative and period counts are not the same number.",
-    "The paid clock is the first confirmed paid invoice. Each Stripe trial subscription is its own attempt, clocked at that subscription's trial start. A person who pays is in that attempt and, once paid, in the paid cohort.",
-    "An earlier unsuccessful attempt does not inherit a later attempt's payment. Outcome counts are attempts. Unique people are counted separately.",
-    "Trial activity is only inside that attempt: from its trial start until its trial end or its own payment, whichever is earlier. Activity between attempts is not trial activity. An event that falls in two attempts is not assigned.",
-    "Unsuccessful trials stay in the trial cohort. Canceling before a checkpoint is an early ending, not inactivity. Paying before a checkpoint is conversion, not an early cancellation.",
-    "A deleted account, a missing Clerk id, and a product read that stopped are unobservable. They are not failures.",
-    "Victory Room and Film Room events exist from October 28, 2026. Lifetime-memory indexing on the current floor starts December 8, 2026 at 15:39:22 UTC. Members who paid before a date did not necessarily have that capability. These counts do not attribute a change to a release.",
-    "An accepted coaching text has a provider message id and is not failed or undelivered. Confirmed delivery is status delivered. Accepted is not delivery.",
-    "A non-compliance inbound message is not proof the member started the conversation. An attributed coaching reply is a reply matched to a morning or evening text.",
-    "Goal Wins and later Proud Moments here are active rows. An onboarding Proud Moment is separate. Hidden wins are not in these journey counts.",
-    "Recorded goal created uses goal_created_active and goal_created_saved events. It is not limited to the onboarding goal. Time before that event existed is unmeasured.",
+    "Day 0 is the first 24 hours. Day 1 is the next 24 hours. Cumulative includes every event from the clock through the end of that day. A period count is only that slice.",
+    "Each checkpoint lists its own eligible, immature, ended, converted, and unobservable counts. Those counts are not added across days.",
+    "Trial rows are attempts, not people. An earlier attempt does not inherit a later payment. Paid rows use the first continuous paid period.",
+    "Deleted, missing Clerk id, unread history, and a feature before it was instrumented are unobservable, not inactivity. Goal Wins and later Proud Moments are active rows. Onboarding Proud Moments are separate. Hidden wins are excluded.",
     "These comparisons do not show that a feature caused someone to stay or to pay.",
   ];
   const withheld = new Set(args.withheldSignals ?? []);
@@ -195,45 +177,46 @@ function populationLines(
       `${ambiguousEvents} events fell during more than one trial attempt. They are not assigned to an attempt.`
     );
   }
-  const checkpoints = population === "trial" ? JOURNEY_CHECKPOINTS : JOURNEY_CHECKPOINTS;
   for (const signal of JOURNEY_SIGNALS) {
-    if (population !== "trial" && !CUMULATIVE_IDS.includes(signal.id as (typeof CUMULATIVE_IDS)[number]) && signal.id !== "reply" && signal.id !== "goal_completed" && signal.id !== "victory_room_visited" && signal.id !== "film_room_played" && signal.id !== "ask_pat" && signal.id !== "program_start" && signal.id !== "program_complete" && signal.id !== "onboarding_proud") {
+    if (withheld.has(signal.id)) {
+      lines.push(`${signal.label}: Unavailable. This read did not finish. Missing rows are not zero.`);
       continue;
     }
-    if ((CUMULATIVE_IDS as readonly string[]).includes(signal.id) || population === "trial") {
-      if (population === "trial" && !(CUMULATIVE_IDS as readonly string[]).includes(signal.id)) continue;
-      if (withheld.has(signal.id)) {
-        lines.push(`${signal.label}: Unavailable. This read did not finish. Missing rows are not zero.`);
-        continue;
-      }
-      const cells = checkpoints.map((day) => checkpointCell(members, hitsByMember, signal.id, day, nowMs));
-      lines.push(
-        `${signal.label}, cumulative by day ${checkpoints.join("/")}: ${cells
-          .map((cell) => `${cell.reached} of ${cell.eligible}`)
-          .join(", ")}. ${coverageSentence(cells)}`
-      );
-    }
+    lines.push(...checkpointLines(signal.label, members, hitsByMember, signal.id, nowMs));
+    lines.push(periodLine(signal.label, members, hitsByMember, signal.id, nowMs));
   }
-  if (population !== "trial") {
-    for (const signal of JOURNEY_SIGNALS.filter((item) =>
-      (CUMULATIVE_IDS as readonly string[]).includes(item.id)
-    )) {
-      if (withheld.has(signal.id)) continue;
-      const cells = JOURNEY_PERIODS.map((period) =>
-        periodCell(members, hitsByMember, signal.id, period.startDay, period.endDayExclusive, nowMs)
-      );
-      lines.push(
-        `${signal.label}, during ${JOURNEY_PERIODS.map((period) => period.label).join(", ")}: ${cells
-          .map((cell) => `${cell.used} of ${cell.eligible}`)
-          .join(", ")}.`
-      );
-    }
-    lines.push(...featureLines(population, members, hitsByMember));
-  } else {
-    lines.push(...trialComparisonLines(members, hitsByMember, nowMs));
-    lines.push(...featureLines(population, members, hitsByMember));
-  }
+  if (population === "trial") lines.push(...trialComparisonLines(members, hitsByMember, nowMs));
+  lines.push(...featureLines(population, members, hitsByMember));
   return lines;
+}
+
+function checkpointLines(
+  label: string,
+  members: JourneyMember[],
+  hitsByMember: Map<string, JourneyHit[]>,
+  signal: string,
+  nowMs: number
+): string[] {
+  return JOURNEY_CHECKPOINTS.map((day) => {
+    const cell = checkpointCell(members, hitsByMember, signal, day, nowMs);
+    const small = cell.eligible > 0 && cell.eligible < SMALL_SAMPLE ? " Small sample." : "";
+    return `${label}. Day ${day} cumulative: ${cell.reached} of ${cell.eligible}. Immature ${cell.immature}. Ended before this checkpoint ${cell.endedBefore}, of whom ${cell.reachedThenEnded} had the event before ending. Converted before this checkpoint ${cell.convertedBefore}, of whom ${cell.reachedThenConverted} had the event before paying. That is not an early cancellation. Unobservable ${cell.unobservable}.${small}`;
+  });
+}
+
+function periodLine(
+  label: string,
+  members: JourneyMember[],
+  hitsByMember: Map<string, JourneyHit[]>,
+  signal: string,
+  nowMs: number
+): string {
+  const cells = JOURNEY_PERIODS.map((period) =>
+    periodCell(members, hitsByMember, signal, period.startDay, period.endDayExclusive, nowMs)
+  );
+  return `${label}, during ${JOURNEY_PERIODS.map((period) => period.label).join(", ")}: ${cells
+    .map((cell) => `${cell.used} of ${cell.eligible}`)
+    .join(", ")}. Period counts are not cumulative.`;
 }
 
 function trialOutcomeSentence(members: JourneyMember[]): string {
@@ -433,19 +416,10 @@ function signalTrackedFrom(signal: string): number | null {
   return null;
 }
 
-function coverageSentence(cells: Cell[]): string {
-  const immature = cells.reduce((sum, cell) => sum + cell.immature, 0);
-  const ended = cells.reduce((sum, cell) => sum + cell.endedBefore, 0);
-  const reachedThenEnded = cells.reduce((sum, cell) => sum + cell.reachedThenEnded, 0);
-  const converted = cells.reduce((sum, cell) => sum + cell.convertedBefore, 0);
-  const reachedThenConverted = cells.reduce((sum, cell) => sum + cell.reachedThenConverted, 0);
-  const unseen = cells.reduce((sum, cell) => sum + cell.unobservable, 0);
-  const small = cells.some((cell) => cell.eligible > 0 && cell.eligible < SMALL_SAMPLE);
-  const convertedClause =
-    converted > 0
-      ? ` Converted before the checkpoint ${converted}, of whom ${reachedThenConverted} had the event before paying. That is not an early cancellation.`
-      : "";
-  return `Immature ${immature}. Ended before the checkpoint ${ended}, of whom ${reachedThenEnded} had the event before ending. Unobservable ${unseen}.${convertedClause}${small ? " At least one checkpoint has fewer than 15 eligible members." : ""}`;
+export function journeyCoverageIsSummedAcrossCheckpoints(lines: readonly string[]): boolean {
+  return lines.some(
+    (line) => /before the checkpoint \d/.test(line) && !line.includes("this checkpoint")
+  );
 }
 
 function featureLines(
@@ -574,7 +548,7 @@ function eraLines(members: JourneyMember[]): string[] {
 
 function smsLine(sms: JourneySmsDelivery): string {
   const text = (value: number | null) => (value == null ? "Not available" : String(value));
-  return `Coaching texts in this read: accepted ${text(sms.accepted)}. Confirmed delivered ${text(sms.delivered)}. Failed or undelivered ${text(sms.failedOrUndelivered)}. Non-compliance inbound messages ${text(sms.nonComplianceInbound)}. Accepted is not confirmed delivery. A missing read is not zero.`;
+  return `Coaching texts in this read: accepted ${text(sms.accepted)}. Confirmed delivered ${text(sms.delivered)}. Failed or undelivered ${text(sms.failedOrUndelivered)}. Non-compliance inbound messages ${text(sms.nonComplianceInbound)}. Accepted means a provider message id and a status other than failed, undelivered, or send_failed. Confirmed delivered means the stored status is exactly delivered. The coaching send records sent when the provider accepts. It does not record a later delivered callback. Sent is not confirmed delivery. A missing read is not zero.`;
 }
 
 function populationLabel(population: JourneyPopulation): string {
@@ -585,5 +559,11 @@ function populationLabel(population: JourneyPopulation): string {
 
 export function formatCustomerJourney(journey: CustomerJourney | undefined): string[] {
   if (!journey || journey.status !== "ready") return customerJourneyNotInReport().lines;
+  if (journeyCoverageIsSummedAcrossCheckpoints(journey.lines)) {
+    return [
+      "CUSTOMER JOURNEY",
+      "This saved report added the same attempts across checkpoints. That sum is not a count of people or attempts. Generate the report again. It is not zero.",
+    ];
+  }
   return journey.lines;
 }

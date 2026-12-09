@@ -1754,7 +1754,7 @@ function formatStoredProductFacts(facts: RetentionProductFacts | undefined): str
     );
   } else {
     lines.push(
-      `Texting preferences among ${facts.preferenceOpenChains ?? "Not available"} open Stripe paid chains: paused ${facts.pausedPreferenceMembers ?? "Not available"}, saved weekday schedule ${facts.savedScheduleMembers ?? "Not available"}, stored empty schedule ${facts.defaultScheduleMembers ?? "Not available"}, no preference row ${facts.noPreferenceRowMembers}. A missing row uses the product default schedule. It is not a saved choice.`
+      `Texting preferences among ${facts.preferenceOpenChains ?? "Not available"} open Stripe paid chains: paused ${facts.pausedPreferenceMembers ?? "Not available"}, saved weekday schedule ${facts.savedScheduleMembers ?? "Not available"}, preference row with no saved weekday schedule ${facts.defaultScheduleMembers ?? "Not available"}, no preference row ${facts.noPreferenceRowMembers}. A null weekday schedule is the product default, not a saved choice and not a pause. A missing row uses that same default. Scheduling behavior is unchanged.`
     );
   }
   lines.push(

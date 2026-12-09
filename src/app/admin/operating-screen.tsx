@@ -2,7 +2,7 @@ import Link from "next/link";
 
 import { AuthRestoreRetentionSection } from "@/app/admin/auth-restore-section";
 import { CopyBusinessReportButton } from "@/app/admin/copy-business-report-button";
-import { GenerateRetentionReportButton } from "@/app/admin/generate-retention-report-button";
+import { RetentionReportActions } from "@/app/admin/generate-retention-report-button";
 import { EmailRepresentativePanel } from "@/app/admin/email-representative-panel";
 import { DistributionIntelligencePanel } from "@/app/admin/distribution-intelligence-panel";
 import type { PersonalVideoDistribution } from "@/lib/personal-videos/analytics";
@@ -32,6 +32,7 @@ import type { AuthRestoreAdminSummary } from "@/lib/auth-restore-diagnostic";
 import type { DeletionCommentView } from "@/lib/account-deletion/account-deletion-comment.server";
 import { NO_CONTROLLED_EXPERIMENTS } from "@/lib/admin-operating-snapshot";
 import type { MemberActivity } from "@/lib/retention-activity-periods";
+import { formatMobilePopulation } from "@/lib/mobile-measurement";
 import {
   achievementNotInReport,
   formatAchievementRetention,
@@ -1032,6 +1033,11 @@ function BehaviorRetentionBlock({ report }: { report: BehaviorRetention }) {
         <p key={note}>{note}</p>
       ))}
       {report.windows.length === 0 ? <p>No mature comparison in this read.</p> : null}
+      <details className="rounded border border-gray-200 bg-gray-50 px-3 py-2">
+        <summary className="cursor-pointer font-medium text-gray-900">
+          Landmark windows for {report.population}
+        </summary>
+        <div className="mt-2 space-y-2">
       {report.windows.map((window) => (
         <div key={`${report.population}-${window.windowLabel}`} className="space-y-1">
           <p className="font-medium text-gray-900">
@@ -1066,6 +1072,21 @@ function BehaviorRetentionBlock({ report }: { report: BehaviorRetention }) {
           ))}
         </div>
       ))}
+        </div>
+      </details>
+      {report.beforeLeaving && report.beforeLeaving.length > 0 ? (
+        <div className="space-y-1">
+          <p className="font-medium text-gray-900">The 14 days before a voluntary ending</p>
+          <p>
+            This compares the last 14 days before a member-requested ending with the latest 14
+            days of members still subscribed. The windows are the same length and not the same
+            membership age. A quiet stretch is not dissatisfaction and not a prediction.
+          </p>
+          {report.beforeLeaving.map((row) => (
+            <p key={row.signalLabel}>{row.sentence}</p>
+          ))}
+        </div>
+      ) : null}
       <p className="font-medium text-gray-900">Change across two finished periods of the same length</p>
       <p>Days 0–7 and Days 8–30 are different lengths, so they are not called a decline.</p>
       {report.disengagement.length === 0 ? <p>No comparable completed periods in this read.</p> : null}
@@ -1140,10 +1161,11 @@ function PreferenceCoverage({ facts }: { facts: RetentionProductFacts }) {
     <p>
       Texting preferences among {facts.preferenceOpenChains ?? "Not available"} open Stripe paid
       chains, one count each: paused {facts.pausedPreferenceMembers ?? "Not available"}, saved
-      weekday schedule {facts.savedScheduleMembers ?? "Not available"}, stored empty schedule{" "}
-      {facts.defaultScheduleMembers ?? "Not available"}, no preference row{" "}
-      {facts.noPreferenceRowMembers}. A missing row uses the product default schedule. It is not a
-      saved choice. These counts are not the schedule on the day someone canceled.
+      weekday schedule {facts.savedScheduleMembers ?? "Not available"}, preference row with no saved
+      weekday schedule {facts.defaultScheduleMembers ?? "Not available"}, no preference row{" "}
+      {facts.noPreferenceRowMembers}. A null weekday schedule is the product default, not a saved
+      choice and not a pause. A missing row uses that same default. These counts are not the
+      schedule on the day someone canceled.
     </p>
   );
 }
@@ -1312,11 +1334,15 @@ function RetentionBody({
   return (
     <>
       <div className="flex flex-wrap items-center gap-3">
-        {canGenerateReport ? <GenerateRetentionReportButton busy={generating} /> : null}
-        <CopyBusinessReportButton report={factsReport} label="Copy Complete Facts Report" />
-        <p className="text-sm text-gray-600">
-          Copies the retention facts already on this page. It does not calculate a second report.
-        </p>
+        {canGenerateReport ? (
+          <RetentionReportActions
+            busy={generating}
+            report={factsReport}
+            displayedCalculatedAt={snapshot.retentionCohortCalculatedAtIso}
+          />
+        ) : (
+          <CopyBusinessReportButton report={factsReport} label="Copy Complete Facts Report" />
+        )}
       </div>
       <p className="text-sm text-gray-900">
         Live membership facts were loaded at {snapshot.asOfLabel}. The date range{" "}
@@ -1331,6 +1357,7 @@ function RetentionBody({
         {snapshot.retentionGenerationNote ? ` ${snapshot.retentionGenerationNote}` : ""}
       </p>
       <p className="text-sm text-gray-600">{r.paymentHistoryNote}</p>
+      <h2 className="text-lg font-semibold text-gray-900">1. Business health and current membership</h2>
       <section className="grid gap-3 sm:grid-cols-2">
         <Metric
           label="Current paying members"
@@ -1539,6 +1566,7 @@ function RetentionBody({
           <p>{intel.withheld ?? intel.definition}</p>
         ) : (
           <>
+            <h2 className="text-lg font-semibold text-gray-900">2. Subscription retention and longevity</h2>
             <h3 className="font-medium text-gray-900">Monthly retention</h3>
             <p>
               This is Stripe subscription survival. A past-due or paused subscription can count
@@ -1564,18 +1592,6 @@ function RetentionBody({
                 </p>
               );
             })}
-
-            <MemberSuccessBlock facts={intel.productFacts} />
-            {formatCustomerJourney(intel.customerJourney).map((line, index) => (
-              <p key={`journey-${index}`}>{line}</p>
-            ))}
-            {intel.historyRemovedMembers != null && intel.historyRemovedMembers > 0 ? (
-              <p>
-                {intel.historyRemovedMembers} paid members completed account deletion. Their
-                missing product history is left out of the behavior comparisons. It is not
-                inactivity. Their names are not listed here.
-              </p>
-            ) : null}
 
             <h3 className="font-medium text-gray-900">Annual subscribers</h3>
             <p>
@@ -1612,58 +1628,44 @@ function RetentionBody({
               ))}
             </ul>
 
-            <h3 className="font-medium text-gray-900">Longest-lasting members</h3>
+            <h2 className="text-lg font-semibold text-gray-900">3. Customer journey and early activation</h2>
             <p>
-              Admin lookup only. Phone numbers and email addresses are not shown. This list is
-              not in the copied report.
+              Day 0, 1, 7, 14, 30, 90, and 120 are separate. A cumulative count runs from the clock
+              through the end of that day. A period count is only that slice. Trial rows are
+              attempts. Monthly and annual rows are the first continuous paid period. Counts are
+              not added across checkpoints.
             </p>
-            {intel.longestMembers.length === 0 ? (
-              <p>No verified paid tenure in this read.</p>
-            ) : (
-              <ul className="space-y-1">
-                {intel.longestMembers.map((member) => (
-                  <li key={`${member.clerkUserId}-${member.state}`}>
-                    {member.days} days, {member.state}, {member.plan}. {member.clerkUserId}
-                  </li>
+            <details className="rounded border border-gray-200 bg-gray-50 px-3 py-2">
+              <summary className="cursor-pointer font-medium text-gray-900">
+                Journey checkpoints, periods, and coverage
+              </summary>
+              <div className="mt-2 space-y-1">
+                {formatCustomerJourney(intel.customerJourney).map((line, index) => (
+                  <p key={`journey-${index}`}>{line}</p>
                 ))}
-              </ul>
-            )}
-            <p>
-              <Link href="/admin/customers" className="text-gray-800 underline">
-                Open Customers
-              </Link>
-            </p>
+              </div>
+            </details>
+            {intel.historyRemovedMembers != null && intel.historyRemovedMembers > 0 ? (
+              <p>
+                {intel.historyRemovedMembers} paid members completed account deletion. Their
+                missing product history is left out of the behavior comparisons. It is not
+                inactivity. Their names are not listed here.
+              </p>
+            ) : null}
 
-            <h3 className="font-medium text-gray-900">Why monthly memberships end</h3>
-            <p>
-              Member-requested {intel.memberRequested}. Payment failure {intel.paymentFailure}.
-              Other known {intel.otherKnown}. Unknown reason {intel.unknownReason}. End time
-              unknown {intel.endTimeUnknown}.
-            </p>
-            <p>{intel.churnNote}</p>
-            <p>
-              {intel.customerFeedbackCount > 0
-                ? `Stripe stored a feedback value on ${intel.customerFeedbackCount} ended memberships. Those words are not copied here.`
-                : "No customer-written cancellation reason is stored on these ended memberships."}
-            </p>
-            <h3 className="font-medium text-gray-900">Churn intelligence</h3>
-            {formatChurnSurveyLines(intel.churnSurvey).map((line) => (
-              <p key={line}>{line}</p>
-            ))}
-            <p>
-              Written deletion notes a member chose to keep are listed in Written deletion
-              feedback. Skipped notes are not stored. Those words are not copied into the facts
-              report.
-            </p>
-            <p>
-              <Link href="/admin/feedback" className="text-gray-800 underline">
-                Weekly Feedback
-              </Link>
-            </p>
-
+            <h2 className="text-lg font-semibold text-gray-900">4. Feature engagement and customer accomplishments</h2>
+            <MemberSuccessBlock facts={intel.productFacts} />
             <YoureInVideoBlock facts={intel.youreInVideo} />
 
-            <h3 className="font-medium text-gray-900">Monthly experiences and day-30 survival</h3>
+            <h2 className="text-lg font-semibold text-gray-900">5. Behaviors associated with later retention</h2>
+            <p>
+              The lines below are the earlier Day-30 comparison: any recorded hit in the first 7
+              paid days, among members whose day-30 outcome is retained, ended, or rejoined. The
+              behavior windows further down require the member to still be subscribed at the end
+              of the activity window, then look ahead 30 days. Those are different comparisons.
+              Neither shows that a feature caused someone to stay.
+            </p>
+            <h3 className="font-medium text-gray-900">Earlier Day-30 comparison</h3>
             <p>{intel.engagementNote}</p>
             {intel.engagementGaps.map((gap) => (
               <p key={gap}>{gap}</p>
@@ -1690,8 +1692,19 @@ function RetentionBody({
               </p>
             ))}
 
-            <MemberActivityBlock activity={intel.monthlyActivity} />
-            <MemberActivityBlock activity={intel.annualActivity} />
+            <details className="rounded border border-gray-200 bg-gray-50 px-3 py-2">
+              <summary className="cursor-pointer font-medium text-gray-900">
+                Activity during each membership period
+              </summary>
+              <div className="mt-2 space-y-3">
+                <MemberActivityBlock activity={intel.monthlyActivity} />
+                <MemberActivityBlock activity={intel.annualActivity} />
+              </div>
+            </details>
+            <p>
+              Landmark comparisons below use members who were still subscribed at the end of the
+              activity window. They are not the earlier Day-30 comparison.
+            </p>
             <BehaviorRetentionBlock report={intel.monthlyBehavior} />
             <BehaviorRetentionBlock report={intel.annualBehavior} />
             <h3 className="font-medium text-gray-900">Recorded wins in the first 30 paid days</h3>
@@ -1707,6 +1720,39 @@ function RetentionBody({
               report={intel.annualAchievement ?? achievementNotInReport("Annual")}
             />
 
+            <h2 className="text-lg font-semibold text-gray-900">6. Cancellation reasons and behavior before leaving</h2>
+            <h3 className="font-medium text-gray-900">Why monthly memberships end</h3>
+            <p>
+              Member-requested {intel.memberRequested}. Payment failure {intel.paymentFailure}.
+              Other known {intel.otherKnown}. Unknown reason {intel.unknownReason}. End time
+              unknown {intel.endTimeUnknown}.
+            </p>
+            <p>{intel.churnNote}</p>
+            <p>
+              {intel.customerFeedbackCount > 0
+                ? `Stripe stored a feedback value on ${intel.customerFeedbackCount} ended memberships. Those words are not copied here.`
+                : "No customer-written cancellation reason is stored on these ended memberships."}
+            </p>
+            <p>
+              The 14-day comparison before a voluntary ending is in section 5, under each
+              population. It is not proof of dissatisfaction.
+            </p>
+            <h3 className="font-medium text-gray-900">Churn intelligence</h3>
+            {formatChurnSurveyLines(intel.churnSurvey).map((line) => (
+              <p key={line}>{line}</p>
+            ))}
+            <p>
+              Written deletion notes a member chose to keep are listed in Written deletion
+              feedback. Skipped notes are not stored. Those words are not copied into the facts
+              report.
+            </p>
+            <p>
+              <Link href="/admin/feedback" className="text-gray-800 underline">
+                Weekly Feedback
+              </Link>
+            </p>
+
+            <h2 className="text-lg font-semibold text-gray-900">7. Acquisition observations</h2>
             <h3 className="font-medium text-gray-900">Where monthly members come from</h3>
             <p>Day 30, observational. Unknown stays visible. This is not an experiment result.</p>
             <RetentionGroupList
@@ -1743,6 +1789,60 @@ function RetentionBody({
                   : "Experiment exposure could not be joined."
               }
             />
+
+            <h2 className="text-lg font-semibold text-gray-900">8. Technical diagnostics and measurement limitations</h2>
+            <p>
+              App sign-in restoration is the section above this report. Written cancellation and
+              deletion words stay below and are not copied.
+            </p>
+            <details className="rounded border border-gray-200 bg-gray-50 px-3 py-2">
+              <summary className="cursor-pointer font-medium text-gray-900">
+                Longest-lasting members, admin lookup
+              </summary>
+              <div className="mt-2 space-y-1">
+                <p>Phone numbers and email addresses are not shown. This list is not in the copied report.</p>
+                {intel.longestMembers.length === 0 ? (
+                  <p>No verified paid tenure in this read.</p>
+                ) : (
+                  <ul className="space-y-1">
+                    {intel.longestMembers.map((member) => (
+                      <li key={`${member.clerkUserId}-${member.state}`}>
+                        {member.days} days, {member.state}, {member.plan}. {member.clerkUserId}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <p>
+                  <Link href="/admin/customers" className="text-gray-800 underline">
+                    Open Customers
+                  </Link>
+                </p>
+              </div>
+            </details>
+            <details className="rounded border border-gray-200 bg-gray-50 px-3 py-2">
+              <summary className="cursor-pointer font-medium text-gray-900">Mobile app facts</summary>
+              <div className="mt-2 space-y-1">
+                {formatMobilePopulation(intel.monthlyMobile).map((line, index) => (
+                  <p key={`month-mobile-${index}`}>{line}</p>
+                ))}
+                {formatMobilePopulation(intel.annualMobile).map((line, index) => (
+                  <p key={`year-mobile-${index}`}>{line}</p>
+                ))}
+              </div>
+            </details>
+            <details className="rounded border border-gray-200 bg-gray-50 px-3 py-2">
+              <summary className="cursor-pointer font-medium text-gray-900">
+                Measurement limitations
+              </summary>
+              <div className="mt-2 space-y-1">
+                {intel.limitations.map((line) => (
+                  <p key={line}>{line}</p>
+                ))}
+                {intel.engagementGaps.map((gap) => (
+                  <p key={gap}>{gap}</p>
+                ))}
+              </div>
+            </details>
           </>
         )}
         <p>{intel.appleNote}</p>

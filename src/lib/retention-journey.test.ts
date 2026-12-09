@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { buildCustomerJourney, type JourneyMember } from "@/lib/retention-journey";
+import {
+  buildCustomerJourney,
+  formatCustomerJourney,
+  type JourneyMember,
+} from "@/lib/retention-journey";
 
 const DAY = 86_400_000;
 const START = Date.parse("2026-11-01T00:00:00.000Z");
@@ -42,10 +46,10 @@ describe("customer journey clocks", () => {
       trialOmittedByCeiling: 0,
     });
     const text = report.lines.join("\n");
-    const cumulative = report.lines.find((line) => line.startsWith("Onboarding completion, cumulative"));
-    expect(cumulative).toBeDefined();
+    const cumulative = report.lines.filter((line) => line.startsWith("Onboarding completion. Day")).join(" ");
     expect(cumulative).toContain("1 of 1");
     expect(cumulative).toContain("had the event before ending");
+    expect(cumulative).not.toContain("before the checkpoint ");
     const during = report.lines.find((line) => line.startsWith("Onboarding completion, during"));
     expect(during).toBeDefined();
     expect(text).toContain("Confirmed delivered 1");
@@ -121,9 +125,9 @@ describe("customer journey clocks", () => {
     expect(comparison).toContain("then converted: 0 of 0");
     expect(comparison).toContain("Converted before 24 hours: 1");
     expect(comparison).toContain("Ended before 24 hours: 1");
-    const cumulative = report.lines.find((line) => line.startsWith("Onboarding completion, cumulative"));
+    const cumulative = report.lines.filter((line) => line.startsWith("Onboarding completion. Day")).join(" ");
     expect(cumulative).toContain("not an early cancellation");
-    expect(cumulative).not.toContain("Ended before the checkpoint 1");
+    expect(cumulative).not.toContain("before the checkpoint ");
   });
 
   it("keeps an earlier unsuccessful trial separate from a later conversion", () => {
@@ -190,5 +194,37 @@ describe("customer journey clocks", () => {
     const feature = report.lines.find((line) => line.startsWith("Trial-start, Onboarding completion:"));
     expect(feature).toContain("2 members, 2 events");
     expect(text).toContain("1 events fell during more than one trial attempt");
+  });
+
+  it("reports each checkpoint separately and withholds an old summed coverage line", () => {
+    const report = buildCustomerJourney({
+      nowMs: NOW,
+      members: [paid()],
+      hits: [],
+      sms: { accepted: 0, delivered: 0, failedOrUndelivered: 0, nonComplianceInbound: 0 },
+      trialOmittedByCeiling: 0,
+    });
+    const days = report.lines.filter((line) => line.startsWith("Onboarding completion. Day "));
+    expect(days).toHaveLength(7);
+    expect(days.map((line) => line.match(/Ended before this checkpoint (\d+)/)?.[1])).toEqual([
+      "0",
+      "0",
+      "0",
+      "0",
+      "0",
+      "0",
+      "0",
+    ]);
+    expect(report.lines.some((line) => line.startsWith("Ask Pat question. Day 30 "))).toBe(true);
+    const saved = formatCustomerJourney({
+      status: "ready",
+      notes: [],
+      lines: [
+        "CUSTOMER JOURNEY",
+        "Onboarding completion, cumulative by day 0/1/7: 1 of 1. Ended before the checkpoint 3. Converted before the checkpoint 4.",
+      ],
+    });
+    expect(saved.join(" ")).toContain("not a count of people");
+    expect(saved.join(" ")).not.toContain("Converted before the checkpoint 4");
   });
 });

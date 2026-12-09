@@ -25,7 +25,10 @@ import {
   interpretRetentionReportRead,
   publishOwnsRun,
   RETENTION_REPORT_CLAIM_STALE_MS,
+  retentionCopyState,
+  retentionReportControl,
   retentionReportHasPrivateContent,
+  SAVED_REPORT_LOAD_TIMEOUT_MS,
 } from "@/lib/retention-report";
 
 const NOW = Date.parse("2026-11-01T16:00:00.000Z");
@@ -137,6 +140,7 @@ describe("retention report publication", () => {
       ready.milestones.map((milestone) => milestone.label)
     );
     expect(saved.cohortCalculatedAt).toContain("2026");
+    expect(saved.cohortCalculatedAtIso).toBe("2026-11-01T15:00:00.000Z");
     expect(saved.generationNote).toBeNull();
 
     const { monthlyAchievement: _monthly, annualAchievement: _annual, ...previous } = ready;
@@ -241,6 +245,107 @@ describe("retention report publication", () => {
     expect(formatRetentionIntelligence(read.intelligence).join("\n")).not.toContain("50%");
   });
 
+  it("keeps copy on the snapshot that is actually displayed", () => {
+    const prior = "2026-12-01T15:00:00.000Z";
+    const next = "2026-12-09T15:00:00.000Z";
+    expect(
+      retentionCopyState({ pending: true, awaitingCalculatedAt: null, displayedCalculatedAt: prior }).canCopy
+    ).toBe(false);
+    expect(
+      retentionCopyState({ pending: false, awaitingCalculatedAt: next, displayedCalculatedAt: prior }).canCopy
+    ).toBe(false);
+    expect(
+      retentionCopyState({
+        pending: false,
+        awaitingCalculatedAt: next,
+        displayedCalculatedAt: "2026-12-09T15:00:00+00:00",
+      }).canCopy
+    ).toBe(true);
+    expect(
+      retentionCopyState({ pending: false, awaitingCalculatedAt: null, displayedCalculatedAt: prior }).canCopy
+    ).toBe(true);
+  });
+
+  it("loads a saved report, times out, and still refuses to copy the previous snapshot", () => {
+    const prior = "2026-12-01T15:00:00.000Z";
+    const saved = "2026-12-09T15:00:00.000Z";
+    const started = Date.parse("2026-12-09T15:00:01.000Z");
+    const base = {
+      serverBusy: false,
+      awaitingCalculatedAt: saved,
+      displayedCalculatedAt: prior,
+      loadStartedAtMs: started,
+    };
+
+    const generating = retentionReportControl({
+      ...base,
+      pending: true,
+      awaitingCalculatedAt: null,
+      loadStartedAtMs: null,
+      nowMs: started,
+    });
+    expect(generating.phase).toBe("generating");
+    expect(generating.canCopy).toBe(false);
+    expect(generating.canReloadSaved).toBe(false);
+
+    const loading = retentionReportControl({
+      ...base,
+      pending: false,
+      nowMs: started + SAVED_REPORT_LOAD_TIMEOUT_MS - 1,
+    });
+    expect(loading.phase).toBe("loading_saved");
+    expect(loading.generateLabel).toBe("Loading saved report");
+    expect(loading.canGenerate).toBe(false);
+    expect(loading.canCopy).toBe(false);
+    expect(loading.canReloadSaved).toBe(false);
+    expect(loading.message).toContain("was saved");
+    expect(loading.message).toContain("loading it");
+
+    const timedOut = retentionReportControl({
+      ...base,
+      pending: false,
+      nowMs: started + SAVED_REPORT_LOAD_TIMEOUT_MS,
+    });
+    expect(timedOut.phase).toBe("saved_not_on_page");
+    expect(timedOut.generateLabel).toBe("Generate Report");
+    expect(timedOut.canReloadSaved).toBe(true);
+    expect(timedOut.canCopy).toBe(false);
+    expect(timedOut.message).toContain("has not updated");
+    expect(timedOut.message).toContain("previous report is not copied");
+
+    const delayed = retentionReportControl({
+      ...base,
+      pending: false,
+      displayedCalculatedAt: saved,
+      nowMs: started + SAVED_REPORT_LOAD_TIMEOUT_MS + 5_000,
+    });
+    expect(delayed.phase).toBe("idle");
+    expect(delayed.canCopy).toBe(true);
+    expect(delayed.canReloadSaved).toBe(false);
+
+    const newerFromAnotherSession = retentionReportControl({
+      ...base,
+      pending: false,
+      displayedCalculatedAt: "2026-12-09T15:01:00.000Z",
+      nowMs: started + 1_000,
+    });
+    expect(newerFromAnotherSession.phase).toBe("idle");
+    expect(newerFromAnotherSession.canCopy).toBe(true);
+
+    const failed = retentionReportControl({
+      pending: false,
+      serverBusy: false,
+      awaitingCalculatedAt: null,
+      displayedCalculatedAt: prior,
+      loadStartedAtMs: null,
+      nowMs: started,
+    });
+    expect(failed.phase).toBe("idle");
+    expect(failed.canCopy).toBe(true);
+    expect(failed.canGenerate).toBe(true);
+    expect(failed.message).toBeNull();
+  });
+
   it("keeps the page path, ceilings, and migration inside the approved scope", () => {
     const root = process.cwd();
     const loader = readFileSync(join(root, "src/lib/retention-intelligence.server.ts"), "utf8");
@@ -281,7 +386,7 @@ describe("retention report publication", () => {
     expect(migration).toContain("retention_report");
     expect(vercel).not.toContain("retention-report");
     expect(screen).toContain('label="Copy Complete Facts Report"');
-    expect(screen).toContain("GenerateRetentionReportButton");
+    expect(screen).toContain("RetentionReportActions");
     expect(screen).toContain("<CopyBusinessReportButton report={snapshot.report} />");
   });
 });
