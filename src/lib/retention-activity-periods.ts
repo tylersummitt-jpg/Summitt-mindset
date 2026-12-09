@@ -48,8 +48,8 @@ export const ACTIVITY_SIGNALS: ActivitySignal[] = [
     unit: "days",
     trackedFromMs: V2_EVENT_TRACKING_START_MS,
   },
-  { id: "program_start", label: "Program starts", unit: "events", trackedFromMs: null },
-  { id: "program_complete", label: "Program completions", unit: "events", trackedFromMs: null },
+  { id: "program_start", label: "Mini-program starts", unit: "events", trackedFromMs: null },
+  { id: "program_complete", label: "Mini-program completions", unit: "events", trackedFromMs: null },
 ];
 
 export type ActivityCell = {

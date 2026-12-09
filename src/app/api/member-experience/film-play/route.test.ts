@@ -16,6 +16,25 @@ vi.mock("@clerk/nextjs/server", () => ({
 vi.mock("@/lib/supabase-server", () => ({
   supabaseServer: {
     from: (table: string) => fromMock(table),
+    rpc: (fn: string, args: Record<string, unknown>) => {
+      const promise = Promise.resolve().then(async () => {
+        if (fn !== "retention_record_member_event") {
+          return { data: null, error: { code: "PGRST202", message: "missing" } };
+        }
+        const result = await insertMock({
+          idempotency_key: args.p_idempotency_key,
+          clerk_user_id: args.p_clerk_user_id,
+          event_type: args.p_event_type,
+          source: args.p_source,
+          occurred_at: args.p_occurred_at,
+          payload_json: args.p_payload,
+        });
+        if (result?.error?.code === "23505") return { data: "duplicate", error: null };
+        if (result?.error) return { data: null, error: result.error };
+        return { data: "recorded", error: null };
+      });
+      return Object.assign(promise, { abortSignal() { return this; } });
+    },
   },
 }));
 

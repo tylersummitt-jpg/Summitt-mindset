@@ -1,6 +1,6 @@
 import "server-only";
 
-import { supabaseServer } from "@/lib/supabase-server";
+import { recordFencedMemberEvent } from "@/lib/retention-instrument-write";
 import { getDateKeyInTimezone, resolveUserTimezone } from "@/lib/timezone";
 import { isSubscribedFromPublicMetadata } from "@/lib/onboarding-subscription-metadata";
 import type { SummittMindsetPlatform } from "@/lib/native-app/platform";
@@ -13,12 +13,14 @@ export type MemberExperienceEventType =
   | "film_room_played"
   | "member_surface_visited";
 
+export type FilmProgressMilestone = "reached_75" | "ended";
+
 export type { MemberSurface };
 
 export type MemberExperiencePlatform = "web" | "ios" | "android";
 
 export type MemberExperienceWriteResult =
-  | { status: "recorded" | "duplicate" }
+  | { status: "recorded" | "duplicate" | "skipped" }
   | { status: "rejected" | "failed" };
 
 const LOCAL_DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -103,15 +105,16 @@ export async function recordMemberExperienceEvent(args: {
   }
 
   const filmId = args.filmId?.trim();
-  const occurredAt = now.toISOString();
   const payload =
     args.eventType === "film_room_played"
       ? { platform: args.platform, filmId }
       : args.eventType === "member_surface_visited"
         ? { platform: args.platform, surface: args.surface }
         : { platform: args.platform };
-  const { error } = await supabaseServer.from("v2_event").insert({
-    idempotency_key: memberExperienceIdempotencyKey({
+  return experienceWrite({
+    clerkUserId: args.clerkUserId,
+    eventType: args.eventType,
+    idempotencyKey: memberExperienceIdempotencyKey({
       eventType: args.eventType,
       clerkUserId: args.clerkUserId,
       localDay,
@@ -119,18 +122,54 @@ export async function recordMemberExperienceEvent(args: {
       platform: args.platform,
       surface: args.surface,
     }),
-    clerk_user_id: args.clerkUserId.trim(),
-    event_type: args.eventType,
-    source: MEMBER_EXPERIENCE_SOURCE,
-    occurred_at: occurredAt,
-    payload_json: payload,
+    occurredAt: now.toISOString(),
+    payload,
   });
+}
 
-  if (!error) return { status: "recorded" };
-  if (error.code === "23505") return { status: "duplicate" };
-  console.error("[member-experience] write failed", {
-    eventType: args.eventType,
-    code: error.code ?? "unknown",
+export async function recordFilmRoomProgress(args: {
+  clerkUserId: string;
+  metadata: unknown;
+  filmId: string;
+  platform: MemberExperiencePlatform;
+  milestone: FilmProgressMilestone;
+  now?: Date;
+}): Promise<MemberExperienceWriteResult> {
+  if (!validClerkId(args.clerkUserId) || !isSubscribedFromPublicMetadata(args.metadata)) {
+    return { status: "rejected" };
+  }
+  if (!validFilmId(args.filmId) || (args.milestone !== "reached_75" && args.milestone !== "ended")) {
+    return { status: "rejected" };
+  }
+  const now = args.now ?? new Date();
+  const timeZone =
+    args.metadata && typeof args.metadata === "object"
+      ? (args.metadata as { timezone?: unknown }).timezone
+      : undefined;
+  const localDay = memberExperienceLocalDay(timeZone, now);
+  if (!validLocalDay(localDay)) return { status: "rejected" };
+  const filmId = args.filmId.trim();
+  const member = encodeURIComponent(args.clerkUserId.trim());
+  return experienceWrite({
+    clerkUserId: args.clerkUserId,
+    eventType: "film_room_progress",
+    idempotencyKey: `film_room_progress:${member}:${localDay}:${encodeURIComponent(filmId)}:${args.milestone}`,
+    occurredAt: now.toISOString(),
+    payload: { platform: args.platform, filmId, milestone: args.milestone },
   });
-  return { status: "failed" };
+}
+
+async function experienceWrite(args: {
+  clerkUserId: string;
+  eventType: string;
+  idempotencyKey: string;
+  occurredAt: string;
+  payload: Record<string, unknown>;
+}): Promise<MemberExperienceWriteResult> {
+  const status = await recordFencedMemberEvent({
+    ...args,
+    source: MEMBER_EXPERIENCE_SOURCE,
+  });
+  if (status === "failed") return { status: "failed" };
+  return { status };
 }

@@ -1,0 +1,382 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  MULTI_GOAL_INDEX_MIGRATION_MS,
+  buildGoalCountTimelines,
+  describeGoalCounts,
+  replayGoalCount,
+  type GoalCountEvent,
+  type GoalCountMember,
+} from "@/lib/retention-goal-count";
+
+const DAY = 86_400_000;
+const START = MULTI_GOAL_INDEX_MIGRATION_MS + 10 * DAY;
+const NOW = START + 200 * DAY;
+
+function member(clerkUserId: string, overrides: Partial<GoalCountMember> = {}): GoalCountMember {
+  return {
+    clerkUserId,
+    startMs: START,
+    endMs: null,
+    endKnown: true,
+    open: true,
+    hasLater: false,
+    reason: null,
+    anyOpen: true,
+    anyUnknown: false,
+    activityEligible: true,
+    ...overrides,
+  };
+}
+
+function transition(
+  clerkUserId: string,
+  commitmentId: string | null,
+  atMs: number,
+  kind: GoalCountEvent["kind"],
+  eventId = `${clerkUserId}:${kind}:${atMs}:${commitmentId ?? "none"}`
+): GoalCountEvent {
+  return { clerkUserId, commitmentId, atMs, kind, eventId };
+}
+
+describe("goal-count history", () => {
+  it("keeps an atomic replacement at one active goal", () => {
+    const timeline = replayGoalCount("user", [
+      transition("user", "goal-a", START, "activate", "a"),
+      transition("user", "goal-a", START + DAY, "replace", "out"),
+      transition("user", "goal-b", START + DAY, "replace", "in"),
+    ]);
+    expect(timeline.status).toBe("known");
+    expect(timeline.samples.map((sample) => sample.count)).toEqual([1]);
+    expect(timeline.replacements).toBe(1);
+    expect(timeline.countChanges).toBe(0);
+    expect(timeline.samples.some((sample) => sample.count === 0)).toBe(false);
+  });
+
+  it("does not turn a missing activation into zero active goals", () => {
+    const timeline = replayGoalCount("user", [transition("user", "goal-a", START, "pause")]);
+    expect(timeline.status).toBe("unknown");
+    expect(timeline.samples).toEqual([]);
+    expect(timeline.reason).toContain("not zero");
+  });
+
+  it("stops a second active goal before the one-active index was dropped", () => {
+    const timeline = replayGoalCount("user", [
+      transition("user", "goal-a", MULTI_GOAL_INDEX_MIGRATION_MS - 5 * DAY, "activate", "a"),
+      transition("user", "goal-b", MULTI_GOAL_INDEX_MIGRATION_MS - DAY, "activate", "b"),
+    ]);
+    expect(timeline.status).toBe("partial");
+    expect(timeline.maxCount).toBe(1);
+    expect(timeline.reason).toContain("one-active");
+  });
+
+  it("pauses, resumes, completes, and activates the next goal", () => {
+    const timeline = replayGoalCount("user", [
+      transition("user", "goal-a", START, "activate", "a"),
+      transition("user", "goal-a", START + DAY, "pause", "p"),
+      transition("user", "goal-a", START + 2 * DAY, "reactivate", "r"),
+      transition("user", "goal-a", START + 3 * DAY, "complete", "c"),
+      transition("user", "goal-b", START + 4 * DAY, "activate", "b"),
+    ]);
+    expect(timeline.samples.map((sample) => sample.count)).toEqual([1, 0, 1, 0, 1]);
+    expect(timeline.reactivations).toBe(1);
+    expect(timeline.completions).toBe(1);
+    expect(timeline.distinctActivated).toBe(2);
+  });
+
+  it("does not let a saved goal or a resume without history start the count", () => {
+    expect(replayGoalCount("saved", [transition("saved", "goal-a", START, "saved")]).status).toBe("unknown");
+    expect(replayGoalCount("resume", [transition("resume", "goal-a", START, "reactivate")]).status).toBe("unknown");
+    expect(replayGoalCount("blank", [transition("blank", null, START, "activate")]).status).toBe("unknown");
+  });
+
+  it("reports comparable windows without using later goal changes or missing history", () => {
+    const one = "user-one";
+    const transitions = [
+      transition(one, "a", START, "activate"),
+      transition(one, "a", START + 20 * DAY, "replace", "out"),
+      transition(one, "b", START + 20 * DAY, "replace", "in"),
+      transition(one, "c", START + 40 * DAY, "activate", "later"),
+      transition("user-two", "a", START - DAY, "activate", "two-a"),
+      transition("user-two", "b", START - DAY, "activate", "two-b"),
+      transition("user-three", "a", START - DAY, "activate", "three-a"),
+      transition("user-three", "b", START - DAY, "activate", "three-b"),
+      transition("user-three", "c", START - DAY, "activate", "three-c"),
+      transition("user-zero", "a", START - 2 * DAY, "activate", "zero-a"),
+      transition("user-zero", "a", START - DAY, "pause", "zero-p"),
+      transition("user-change", "a", START, "activate", "change-a"),
+      transition("user-change", "b", START + 10 * DAY, "activate", "change-b"),
+      transition("user-frequent", "a", START, "activate", "freq-a"),
+      transition("user-frequent", "a", START + 2 * DAY, "pause", "freq-p1"),
+      transition("user-frequent", "a", START + 4 * DAY, "reactivate", "freq-r1"),
+      transition("user-frequent", "a", START + 6 * DAY, "pause", "freq-p2"),
+      transition("user-frequent", "a", START + 8 * DAY, "reactivate", "freq-r2"),
+      transition("user-cycle", "a", START, "activate", "cycle-a"),
+      transition("user-cycle", "a", START + 15 * DAY, "complete", "cycle-c"),
+      transition("user-cycle", "b", START + 20 * DAY, "activate", "cycle-b"),
+      transition("user-late", "a", START + 5 * DAY, "activate", "late"),
+      transition("user-missing", "a", START, "pause", "missing"),
+      transition("user-early", "a", START, "activate", "early"),
+      transition("user-old", "a", MULTI_GOAL_INDEX_MIGRATION_MS - 40 * DAY, "activate", "old"),
+      transition("user-removed", "a", START - DAY, "activate", "removed-a"),
+      transition("user-removed", "b", START - DAY, "activate", "removed-b"),
+    ];
+    const report = describeGoalCounts({
+      nowMs: NOW,
+      monthly: [
+        member(one),
+        member("user-two"),
+        member("user-three"),
+        member("user-zero"),
+        member("user-change"),
+        member("user-frequent"),
+        member("user-cycle"),
+        member("user-late"),
+        member("user-missing"),
+        member("user-early", { open: false, endMs: START + 10 * DAY, reason: "cancellation_requested", anyOpen: false }),
+        member("user-old", { startMs: MULTI_GOAL_INDEX_MIGRATION_MS - 40 * DAY }),
+        member("user-removed", { activityEligible: false }),
+      ],
+      annual: [],
+      hits: [
+        { clerkUserId: one, atMs: START + DAY, signal: "goal_win", commitmentId: "a" },
+        { clerkUserId: one, atMs: START + 2 * DAY, signal: "goal_win", commitmentId: "a" },
+        { clerkUserId: one, atMs: START + 3 * DAY, signal: "goal_win", commitmentId: "a" },
+        { clerkUserId: one, atMs: START + 4 * DAY, signal: "goal_win", commitmentId: "a" },
+        { clerkUserId: one, atMs: START + 35 * DAY, signal: "goal_win", commitmentId: "a" },
+        { clerkUserId: one, atMs: START + 45 * DAY, signal: "goal_win", commitmentId: "c" },
+        { clerkUserId: one, atMs: START + DAY, signal: "accountability_yes", commitmentId: "a" },
+        { clerkUserId: "user-zero", atMs: START + DAY, signal: "accountability_yes", commitmentId: "a" },
+        { clerkUserId: "user-two", atMs: START + DAY, signal: "goal_win", commitmentId: "a" },
+        { clerkUserId: "user-two", atMs: START + 2 * DAY, signal: "goal_win", commitmentId: "b" },
+      ],
+      transitions,
+    });
+    const text = report.behavior.join("\n");
+    expect(text).toContain("Monthly timelines: known 10, partial 0, unknown 1.");
+    expect(text).toContain("Unknown is not zero active goals.");
+    expect(text).toContain("Consistently one: members 1. Wins/member-week 0.93. Wins/active-goal-week 0.93.");
+    expect(text).toContain("Consistently two: members 1.");
+    expect(text).toContain("Consistently three: members 1.");
+    expect(text).toContain("First 7 paid days versus later D30");
+    expect(text).toContain("Consistently three: members 1. D30");
+    expect(text).toContain("Consistently zero: members 1.");
+    expect(text).toContain("Frequently changing: members 1.");
+    expect(text).toContain("Changed count: members 2.");
+    expect(text).toContain("Started before multiple goals could be stored: monthly 1.");
+    expect(text).toContain("Ended before day 30: monthly 1.");
+    expect(text).toContain("First 30 days not fully known: monthly 2.");
+    expect(text).toContain("D60 retained 1 of 1 mature.");
+    expect(text).toContain("1 to 2: observations 2, members 2. Usable 14-day windows 1. Mean Goal Wins before 1.00, after 1.00.");
+    expect(text).toContain("days 8–14: members 1.");
+    expect(text).toContain("Still one at day 30: members 1.");
+    expect(text).toContain("That is not a prerequisite.");
+    expect(text).toContain("A yes is not a Goal Win.");
+    expect(text).toContain("wins on two or more goals: 2 of 4");
+    expect(text).toContain("Completed a goal and later raised the active count: 1.");
+    expect(text).toContain("A count of wins is not a completed goal.");
+    expect(text).toContain("Silence is not a miss.");
+    expect(report.limit).toContain("Daily and non-daily goals are not separated.");
+    expect(report.limit).toContain("20,000-row cap is unchanged.");
+    expect(text).not.toContain("did not use");
+
+    const timelines = buildGoalCountTimelines(transitions);
+    expect(timelines.get("user-removed")?.maxCount).toBe(2);
+    expect(text).not.toContain("Consistently two: members 2.");
+  });
+
+  it("keeps an ended member out of the mature retention denominator", () => {
+    const report = describeGoalCounts({
+      nowMs: NOW,
+      monthly: [
+        member("gone", {
+          open: false,
+          endMs: START + 10 * DAY,
+          reason: "cancellation_requested",
+          anyOpen: false,
+        }),
+      ],
+      annual: [],
+      hits: [{ clerkUserId: "gone", atMs: START + DAY, signal: "goal_win" }],
+      transitions: [transition("gone", "a", START, "activate")],
+    });
+    const text = report.behavior.join("\n");
+    expect(text).toContain("Ended before day 30: monthly 1.");
+    expect(text).toContain("Consistently one: members 0.");
+    expect(text).toContain("They are not in the rows above and are not counted as zero wins.");
+  });
+
+  it("does not give a pre-boundary member a multi-goal retention row", () => {
+    const report = describeGoalCounts({
+      nowMs: NOW,
+      monthly: [member("old", { startMs: MULTI_GOAL_INDEX_MIGRATION_MS - 20 * DAY })],
+      annual: [],
+      hits: [],
+      transitions: [transition("old", "a", MULTI_GOAL_INDEX_MIGRATION_MS - 20 * DAY, "activate")],
+    });
+    const text = report.behavior.join("\n");
+    expect(text).toContain("Started before multiple goals could be stored: monthly 1.");
+    expect(text).toContain("Consistently one: members 0.");
+  });
+
+  it("reports a known final 14 days before voluntary cancellation without a score", () => {
+    const report = describeGoalCounts({
+      nowMs: NOW,
+      monthly: [
+        member("left", {
+          open: false,
+          endMs: START + 40 * DAY,
+          reason: "cancellation_requested",
+          anyOpen: false,
+        }),
+        member("stayed"),
+        member("paid", {
+          open: false,
+          endMs: START + 40 * DAY,
+          reason: "payment_failed",
+          anyOpen: false,
+        }),
+      ],
+      annual: [],
+      hits: [],
+      transitions: [
+        transition("left", "a", START, "activate"),
+        transition("left", "a", START + 35 * DAY, "pause"),
+        transition("stayed", "a", START, "activate"),
+        transition("paid", "a", START, "activate"),
+      ],
+    });
+    const text = report.cancellation.join("\n");
+    expect(text).toContain("Members 1.");
+    expect(text).toContain("Active count fell 1.");
+    expect(text).toContain("Payment-failure endings are not in these rows.");
+    expect(text).toContain("This is not a churn score.");
+    expect(text).toContain("members,");
+  });
+
+  it("includes ordinary onboarding and a trial activation without inventing zero goals", () => {
+    const minutesLater = START + 10 * 60 * 1000;
+    const report = describeGoalCounts({
+      nowMs: NOW,
+      monthly: [member("minutes"), member("trial"), member("day-five")],
+      annual: [],
+      hits: [
+        { clerkUserId: "minutes", atMs: minutesLater + 60_000, signal: "coaching_reply" },
+        { clerkUserId: "minutes", atMs: minutesLater + 60_000, signal: "reply" },
+        { clerkUserId: "minutes", atMs: minutesLater + DAY, signal: "reply" },
+        { clerkUserId: "minutes", atMs: minutesLater + 2 * DAY, signal: "accountability_yes", commitmentId: "a" },
+        { clerkUserId: "minutes", atMs: minutesLater + 2 * DAY, signal: "goal_win", commitmentId: "a" },
+      ],
+      transitions: [
+        transition("minutes", "a", minutesLater, "activate"),
+        transition("trial", "a", START - 2 * DAY, "activate"),
+        transition("day-five", "a", START + 5 * DAY, "activate"),
+      ],
+    });
+    const text = report.behavior.join("\n");
+    expect(text).toContain("not an independently verified production deployment instant");
+    expect(text).toContain("Consistently one: members 2.");
+    expect(text).toContain("First 30 days not fully known: monthly 1.");
+    expect(text).toContain("Consistently one: members 2. D30");
+    expect(text).toContain("Attributed replies 1. Independent inbound 1. Accountability events 1. Active days 3.");
+    expect(text).not.toContain("Consistently zero: members 2.");
+  });
+
+  it("includes consistently three in the first seven days and flags four active goals", () => {
+    const at = START + 5 * 60 * 1000;
+    const report = describeGoalCounts({
+      nowMs: NOW,
+      monthly: [member("three"), member("four")],
+      annual: [],
+      hits: [],
+      transitions: [
+        transition("three", "a", at, "activate", "3a"),
+        transition("three", "b", at, "activate", "3b"),
+        transition("three", "c", at, "activate", "3c"),
+        transition("four", "a", at, "activate", "4a"),
+        transition("four", "b", at, "activate", "4b"),
+        transition("four", "c", at, "activate", "4c"),
+        transition("four", "d", at, "activate", "4d"),
+      ],
+    });
+    const text = report.behavior.join("\n");
+    expect(text).toContain("Consistently three: members 1.");
+    expect(text).toContain("Outside the three-goal limit: members 1.");
+    expect(text).not.toContain("Consistently four");
+  });
+
+  it("uses the replacement role and refuses event order when the pair is ambiguous", () => {
+    const matched = replayGoalCount("matched", [
+      transition("matched", "old", START, "activate", "start"),
+      transition("matched", "old", START + DAY, "replace", "out"),
+      { ...transition("matched", "new", START + DAY, "replace", "in"), replacementRole: "incoming" },
+    ]);
+    expect(matched.status).toBe("known");
+    expect(matched.samples.map((sample) => sample.count)).toEqual([1]);
+    expect(matched.replacements).toBe(1);
+
+    const disagreed = replayGoalCount("disagreed", [
+      transition("disagreed", "old", START, "activate", "start"),
+      { ...transition("disagreed", "old", START + DAY, "replace", "marked"), replacementRole: "incoming" },
+      transition("disagreed", "new", START + DAY, "replace", "other"),
+    ]);
+    expect(disagreed.status).toBe("partial");
+    expect(disagreed.reason).toContain("event order");
+
+    const unordered = replayGoalCount("unordered", [
+      { ...transition("unordered", "new", START, "replace", "a"), replacementRole: "incoming" },
+      transition("unordered", "old", START, "replace", "b"),
+    ]);
+    expect(unordered.status).toBe("unknown");
+    expect(unordered.samples).toEqual([]);
+  });
+
+  it("measures time and wins before a third goal without a late-add survival advantage", () => {
+    const report = describeGoalCounts({
+      nowMs: NOW,
+      monthly: [member("adds"), member("stays")],
+      annual: [],
+      hits: [
+        { clerkUserId: "adds", atMs: START + DAY, signal: "goal_win", commitmentId: "a" },
+        { clerkUserId: "adds", atMs: START + 2 * DAY, signal: "goal_win", commitmentId: "a" },
+        { clerkUserId: "adds", atMs: START + 15 * DAY, signal: "goal_win", commitmentId: "b" },
+        { clerkUserId: "adds", atMs: START + 25 * DAY, signal: "goal_win", commitmentId: "c" },
+      ],
+      transitions: [
+        transition("adds", "a", START, "activate", "a"),
+        transition("adds", "b", START + 10 * DAY, "activate", "b"),
+        transition("adds", "c", START + 20 * DAY, "activate", "c"),
+        transition("stays", "a", START, "activate", "stay"),
+      ],
+    });
+    const text = report.behavior.join("\n");
+    expect(text).toContain("Median membership days to first reach two: 10.0.");
+    expect(text).toContain("Median Goal Wins while one goal was active, before that second goal: 2.0.");
+    expect(text).toContain("Median membership days to first reach three: 20.0.");
+    expect(text).toContain("Median Goal Wins before that third goal: 3.0.");
+    expect(text).toContain("Reached three during the first 30 paid days: members 1.");
+    expect(text).toContain("Still below three at day 30: members 1.");
+    expect(text).toContain("already reached day 30");
+  });
+
+  it("states when the read was not supplied or did not finish", () => {
+    const missing = describeGoalCounts({
+      nowMs: NOW,
+      monthly: [member("user")],
+      annual: [],
+      hits: [],
+      transitions: undefined,
+    });
+    const stopped = describeGoalCounts({
+      nowMs: NOW,
+      monthly: [member("user")],
+      annual: [],
+      hits: [],
+      transitions: null,
+    });
+    expect(missing.behavior[0]).toContain("not supplied");
+    expect(missing.behavior[0]).toContain("not zero");
+    expect(stopped.behavior[0]).toContain("unavailable");
+    expect(stopped.limit).toContain("20,000-row");
+  });
+});

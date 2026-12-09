@@ -121,6 +121,7 @@ export type MobileActivityRow = {
   signal: "victory_room" | "film_play" | "surface";
   platform: MeasuredPlatform;
   surface: VisitSurface | null;
+  filmId?: string | null;
 };
 
 export type MobileTimingRow = {
@@ -146,7 +147,15 @@ export function activityRowFromEvent(row: {
     return { clerkUserId: row.clerkUserId, atMs: row.atMs, signal: "victory_room", platform, surface: null };
   }
   if (row.eventType === "film_room_played") {
-    return { clerkUserId: row.clerkUserId, atMs: row.atMs, signal: "film_play", platform, surface: null };
+    const filmId = typeof payload?.filmId === "string" ? payload.filmId.trim() : "";
+    return {
+      clerkUserId: row.clerkUserId,
+      atMs: row.atMs,
+      signal: "film_play",
+      platform,
+      surface: null,
+      filmId: filmId.length > 0 ? filmId : null,
+    };
   }
   if (row.eventType === "member_surface_visited" && isVisitSurface(payload?.surface)) {
     return {
@@ -461,6 +470,7 @@ function coveredEvents(spells: CoveredSpell[], nowMs: number) {
 function payloadObject(value: unknown): {
   platform?: unknown;
   surface?: unknown;
+  filmId?: unknown;
   outcome?: unknown;
   launchKind?: unknown;
   elapsedMs?: unknown;
@@ -469,6 +479,7 @@ function payloadObject(value: unknown): {
   return value as {
     platform?: unknown;
     surface?: unknown;
+    filmId?: unknown;
     outcome?: unknown;
     launchKind?: unknown;
     elapsedMs?: unknown;

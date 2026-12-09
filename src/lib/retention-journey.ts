@@ -37,8 +37,8 @@ export const JOURNEY_SIGNALS = [
   { id: "victory_room_visited", label: "Victory Room visit" },
   { id: "film_room_played", label: "Film Room play" },
   { id: "ask_pat", label: "Ask Pat question" },
-  { id: "program_start", label: "Program start" },
-  { id: "program_complete", label: "Program completion" },
+  { id: "program_start", label: "Mini-program start" },
+  { id: "program_complete", label: "Mini-program completion" },
 ] as const;
 
 const EARLY_COMPARISON_IDS = JOURNEY_SIGNALS.map((signal) => signal.id);

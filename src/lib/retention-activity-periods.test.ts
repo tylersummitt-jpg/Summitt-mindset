@@ -254,8 +254,8 @@ describe("subscription-age activity", () => {
     const first = report.periods.find((period) => period.label === "Days 0–7" && period.status === "finished");
     const starts = first?.cells.find((cell) => cell.signalId === "program_start");
     const completions = first?.cells.find((cell) => cell.signalId === "program_complete");
-    expect(starts).toMatchObject({ label: "Program starts", used: 1, eligible: 1, total: 2 });
-    expect(completions).toMatchObject({ label: "Program completions", used: 1, eligible: 1, total: 1 });
+    expect(starts).toMatchObject({ label: "Mini-program starts", used: 1, eligible: 1, total: 2 });
+    expect(completions).toMatchObject({ label: "Mini-program completions", used: 1, eligible: 1, total: 1 });
     expect(first?.cells.some((cell) => cell.label.includes("starts and completions"))).toBe(false);
     const withPrograms = buildRetentionIntelligence({
       nowMs: NOW,

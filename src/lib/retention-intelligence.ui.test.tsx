@@ -154,6 +154,7 @@ describe("retention intelligence on the admin pages", () => {
       cursor = at;
     }
     expect(text).toContain("Monthly D30");
+    expect(text).toContain("Calendar-month cohorts");
     expect(retention.container.textContent).toContain("Annual subscribers");
     expect(retention.container.textContent).toContain("Unclassified members");
     expect(retention.container.textContent).not.toContain("Subscriber stops — all time");

@@ -30,6 +30,7 @@ import type { JourneyMember, JourneyTrialOutcome } from "@/lib/retention-journey
 import { getRecognizedSummittPriceIds } from "@/lib/stripe-recognized-price-ids";
 import {
   classifyActiveAchievement,
+  ONBOARDING_WIN_KEY_PREFIX,
   type AchievementFact,
 } from "@/lib/retention-behavior-retention";
 import {
@@ -42,7 +43,23 @@ import {
 } from "@/lib/mobile-measurement";
 import { smsBehaviorFromRows } from "@/lib/retention-sms-behavior";
 import { productFactsNotInReport, type RetentionProductFacts } from "@/lib/retention-intelligence";
+import { listAdSpendInRange } from "@/lib/admin-ad-spend";
+import type {
+  CurrentPreferenceClass,
+  EnteredSpendFacts,
+  CoachingOutcomeFacts,
+  FeedbackCountFacts,
+  StoredWinFacts,
+} from "@/lib/retention-derived-facts";
 import { loadRetentionProductFacts } from "@/lib/retention-product-facts.server";
+import {
+  INSTRUMENT_COVERAGE_NOTE,
+  INSTRUMENT_READ_GROUPS,
+  instrumentCapacityWarning,
+  type InstrumentGroup,
+  type InstrumentRead,
+  type OnboardingFriction,
+} from "@/lib/retention-instrument";
 import { supabaseServer } from "@/lib/supabase-server";
 import {
   buildChurnSurveyFacts,
@@ -244,7 +261,13 @@ export async function loadRetentionIntelligence(
       const current = paidStartByClerk.get(spell.clerkUserId);
       if (current == null || spell.paidStartMs < current) paidStartByClerk.set(spell.clerkUserId, spell.paidStartMs);
     }
-    let productFacts: (RetentionProductFacts & { journeyHits: RetentionHit[] }) | undefined;
+    let productFacts:
+      | (RetentionProductFacts & {
+          journeyHits: RetentionHit[];
+          preferenceClasses: CurrentPreferenceClass[] | null;
+          goalTransitions: import("@/lib/retention-goal-count").GoalCountEvent[] | null;
+        })
+      | undefined;
     try {
       productFacts = await loadRetentionProductFacts({
         currentClerkIds,
@@ -263,6 +286,9 @@ export async function loadRetentionIntelligence(
         status: "unavailable",
         reason: "Member-success counts could not be read. They are not shown as zero.",
         journeyHits: [],
+        preferenceClasses: null,
+        currentSchedule: null,
+        goalTransitions: null,
       };
     }
     const acquisition =
@@ -285,7 +311,16 @@ export async function loadRetentionIntelligence(
       ...(youreInVideo.status === "ready" ? [] : ["welcome_video"]),
       ...(productFacts.status === "unavailable" ? ["initial_goal", "goal_completed"] : []),
     ];
-    const { journeyHits: productJourneyHits, ...productFactFields } = productFacts;
+    const { journeyHits: productJourneyHits, preferenceClasses, goalTransitions, ...productFactFields } = productFacts;
+    const feedbackCounts = await loadFeedbackCountFacts(deadlineMs);
+    const enteredSpend = await loadEnteredSpend(deadlineMs);
+    const filmIds = (engagement.mobileActivity ?? [])
+      .map((row) => row.filmId)
+      .filter((id): id is string => typeof id === "string" && id.length > 0);
+    const instrument = await loadInstrumentFacts(clerkIds, filmIds, deadlineMs);
+    const onboardingFriction = await loadOnboardingFriction(spells, deadlineMs);
+    const deliveryEvidence = await loadDeliveryEvidence(deadlineMs);
+    const coachingOutcomes = await loadCoachingOutcomes(deadlineMs);
     return buildRetentionIntelligence({
       nowMs: now.getTime(),
       partial: !subscriptions.complete,
@@ -320,6 +355,15 @@ export async function loadRetentionIntelligence(
       journeySms: engagement.delivery,
       journeyWithheldSignals: journeyWithheld,
       trialOmittedByCeiling,
+      currentPreferences: preferenceClasses,
+      feedbackCounts,
+      enteredSpend,
+      instrument,
+      onboardingFriction,
+      deliveryEvidence,
+      storedWins: engagement.storedWins,
+      coachingOutcomes,
+      goalTransitions,
     });
   } catch (err) {
     console.warn("[retention] billing read failed", {
@@ -560,6 +604,482 @@ async function loadChurnSurveyFacts(deadlineMs?: number): Promise<ChurnSurveyFac
   return facts;
 }
 
+const INSTRUMENT_PAGE_BUDGET = INSTRUMENT_READ_GROUPS.reduce((sum, group) => sum + group.pages, 0);
+
+async function loadInstrumentFacts(
+  clerkIds: string[],
+  filmIds: string[],
+  deadlineMs?: number
+): Promise<InstrumentRead> {
+  const note =
+    "Instrument events are a separate read from the capped visit read. " +
+    INSTRUMENT_COVERAGE_NOTE +
+    ` The read is ${INSTRUMENT_PAGE_BUDGET} pages of 500 rows for each 80-member chunk, split by group: preference 2, film progress 2, lessons 1, payments 2, playback failures 1. A group that fills its last page is unavailable, not zero, and does not hide the other groups. That is the threshold for attention. invoice_settled is not in this read.`;
+  const groups: Partial<Record<InstrumentGroup, "ready" | "unavailable">> = {};
+  const events: InstrumentRead["events"] = [];
+  const capacityWarnings: string[] = [];
+  if (deadlineMs != null && Date.now() >= deadlineMs) {
+    return {
+      status: "unavailable",
+      note: "The instrument read was not started before the time limit. That is not zero. The capped visit read is unchanged.",
+      events: [],
+      filmTitles: {},
+      groups: Object.fromEntries(INSTRUMENT_READ_GROUPS.map((group) => [group.id, "unavailable"])) as Record<
+        InstrumentGroup,
+        "unavailable"
+      >,
+    };
+  }
+  for (const group of INSTRUMENT_READ_GROUPS) {
+    if (deadlineMs != null && Date.now() >= deadlineMs) {
+      groups[group.id] = "unavailable";
+      continue;
+    }
+    const read = await readChunked("v2_event", "id, clerk_user_id, event_type, occurred_at, payload_json", clerkIds, {
+      maxPages: group.pages,
+      orderColumn: "occurred_at",
+      orderTieBreak: "id",
+      eventTypes: [...group.types],
+      deadlineMs,
+    });
+    if (!read.ok || read.uncoveredClerkIds.length > 0) {
+      groups[group.id] = "unavailable";
+      continue;
+    }
+    groups[group.id] = "ready";
+    const warning = instrumentCapacityWarning(group.pages, read.maxCoveredChunkRows);
+    if (warning) {
+      capacityWarnings.push(`${group.id}: ${warning}`);
+      console.warn("[retention] instrument capacity", { group: group.id, rows: read.maxCoveredChunkRows });
+    }
+    for (const row of read.rows) {
+      const clerkUserId = typeof row.clerk_user_id === "string" ? row.clerk_user_id : "";
+      const eventType = typeof row.event_type === "string" ? row.event_type : "";
+      const atMs = Date.parse(typeof row.occurred_at === "string" ? row.occurred_at : "");
+      if (!clerkUserId || !eventType || !Number.isFinite(atMs)) continue;
+      events.push({ clerkUserId, atMs, eventType, payload: safeInstrumentPayload(row.payload_json) });
+    }
+  }
+  const anyReady = INSTRUMENT_READ_GROUPS.some((group) => groups[group.id] === "ready");
+  const titled = new Set(filmIds);
+  if (groups.film === "ready") {
+    for (const event of events) {
+      const filmId = event.payload.filmId;
+      if (typeof filmId === "string") titled.add(filmId);
+    }
+  }
+  return {
+    status: anyReady ? "ready" : "unavailable",
+    note: anyReady
+      ? note
+      : "Every instrument group stopped or exceeded its page budget. Those measurements are unavailable, not zero. The capped visit read is unchanged.",
+    events,
+    filmTitles: await loadFilmTitles([...titled], deadlineMs),
+    groups,
+    capacityWarnings,
+  };
+}
+
+function safeInstrumentPayload(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const source = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of [
+    "platform",
+    "filmId",
+    "milestone",
+    "category",
+    "invoice_id",
+    "subscription_id",
+    "billing_reason",
+    "interval",
+    "program_id",
+    "mini_program_id",
+    "lesson_id",
+    "pause_until",
+  ]) {
+    if (typeof source[key] === "string" && source[key].length <= 128) out[key] = source[key];
+  }
+  if (typeof source.attempt_count === "number" && Number.isFinite(source.attempt_count)) {
+    out.attempt_count = source.attempt_count;
+  }
+  if (typeof source.pause_indefinite === "boolean") out.pause_indefinite = source.pause_indefinite;
+  if (typeof source.mini_program_completed === "boolean") out.mini_program_completed = source.mini_program_completed;
+  if (Array.isArray(source.fields)) {
+    out.fields = source.fields.filter((field): field is string => typeof field === "string").slice(0, 12);
+  }
+  return out;
+}
+
+async function loadFilmTitles(ids: string[], deadlineMs?: number): Promise<Record<string, string>> {
+  const titles: Record<string, string> = {};
+  const unique = [...new Set(ids)].slice(0, 200);
+  for (let index = 0; index < unique.length; index += 50) {
+    if (deadlineMs != null && Date.now() >= deadlineMs) return titles;
+    const group = unique.slice(index, index + 50);
+    const { data, error } = await supabaseServer.from("film_videos").select("id, title").in("id", group);
+    if (error || !Array.isArray(data)) return titles;
+    for (const row of data) {
+      if (!row || typeof row !== "object") continue;
+      const id = "id" in row && typeof row.id === "string" ? row.id : "";
+      const title = "title" in row && typeof row.title === "string" ? row.title.trim() : "";
+      if (id && title && title.length <= 160) titles[id] = title;
+    }
+  }
+  return titles;
+}
+
+async function loadOnboardingFriction(
+  spells: Array<{
+    clerkUserId: string | null;
+    paidStartMs: number;
+    endedAtMs: number | null;
+    endKnown: boolean;
+    open: boolean;
+  }>,
+  deadlineMs?: number
+): Promise<OnboardingFriction> {
+  const unavailable = (note: string): OnboardingFriction => ({
+    status: "unavailable",
+    note,
+    reached: 0,
+    saveFailed: 0,
+    completionFailed: 0,
+    clientError: 0,
+    validationBlocked: 0,
+    incompleteAttempts: 0,
+    matureAfterFailure: 0,
+    retainedAfterFailure: 0,
+  });
+  if (deadlineMs != null && Date.now() >= deadlineMs) {
+    return unavailable("Onboarding diagnostics were not read before the time limit. That is not zero.");
+  }
+  const rows: Array<Record<string, unknown>> = [];
+  let from = 0;
+  for (let page = 0; page < 8; page += 1) {
+    if (deadlineMs != null && Date.now() >= deadlineMs) {
+      return unavailable("Onboarding diagnostics stopped before the time limit. That is not zero.");
+    }
+    const { data, error } = await supabaseServer
+      .from("onboarding_journey_diagnostics")
+      .select("clerk_user_id, step, outcome, journey_id, recorded_at")
+      .order("recorded_at", { ascending: true })
+      .order("id", { ascending: true })
+      .range(from, from + ENGAGEMENT_PAGE_ROWS - 1);
+    if (error) {
+      return unavailable("Onboarding diagnostics could not be read. That is not zero. User agents are not in this read.");
+    }
+    const batch = (data ?? []) as unknown as Array<Record<string, unknown>>;
+    rows.push(...batch);
+    if (batch.length < ENGAGEMENT_PAGE_ROWS) break;
+    if (page === 7) {
+      return unavailable(
+        "Onboarding diagnostics exceeded the bounded read. Counts are unavailable, not zero. User agents are not in this read."
+      );
+    }
+    from += ENGAGEMENT_PAGE_ROWS;
+  }
+  const journeys = new Map<string, { advanced: boolean; failed: boolean; latest: number }>();
+  const firstFailure = new Map<string, number>();
+  let reached = 0;
+  let saveFailed = 0;
+  let completionFailed = 0;
+  let clientError = 0;
+  let validationBlocked = 0;
+  for (const row of rows) {
+    const outcome = typeof row.outcome === "string" ? row.outcome : "";
+    const journeyId = typeof row.journey_id === "string" ? row.journey_id : "";
+    const at = Date.parse(typeof row.recorded_at === "string" ? row.recorded_at : "");
+    if (outcome === "step_reached") reached += 1;
+    if (outcome === "save_failed") saveFailed += 1;
+    if (outcome === "completion_failed") completionFailed += 1;
+    if (outcome === "client_error") clientError += 1;
+    if (outcome === "validation_blocked") validationBlocked += 1;
+    const clerk = typeof row.clerk_user_id === "string" ? row.clerk_user_id : "";
+    if (
+      clerk &&
+      Number.isFinite(at) &&
+      (outcome === "save_failed" || outcome === "completion_failed" || outcome === "client_error")
+    ) {
+      const prior = firstFailure.get(clerk);
+      if (prior == null || at < prior) firstFailure.set(clerk, at);
+    }
+    if (!journeyId || !Number.isFinite(at)) continue;
+    const node = journeys.get(journeyId) ?? { advanced: false, failed: false, latest: at };
+    node.latest = Math.max(node.latest, at);
+    if (outcome === "step_advanced") node.advanced = true;
+    if (outcome === "save_failed" || outcome === "completion_failed" || outcome === "client_error") node.failed = true;
+    journeys.set(journeyId, node);
+  }
+  const pendingBefore = Date.now() - 86_400_000;
+  let incompleteAttempts = 0;
+  for (const node of journeys.values()) {
+    if (!node.advanced && !node.failed && node.latest < pendingBefore) incompleteAttempts += 1;
+  }
+  const spellsByClerk = new Map<string, typeof spells>();
+  for (const spell of spells) {
+    if (!spell.clerkUserId) continue;
+    const list = spellsByClerk.get(spell.clerkUserId) ?? [];
+    list.push(spell);
+    spellsByClerk.set(spell.clerkUserId, list);
+  }
+  const now = Date.now();
+  let matureAfterFailure = 0;
+  let retainedAfterFailure = 0;
+  for (const [clerk, at] of firstFailure) {
+    const memberSpells = spellsByClerk.get(clerk);
+    if (!memberSpells || now < at + 30 * 86_400_000) continue;
+    matureAfterFailure += 1;
+    const checkpoint = at + 30 * 86_400_000;
+    const still = memberSpells.some(
+      (spell) => spell.open || (spell.endKnown && spell.endedAtMs != null && spell.endedAtMs >= checkpoint)
+    );
+    if (still) retainedAfterFailure += 1;
+  }
+  return {
+    status: "ready",
+    note: "Onboarding diagnostics count step and outcome only. A validation block is not a technical failure. A recent step with no failure is pending, not abandonment. Silence, a pause, a disabled weekday, and STOP are not in these rows.",
+    reached,
+    saveFailed,
+    completionFailed,
+    clientError,
+    validationBlocked,
+    incompleteAttempts,
+    matureAfterFailure,
+    retainedAfterFailure,
+  };
+}
+
+async function loadDeliveryEvidence(deadlineMs?: number): Promise<{
+  status: "ready" | "unavailable";
+  note: string;
+  accepted: number | null;
+  delivered: number | null;
+  undelivered: number | null;
+  failed: number | null;
+  withoutEvidence: number | null;
+}> {
+  const unavailable = {
+    status: "unavailable" as const,
+    note: "Delivery evidence could not be read. Historical accepted texts are not confirmed delivered. A missing delivery column is unavailable, not zero.",
+    accepted: null,
+    delivered: null,
+    undelivered: null,
+    failed: null,
+    withoutEvidence: null,
+  };
+  if (deadlineMs != null && Date.now() >= deadlineMs) return unavailable;
+  const accepted = await deliveryHeadCount("accepted");
+  const delivered = await deliveryHeadCount("delivered");
+  const undelivered = await deliveryHeadCount("undelivered");
+  const failed = await deliveryHeadCount("failed");
+  const withoutEvidence = await deliveryHeadCount(null);
+  if ([accepted, delivered, undelivered, failed, withoutEvidence].some((count) => count == null)) {
+    return unavailable;
+  }
+  return {
+    status: "ready",
+    note: "Delivery evidence is separate from sms_send_events.status.",
+    accepted,
+    delivered,
+    undelivered,
+    failed,
+    withoutEvidence,
+  };
+}
+
+async function loadCoachingOutcomes(deadlineMs?: number): Promise<CoachingOutcomeFacts> {
+  const unavailable = (note: string): CoachingOutcomeFacts => ({
+    status: "unavailable",
+    note,
+    pending: null,
+    processing: null,
+    sent: null,
+    failed: null,
+    needsManualReview: null,
+  });
+  if (deadlineMs != null && Date.now() >= deadlineMs) {
+    return unavailable("Inbound coaching job counts were not read before the time limit. That is not zero.");
+  }
+  const [pending, processing, sent, failed, needsManualReview] = await Promise.all([
+    coachingStatusCount("pending"),
+    coachingStatusCount("processing"),
+    coachingStatusCount("sent"),
+    coachingStatusCount("failed"),
+    coachingStatusCount("needs_manual_review"),
+  ]);
+  if ([pending, processing, sent, failed, needsManualReview].some((count) => count == null)) {
+    return unavailable("Inbound coaching job counts could not be read. That is not zero. Message bodies are not in this count.");
+  }
+  return {
+    status: "ready",
+    note: "These are stored inbound coaching jobs, counted by status. They are not expected texts that were never created. Silence, a pause, a disabled weekday, and STOP are not in these counts.",
+    pending,
+    processing,
+    sent,
+    failed,
+    needsManualReview,
+  };
+}
+
+async function coachingStatusCount(status: string): Promise<number | null> {
+  const { count, error } = await supabaseServer
+    .from("sms_inbound_coach_jobs")
+    .select("message_sid", { count: "exact", head: true })
+    .eq("status", status);
+  if (error || count == null) return null;
+  return count;
+}
+
+async function deliveryHeadCount(state: string | null): Promise<number | null> {
+  let query = supabaseServer.from("sms_send_events").select("id", { count: "exact", head: true });
+  query = state == null ? query.is("delivery_state", null) : query.eq("delivery_state", state);
+  const { count, error } = await query;
+  if (error || count == null) return null;
+  return count;
+}
+
+async function loadFeedbackCountFacts(deadlineMs?: number): Promise<FeedbackCountFacts> {
+  const unavailable = (note: string): FeedbackCountFacts => ({
+    status: "unavailable",
+    day7Completion: null,
+    day7PromoterSeed: null,
+    day8Detractor: null,
+    day14Completion: null,
+    day30StoryPermission: null,
+    askPatHelpful: null,
+    askPatUnhelpful: null,
+    askPatMissing: null,
+    frictionRows: null,
+    note,
+  });
+  if (deadlineMs != null && Date.now() >= deadlineMs) {
+    return unavailable("Optional feedback counts were not read before the time limit. That is not zero. Written answers are not copied.");
+  }
+  try {
+    const [
+      day7Completion,
+      day7PromoterSeed,
+      day8Detractor,
+      day14Completion,
+      day30StoryPermission,
+      askPatHelpful,
+      askPatUnhelpful,
+      askPatMissing,
+      frictionRows,
+    ] = await Promise.all([
+      feedbackMomentCount("day7_completion"),
+      feedbackMomentCount("day7_promoter_seed"),
+      feedbackMomentCount("day8_detractor_lever"),
+      feedbackMomentCount("day14_completion"),
+      feedbackMomentCount("day30_story_permission"),
+      feedbackMomentCount("ask_pat_helpfulness", 1),
+      feedbackMomentCount("ask_pat_helpfulness", 0),
+      feedbackMomentCount("ask_pat_missing"),
+      feedbackTypeCount("friction"),
+    ]);
+    const counts = [
+      day7Completion,
+      day7PromoterSeed,
+      day8Detractor,
+      day14Completion,
+      day30StoryPermission,
+      askPatHelpful,
+      askPatUnhelpful,
+      askPatMissing,
+      frictionRows,
+    ];
+    if (counts.some((count) => count == null)) {
+      return unavailable("Optional feedback counts could not be read. That is not zero. Written answers are not copied.");
+    }
+    return {
+      status: "ready",
+      day7Completion,
+      day7PromoterSeed,
+      day8Detractor,
+      day14Completion,
+      day30StoryPermission,
+      askPatHelpful,
+      askPatUnhelpful,
+      askPatMissing,
+      frictionRows,
+      note: "These are stored feedback rows. Written answers are not copied. A row is not joined to a subscription.",
+    };
+  } catch (err) {
+    console.warn("[retention] feedback moment count failed", {
+      message: err instanceof Error ? err.name : "feedback_count_failed",
+    });
+    return unavailable("Optional feedback counts could not be read. That is not zero. Written answers are not copied.");
+  }
+}
+
+async function feedbackMomentCount(moment: string, rating?: number): Promise<number | null> {
+  let query = supabaseServer
+    .from("feedback_events")
+    .select("id", { count: "exact", head: true })
+    .eq("moment", moment);
+  if (rating != null) query = query.eq("rating", rating);
+  const result = await query;
+  if (result.error || typeof result.count !== "number") return null;
+  return result.count;
+}
+
+async function feedbackTypeCount(type: string): Promise<number | null> {
+  const result = await supabaseServer
+    .from("feedback_events")
+    .select("id", { count: "exact", head: true })
+    .eq("type", type);
+  if (result.error || typeof result.count !== "number") return null;
+  return result.count;
+}
+
+async function loadEnteredSpend(deadlineMs?: number): Promise<EnteredSpendFacts> {
+  if (deadlineMs != null && Date.now() >= deadlineMs) {
+    return {
+      status: "unavailable",
+      metaCents: null,
+      googleCents: null,
+      rows: null,
+      note: "Entered ad spend was not read before the time limit. Missing spend is unavailable, not zero. It is not observed membership revenue.",
+    };
+  }
+  try {
+    const tomorrow = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+    const listed = await listAdSpendInRange({ startDate: null, endDateExclusive: tomorrow });
+    if (!listed.complete) {
+      return {
+        status: "unavailable",
+        metaCents: null,
+        googleCents: null,
+        rows: null,
+        note: "Entered ad spend could not be read. Missing spend is unavailable, not zero. It is not observed membership revenue.",
+      };
+    }
+    let metaCents = 0;
+    let googleCents = 0;
+    for (const row of listed.rows) {
+      if (row.source_normalized === "meta") metaCents += row.amount_cents;
+      if (row.source_normalized === "google") googleCents += row.amount_cents;
+    }
+    const note =
+      listed.rows.length === 0
+        ? "No hand-entered ad spend rows are stored. That is an empty record, not proof that acquisition was free, and not observed membership revenue or a projected lifetime value."
+        : `Entered Meta spend: ${metaCents} cents. Entered Google spend: ${googleCents} cents. Stored rows: ${listed.rows.length}. This is hand-entered spend. A missing row is not allocated as zero. This is not observed membership revenue and not a projected lifetime value.`;
+    return { status: "ready", metaCents, googleCents, rows: listed.rows.length, note };
+  } catch (err) {
+    console.warn("[retention] entered spend read failed", {
+      message: err instanceof Error ? err.name : "spend_read_failed",
+    });
+    return {
+      status: "unavailable",
+      metaCents: null,
+      googleCents: null,
+      rows: null,
+      note: "Entered ad spend could not be read. Missing spend is unavailable, not zero. It is not observed membership revenue.",
+    };
+  }
+}
+
 async function loadCancellationFeedbackFacts(): Promise<{
   readable: boolean;
   note: string | null;
@@ -778,6 +1298,7 @@ async function loadEngagement(clerkIds: string[], deadlineMs?: number): Promise<
     failedOrUndelivered: number | null;
     nonComplianceInbound: number | null;
   };
+  storedWins: StoredWinFacts;
 }> {
   if (clerkIds.length === 0) {
     return {
@@ -790,6 +1311,7 @@ async function loadEngagement(clerkIds: string[], deadlineMs?: number): Promise<
       gaps: [],
       unreadableClerkIds: [],
       delivery: { accepted: null, delivered: null, failedOrUndelivered: null, nonComplianceInbound: null },
+      storedWins: emptyStoredWins("ready"),
     };
   }
   if (clerkIds.length > ENGAGEMENT_MEMBER_CEILING) {
@@ -803,6 +1325,7 @@ async function loadEngagement(clerkIds: string[], deadlineMs?: number): Promise<
       gaps: ["Member product history was too large to read. It is not shown as zero."],
       unreadableClerkIds: [],
       delivery: { accepted: null, delivered: null, failedOrUndelivered: null, nonComplianceInbound: null },
+      storedWins: emptyStoredWins("unavailable"),
     };
   }
   const hits: RetentionHit[] = [];
@@ -919,13 +1442,16 @@ async function loadEngagement(clerkIds: string[], deadlineMs?: number): Promise<
     }
   }
 
-  const wins = await readChunked(
+    const wins = await readChunked(
     "v2_win",
-    "id, clerk_user_id, occurred_at, win_kind, status, idempotency_key",
+    "id, clerk_user_id, occurred_at, win_kind, status, idempotency_key, commitment_id",
     clerkIds,
     { orderColumn: "id", deadlineMs }
   );
   let achievementFacts: AchievementFact[] | null = null;
+  const winsCovered = wins.ok && wins.uncoveredClerkIds.length === 0;
+  const storedWins = emptyStoredWins(winsCovered ? "ready" : "unavailable");
+  const goalsByMember = new Map<string, Set<string>>();
   if (!wins.ok) {
     gaps.push("Goal Wins and Proud Moments could not be fully read. They are not shown as zero.");
   } else {
@@ -939,8 +1465,28 @@ async function loadEngagement(clerkIds: string[], deadlineMs?: number): Promise<
       const atMs = isoMs(row.occurred_at);
       const kind = text(row.win_kind);
       if (!clerkUserId || atMs == null) continue;
+      const commitmentId = text(row.commitment_id);
       if (kind === "goal_win" || kind === "proud_moment") {
-        hits.push({ clerkUserId, atMs, signal: kind });
+        hits.push({ clerkUserId, atMs, signal: kind, commitmentId });
+      }
+      if (winsCovered && kind === "goal_win") {
+        const status = text(row.status);
+        if (status === "active") storedWins.activeGoalWins += 1;
+        else if (status === "hidden") storedWins.hiddenGoalWins += 1;
+        else storedWins.otherGoalWins += 1;
+        if (!commitmentId) storedWins.goalWinsWithoutGoal += 1;
+        else {
+          const goals = goalsByMember.get(clerkUserId) ?? new Set<string>();
+          goals.add(commitmentId);
+          goalsByMember.set(clerkUserId, goals);
+        }
+      }
+      if (winsCovered && kind === "proud_moment") {
+        const onboarding = (text(row.idempotency_key) ?? "").startsWith(ONBOARDING_WIN_KEY_PREFIX);
+        const status = text(row.status);
+        if (onboarding) storedWins.onboardingProudMoments += 1;
+        else if (status === "active") storedWins.activeProudMoments += 1;
+        else if (status === "hidden") storedWins.hiddenProudMoments += 1;
       }
       const fact = classifyActiveAchievement({
         clerkUserId,
@@ -950,6 +1496,9 @@ async function loadEngagement(clerkIds: string[], deadlineMs?: number): Promise<
         idempotencyKey: text(row.idempotency_key),
       });
       if (fact) achievementFacts.push(fact);
+    }
+    if (winsCovered) {
+      storedWins.membersWithTwoOrMoreGoals = [...goalsByMember.values()].filter((goals) => goals.size >= 2).length;
     }
   }
 
@@ -963,8 +1512,8 @@ async function loadEngagement(clerkIds: string[], deadlineMs?: number): Promise<
     gaps.push("Programs could not be fully read. They are not shown as zero.");
   } else {
     signals.push(
-      { id: "program_start", label: "Program starts" },
-      { id: "program_complete", label: "Program completions" }
+      { id: "program_start", label: "Mini-program starts" },
+      { id: "program_complete", label: "Mini-program completions" }
     );
     for (const row of programs.rows) {
       const clerkUserId = text(row.clerk_user_id);
@@ -1017,6 +1566,21 @@ async function loadEngagement(clerkIds: string[], deadlineMs?: number): Promise<
     gaps,
     unreadableClerkIds: [...new Set(unreadableClerkIds)],
     delivery: sms.delivery,
+    storedWins,
+  };
+}
+
+function emptyStoredWins(status: StoredWinFacts["status"]): StoredWinFacts {
+  return {
+    status,
+    activeGoalWins: 0,
+    hiddenGoalWins: 0,
+    otherGoalWins: 0,
+    goalWinsWithoutGoal: 0,
+    membersWithTwoOrMoreGoals: 0,
+    activeProudMoments: 0,
+    hiddenProudMoments: 0,
+    onboardingProudMoments: 0,
   };
 }
 
@@ -1233,17 +1797,23 @@ async function readChunked(
     eventTypes?: string[];
     deadlineMs?: number;
   }
-): Promise<{ ok: boolean; rows: Array<Record<string, unknown>>; uncoveredClerkIds: string[] }> {
+): Promise<{
+  ok: boolean;
+  rows: Array<Record<string, unknown>>;
+  uncoveredClerkIds: string[];
+  maxCoveredChunkRows: number;
+}> {
   const maxPages = options?.maxPages ?? ENGAGEMENT_DEFAULT_MAX_PAGES;
   const rows: Array<Record<string, unknown>> = [];
   const uncoveredClerkIds: string[] = [];
+  let maxCoveredChunkRows = 0;
   for (const group of chunks(ids, CHUNK)) {
     let from = 0;
     const groupRows: Array<Record<string, unknown>> = [];
     let uncovered = false;
     for (let page = 0; page < maxPages; page += 1) {
       if (options?.deadlineMs != null && Date.now() >= options.deadlineMs) {
-        return { ok: false, rows: [], uncoveredClerkIds: [] };
+        return { ok: false, rows: [], uncoveredClerkIds: [], maxCoveredChunkRows: 0 };
       }
       let query = supabaseServer.from(table).select(columns).in("clerk_user_id", group);
       if (options?.eventTypes && options.eventTypes.length > 0) {
@@ -1258,7 +1828,7 @@ async function readChunked(
       const { data, error } = await query.range(from, from + ENGAGEMENT_PAGE_ROWS - 1);
       if (error) {
         console.warn("[retention] product read failed", { table, reason: error.message });
-        return { ok: false, rows: [], uncoveredClerkIds: [] };
+        return { ok: false, rows: [], uncoveredClerkIds: [], maxCoveredChunkRows: 0 };
       }
       const batch = (data ?? []) as unknown as Array<Record<string, unknown>>;
       groupRows.push(...batch);
@@ -1270,9 +1840,12 @@ async function readChunked(
       from += ENGAGEMENT_PAGE_ROWS;
     }
     if (uncovered) uncoveredClerkIds.push(...group);
-    else rows.push(...groupRows);
+    else {
+      rows.push(...groupRows);
+      if (groupRows.length > maxCoveredChunkRows) maxCoveredChunkRows = groupRows.length;
+    }
   }
-  return { ok: true, rows, uncoveredClerkIds };
+  return { ok: true, rows, uncoveredClerkIds, maxCoveredChunkRows };
 }
 
 function chunks<T>(values: T[], size: number): T[][] {

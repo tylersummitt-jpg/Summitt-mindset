@@ -65,6 +65,16 @@ export async function continueMiniProgramStep(args: {
       decision,
       now: args.now,
     });
+    if (moved.ok) {
+      await noteLessonCompleted({
+        memberId: args.memberId,
+        programId: args.program.collection_id,
+        miniProgramId: args.program.id,
+        lessonId: step.id,
+        miniProgramCompleted: decision.kind === "complete",
+        now: args.now,
+      });
+    }
     if (!moved.ok || !requirements.quiz) return moved;
     return { ...moved, quiz: requirements.quiz };
   }
@@ -77,4 +87,31 @@ export async function continueMiniProgramStep(args: {
     decision,
     now: args.now,
   });
+}
+
+async function noteLessonCompleted(args: {
+  memberId: string;
+  programId: string;
+  miniProgramId: string;
+  lessonId: string;
+  miniProgramCompleted: boolean;
+  now: string;
+}): Promise<void> {
+  try {
+    const { recordRetentionInstrumentEvent } = await import("@/lib/retention-instrument-write");
+    await recordRetentionInstrumentEvent({
+      clerkUserId: args.memberId,
+      eventType: "lesson_completed",
+      idempotencyKey: `lesson_completed:${args.memberId}:${args.lessonId}:${args.now}`,
+      occurredAt: args.now,
+      payload: {
+        program_id: args.programId,
+        mini_program_id: args.miniProgramId,
+        lesson_id: args.lessonId,
+        mini_program_completed: args.miniProgramCompleted,
+      },
+    });
+  } catch {
+    console.warn("[retention-instrument] lesson record failed");
+  }
 }

@@ -43,6 +43,18 @@ import {
   type YoureInVideoEngagement,
 } from "@/lib/youre-in-video";
 import {
+  buildDerivedRetentionFacts,
+  derivedFactsFailed,
+  formatCurrentScheduleLines,
+  formatDerivedRetentionFacts,
+  type CurrentPreferenceClass,
+  type CurrentScheduleFacts,
+  type DerivedMembership,
+  type DerivedRetentionFacts,
+  type EnteredSpendFacts,
+  type FeedbackCountFacts,
+} from "@/lib/retention-derived-facts";
+import {
   buildCustomerJourney,
   customerJourneyNotInReport,
   formatCustomerJourney,
@@ -117,6 +129,8 @@ export type RetentionHit = {
   clerkUserId: string;
   atMs: number;
   signal: string;
+  /** Present when the source row names one goal. Older hits omit it. */
+  commitmentId?: string | null;
 };
 
 export type RetentionAcquisition = {
@@ -185,6 +199,25 @@ export type RetentionIntelligenceInput = {
   journeySms?: JourneySmsDelivery;
   journeyWithheldSignals?: string[];
   trialOmittedByCeiling?: number;
+  /** Undefined: not asked. Null: the preference read failed. */
+  currentPreferences?: CurrentPreferenceClass[] | null;
+  feedbackCounts?: FeedbackCountFacts | null;
+  enteredSpend?: EnteredSpendFacts | null;
+  instrument?: import("@/lib/retention-instrument").InstrumentRead | null;
+  onboardingFriction?: import("@/lib/retention-instrument").OnboardingFriction | null;
+  storedWins?: import("@/lib/retention-derived-facts").StoredWinFacts | null;
+  coachingOutcomes?: import("@/lib/retention-derived-facts").CoachingOutcomeFacts | null;
+  deliveryEvidence?: {
+    status: "ready" | "unavailable";
+    note: string;
+    accepted: number | null;
+    delivered: number | null;
+    undelivered: number | null;
+    failed: number | null;
+    withoutEvidence: number | null;
+  } | null;
+  /** Undefined: this calculation did not ask. Null: the goal-event read stopped. */
+  goalTransitions?: import("@/lib/retention-goal-count").GoalCountEvent[] | null;
 };
 
 export type AccessSupplement = {
@@ -304,6 +337,8 @@ export type RetentionIntelligence = {
   historyRemovedMembers?: number | null;
   productFacts?: RetentionProductFacts;
   customerJourney?: CustomerJourney;
+  /** Undefined on an older saved report. That is not a measured zero. */
+  derivedFacts?: DerivedRetentionFacts;
 };
 
 export type RetentionProductFacts = {
@@ -343,6 +378,8 @@ export type RetentionProductFacts = {
   acceptedSendsWithLifetimeEvidence: number | null;
   acceptedSendsWithoutLifetimeRecord: number | null;
   lifetimeReplyNote: string;
+  /** Undefined on an older saved report. Null when this read could not classify schedules. */
+  currentSchedule?: CurrentScheduleFacts | null;
 };
 
 export function productFactsNotInReport(): RetentionProductFacts {
@@ -637,6 +674,7 @@ export function buildRetentionIntelligence(
     : mature === 0
       ? "No monthly member is old enough for a 30-day retention rate. Annual subscribers are counted separately. Open Retention for the cohort rules."
       : `Monthly retention, day 30: ${d30?.rate ?? "Not available"}. Annual subscribers are not in this rate. Source detail is on Retention.`;
+  const derivedFacts = deriveFacts(input, chainsByClerk, annualChains, keepForBehavior);
 
   return {
     status: "ready",
@@ -765,6 +803,7 @@ export function buildRetentionIntelligence(
         ...(input.achievementFacts == null ? ["goal_win", "proud_moment", "onboarding_proud"] : []),
       ],
     }),
+    derivedFacts,
   };
 }
 
@@ -1041,6 +1080,7 @@ export function formatRetentionIntelligence(intel: RetentionIntelligence): strin
   lines.push(...groupFactLines("Controlled experiment", intel.experiments, intel.experimentReadable ? "No experiment rows in this read." : "Experiment exposure could not be joined."));
   lines.push(...formatStoredProductFacts(intel.productFacts));
   lines.push(...formatCustomerJourney(intel.customerJourney));
+  lines.push(...formatDerivedRetentionFacts(intel.derivedFacts));
   lines.push("KNOWN MEASUREMENT GAPS");
   for (const limitation of intel.limitations) lines.push(limitation);
   lines.push(intel.appleNote);
@@ -1203,6 +1243,108 @@ function behaviorMemberships(chainsByClerk: Map<string, Chain[]>): BehaviorMembe
     });
   }
   return memberships;
+}
+
+function deriveFacts(
+  input: RetentionIntelligenceInput,
+  monthlyChains: Map<string, Chain[]>,
+  annualChains: Map<string, Chain[]>,
+  keepForBehavior: (clerkUserId: string) => boolean
+): DerivedRetentionFacts {
+  try {
+    return buildDerivedRetentionFacts({
+      nowMs: input.nowMs,
+      monthly: toDerivedMemberships(monthlyChains, keepForBehavior),
+      annual: toDerivedMemberships(annualChains, keepForBehavior),
+      hits: input.hits,
+      trials: (input.trialJourneyMembers ?? [])
+        .filter((member) => member.population === "trial" && member.trialOutcome)
+        .map((member) => ({
+          clerkUserId: member.clerkUserId,
+          clockMs: member.clockMs,
+          outcome: member.trialOutcome as "running" | "converted" | "canceled" | "ended_unpaid" | "unresolved",
+        })),
+      acquisitionReadable: input.acquisitionReadable,
+      landingReadable: input.landingReadable,
+      acquisition: input.acquisition.map((row) => ({
+        clerkUserId: row.clerkUserId,
+        source: row.source,
+        campaign: row.campaign,
+        content: row.content,
+        landing: row.landing,
+      })),
+      engagementReadable: input.engagementReadable,
+      productReady: input.productFacts?.status === "ready",
+      withheldSignals: [
+        ...(input.journeyWithheldSignals ?? []),
+        ...(input.achievementFacts == null ? ["goal_win", "proud_moment", "onboarding_proud"] : []),
+      ],
+      platformStatus:
+        input.mobileActivity === undefined
+          ? "not_in_calculation"
+          : input.mobileActivity === null
+            ? "unavailable"
+            : "ready",
+      platformRows: (input.mobileActivity ?? []).map((row) => ({
+        clerkUserId: row.clerkUserId,
+        atMs: row.atMs,
+        signal: row.signal,
+        platform: row.platform,
+        filmId: row.filmId ?? null,
+      })),
+      preferenceStatus:
+        input.currentPreferences === undefined
+          ? "not_in_calculation"
+          : input.currentPreferences === null
+            ? "unavailable"
+            : "ready",
+      preferences: input.currentPreferences ?? [],
+      feedback: input.feedbackCounts ?? null,
+      spend: input.enteredSpend ?? null,
+      instrument: input.instrument,
+      onboardingFriction: input.onboardingFriction,
+      deliveryEvidence: input.deliveryEvidence,
+      storedWins: input.storedWins,
+      coachingOutcomes: input.coachingOutcomes,
+      goalTransitions: input.goalTransitions,
+      sms: input.journeySms
+        ? {
+            accepted: input.journeySms.accepted,
+            delivered: input.journeySms.delivered,
+            failedOrUndelivered: input.journeySms.failedOrUndelivered,
+          }
+        : null,
+    });
+  } catch (err) {
+    console.warn("[retention] derived facts failed", {
+      message: err instanceof Error ? err.name : "derived_failed",
+    });
+    return derivedFactsFailed();
+  }
+}
+
+function toDerivedMemberships(
+  chainsByClerk: Map<string, Chain[]>,
+  keepForBehavior: (clerkUserId: string) => boolean
+): DerivedMembership[] {
+  const members: DerivedMembership[] = [];
+  for (const [clerkUserId, chains] of chainsByClerk) {
+    const first = chains[0];
+    if (!first) continue;
+    members.push({
+      clerkUserId,
+      startMs: first.startMs,
+      endMs: first.endMs,
+      endKnown: first.endKnown,
+      open: first.open,
+      hasLater: chains.length > 1,
+      reason: first.open ? null : first.reason,
+      anyOpen: chains.some((chain) => chain.open),
+      anyUnknown: chains.some((chain) => !chain.endKnown),
+      activityEligible: keepForBehavior(clerkUserId),
+    });
+  }
+  return members;
 }
 
 function chainsByClerkFromSpells(spells: RetentionSpell[]): Map<string, Chain[]> {
@@ -1757,6 +1899,7 @@ function formatStoredProductFacts(facts: RetentionProductFacts | undefined): str
       `Texting preferences among ${facts.preferenceOpenChains ?? "Not available"} open Stripe paid chains: paused ${facts.pausedPreferenceMembers ?? "Not available"}, saved weekday schedule ${facts.savedScheduleMembers ?? "Not available"}, preference row with no saved weekday schedule ${facts.defaultScheduleMembers ?? "Not available"}, no preference row ${facts.noPreferenceRowMembers}. A null weekday schedule is the product default, not a saved choice and not a pause. A missing row uses that same default. Scheduling behavior is unchanged.`
     );
   }
+  lines.push(...formatCurrentScheduleLines(facts.currentSchedule));
   lines.push(
     `Lifetime-memory reference on accepted texts: ${facts.acceptedSendsWithLifetimeEvidence ?? "Not available"}. Unknown association: ${facts.acceptedSendsWithoutLifetimeRecord ?? "Not available"}. ${facts.lifetimeReplyNote}`
   );

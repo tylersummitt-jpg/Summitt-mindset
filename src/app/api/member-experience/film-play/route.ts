@@ -5,7 +5,9 @@ import { isSubscribedFromPublicMetadata } from "@/lib/onboarding-subscription-me
 import { detectSummittMindsetPlatformFromRequest } from "@/lib/native-app/is-native-summitt-mindset-app-request";
 import {
   memberExperiencePlatform,
+  recordFilmRoomProgress,
   recordMemberExperienceEvent,
+  type FilmProgressMilestone,
 } from "@/lib/member-experience-event";
 
 export const runtime = "nodejs";
@@ -48,6 +50,8 @@ export async function POST(req: Request) {
   }
   const filmId = filmIdFromBody(parsed);
   if (!filmId) return NextResponse.json({ ok: false }, { status: 400 });
+  const milestone = milestoneFromBody(parsed);
+  if (milestone === "invalid") return NextResponse.json({ ok: false }, { status: 400 });
   if (!isSubscribedFromPublicMetadata(user.publicMetadata)) {
     return NextResponse.json({ ok: false }, { status: 403 });
   }
@@ -62,13 +66,34 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: false }, { status: 404 });
   }
 
-  const recorded = await recordMemberExperienceEvent({
-    clerkUserId: user.id,
-    metadata: user.publicMetadata,
-    eventType: "film_room_played",
-    filmId,
-    platform: memberExperiencePlatform(detectSummittMindsetPlatformFromRequest(req)),
-  });
+  const platform = memberExperiencePlatform(detectSummittMindsetPlatformFromRequest(req));
+  if (milestone === "playback_failed") {
+    const { recordRetentionInstrumentEvent } = await import("@/lib/retention-instrument-write");
+    await recordRetentionInstrumentEvent({
+      clerkUserId: user.id,
+      eventType: "operation_failed",
+      idempotencyKey: `operation_failed:video:${user.id}:${filmId}:${new Date().toISOString().slice(0, 10)}`,
+      occurredAt: new Date().toISOString(),
+      payload: { category: "video_playback", filmId },
+    });
+    return NextResponse.json({ ok: true });
+  }
+  const recorded =
+    milestone === "play"
+      ? await recordMemberExperienceEvent({
+          clerkUserId: user.id,
+          metadata: user.publicMetadata,
+          eventType: "film_room_played",
+          filmId,
+          platform,
+        })
+      : await recordFilmRoomProgress({
+          clerkUserId: user.id,
+          metadata: user.publicMetadata,
+          filmId,
+          platform,
+          milestone,
+        });
   if (recorded.status === "rejected") {
     return NextResponse.json({ ok: false }, { status: 403 });
   }
@@ -76,4 +101,11 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: false }, { status: 500 });
   }
   return NextResponse.json({ ok: true });
+}
+
+function milestoneFromBody(body: unknown): FilmProgressMilestone | "play" | "playback_failed" | "invalid" {
+  if (!body || typeof body !== "object" || !("milestone" in body)) return "play";
+  const milestone = (body as { milestone?: unknown }).milestone;
+  if (milestone === "reached_75" || milestone === "ended" || milestone === "playback_failed") return milestone;
+  return "invalid";
 }

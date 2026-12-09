@@ -596,7 +596,7 @@ describe("Stripe webhook B3b anti-resurrection", () => {
 });
 
 const APPLE_MONTHLY = "com.summittmindset.ios.membership.monthly";
-const APPLE_FUTURE = "2026-12-01T00:00:00.000Z";
+const APPLE_FUTURE = "2099-01-01T00:00:00.000Z";
 
 function grantingAppleQuery() {
   return {

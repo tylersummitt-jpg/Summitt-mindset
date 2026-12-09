@@ -20,8 +20,10 @@ import { NonmemberRecoveryPanel } from "@/app/admin/nonmember-recovery-panel";
 import { ExperimentRegistryPanel } from "@/app/admin/experiment-registry";
 import type { EmailRepresentativeReport } from "@/lib/acquisition/email-representative-metrics";
 import type { OperatingSnapshot } from "@/lib/admin-operating-snapshot";
+import { formatCurrentScheduleLines } from "@/lib/retention-derived-facts";
 import {
   formatCompleteRetentionFacts,
+  type RetentionIntelligence,
   type RetentionProductFacts,
 } from "@/lib/retention-intelligence";
 import { formatCustomerJourney } from "@/lib/retention-journey";
@@ -1158,15 +1160,44 @@ function PreferenceCoverage({ facts }: { facts: RetentionProductFacts }) {
     );
   }
   return (
-    <p>
-      Texting preferences among {facts.preferenceOpenChains ?? "Not available"} open Stripe paid
-      chains, one count each: paused {facts.pausedPreferenceMembers ?? "Not available"}, saved
-      weekday schedule {facts.savedScheduleMembers ?? "Not available"}, preference row with no saved
-      weekday schedule {facts.defaultScheduleMembers ?? "Not available"}, no preference row{" "}
-      {facts.noPreferenceRowMembers}. A null weekday schedule is the product default, not a saved
-      choice and not a pause. A missing row uses that same default. These counts are not the
-      schedule on the day someone canceled.
-    </p>
+    <>
+      <p>
+        Texting preferences among {facts.preferenceOpenChains ?? "Not available"} open Stripe paid
+        chains, one count each: paused {facts.pausedPreferenceMembers ?? "Not available"}, saved
+        weekday schedule {facts.savedScheduleMembers ?? "Not available"}, preference row with no saved
+        weekday schedule {facts.defaultScheduleMembers ?? "Not available"}, no preference row{" "}
+        {facts.noPreferenceRowMembers}. A null weekday schedule is the product default, not a saved
+        choice and not a pause. A missing row uses that same default. These counts are not the
+        schedule on the day someone canceled.
+      </p>
+      {formatCurrentScheduleLines(facts.currentSchedule).map((line) => (
+        <p key={line}>{line}</p>
+      ))}
+    </>
+  );
+}
+
+function DerivedFactsDetails({
+  facts,
+  sectionId,
+}: {
+  facts: RetentionIntelligence["derivedFacts"];
+  sectionId: "cohorts" | "accomplishments" | "behaviors" | "cancellation" | "acquisition" | "limits";
+}) {
+  const section = facts?.sections.find((item) => item.id === sectionId);
+  return (
+    <details className="rounded border border-gray-200 bg-gray-50 px-3 py-2">
+      <summary className="cursor-pointer font-medium text-gray-900">
+        {section?.title ?? "Additional measured facts"}
+      </summary>
+      <div className="mt-2 space-y-1">
+        {section ? (
+          section.lines.map((line, index) => <p key={`${sectionId}-${index}`}>{line}</p>)
+        ) : (
+          <p>Additional measured facts are not in this saved report. That is not zero.</p>
+        )}
+      </div>
+    </details>
   );
 }
 
@@ -1627,6 +1658,7 @@ function RetentionBody({
                 </li>
               ))}
             </ul>
+            <DerivedFactsDetails facts={intel.derivedFacts} sectionId="cohorts" />
 
             <h2 className="text-lg font-semibold text-gray-900">3. Customer journey and early activation</h2>
             <p>
@@ -1656,6 +1688,7 @@ function RetentionBody({
             <h2 className="text-lg font-semibold text-gray-900">4. Feature engagement and customer accomplishments</h2>
             <MemberSuccessBlock facts={intel.productFacts} />
             <YoureInVideoBlock facts={intel.youreInVideo} />
+            <DerivedFactsDetails facts={intel.derivedFacts} sectionId="accomplishments" />
 
             <h2 className="text-lg font-semibold text-gray-900">5. Behaviors associated with later retention</h2>
             <p>
@@ -1719,6 +1752,7 @@ function RetentionBody({
             <AchievementRetentionBlock
               report={intel.annualAchievement ?? achievementNotInReport("Annual")}
             />
+            <DerivedFactsDetails facts={intel.derivedFacts} sectionId="behaviors" />
 
             <h2 className="text-lg font-semibold text-gray-900">6. Cancellation reasons and behavior before leaving</h2>
             <h3 className="font-medium text-gray-900">Why monthly memberships end</h3>
@@ -1751,6 +1785,7 @@ function RetentionBody({
                 Weekly Feedback
               </Link>
             </p>
+            <DerivedFactsDetails facts={intel.derivedFacts} sectionId="cancellation" />
 
             <h2 className="text-lg font-semibold text-gray-900">7. Acquisition observations</h2>
             <h3 className="font-medium text-gray-900">Where monthly members come from</h3>
@@ -1789,12 +1824,14 @@ function RetentionBody({
                   : "Experiment exposure could not be joined."
               }
             />
+            <DerivedFactsDetails facts={intel.derivedFacts} sectionId="acquisition" />
 
             <h2 className="text-lg font-semibold text-gray-900">8. Technical diagnostics and measurement limitations</h2>
             <p>
               App sign-in restoration is the section above this report. Written cancellation and
               deletion words stay below and are not copied.
             </p>
+            <DerivedFactsDetails facts={intel.derivedFacts} sectionId="limits" />
             <details className="rounded border border-gray-200 bg-gray-50 px-3 py-2">
               <summary className="cursor-pointer font-medium text-gray-900">
                 Longest-lasting members, admin lookup

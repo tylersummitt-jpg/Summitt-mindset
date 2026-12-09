@@ -3,6 +3,8 @@
  * atomic preference function. This file does not interpret English.
  */
 
+import { describeSmsPreferenceReceipt } from "@/lib/sms-preference-history";
+import { recordSmsPreferenceChange } from "@/lib/sms-preference-history-write";
 import { supabaseServer } from "@/lib/supabase-server";
 import {
   DEFAULT_SMS_LOCAL_MINUTE,
@@ -822,6 +824,21 @@ async function callCommit(
     }
     const parsed = parseReceiptPayload(result.data);
     if (!parsed) return { ok: false, transport: "uncertain", error: "preference_response_unconfirmed" };
+    if (!parsed.recovered) {
+      try {
+        await recordSmsPreferenceChange({
+          clerkUserId,
+          change: describeSmsPreferenceReceipt({
+            recovered: false,
+            outcomes: parsed.receipt.outcomes,
+            saved: parsed.receipt.saved,
+          }),
+          idempotencyKey: `sms_preference:receipt:${parsed.receipt.message_sid}`,
+        });
+      } catch {
+        // The preference commit already succeeded. History must not change that result.
+      }
+    }
     return { ok: true, ...parsed };
   } catch (error) {
     return {

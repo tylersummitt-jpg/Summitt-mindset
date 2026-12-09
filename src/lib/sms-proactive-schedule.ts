@@ -150,8 +150,30 @@ const HOUR_MS = 60 * MINUTE_MS;
 /** IANA offsets sit inside UTC−12 through UTC+14. The pad keeps the scan off those edges. */
 const SCAN_LEAD_MS = 15 * HOUR_MS;
 const SCAN_TRAIL_MS = 40 * HOUR_MS;
-const MORNING_END_EXCLUSIVE = 10 * 60;
-const EVENING_END_EXCLUSIVE = 21 * 60;
+/** Eastern minute where the Morning owner ends and the Evening owner begins. */
+export const PROACTIVE_MORNING_OWNER_END_EXCLUSIVE = 10 * 60;
+/** Eastern minute where the Evening owner ends. Later minutes belong to the next Morning batch. */
+export const PROACTIVE_EVENING_OWNER_END_EXCLUSIVE = 21 * 60;
+
+export function proactiveOwnerForEasternMinute(minute: number): "morning" | "evening" | null {
+  if (!Number.isInteger(minute) || minute < 0 || minute > 1439) return null;
+  return minute >= PROACTIVE_MORNING_OWNER_END_EXCLUSIVE && minute < PROACTIVE_EVENING_OWNER_END_EXCLUSIVE
+    ? "evening"
+    : "morning";
+}
+
+/** Owner of one saved local minute on one actual date. Does not change scheduling. */
+export function proactiveOwnerForSavedLocalMinute(args: {
+  localMinute: number;
+  timeZone: string;
+  onMs: number;
+}): "morning" | "evening" | null {
+  if (!isValidIanaTimezone(args.timeZone)) return null;
+  const dateKey = getDateKeyInTimezone(new Date(args.onMs), args.timeZone);
+  const iso = utcInstantForLocalMinute(dateKey, args.localMinute, args.timeZone);
+  if (!iso) return null;
+  return easternFacts(Date.parse(iso))?.owner ?? null;
+}
 
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
@@ -390,12 +412,10 @@ function easternFacts(utcMs: number): {
   if (!match) return null;
   const easternMinute = Number(match[1]) * 60 + Number(match[2]);
   if (!Number.isInteger(easternMinute) || easternMinute < 0 || easternMinute > 1439) return null;
-  const owner: ProactiveTtoOwner =
-    easternMinute >= MORNING_END_EXCLUSIVE && easternMinute < EVENING_END_EXCLUSIVE
-      ? "evening"
-      : "morning";
+  const owner = proactiveOwnerForEasternMinute(easternMinute);
+  if (!owner) return null;
   const batchDate =
-    owner === "evening" || easternMinute < EVENING_END_EXCLUSIVE
+    owner === "evening" || easternMinute < PROACTIVE_EVENING_OWNER_END_EXCLUSIVE
       ? easternDate
       : dayKeyOffset(easternDate, 1);
   return { easternDate, easternMinute, owner, batchDate };

@@ -4,6 +4,13 @@
  */
 
 import { parseWeeklySchedule, type SmsWeeklySchedule } from "@/lib/sms-account-schedule";
+import {
+  appliedSmsPreferenceFields,
+  committedPreferenceMatches,
+  describeSmsPreferenceWrite,
+  snapshotFromPreferenceRow,
+} from "@/lib/sms-preference-history";
+import { recordSmsPreferenceChange } from "@/lib/sms-preference-history-write";
 import { supabaseServer } from "@/lib/supabase-server";
 import { resolveUserTimezone } from "@/lib/timezone";
 import type { V2CadenceLevel } from "@/lib/v2-cadence";
@@ -426,6 +433,14 @@ export async function upsertV2UserSmsCommsPreferences(args: {
   if (args.patch.weekly_schedule !== undefined) payload.weekly_schedule = args.patch.weekly_schedule;
   if (args.patch.schedule_timezone !== undefined) payload.schedule_timezone = args.patch.schedule_timezone;
 
+  let before: ReturnType<typeof snapshotFromPreferenceRow> | undefined;
+  try {
+    const prior = await readV2UserSmsCommsPreferences(args.clerkUserId);
+    before = prior.ok ? snapshotFromPreferenceRow(prior.row) : undefined;
+  } catch {
+    before = undefined;
+  }
+
   const { data, error } = await supabaseServer.rpc("v2_upsert_sms_comms_preferences", {
     p_clerk_user_id: args.clerkUserId,
     p_patch: payload,
@@ -448,7 +463,21 @@ export async function upsertV2UserSmsCommsPreferences(args: {
       persistence: "uncertain",
     };
   }
-  return { ok: true, row: mapRow(data as Record<string, unknown>) };
+  const row = mapRow(data as Record<string, unknown>);
+  if (before) {
+    const applied = appliedSmsPreferenceFields(payload);
+    if (committedPreferenceMatches(applied, snapshotFromPreferenceRow(row))) {
+      const change = describeSmsPreferenceWrite(before, applied);
+      await recordSmsPreferenceChange({
+        clerkUserId: args.clerkUserId,
+        change,
+        idempotencyKey: `sms_preference:${args.clerkUserId}:${Date.now()}:${change.kind}`,
+      });
+    } else {
+      console.warn("[sms-preference-history] returned row did not match the write");
+    }
+  }
+  return { ok: true, row };
 }
 
 /**
@@ -458,8 +487,20 @@ export async function upsertV2UserSmsCommsPreferences(args: {
 export async function clearCommsPreferencesOnSmsResume(
   clerkUserId: string
 ): Promise<"cleared" | "failed" | "unconfirmed"> {
+  let before: ReturnType<typeof snapshotFromPreferenceRow> | undefined;
   try {
-    const { error } = await supabaseServer.rpc("v2_upsert_sms_comms_preferences", {
+    const prior = await readV2UserSmsCommsPreferences(clerkUserId);
+    before = prior.ok ? snapshotFromPreferenceRow(prior.row) : undefined;
+  } catch {
+    before = undefined;
+  }
+  try {
+    const applied = {
+      pause_until: null,
+      pause_indefinite: false,
+      cadence_override: null,
+    };
+    const { data, error } = await supabaseServer.rpc("v2_upsert_sms_comms_preferences", {
       p_clerk_user_id: clerkUserId,
       p_patch: {
         clerk_user_id: clerkUserId,
@@ -469,7 +510,18 @@ export async function clearCommsPreferencesOnSmsResume(
         pause_indefinite: false,
       },
     });
-    if (!error) return "cleared";
+    if (!error) {
+      if (before && data && committedPreferenceMatches(applied, snapshotFromPreferenceRow(mapRow(data as Record<string, unknown>)))) {
+        await recordSmsPreferenceChange({
+          clerkUserId,
+          change: describeSmsPreferenceWrite(before, applied),
+          idempotencyKey: `sms_preference:resume:${clerkUserId}:${Date.now()}`,
+        });
+      } else if (before) {
+        console.warn("[sms-preference-history] returned row did not match the resume");
+      }
+      return "cleared";
+    }
     const code = typeof (error as { code?: unknown }).code === "string" ? error.code.trim() : "";
     console.warn("[v2-sms-comms-prefs] clear on START failed", {
       clerk_user_id: clerkUserId,

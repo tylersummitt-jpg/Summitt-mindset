@@ -10,6 +10,11 @@ import { updateClerkPublicMetadata } from "@/lib/clerk-public-metadata";
 import { notifyCoachSubscribedInternal } from "@/lib/notify-coach-subscribed";
 import { notifyMemberSubscribedInternal } from "@/lib/notify-member-subscribed";
 import { syncSmsAudience } from "@/lib/sms-audience-sync";
+import {
+  recordInvoicePaidInstrument,
+  recordPaymentFailedInstrument,
+  recordRetentionInstrumentEvent,
+} from "@/lib/retention-instrument-write";
 import { supabaseServer } from "@/lib/supabase-server";
 import {
   evaluateEntitlementIncreasingWebhookWrite,
@@ -793,6 +798,20 @@ export async function POST(req: NextRequest) {
         return new NextResponse("Webhook error", { status: 500 });
       }
       membershipCommitted = true;
+      try {
+        const previous = event.data.previous_attributes as { cancel_at_period_end?: boolean } | null | undefined;
+        if (previous?.cancel_at_period_end === true && subscription.cancel_at_period_end === false) {
+          await recordRetentionInstrumentEvent({
+            clerkUserId: userId,
+            eventType: "cancellation_reversed",
+            idempotencyKey: `cancellation_reversed:${event.id}`,
+            occurredAt: new Date(event.created * 1000).toISOString(),
+            payload: { subscription_id: subscription.id },
+          });
+        }
+      } catch {
+        console.warn("[webhook] cancellation reversal record isolated failure");
+      }
 
       const stripeFirstIntentId = readCheckoutIntentId(subscription.metadata);
       if (stripeFirstIntentId) {
@@ -962,6 +981,21 @@ export async function POST(req: NextRequest) {
         return new NextResponse("Webhook error", { status: 500 });
       }
       membershipCommitted = true;
+      try {
+        if (invoice.id) {
+          await recordPaymentFailedInstrument({
+            clerkUserId: userId,
+            invoiceId: invoice.id,
+            subscriptionId: subscription.id,
+            billingReason: invoice.billing_reason ?? null,
+            interval: subscriptionBillingInterval(subscription),
+            attemptCount: typeof invoice.attempt_count === "number" ? invoice.attempt_count : null,
+            occurredAt: new Date(event.created * 1000).toISOString(),
+          });
+        }
+      } catch {
+        console.warn("[webhook] payment failure record isolated failure");
+      }
     }
 
     // ======================================================
@@ -1096,6 +1130,20 @@ export async function POST(req: NextRequest) {
         return new NextResponse("Webhook error", { status: 500 });
       }
       membershipCommitted = true;
+      try {
+        if (invoice.id) {
+          await recordInvoicePaidInstrument({
+            clerkUserId: userId,
+            invoiceId: invoice.id,
+            subscriptionId: subscription.id,
+            billingReason: invoice.billing_reason ?? null,
+            interval: subscriptionBillingInterval(subscription),
+            occurredAt: new Date(event.created * 1000).toISOString(),
+          });
+        }
+      } catch {
+        console.warn("[webhook] payment recovery record isolated failure");
+      }
 
       try {
         await maybeEmitMetaSubscribeFromInvoicePaid({
@@ -1160,4 +1208,10 @@ export async function POST(req: NextRequest) {
     });
     return new NextResponse("Webhook error", { status: 500 });
   }
+}
+
+function subscriptionBillingInterval(subscription: Stripe.Subscription): "month" | "year" | "other" {
+  const interval = subscription.items?.data?.[0]?.price?.recurring?.interval;
+  if (interval === "month" || interval === "year") return interval;
+  return "other";
 }

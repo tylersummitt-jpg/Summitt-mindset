@@ -43,16 +43,33 @@ const hoisted = vi.hoisted(() => {
     }
   );
 
-  const from = vi.fn(() => ({
-    select: vi.fn(() => ({
-      eq: vi.fn(() => ({
-        maybeSingle: selectMaybeSingle,
+  const insert = vi.fn(async () => ({ error: null }));
+  const from = vi.fn((table: string) => {
+    if (table === "account_deletion_requests") {
+      const query = {
+        select: () => query,
+        eq: () => query,
+        neq: () => query,
+        order: () => query,
+        limit: () => query,
+        maybeSingle: async () => ({ data: null, error: null }),
+      };
+      return query;
+    }
+    return {
+      select: vi.fn(() => ({
+        eq: vi.fn(() => ({
+          maybeSingle: selectMaybeSingle,
+        })),
       })),
-    })),
-    upsert,
-  }));
+      upsert,
+      insert,
+    };
+  });
 
   const rpc = vi.fn(async (fn: string, args: { p_patch?: Record<string, unknown> }) => {
+    if (fn === "retention_record_member_event") return { data: "recorded", error: null };
+    if (fn === "retention_member_event_keys") return { data: [], error: null };
     if (fn !== "v2_upsert_sms_comms_preferences") {
       return { data: null, error: { message: `missing_rpc:${fn}`, code: "P0001" } };
     }

@@ -1092,7 +1092,7 @@ describe("retention page boundaries", () => {
     expect(winRead).not.toContain("display_body");
     expect(winRead).not.toContain("action_fact");
     expect(winRead).not.toContain("supporting_quote");
-    expect(server).toContain("hits.push({ clerkUserId, atMs, signal: kind })");
+    expect(server).toContain("hits.push({ clerkUserId, atMs, signal: kind, commitmentId })");
     expect(server).toContain("const ENGAGEMENT_MEMBER_CEILING = 4000");
     expect(server).toContain("const ENGAGEMENT_DEFAULT_MAX_PAGES = 4");
     const feedbackRead = server.slice(

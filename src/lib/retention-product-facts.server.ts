@@ -1,12 +1,19 @@
 import "server-only";
 
 import {
+  classifyOpenTextingPreferences,
+  type CurrentPreferenceClass,
+  type CurrentScheduleFacts,
+} from "@/lib/retention-derived-facts";
+import {
   productFactsNotInReport,
   RETENTION_DAY_MS,
   summarizeTextingPreferences,
   type RetentionHit,
   type RetentionProductFacts,
 } from "@/lib/retention-intelligence";
+import { goalCountKind, type GoalCountEvent } from "@/lib/retention-goal-count";
+import { JOURNEY_MEMORY_INDEX_FLOOR_MS } from "@/lib/retention-journey";
 import { supabaseServer } from "@/lib/supabase-server";
 import { isSmsComplianceOnlyInbound } from "@/lib/v2-commitment-sms-thread-memory";
 
@@ -47,6 +54,8 @@ const GOAL_EVENT_LABELS: Record<string, string> = {
   completed: "Older completion event",
   abandoned: "Older abandoned event",
   superseded: "Older superseded event",
+  activated: "Older activation event",
+  goal_replaced: "Goal replacement recorded",
 };
 
 /**
@@ -60,12 +69,27 @@ export async function loadRetentionProductFacts(args: {
   paidWindowsByClerk?: Map<string, PaidWindow[]>;
   historyRemovedClerkIds?: string[] | null;
   deadlineMs?: number;
-}): Promise<RetentionProductFacts & { journeyHits: RetentionHit[] }> {
-  const unavailable = (reason: string): RetentionProductFacts & { journeyHits: RetentionHit[] } => ({
+}): Promise<
+  RetentionProductFacts & {
+    journeyHits: RetentionHit[];
+    preferenceClasses: CurrentPreferenceClass[] | null;
+    goalTransitions: GoalCountEvent[] | null;
+  }
+> {
+  const unavailable = (
+    reason: string
+  ): RetentionProductFacts & {
+    journeyHits: RetentionHit[];
+    preferenceClasses: CurrentPreferenceClass[] | null;
+    goalTransitions: GoalCountEvent[] | null;
+  } => ({
     ...productFactsNotInReport(),
     status: "unavailable",
     reason,
     journeyHits: [],
+    preferenceClasses: null,
+    currentSchedule: null,
+    goalTransitions: null,
   });
   if (args.deadlineMs != null && Date.now() >= args.deadlineMs) {
     return unavailable("Member-success counts did not finish. They are not shown as zero.");
@@ -77,6 +101,9 @@ export async function loadRetentionProductFacts(args: {
       reason: null,
       notes: ["No paid members were in this read."],
       journeyHits: [],
+      preferenceClasses: [],
+      currentSchedule: classifyOpenTextingPreferences([], [], Date.now()).schedule,
+      goalTransitions: [],
     };
   }
 
@@ -93,7 +120,7 @@ export async function loadRetentionProductFacts(args: {
         );
   const events = await readMemberRows(
     "v2_commitment_event",
-    "id, clerk_user_id, commitment_id, event_type, occurred_at",
+    "id, clerk_user_id, commitment_id, event_type, occurred_at, replacement_role:payload_json->>role",
     args.historicalClerkIds,
     args.deadlineMs,
     ["user_yes", "user_no", "user_partial", ...Object.keys(GOAL_EVENT_LABELS)]
@@ -102,6 +129,7 @@ export async function loadRetentionProductFacts(args: {
   const lifetime = await readLifetimeSendCounts(
     args.historicalClerkIds,
     args.paidStartByClerk,
+    args.paidWindowsByClerk,
     args.historyRemovedClerkIds ?? null,
     args.deadlineMs
   );
@@ -118,6 +146,9 @@ export async function loadRetentionProductFacts(args: {
       acceptedSendsWithoutLifetimeRecord: lifetime.withoutRecord,
       lifetimeReplyNote: lifetime.note,
       journeyHits: [],
+      preferenceClasses: preferences.classes,
+      currentSchedule: preferences.schedule,
+      goalTransitions: null,
     };
   }
 
@@ -156,17 +187,29 @@ export async function loadRetentionProductFacts(args: {
     members.add(clerk);
     eventMembers.set(eventType, members);
     const occurredAt = Date.parse(text(row.occurred_at) ?? "");
+    const commitmentId = text(row.commitment_id);
     if (
       Number.isFinite(occurredAt) &&
       (eventType === "goal_created_active" || eventType === "goal_created_saved")
     ) {
-      journeyHits.push({ clerkUserId: clerk, atMs: occurredAt, signal: "initial_goal" });
+      journeyHits.push({ clerkUserId: clerk, atMs: occurredAt, signal: "initial_goal", commitmentId });
     }
     if (
       Number.isFinite(occurredAt) &&
       (eventType === "goal_completed_by_member" || eventType === "completed")
     ) {
-      journeyHits.push({ clerkUserId: clerk, atMs: occurredAt, signal: "goal_completed" });
+      journeyHits.push({ clerkUserId: clerk, atMs: occurredAt, signal: "goal_completed", commitmentId });
+    }
+    if (!events.incomplete && Number.isFinite(occurredAt)) {
+      if (eventType === "user_yes") {
+        journeyHits.push({ clerkUserId: clerk, atMs: occurredAt, signal: "accountability_yes", commitmentId });
+      } else if (eventType === "user_no") {
+        journeyHits.push({ clerkUserId: clerk, atMs: occurredAt, signal: "accountability_no", commitmentId });
+      } else if (eventType === "user_partial") {
+        journeyHits.push({ clerkUserId: clerk, atMs: occurredAt, signal: "accountability_partial", commitmentId });
+      } else if (eventType === "abandoned") {
+        journeyHits.push({ clerkUserId: clerk, atMs: occurredAt, signal: "goal_abandoned", commitmentId });
+      }
     }
     if (eventType === "user_yes") {
       const at = Date.parse(text(row.occurred_at) ?? "");
@@ -263,10 +306,33 @@ export async function loadRetentionProductFacts(args: {
     noPreferenceRowMembers: preferences.noRow,
     preferenceOpenChains: preferences.openChains,
     journeyHits,
+    preferenceClasses: preferences.classes,
+    currentSchedule: preferences.schedule,
     acceptedSendsWithLifetimeEvidence: lifetime.withEvidence,
     acceptedSendsWithoutLifetimeRecord: lifetime.withoutRecord,
     lifetimeReplyNote: lifetime.note,
+    goalTransitions: events.incomplete ? null : goalCountEvents(events.rows),
   };
+}
+
+function goalCountEvents(rows: Array<Record<string, unknown>>): GoalCountEvent[] {
+  const transitions: GoalCountEvent[] = [];
+  for (const row of rows) {
+    const eventType = text(row.event_type);
+    const kind = eventType ? goalCountKind(eventType) : null;
+    const clerkUserId = text(row.clerk_user_id);
+    if (!kind || !clerkUserId) continue;
+    const role = text(row.replacement_role);
+    transitions.push({
+      clerkUserId,
+      commitmentId: text(row.commitment_id),
+      atMs: Date.parse(text(row.occurred_at) ?? ""),
+      kind,
+      eventId: text(row.id) ?? "",
+      replacementRole: role === "incoming" ? "incoming" : null,
+    });
+  }
+  return transitions;
 }
 
 async function readPreferenceCounts(
@@ -278,6 +344,8 @@ async function readPreferenceCounts(
   storedDefault: number | null;
   noRow: number | null;
   openChains: number | null;
+  classes: CurrentPreferenceClass[] | null;
+  schedule: CurrentScheduleFacts | null;
 }> {
   const empty = {
     paused: null,
@@ -285,15 +353,18 @@ async function readPreferenceCounts(
     storedDefault: null,
     noRow: null,
     openChains: null,
+    classes: null,
+    schedule: null,
   };
   if (deadlineMs != null && Date.now() >= deadlineMs) return empty;
   const rows = await readMemberRows(
     "v2_user_sms_comms_preferences",
-    "clerk_user_id, pause_until, pause_indefinite, weekly_schedule",
+    "clerk_user_id, pause_until, pause_indefinite, weekly_schedule, schedule_timezone",
     clerkIds,
     deadlineMs
   );
   if (!rows.ok || rows.incomplete) return empty;
+  const nowMs = Date.now();
   const summary = summarizeTextingPreferences(
     clerkIds,
     rows.rows.map((row) => ({
@@ -302,20 +373,66 @@ async function readPreferenceCounts(
       pauseIndefinite: row.pause_indefinite === true,
       hasSchedule: row.weekly_schedule != null,
     })),
-    Date.now()
+    nowMs
   );
+  const classified = classifyOpenTextingPreferences(
+    clerkIds,
+    rows.rows.map((row) => ({
+      clerkUserId: text(row.clerk_user_id),
+      pauseUntil: text(row.pause_until),
+      pauseIndefinite: row.pause_indefinite === true,
+      weeklySchedule: row.weekly_schedule,
+      scheduleTimezone: text(row.schedule_timezone),
+    })),
+    nowMs
+  );
+  if (classified.schedule) {
+    const identities = await readMemberRows(
+      "sms_identities",
+      "clerk_user_id, sms_enabled, stopped_at",
+      clerkIds,
+      deadlineMs
+    );
+    if (identities.ok && !identities.incomplete) {
+      const byClerk = new Map<string, { stopped: boolean; enabled: boolean }>();
+      for (const row of identities.rows) {
+        const clerk = text(row.clerk_user_id);
+        if (!clerk) continue;
+        const node = byClerk.get(clerk) ?? { stopped: false, enabled: false };
+        if (row.stopped_at != null || row.sms_enabled === false) node.stopped = true;
+        else if (row.sms_enabled === true) node.enabled = true;
+        byClerk.set(clerk, node);
+      }
+      let consented = 0;
+      let stopped = 0;
+      let unknown = 0;
+      for (const id of clerkIds) {
+        const node = byClerk.get(id);
+        if (!node) unknown += 1;
+        else if (node.stopped) stopped += 1;
+        else if (node.enabled) consented += 1;
+        else unknown += 1;
+      }
+      classified.schedule.smsConsented = consented;
+      classified.schedule.smsStopped = stopped;
+      classified.schedule.smsConsentUnknown = unknown;
+    }
+  }
   return {
     paused: summary.paused,
     savedSchedule: summary.savedSchedule,
     storedDefault: summary.storedDefault,
     noRow: summary.noRow,
     openChains: summary.openChains,
+    classes: classified.classes,
+    schedule: classified.schedule,
   };
 }
 
 async function readLifetimeSendCounts(
   clerkIds: string[],
   paidStartByClerk: Map<string, number>,
+  paidWindowsByClerk: Map<string, PaidWindow[]> | undefined,
   removedClerkIds: string[] | null,
   deadlineMs?: number
 ): Promise<{ withEvidence: number | null; withoutRecord: number | null; note: string }> {
@@ -351,8 +468,9 @@ async function readLifetimeSendCounts(
     if (kind === "unknown") withoutRecord += 1;
     accepted.push({ clerk, at, kind });
   }
+  const exposure = memoryExposureSentence(accepted, paidStartByClerk, paidWindowsByClerk);
   if (withEvidence < 15) {
-    return { withEvidence, withoutRecord, note: withheld };
+    return { withEvidence, withoutRecord, note: withheld + exposure };
   }
   const inbound = await readMemberRows(
     "sms_inbound_messages",
@@ -364,7 +482,7 @@ async function readLifetimeSendCounts(
     return {
       withEvidence,
       withoutRecord,
-      note: "The exposure count was read, but the reply comparison could not be fully read. No percentage is shown.",
+      note: "The exposure count was read, but the reply comparison could not be fully read. No percentage is shown." + exposure,
     };
   }
   const replies = new Map<string, number[]>();
@@ -381,7 +499,9 @@ async function readLifetimeSendCounts(
     return {
       withEvidence,
       withoutRecord,
-      note: "Deleted-member history could not be listed, so reply and quiet comparisons are not shown. Unknown evidence stays out of both sides.",
+      note:
+        "Deleted-member history could not be listed, so reply and quiet comparisons are not shown. Unknown evidence stays out of both sides." +
+        exposure,
     };
   }
   const removed = new Set(removedClerkIds);
@@ -427,7 +547,7 @@ async function readLifetimeSendCounts(
     }
   }
   if (sides.used.sends < 15 || sides.none.sends < 15) {
-    return { withEvidence, withoutRecord, note: withheld };
+    return { withEvidence, withoutRecord, note: withheld + exposure };
   }
   const rate = (repliesCount: number, sendsCount: number) =>
     `${Math.round((repliesCount / sendsCount) * 100)}% (${repliesCount} of ${sendsCount})`;
@@ -438,8 +558,76 @@ async function readLifetimeSendCounts(
   return {
     withEvidence,
     withoutRecord,
-    note: `Recorded reference then a reply: ${rate(sides.used.replies, sides.used.sends)}. Recorded as none, then a reply: ${rate(sides.none.replies, sides.none.sends)}. ${quiet} Unknown evidence, Tyler edits, open reply windows, and deleted history are excluded. Fifteen sends is not proof of an effect.`,
+    note: `Recorded reference then a reply: ${rate(sides.used.replies, sides.used.sends)}. Recorded as none, then a reply: ${rate(sides.none.replies, sides.none.sends)}. ${quiet} Unknown evidence, Tyler edits, open reply windows, and deleted history are excluded. Fifteen sends is not proof of an effect.${exposure}`,
   };
+}
+
+function memoryExposureSentence(
+  accepted: Array<{ clerk: string; at: number | null; kind: "reference" | "none" | "tyler" | "unknown" }>,
+  paidStartByClerk: Map<string, number>,
+  paidWindowsByClerk: Map<string, PaidWindow[]> | undefined
+): string {
+  const first = new Map<string, number>();
+  const counts = new Map<string, number>();
+  for (const send of accepted) {
+    if (send.kind !== "reference" || send.at == null || send.at < JOURNEY_MEMORY_INDEX_FLOOR_MS) continue;
+    counts.set(send.clerk, (counts.get(send.clerk) ?? 0) + 1);
+    const prior = first.get(send.clerk);
+    if (prior == null || send.at < prior) first.set(send.clerk, send.at);
+  }
+  const days: number[] = [];
+  for (const [clerk, at] of first) {
+    const start = paidStartByClerk.get(clerk);
+    if (start == null || start > at) continue;
+    days.push(Math.floor((at - start) / 86_400_000));
+  }
+  const repeats = [...counts.values()].filter((count) => count >= 2).length;
+  const sorted = [...days].sort((left, right) => left - right);
+  const median =
+    sorted.length === 0
+      ? "Not available"
+      : `${sorted.length % 2 === 0 ? Math.round((sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2) : sorted[Math.floor(sorted.length / 2)]} among ${sorted.length}`;
+  const later = memoryLaterRetention(accepted, paidWindowsByClerk);
+  return ` Recorded memory-reference members since December 8, 2026: ${first.size}. Members with two or more recorded references: ${repeats}. Median days from paid start to the first recorded reference: ${median}. Sends before that date are not in this member count. Recorded none stays separate from unknown. A recorded reference is not proof the coaching was perceived as personal.${later}`;
+}
+
+function memoryLaterRetention(
+  accepted: Array<{ clerk: string; at: number | null; kind: "reference" | "none" | "tyler" | "unknown" }>,
+  paidWindowsByClerk: Map<string, PaidWindow[]> | undefined
+): string {
+  if (!paidWindowsByClerk) {
+    return " Later retention after a recorded memory reference is not in this calculation. That is not zero.";
+  }
+  const now = Date.now();
+  const firstOf = (kind: "reference" | "none") => {
+    const first = new Map<string, number>();
+    for (const send of accepted) {
+      if (send.kind !== kind || send.at == null || send.at < JOURNEY_MEMORY_INDEX_FLOOR_MS) continue;
+      const prior = first.get(send.clerk);
+      if (prior == null || send.at < prior) first.set(send.clerk, send.at);
+    }
+    return first;
+  };
+  const summarize = (kind: "reference" | "none", label: string) => {
+    let mature = 0;
+    let retained = 0;
+    for (const [clerk, at] of firstOf(kind)) {
+      if (now < at + 30 * 86_400_000) continue;
+      const windows = paidWindowsByClerk.get(clerk);
+      if (!windows || windows.length === 0) continue;
+      const checkpoint = at + 30 * 86_400_000;
+      const known = windows.some((window) => window.open || window.endKnown);
+      if (!known) continue;
+      mature += 1;
+      const still = windows.some(
+        (window) => window.open || (window.endKnown && window.endMs != null && window.endMs >= checkpoint)
+      );
+      if (still) retained += 1;
+    }
+    if (mature === 0) return `${label}: no paid member has 30 days after the first such send yet.`;
+    return `${label}: still subscribed 30 days later ${retained} of ${mature}.`;
+  };
+  return ` ${summarize("reference", "After the first recorded memory reference")} ${summarize("none", "After the first recorded none")} This is not a cause. Unknown metadata is in neither side.`;
 }
 
 function acceptedEvidenceKind(
