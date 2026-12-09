@@ -11,6 +11,7 @@ import {
   bodyConflictsWithAuthoritativeAppliedGoal,
   buildAuthorizedPendingConfirmationAsk,
   buildAuthorizedTemporaryRejectedAck,
+  recordedOrUnknownExecutionFallback,
   tryBuildAuthorizedGoalChangeWriterFailureFallback,
   SOL_GOAL_CHANGE_CONFIRMATION_UNAUTHORIZED,
   UNAUTHORIZED_GOAL_CHANGE_BINDING_CLARIFICATION,
@@ -362,6 +363,61 @@ describe("Slice 5 correction — writer-failure fallback renders proven state on
       candidate_behavior_statement: null,
     };
     expect(tryBuildAuthorizedGoalChangeWriterFailureFallback(noCand)).toBeNull();
+  });
+
+  it("does not call a committed save a failure or an unchanged goal", () => {
+    const recorded: SolGoalChangeConfirmationAuthorization = {
+      ...noneAuth,
+      canonical_behavior_statement: "",
+      mutation_result: "recorded",
+      execution_observation: "differs",
+      applied_operation: "refine",
+    };
+    const body = tryBuildAuthorizedGoalChangeWriterFailureFallback(recorded);
+    expect(body).toBe(recordedOrUnknownExecutionFallback(recorded));
+    expect(body).toContain("That change was saved");
+    expect(body).toContain("could not confirm the wording");
+    expect(body).not.toContain("moved");
+    expect(body).not.toContain(CANONICAL);
+    expect(bodyClaimsSavedGoalChangeAlreadyApplied(body!)).toBe(false);
+    const unknown: SolGoalChangeConfirmationAuthorization = {
+      ...noneAuth,
+      canonical_behavior_statement: "",
+      mutation_result: "unknown",
+      execution_observation: "unknown",
+    };
+    const unknownBody = tryBuildAuthorizedGoalChangeWriterFailureFallback(unknown);
+    expect(unknownBody).toContain("could not confirm");
+    expect(unknownBody).not.toContain("That change was saved");
+    const guarded = applyFalseAppliedGoalChangeGuard({
+      body: "Your goal is now something else.",
+      applyAuthorized: false,
+      confirmationAuthorization: recorded,
+    });
+    expect(guarded.blocked).toBe(true);
+  });
+
+  it("does not announce a verified replay as a change made just now", () => {
+    const replayed: SolGoalChangeConfirmationAuthorization = {
+      ...noneAuth,
+      goal_change_apply_authorized: true,
+      canonical_behavior_statement: CANONICAL,
+      mutation_result: "replayed",
+      execution_observation: "verified",
+      applied_operation: "refine",
+      pending_cleared: true,
+    };
+    const body = tryBuildAuthorizedGoalChangeWriterFailureFallback(replayed);
+    expect(body).toBe(`Got it. That's already your goal: ${CANONICAL.replace(/\.+$/, "")}.`);
+    expect(body).not.toContain("now reads");
+    expect(body).not.toContain("I updated");
+    const guarded = applyFalseAppliedGoalChangeGuard({
+      body: "Your goal is now 8:15.",
+      applyAuthorized: true,
+      confirmationAuthorization: replayed,
+    });
+    expect(guarded.body).toBe(body);
+    expect(guarded.blocked).toBe(true);
   });
 });
 

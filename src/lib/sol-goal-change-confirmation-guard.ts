@@ -57,8 +57,29 @@ export type SolGoalChangeConfirmationAuthorization = {
     | "delete"
     | "replace"
     | null;
-  /** applied, pending, needs_choice, or unchanged. The writer must follow this, not the prose of the request. */
-  mutation_result?: "applied" | "pending" | "needs_choice" | "unchanged" | null;
+  /**
+   * applied: a newly committed change whose current wording was reread.
+   * replayed: an earlier commit whose current wording was reread. Not a new change.
+   * recorded: a receipt was accepted and the current wording was not established.
+   * unknown: the database response did not establish commitment or rejection.
+   * unchanged: the receipt says nothing new was committed.
+   * pending and needs_choice: waiting, not applied.
+   */
+  mutation_result?:
+    | "applied"
+    | "replayed"
+    | "recorded"
+    | "unknown"
+    | "pending"
+    | "needs_choice"
+    | "unchanged"
+    | null;
+  /**
+   * What the post-mutation reread established.
+   * verified is the only observation that may be spoken as the current goal.
+   * Absent when no mutation was attempted.
+   */
+  execution_observation?: "verified" | "differs" | "unavailable" | "unknown" | null;
   /**
    * Proof for this turn's larger aim. Absent when the turn did not request one.
    * applied and replayed are the only outcomes that authorize saying it was saved.
@@ -425,7 +446,7 @@ export function tryBuildAuthorizedGoalChangeWriterFailureFallback(
   authorization: SolGoalChangeConfirmationAuthorization
 ): string | null {
   if (authorization.goal_change_apply_authorized === true) {
-    return buildAuthorizedAppliedGoalAck(authorization);
+    return authoritativeGoalAck(authorization);
   }
   if (authorization.temporary_adjustment_reverted === true) {
     return buildAuthorizedTemporaryRevertedAck(authorization);
@@ -475,7 +496,44 @@ export function tryBuildAuthorizedGoalChangeWriterFailureFallback(
   ) {
     return AUTHORIZED_AWAITING_CANDIDATE_ELICITATION_ASK;
   }
-  return null;
+  return recordedOrUnknownExecutionFallback(authorization);
+}
+
+/**
+ * Writer-failure copy when a receipt is not current-state authority,
+ * or when the database response itself was not received.
+ * Does not name a goal statement.
+ */
+export function recordedOrUnknownExecutionFallback(
+  authorization: SolGoalChangeConfirmationAuthorization
+): string | null {
+  if (authorization.goal_change_apply_authorized === true) return null;
+  if (
+    authorization.mutation_result === "unknown" ||
+    authorization.execution_observation === "unknown"
+  ) {
+    return "I could not confirm whether that change was saved.";
+  }
+  if (authorization.mutation_result !== "recorded") return null;
+  if (authorization.execution_observation === "differs") {
+    return "That change was saved. I could not confirm the wording that is current now.";
+  }
+  return "That change was saved. I could not recheck the current wording.";
+}
+
+/** Current goal after a verified replay. It does not claim the change just happened. */
+function buildVerifiedReplayAck(authorization: SolGoalChangeConfirmationAuthorization): string {
+  const canon = (authorization.canonical_behavior_statement ?? "").trim().replace(/\.+$/, "");
+  if (authorization.applied_operation === "delete") {
+    return "Got it. That goal is already removed. Your wins stay.";
+  }
+  if (canon) return `Got it. That's already your goal: ${canon}.`;
+  return "Got it. That change was already saved.";
+}
+
+function authoritativeGoalAck(authorization: SolGoalChangeConfirmationAuthorization): string {
+  if (authorization.mutation_result === "replayed") return buildVerifiedReplayAck(authorization);
+  return buildAuthorizedAppliedGoalAck(authorization);
 }
 
 export function buildAuthorizedPendingConfirmationAsk(
@@ -545,7 +603,7 @@ export function applyFalseAppliedGoalChangeGuard(args: {
     const previous = args.confirmationAuthorization.previous_behavior_statement ?? "";
     if (bodyConflictsWithAuthoritativeAppliedGoal(body, canonical, previous)) {
       return {
-        body: buildAuthorizedAppliedGoalAck(args.confirmationAuthorization),
+        body: authoritativeGoalAck(args.confirmationAuthorization),
         blocked: true,
         reason: "wrong_applied_goal_change_claim",
       };
@@ -662,14 +720,14 @@ export function applyGoalChangeMachineBodySafety(args: {
   if (applyAuthorized) {
     if (bodyAsksPostApplyGoalChangeReconfirmation(args.body)) {
       return {
-        body: buildAuthorizedAppliedGoalAck(authorization),
+        body: authoritativeGoalAck(authorization),
         blocked: true,
         reason: "post_apply_goal_change_reask",
       };
     }
     if (bodyLeaksGoalChangeInternalMechanics(args.body)) {
       return {
-        body: buildAuthorizedAppliedGoalAck(authorization),
+        body: authoritativeGoalAck(authorization),
         blocked: true,
         reason: "goal_change_internal_mechanics_leak",
       };

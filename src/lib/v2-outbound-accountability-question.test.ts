@@ -23,6 +23,7 @@ const MIGRATION = join(
   ROOT,
   "supabase/migrations/20261206180000_v2_record_outbound_accountability_question.sql"
 );
+const PACKAGE1 = join(ROOT, "supabase/migrations/20261209180000_v2_refine_question_authority.sql");
 const LOCK_SQL = join(ROOT, "supabase/migrations/20261128120000_v2_coached_goal_foundation.sql");
 const OWNER_GUARD_SQL = join(ROOT, "supabase/migrations/20261129160000_v2_inbound_member_turn.sql");
 const DELETION_SQL = join(ROOT, "supabase/migrations/20261125150000_sms_tto_scheduled_generation.sql");
@@ -298,6 +299,12 @@ describe.skipIf(!databaseUrl)("A3 isolated PostgreSQL question recording", () =>
       deletion_md5: "4bdd98eefbe4efd4fd822b1e63372d71",
     });
     await pool.query(readFileSync(MIGRATION, "utf8"));
+    await pool.query(
+      extractDollarFunction(
+        readFileSync(PACKAGE1, "utf8"),
+        "CREATE OR REPLACE FUNCTION public.v2_record_outbound_accountability_question("
+      )
+    );
     const shape = await pool.query(`
       SELECT p.prosecdef,
              p.proconfig,
@@ -911,5 +918,282 @@ describe.skipIf(!databaseUrl)("A3 isolated PostgreSQL question recording", () =>
       reason: "unknown_asked_at",
     });
     expect((await memory())?.open_question_text).toBe("Unknown time");
+  });
+
+  it("rejects late binding after a real refinement and keeps title-only, whitespace, and newer questions", async () => {
+    await goal(GOAL);
+    await goal(GOAL_B);
+    const same = {
+      previous_behavior_statement: "Walk 20 minutes",
+      behavior_statement: "Walk 20 minutes",
+      previous_cadence_kind: "daily",
+      applied_cadence_kind: "daily",
+      previous_title: "Walk",
+      applied_title: "Morning walk",
+    };
+    const accepted = "2026-12-06T15:00:00.000Z";
+    await event({ type: "goal_refined", at: accepted, payload: same });
+    const titleOnly = await send({ body: "After a title change?", at: accepted, sid: "SMtitle" });
+    expect(await record("scheduled_send_event", titleOnly)).toMatchObject({ outcome: "recorded" });
+
+    await pool.query(`DELETE FROM public.v2_commitment_event`);
+    await pool.query(`DELETE FROM public.v2_commitment_sms_thread_memory`);
+    await event({
+      type: "goal_refined",
+      at: accepted,
+      payload: {
+        ...same,
+        previous_behavior_statement: "Walk  20 minutes",
+        behavior_statement: "Walk 20 minutes",
+        applied_title: "Walk",
+      },
+    });
+    const whitespace = await send({
+      body: "After whitespace?",
+      at: accepted,
+      sid: "SMspace",
+      day: "2026-12-17",
+    });
+    expect(await record("scheduled_send_event", whitespace)).toMatchObject({ outcome: "recorded" });
+
+    await pool.query(`DELETE FROM public.v2_commitment_event`);
+    await pool.query(`DELETE FROM public.v2_commitment_sms_thread_memory`);
+    await event({
+      type: "goal_refined",
+      at: accepted,
+      payload: {
+        ...same,
+        behavior_statement: "Walk 30 minutes",
+      },
+    });
+    const action = await send({
+      body: "After the action changed?",
+      at: accepted,
+      sid: "SMaction",
+      day: "2026-12-18",
+    });
+    expect(await record("scheduled_send_event", action)).toMatchObject({
+      outcome: "left_in_place",
+      reason: "goal_lifecycle",
+    });
+
+    await pool.query(`DELETE FROM public.v2_commitment_event`);
+    await event({
+      type: "goal_refined",
+      at: accepted,
+      payload: {
+        ...same,
+        applied_cadence_kind: "non_daily",
+      },
+    });
+    const cadence = await send({
+      body: "After the cadence changed?",
+      at: accepted,
+      sid: "SMcadence",
+      day: "2026-12-19",
+    });
+    expect(await record("scheduled_send_event", cadence)).toMatchObject({
+      outcome: "left_in_place",
+      reason: "goal_lifecycle",
+    });
+
+    await pool.query(`DELETE FROM public.v2_commitment_event`);
+    await event({ type: "goal_refined", at: accepted, payload: {} });
+    const malformed = await send({
+      body: "After a malformed refinement?",
+      at: accepted,
+      sid: "SMbad",
+      day: "2026-12-20",
+    });
+    expect(await record("scheduled_send_event", malformed)).toMatchObject({
+      outcome: "left_in_place",
+      reason: "goal_lifecycle",
+    });
+
+    await pool.query(`DELETE FROM public.v2_commitment_event`);
+    await event({
+      type: "goal_refined",
+      at: accepted,
+      payload: {
+        behavior_statement: "Walk 30 minutes",
+        previous_behavior_statement: "Walk 20 minutes",
+        previous_cadence_kind: "daily",
+      },
+    });
+    const missingCadence = await send({
+      body: "After a partial payload?",
+      at: accepted,
+      sid: "SMpartial",
+      day: "2026-12-21",
+    });
+    expect(await record("scheduled_send_event", missingCadence)).toMatchObject({
+      reason: "goal_lifecycle",
+    });
+
+    await pool.query(`DELETE FROM public.v2_commitment_event`);
+    await event({
+      type: "goal_refinement_unchanged",
+      at: accepted,
+      payload: {
+        ...same,
+        behavior_statement: "Walk 30 minutes",
+      },
+    });
+    const unchanged = await send({
+      body: "After an unchanged receipt?",
+      at: accepted,
+      sid: "SMunchanged",
+      day: "2026-12-22",
+    });
+    expect(await record("scheduled_send_event", unchanged)).toMatchObject({ outcome: "recorded" });
+
+    await pool.query(`DELETE FROM public.v2_commitment_event`);
+    await pool.query(`DELETE FROM public.v2_commitment_sms_thread_memory`);
+    await event({
+      type: "goal_refined",
+      at: "2026-12-06T14:00:00.000Z",
+      payload: { ...same, behavior_statement: "Walk 30 minutes" },
+    });
+    const newer = await send({
+      body: "A question from after the refinement?",
+      at: "2026-12-06T16:00:00.000Z",
+      sid: "SMnewer",
+      day: "2026-12-23",
+    });
+    expect(await record("scheduled_send_event", newer)).toMatchObject({ outcome: "recorded" });
+    expect(await record("scheduled_send_event", newer)).toMatchObject({
+      outcome: "already_recorded",
+      reason: "same_sid",
+    });
+
+    await pool.query(
+      `UPDATE public.v2_commitment_sms_thread_memory
+       SET open_question_pending = false, open_question_answer_text = 'Yes', open_question_answered_at = now()
+       WHERE commitment_id = $1`,
+      [GOAL]
+    );
+    expect(await record("scheduled_send_event", newer)).toMatchObject({
+      outcome: "already_recorded",
+      reason: "same_sid",
+    });
+    expect((await memory())?.open_question_pending).toBe(false);
+
+    await pool.query(`DELETE FROM public.v2_commitment_event`);
+    await event({
+      goalId: GOAL_B,
+      type: "goal_refined",
+      at: accepted,
+      payload: { ...same, behavior_statement: "Practice piano" },
+    });
+    await event({ type: "goal_paused", at: accepted });
+    const paused = await send({
+      body: "After a pause?",
+      at: accepted,
+      sid: "SMpaused",
+      day: "2026-12-24",
+    });
+    expect(await record("scheduled_send_event", paused)).toMatchObject({ reason: "goal_lifecycle" });
+  });
+
+  it("fails closed unless a refinement event proves a nonempty unchanged action and a valid cadence", async () => {
+    await goal(GOAL);
+    const accepted = "2026-12-06T15:00:00.000Z";
+    const valid = {
+      previous_behavior_statement: "Walk 20 minutes",
+      behavior_statement: "Walk 20 minutes",
+      previous_cadence_kind: "daily",
+      applied_cadence_kind: "daily",
+    };
+    const logic = await pool.query(
+      `SELECT
+         (NULL::boolean) IS NOT TRUE AS null_blocks,
+         (
+           jsonb_typeof(NULL::jsonb) = 'object'
+           AND jsonb_typeof(NULL::jsonb->'behavior_statement') = 'string'
+         ) IS NOT TRUE AS null_payload_blocks,
+         (jsonb_typeof('null'::jsonb) = 'object') IS NOT TRUE AS json_null_blocks`
+    );
+    expect(logic.rows[0]).toEqual({
+      null_blocks: true,
+      null_payload_blocks: true,
+      json_null_blocks: true,
+    });
+
+    let day = 30;
+    async function bind(body: string): Promise<{ outcome: string; reason: string }> {
+      day += 1;
+      const id = await send({
+        body,
+        at: accepted,
+        sid: `SMmalformed${day}`,
+        day: `2026-12-${String(day).padStart(2, "0")}`,
+      });
+      return record("scheduled_send_event", id);
+    }
+    async function replaceEvent(payloadSql: string) {
+      await pool.query(`DELETE FROM public.v2_commitment_event`);
+      await pool.query(`DELETE FROM public.v2_commitment_sms_thread_memory`);
+      await pool.query(
+        `INSERT INTO public.v2_commitment_event
+           (commitment_id, clerk_user_id, event_type, occurred_at, source, payload_json, idempotency_key)
+         VALUES ($1, $2, 'goal_refined', $3, 'test', ${payloadSql}, $4)`,
+        [GOAL, CLERK, accepted, randomUUID()]
+      );
+    }
+
+    await event({ type: "goal_refined", at: accepted, payload: valid });
+    expect(await bind("Valid unchanged action and cadence")).toMatchObject({ outcome: "recorded" });
+
+    const blocked: Array<{ label: string; payload: Record<string, unknown> }> = [
+      { label: "missing previous action", payload: { ...valid, previous_behavior_statement: undefined } },
+      { label: "missing resulting action", payload: { ...valid, behavior_statement: undefined } },
+      { label: "missing previous cadence", payload: { ...valid, previous_cadence_kind: undefined } },
+      { label: "missing resulting cadence", payload: { ...valid, applied_cadence_kind: undefined } },
+      { label: "json null action", payload: { ...valid, behavior_statement: null } },
+      { label: "non-string action", payload: { ...valid, behavior_statement: ["Walk 20 minutes"] } },
+      { label: "empty action", payload: { ...valid, behavior_statement: "" } },
+      {
+        label: "whitespace-only action",
+        payload: { ...valid, previous_behavior_statement: "   ", behavior_statement: " \n " },
+      },
+      { label: "json null cadence", payload: { ...valid, applied_cadence_kind: null } },
+      { label: "non-string cadence", payload: { ...valid, previous_cadence_kind: { kind: "daily" } } },
+      {
+        label: "identical invalid cadence strings",
+        payload: { ...valid, previous_cadence_kind: "weekly", applied_cadence_kind: "weekly" },
+      },
+      {
+        label: "identical malformed cadence numbers",
+        payload: { ...valid, previous_cadence_kind: 1, applied_cadence_kind: 1 },
+      },
+    ];
+    for (const item of blocked) {
+      const payload = Object.fromEntries(
+        Object.entries(item.payload).filter((entry) => entry[1] !== undefined)
+      );
+      await pool.query(`DELETE FROM public.v2_commitment_event`);
+      await pool.query(`DELETE FROM public.v2_commitment_sms_thread_memory`);
+      await event({ type: "goal_refined", at: accepted, payload });
+      expect(await bind(item.label), item.label).toMatchObject({
+        outcome: "left_in_place",
+        reason: "goal_lifecycle",
+      });
+    }
+
+    await replaceEvent(`'null'::jsonb`);
+    expect(await bind("JSON null payload")).toMatchObject({ reason: "goal_lifecycle" });
+    await replaceEvent(`'[]'::jsonb`);
+    expect(await bind("JSON array payload")).toMatchObject({ reason: "goal_lifecycle" });
+    await pool.query(`DELETE FROM public.v2_commitment_event`);
+    await pool.query(`DELETE FROM public.v2_commitment_sms_thread_memory`);
+    await pool.query(
+      `INSERT INTO public.v2_commitment_event
+         (commitment_id, clerk_user_id, event_type, occurred_at, source, payload_json, idempotency_key)
+       VALUES ($1, $2, 'goal_refined', $3, 'test', NULL, $4)`,
+      [GOAL, CLERK, accepted, randomUUID()]
+    );
+    expect(await bind("SQL null payload, permitted only by this fixture")).toMatchObject({
+      reason: "goal_lifecycle",
+    });
   });
 });

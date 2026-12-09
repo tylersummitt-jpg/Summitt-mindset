@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 const MIGRATION = join(process.cwd(), "supabase/migrations/20261207180000_v2_goal_cadence.sql");
+const PACKAGE1 = join(process.cwd(), "supabase/migrations/20261209180000_v2_refine_question_authority.sql");
 const HOLD = join(process.cwd(), "supabase/migrations/20261203120000_v2_hold_expected_member.sql");
 const FOUNDATION = join(process.cwd(), "supabase/migrations/20261128120000_v2_coached_goal_foundation.sql");
 const THREE = join(process.cwd(), "supabase/migrations/20261207140000_v2_enable_three_coached_goals.sql");
@@ -69,6 +70,43 @@ describe("C2 cadence migration file", () => {
     expect(sql).toContain("GRANT EXECUTE ON FUNCTION public.v2_apply_goal_operation(");
     expect(sql).toContain("TO service_role");
     expect(sql).not.toMatch(/GRANT\s+EXECUTE[^;]*\bTO\s+(PUBLIC|anon|authenticated)\b/i);
+  });
+});
+
+describe("Package 1 question-authority migration file", () => {
+  const sql = readFileSync(PACKAGE1, "utf8");
+
+  it("replaces both function bodies without a drop, overload, or new table", () => {
+    expect(sql).not.toMatch(/DROP\s+FUNCTION/i);
+    expect(sql).not.toMatch(/CREATE\s+TABLE/i);
+    expect(sql).not.toMatch(/CREATE\s+INDEX/i);
+    expect(sql).toContain("CREATE OR REPLACE FUNCTION public.v2_refine_goal(");
+    expect(sql).toContain("CREATE OR REPLACE FUNCTION public.v2_record_outbound_accountability_question(");
+    expect(sql).toContain("p_cadence_kind text DEFAULT NULL");
+    expect(sql).toContain("p_title text DEFAULT NULL");
+    expect(sql).toContain("RETURNS TABLE (outcome text, reason text)");
+    expect(sql).toContain("SECURITY INVOKER");
+    expect(sql).toContain("SET search_path = public");
+    expect(sql).toContain("GRANT EXECUTE ON FUNCTION public.v2_refine_goal(");
+    expect(sql).toContain(
+      "GRANT EXECUTE ON FUNCTION public.v2_record_outbound_accountability_question(text, text, text) TO service_role"
+    );
+    expect(sql).not.toMatch(/GRANT\s+EXECUTE[^;]*\bTO\s+(PUBLIC|anon|authenticated)\b/i);
+    expect(sql).toContain("IF v_next IS DISTINCT FROM v_current");
+    expect(sql).toContain("OR v_applied_cadence IS DISTINCT FROM v_row.cadence_kind THEN");
+    expect(sql).toContain("SET open_question_pending = false");
+    expect(sql).toContain("e.event_type = 'goal_refined'");
+    expect(sql).toContain(") IS NOT TRUE");
+    expect(sql).toContain("IN ('daily', 'non_daily')");
+    expect(sql).not.toContain("AND NOT (\n            jsonb_typeof(e.payload_json->'behavior_statement')");
+    expect(sql).toContain("v_event_type := 'goal_refinement_unchanged'");
+    expect(sql).not.toContain("e.event_type = 'goal_refinement_unchanged'");
+    expect(sql).toContain("e.occurred_at >= v_accepted");
+    const eventTable = readFileSync(
+      join(process.cwd(), "supabase/migrations/20260424120000_v2_002_commitment.sql"),
+      "utf8"
+    );
+    expect(eventTable).toContain("payload_json JSONB NOT NULL");
   });
 });
 
@@ -150,6 +188,45 @@ describe.skipIf(!databaseUrl)("C2 isolated PostgreSQL cadence", () => {
     beforeCap = String(prior.rows[0]?.cap);
     beforeLock = String(prior.rows[0]?.lock);
     await pool.query(readFileSync(MIGRATION, "utf8"));
+    await pool.query(
+      extractDollarFunction(
+        readFileSync(PACKAGE1, "utf8"),
+        "CREATE OR REPLACE FUNCTION public.v2_refine_goal("
+      )
+    );
+    // Both Package 1 functions, in this disposable database only.
+    // The fixture installs pgcrypto in public. The question function calls extensions.digest.
+    await pool.query(`
+      CREATE SCHEMA IF NOT EXISTS extensions;
+      CREATE OR REPLACE FUNCTION extensions.digest(data bytea, type text)
+      RETURNS bytea
+      LANGUAGE sql
+      IMMUTABLE
+      AS $$ SELECT public.digest(data, type) $$;
+      ALTER TABLE public.v2_commitment_sms_thread_memory
+        ADD COLUMN IF NOT EXISTS open_question_text text,
+        ADD COLUMN IF NOT EXISTS open_question_expected_answer_type text,
+        ADD COLUMN IF NOT EXISTS open_question_answer_text text,
+        ADD COLUMN IF NOT EXISTS open_question_answered_at timestamptz,
+        ADD COLUMN IF NOT EXISTS projection_version integer NOT NULL DEFAULT 1,
+        ADD COLUMN IF NOT EXISTS last_5_coach_questions jsonb NOT NULL DEFAULT '[]'::jsonb;
+      CREATE TABLE IF NOT EXISTS public.sms_send_events (
+        id uuid PRIMARY KEY,
+        clerk_user_id text,
+        day_key text,
+        message_sid text,
+        status text,
+        metadata jsonb,
+        sms_body text,
+        send_slot text
+      );
+    `);
+    await pool.query(
+      extractDollarFunction(
+        readFileSync(PACKAGE1, "utf8"),
+        "CREATE OR REPLACE FUNCTION public.v2_record_outbound_accountability_question("
+      )
+    );
   }, 60000);
 
   afterAll(async () => {
@@ -724,5 +801,603 @@ describe.skipIf(!databaseUrl)("C2 isolated PostgreSQL cadence", () => {
       [daily.id]
     );
     expect(partials.rows[0]?.n).toBe(1);
+  });
+
+  it("clears a question only for a real action or cadence change, and rolls it back with the goal", async () => {
+    const clerk = `c2_${randomUUID()}`;
+    const seeded = await goal({
+      clerk,
+      behavior: "Walk 20 minutes",
+      title: "Walk",
+      cadence: "daily",
+    });
+    const other = await goal({
+      clerk,
+      behavior: "Practice guitar",
+      title: "Guitar",
+      cadence: "non_daily",
+    });
+    async function ask(id: string) {
+      await pool.query(`DELETE FROM public.v2_commitment_sms_thread_memory WHERE commitment_id = $1`, [id]);
+      await pool.query(
+        `INSERT INTO public.v2_commitment_sms_thread_memory
+           (commitment_id, clerk_user_id, open_question_pending, open_question_source_message_sid)
+         VALUES ($1, $2, true, $3)`,
+        [id, clerk, `SM${randomUUID()}`]
+      );
+    }
+    async function pending(id: string): Promise<boolean | null> {
+      const result = await pool.query(
+        `SELECT open_question_pending FROM public.v2_commitment_sms_thread_memory WHERE commitment_id = $1`,
+        [id]
+      );
+      if (result.rows.length === 0) return null;
+      return result.rows[0]?.open_question_pending === true;
+    }
+
+    const bare = await goal({ clerk, behavior: "Read ten pages", title: "Read" });
+    const bareResult = await refine(
+      clerk,
+      bare.id,
+      "Read twenty pages",
+      bare.updatedAt,
+      `req_${randomUUID()}`
+    );
+    expect(bareResult.outcome).toBe("refined");
+    expect(await pending(bare.id)).toBeNull();
+
+    await ask(seeded.id);
+    await ask(other.id);
+    const whitespace = await refine(
+      clerk,
+      seeded.id,
+      "Walk  20 minutes",
+      seeded.updatedAt,
+      `req_${randomUUID()}`
+    );
+    expect(whitespace.outcome).toBe("unchanged");
+    expect(await pending(seeded.id)).toBe(true);
+
+    const titleOnly = await refine(
+      clerk,
+      seeded.id,
+      "Walk 20 minutes",
+      seeded.updatedAt,
+      `req_${randomUUID()}`,
+      { title: "Morning walk" }
+    );
+    expect(titleOnly.outcome).toBe("refined");
+    expect((await row(seeded.id)).behavior_statement).toBe("Walk 20 minutes");
+    expect(await pending(seeded.id)).toBe(true);
+    expect(await pending(other.id)).toBe(true);
+
+    const current = await row(seeded.id);
+    const cadence = await refine(
+      clerk,
+      seeded.id,
+      "Walk 20 minutes",
+      String(current.updated_at),
+      `req_${randomUUID()}`,
+      { cadence: "non_daily" }
+    );
+    expect(cadence.outcome).toBe("refined");
+    expect(await pending(seeded.id)).toBe(false);
+    expect(await pending(other.id)).toBe(true);
+
+    await ask(seeded.id);
+    const beforeAction = await row(seeded.id);
+    const requestId = `req_${randomUUID()}`;
+    const action = await refine(
+      clerk,
+      seeded.id,
+      "Walk 30 minutes",
+      String(beforeAction.updated_at),
+      requestId
+    );
+    expect(action.outcome).toBe("refined");
+    expect((await row(seeded.id)).id).toBe(seeded.id);
+    expect(await pending(seeded.id)).toBe(false);
+    expect(await pending(other.id)).toBe(true);
+
+    await ask(seeded.id);
+    const replay = await refine(
+      clerk,
+      seeded.id,
+      "Walk 30 minutes",
+      String(beforeAction.updated_at),
+      requestId
+    );
+    expect(replay.outcome).toBe("replayed");
+    expect(await pending(seeded.id)).toBe(true);
+    expect((await row(seeded.id)).behavior_statement).toBe("Walk 30 minutes");
+
+    const stale = await refine(
+      clerk,
+      seeded.id,
+      "Walk 40 minutes",
+      "2000-01-01T00:00:00.000Z",
+      `req_${randomUUID()}`
+    );
+    expect(stale.outcome).toBe("conflict_stale");
+    expect(await pending(seeded.id)).toBe(true);
+
+    const stranger = await refine(
+      `c2_${randomUUID()}`,
+      seeded.id,
+      "Walk 50 minutes",
+      String((await row(seeded.id)).updated_at),
+      `req_${randomUUID()}`
+    );
+    expect(stranger.outcome).toBe("not_found");
+    expect(await pending(seeded.id)).toBe(true);
+
+    await pool.query(
+      `UPDATE public.v2_commitment
+       SET status = 'paused', member_deleted_at = now()
+       WHERE id = $1`,
+      [other.id]
+    );
+    const deleted = await refine(
+      clerk,
+      other.id,
+      "Practice piano",
+      String((await row(other.id)).updated_at),
+      `req_${randomUUID()}`
+    );
+    expect(deleted.outcome).toBe("conflict_deleted");
+    expect(await pending(other.id)).toBe(true);
+
+    await pool.query(
+      `INSERT INTO public.account_deletion_requests (clerk_user_id, idempotency_key) VALUES ($1, $2)`,
+      [clerk, `del_${randomUUID()}`]
+    );
+    const blocked = await refine(
+      clerk,
+      seeded.id,
+      "Walk 45 minutes",
+      String((await row(seeded.id)).updated_at),
+      `req_${randomUUID()}`
+    );
+    expect(blocked.outcome).toBe("account_deletion_blocked");
+    expect(await pending(seeded.id)).toBe(true);
+    expect((await row(seeded.id)).behavior_statement).toBe("Walk 30 minutes");
+  });
+
+  it("rolls the question clear back when the refinement event insert fails", async () => {
+    const clerk = `c2_rollback_${randomUUID()}`;
+    const seeded = await goal({ clerk, behavior: "Walk 20 minutes", title: "Walk" });
+    await pool.query(
+      `INSERT INTO public.v2_commitment_sms_thread_memory
+         (commitment_id, clerk_user_id, open_question_pending)
+       VALUES ($1, $2, true)`,
+      [seeded.id, clerk]
+    );
+    await pool.query(`
+      CREATE OR REPLACE FUNCTION public.pkg1_fail_refined_event()
+      RETURNS trigger
+      LANGUAGE plpgsql
+      AS $pkg1$
+      BEGIN
+        IF NEW.event_type = 'goal_refined' THEN
+          RAISE EXCEPTION 'pkg1_event_fail';
+        END IF;
+        RETURN NEW;
+      END;
+      $pkg1$;
+      DROP TRIGGER IF EXISTS pkg1_fail_refined_event ON public.v2_commitment_event;
+      CREATE TRIGGER pkg1_fail_refined_event
+      BEFORE INSERT ON public.v2_commitment_event
+      FOR EACH ROW EXECUTE FUNCTION public.pkg1_fail_refined_event();
+    `);
+    await expect(
+      refine(clerk, seeded.id, "Walk 30 minutes", seeded.updatedAt, `req_${randomUUID()}`)
+    ).rejects.toThrow(/pkg1_event_fail/);
+    expect((await row(seeded.id)).behavior_statement).toBe("Walk 20 minutes");
+    const question = await pool.query(
+      `SELECT open_question_pending FROM public.v2_commitment_sms_thread_memory WHERE commitment_id = $1`,
+      [seeded.id]
+    );
+    expect(question.rows[0]?.open_question_pending).toBe(true);
+    await pool.query(`DROP TRIGGER pkg1_fail_refined_event ON public.v2_commitment_event`);
+    await pool.query(`DROP FUNCTION public.pkg1_fail_refined_event()`);
+  });
+
+  it("keeps an earlier Goal Win when refinement is rejected, and rejects the retired question", async () => {
+    const clerk = `c2_${randomUUID()}`;
+    const seeded = await goal({ clerk, behavior: "Walk 20 minutes", title: "Walk" });
+    const winId = randomUUID();
+    await pool.query(
+      `INSERT INTO public.v2_commitment_sms_thread_memory
+         (commitment_id, clerk_user_id, open_question_pending,
+          open_question_source_message_sid, open_question_asked_at)
+       VALUES ($1, $2, true, 'SMwalk', $3)`,
+      [seeded.id, clerk, "2026-12-06T15:00:00.000Z"]
+    );
+    const saved = await pool.query(
+      `SELECT outcome FROM public.v2_record_accomplishments($1, $2::jsonb)`,
+      [
+        clerk,
+        JSON.stringify([
+          {
+            kind: "goal_win",
+            accomplishment_id: winId,
+            attribution: "independent",
+            occurred_at: "2026-12-06T16:00:00.000Z",
+            source_type: "manual",
+            recognition_mode: "user_identified",
+            action_fact: "Walk 20 minutes",
+            display_title: "Walk",
+            display_body: "Walk 20 minutes",
+            commitment_id: seeded.id,
+          },
+        ]),
+      ]
+    );
+    expect(saved.rows[0]?.outcome).toBe("recorded");
+    const changed = await refine(
+      clerk,
+      seeded.id,
+      "Walk 30 minutes",
+      seeded.updatedAt,
+      `req_${randomUUID()}`
+    );
+    expect(changed.outcome).toBe("refined");
+    const wins = await pool.query(
+      `SELECT action_fact, commitment_id::text FROM public.v2_win WHERE clerk_user_id = $1`,
+      [clerk]
+    );
+    expect(wins.rows).toEqual([{ action_fact: "Walk 20 minutes", commitment_id: seeded.id }]);
+    const stale = await refine(
+      clerk,
+      seeded.id,
+      "Walk 40 minutes",
+      "2000-01-01T00:00:00.000Z",
+      `req_${randomUUID()}`
+    );
+    expect(stale.outcome).toBe("conflict_stale");
+    const still = await pool.query(`SELECT count(*)::int AS n FROM public.v2_win WHERE clerk_user_id = $1`, [clerk]);
+    expect(still.rows[0]?.n).toBe(1);
+    const late = await pool.query(
+      `SELECT outcome FROM public.v2_record_accomplishments($1, $2::jsonb)`,
+      [
+        clerk,
+        JSON.stringify([
+          {
+            kind: "goal_win",
+            accomplishment_id: randomUUID(),
+            attribution: "accountability_reply",
+            occurred_at: "2026-12-06T18:00:00.000Z",
+            source_type: "manual",
+            recognition_mode: "user_identified",
+            action_fact: "Walk 20 minutes",
+            display_title: "Walk",
+            display_body: "Walk 20 minutes",
+            commitment_id: seeded.id,
+            question_source_message_sid: "SMwalk",
+            question_asked_at: "2026-12-06T15:00:00.000Z",
+          },
+        ]),
+      ]
+    );
+    expect(late.rows[0]?.outcome).toBe("conflict_obsolete_question");
+    const explicit = await pool.query(
+      `SELECT outcome FROM public.v2_record_accomplishments($1, $2::jsonb)`,
+      [
+        clerk,
+        JSON.stringify([
+          {
+            kind: "goal_win",
+            accomplishment_id: randomUUID(),
+            attribution: "independent",
+            occurred_at: "2026-12-06T19:00:00.000Z",
+            source_type: "manual",
+            recognition_mode: "user_identified",
+            action_fact: "Walk 20 minutes",
+            display_title: "Walk",
+            display_body: "Walked the earlier version",
+            commitment_id: seeded.id,
+          },
+        ]),
+      ]
+    );
+    expect(explicit.rows[0]?.outcome).toBe("recorded");
+  });
+
+  it("waits on the member goal lock before a refinement can clear a question", async () => {
+    const clerk = `c2_${randomUUID()}`;
+    const seeded = await goal({ clerk, behavior: "Walk 20 minutes", title: "Walk" });
+    await pool.query(
+      `INSERT INTO public.v2_commitment_sms_thread_memory
+         (commitment_id, clerk_user_id, open_question_pending)
+       VALUES ($1, $2, true)`,
+      [seeded.id, clerk]
+    );
+    const holder = await pool.connect();
+    const worker = await pool.connect();
+    let finished = false;
+    try {
+      await holder.query("BEGIN");
+      await holder.query(`SELECT public.v2_lock_member_goal_mutation($1)`, [clerk]);
+      const pending = worker
+        .query(`SELECT outcome FROM public.v2_refine_goal($1, $2, $3, $4, $5)`, [
+          clerk,
+          seeded.id,
+          "Walk 30 minutes",
+          seeded.updatedAt,
+          `req_${randomUUID()}`,
+        ])
+        .then((result) => {
+          finished = true;
+          return result;
+        });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(finished).toBe(false);
+      await holder.query("COMMIT");
+      const result = await pending;
+      expect(result.rows[0]?.outcome).toBe("refined");
+      const question = await pool.query(
+        `SELECT open_question_pending FROM public.v2_commitment_sms_thread_memory WHERE commitment_id = $1`,
+        [seeded.id]
+      );
+      expect(question.rows[0]?.open_question_pending).toBe(false);
+    } finally {
+      await holder.query("ROLLBACK").catch(() => undefined);
+      holder.release();
+      worker.release();
+    }
+  });
+
+  it("installs both corrected functions and keeps question authority across refine and replay", async () => {
+    async function bindQuestion(clerk: string, goalId: string, body: string, acceptedAt: string) {
+      const sid = `SM${randomUUID().replace(/-/g, "")}`;
+      const eventId = randomUUID();
+      const digest = await pool.query<{ digest: string }>(
+        `SELECT encode(extensions.digest(convert_to($1, 'UTF8'), 'sha256'), 'hex') AS digest`,
+        [body]
+      );
+      await pool.query(
+        `INSERT INTO public.sms_send_events
+           (id, clerk_user_id, day_key, message_sid, status, metadata, sms_body, send_slot)
+         VALUES ($1, $2, $3, $4, 'sent', $5::jsonb, $6, 'morning')`,
+        [
+          eventId,
+          clerk,
+          `pkg1-${randomUUID()}`,
+          sid,
+          JSON.stringify({
+            question_goal_id: goalId,
+            question_body_sha256: digest.rows[0]?.digest,
+            acceptance_recorded_at: acceptedAt,
+            final_body_sent: body,
+          }),
+          body,
+        ]
+      );
+      const recorded = await pool.query<{ outcome: string; reason: string | null }>(
+        `SELECT outcome, reason FROM public.v2_record_outbound_accountability_question($1, $2, $3)`,
+        [clerk, "scheduled_send_event", eventId]
+      );
+      return { sid, outcome: recorded.rows[0]?.outcome, reason: recorded.rows[0]?.reason };
+    }
+
+    async function pendingRow(goalId: string) {
+      const row = await pool.query<{
+        open_question_pending: boolean;
+        open_question_text: string | null;
+        open_question_source_message_sid: string | null;
+      }>(
+        `SELECT open_question_pending, open_question_text, open_question_source_message_sid
+         FROM public.v2_commitment_sms_thread_memory WHERE commitment_id = $1`,
+        [goalId]
+      );
+      return row.rows[0] ?? null;
+    }
+
+    // A. Acceptance, bind, then a genuine refinement invalidates the question.
+    const clerkA = `c2_${randomUUID()}`;
+    const goalA = await goal({ clerk: clerkA, behavior: "Walk 20 minutes", title: "Walk" });
+    const boundA = await bindQuestion(
+      clerkA,
+      goalA.id,
+      "Did you walk 20 minutes?",
+      "2020-01-01T00:00:00.000Z"
+    );
+    expect(boundA.outcome).toBe("recorded");
+    expect((await pendingRow(goalA.id))?.open_question_pending).toBe(true);
+    const refinedA = await refine(
+      clerkA,
+      goalA.id,
+      "Walk 30 minutes",
+      goalA.updatedAt,
+      `req_${randomUUID()}`
+    );
+    expect(refinedA.outcome).toBe("refined");
+    expect((await pendingRow(goalA.id))?.open_question_pending).toBe(false);
+    const retired = await pool.query<{ outcome: string }>(
+      `SELECT outcome FROM public.v2_record_accomplishments($1, $2::jsonb)`,
+      [
+        clerkA,
+        JSON.stringify([
+          {
+            kind: "goal_win",
+            accomplishment_id: randomUUID(),
+            attribution: "accountability_reply",
+            occurred_at: "2026-12-09T16:00:00.000Z",
+            source_type: "manual",
+            recognition_mode: "user_identified",
+            action_fact: "Walk 20 minutes",
+            display_title: "Walk",
+            display_body: "Walk 20 minutes",
+            commitment_id: goalA.id,
+          },
+        ]),
+      ]
+    );
+    expect(retired.rows[0]?.outcome).toBe("conflict_obsolete_question");
+    const historical = await pool.query<{ outcome: string }>(
+      `SELECT outcome FROM public.v2_record_accomplishments($1, $2::jsonb)`,
+      [
+        clerkA,
+        JSON.stringify([
+          {
+            kind: "goal_win",
+            accomplishment_id: randomUUID(),
+            attribution: "independent",
+            occurred_at: "2026-12-06T16:00:00.000Z",
+            source_type: "manual",
+            recognition_mode: "user_identified",
+            action_fact: "Walk 20 minutes",
+            display_title: "Earlier walk",
+            display_body: "Walk 20 minutes",
+            commitment_id: goalA.id,
+          },
+        ]),
+      ]
+    );
+    expect(historical.rows[0]?.outcome).toBe("recorded");
+    const facts = await pool.query<{ action_fact: string }>(
+      `SELECT action_fact FROM public.v2_win WHERE clerk_user_id = $1`,
+      [clerkA]
+    );
+    expect(facts.rows.map((item) => item.action_fact)).toEqual(["Walk 20 minutes"]);
+
+    // B. Acceptance, genuine refinement, then delayed binding does not become pending.
+    const clerkB = `c2_${randomUUID()}`;
+    const goalB = await goal({ clerk: clerkB, behavior: "Read 10 pages", title: "Read" });
+    const eventB = randomUUID();
+    const bodyB = "Did you read 10 pages?";
+    const digestB = await pool.query<{ digest: string }>(
+      `SELECT encode(extensions.digest(convert_to($1, 'UTF8'), 'sha256'), 'hex') AS digest`,
+      [bodyB]
+    );
+    await pool.query(
+      `INSERT INTO public.sms_send_events
+         (id, clerk_user_id, day_key, message_sid, status, metadata, sms_body, send_slot)
+       VALUES ($1, $2, $3, $4, 'sent', $5::jsonb, $6, 'evening')`,
+      [
+        eventB,
+        clerkB,
+        `pkg1-${randomUUID()}`,
+        `SM${randomUUID().replace(/-/g, "")}`,
+        JSON.stringify({
+          question_goal_id: goalB.id,
+          question_body_sha256: digestB.rows[0]?.digest,
+          acceptance_recorded_at: "2020-01-01T00:00:00.000Z",
+          final_body_sent: bodyB,
+        }),
+        bodyB,
+      ]
+    );
+    const refinedB = await refine(
+      clerkB,
+      goalB.id,
+      "Read 20 pages",
+      goalB.updatedAt,
+      `req_${randomUUID()}`
+    );
+    expect(refinedB.outcome).toBe("refined");
+    const lateB = await pool.query<{ outcome: string; reason: string | null }>(
+      `SELECT outcome, reason FROM public.v2_record_outbound_accountability_question($1, $2, $3)`,
+      [clerkB, "scheduled_send_event", eventB]
+    );
+    expect(lateB.rows[0]).toEqual({ outcome: "left_in_place", reason: "goal_lifecycle" });
+    expect(await pendingRow(goalB.id)).toBeNull();
+
+    // C. A question accepted after the refinement stays available.
+    const clerkC = `c2_${randomUUID()}`;
+    const goalC = await goal({ clerk: clerkC, behavior: "Stretch 5 minutes", title: "Stretch" });
+    const refinedC = await refine(
+      clerkC,
+      goalC.id,
+      "Stretch 10 minutes",
+      goalC.updatedAt,
+      `req_${randomUUID()}`
+    );
+    expect(refinedC.outcome).toBe("refined");
+    const boundC = await bindQuestion(
+      clerkC,
+      goalC.id,
+      "Did you stretch 10 minutes?",
+      "2099-01-01T00:00:00.000Z"
+    );
+    expect(boundC.outcome).toBe("recorded");
+    expect(await pendingRow(goalC.id)).toMatchObject({
+      open_question_pending: true,
+      open_question_text: "Did you stretch 10 minutes?",
+      open_question_source_message_sid: boundC.sid,
+    });
+
+    // D. Replaying the earlier refinement leaves the newer question untouched.
+    const clerkD = `c2_${randomUUID()}`;
+    const goalD = await goal({ clerk: clerkD, behavior: "Drink water", title: "Water" });
+    const requestD = `req_${randomUUID()}`;
+    const refinedD = await refine(clerkD, goalD.id, "Drink water with lunch", goalD.updatedAt, requestD);
+    expect(refinedD.outcome).toBe("refined");
+    const boundD = await bindQuestion(
+      clerkD,
+      goalD.id,
+      "Did you drink water with lunch?",
+      "2099-01-01T00:00:00.000Z"
+    );
+    expect(boundD.outcome).toBe("recorded");
+    const beforeReplay = await pendingRow(goalD.id);
+    const replayD = await refine(
+      clerkD,
+      goalD.id,
+      "Drink water with lunch",
+      goalD.updatedAt,
+      requestD
+    );
+    expect(replayD.outcome).toBe("replayed");
+    expect(await pendingRow(goalD.id)).toEqual(beforeReplay);
+  });
+
+  it("rolls back both function replacements when the second replacement fails", async () => {
+    const signature = "public.v2_refine_goal(text,uuid,text,timestamptz,text,text,text,uuid,text,text)";
+    const questionSignature = "public.v2_record_outbound_accountability_question(text,text,text)";
+    const before = await pool.query<{ refine: string; question: string }>(
+      `SELECT md5(pg_get_functiondef($1::regprocedure)) AS refine,
+              md5(pg_get_functiondef($2::regprocedure)) AS question`,
+      [signature, questionSignature]
+    );
+    const definition = await pool.query<{ def: string }>(
+      `SELECT pg_get_functiondef($1::regprocedure) AS def`,
+      [signature]
+    );
+    const mutated = definition.rows[0]?.def.replace(
+      "BEGIN",
+      "BEGIN\n  PERFORM 'pkg1_should_not_persist';"
+    );
+    expect(mutated).toContain("pkg1_should_not_persist");
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(mutated!);
+      await expect(
+        client.query(`
+          CREATE OR REPLACE FUNCTION public.v2_record_outbound_accountability_question(text, text, text)
+          RETURNS TABLE (outcome text, reason text)
+          LANGUAGE plpgsql
+          AS $broken$
+          BEGIN
+            NOT VALID;
+          END;
+          $broken$;
+        `)
+      ).rejects.toThrow();
+      await client.query("ROLLBACK");
+    } finally {
+      await client.query("ROLLBACK").catch(() => undefined);
+      client.release();
+    }
+    const after = await pool.query<{ refine: string; question: string; persisted: boolean }>(
+      `SELECT md5(pg_get_functiondef($1::regprocedure)) AS refine,
+              md5(pg_get_functiondef($2::regprocedure)) AS question,
+              pg_get_functiondef($1::regprocedure) LIKE '%pkg1_should_not_persist%' AS persisted`,
+      [signature, questionSignature]
+    );
+    expect(after.rows[0]?.refine).toBe(before.rows[0]?.refine);
+    expect(after.rows[0]?.question).toBe(before.rows[0]?.question);
+    expect(after.rows[0]?.persisted).toBe(false);
   });
 });

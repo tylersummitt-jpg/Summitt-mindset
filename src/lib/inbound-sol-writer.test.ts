@@ -396,6 +396,12 @@ describe("writer prompt contract (semantic fixtures, not live GPT)", () => {
   });
 
   it("authorizes temporary overlay revert copy only from structured proof", () => {
+    expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).toContain("mutation_result recorded");
+    expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).toContain("mutation_result replayed");
+    expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).toContain("mutation_result unknown");
+    expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).toContain("Nothing new was committed");
+    expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).toContain("It does not prove a later change");
+    expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).not.toContain("the goal has moved");
     expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).toContain("temporary_adjustment_reverted");
     expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).toContain(
       "The live temporary overlay was cleared and reload-proved"

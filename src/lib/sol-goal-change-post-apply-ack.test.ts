@@ -442,6 +442,45 @@ describe("Slice 4 Sol-writer-failure fallback", () => {
     const guarded = applyGoalChangeMachineBodySafety({ body, authorization: auth });
     expect(guarded.blocked).toBe(false);
   });
+
+  it("does not tell the member a committed or unknown save left the goal unchanged", () => {
+    const base: SolGoalChangeConfirmationAuthorization = {
+      goal_change_confirmation_authorized: false,
+      goal_change_apply_authorized: false,
+      candidate_behavior_statement: null,
+      canonical_behavior_statement: "",
+      pending_state: null,
+      previous_behavior_statement: ANGELA_PREV,
+      previous_commitment_id: "cmt_angela",
+      active_commitment_id: null,
+      pending_cleared: true,
+    };
+    const recorded = buildSolGoalChangePendingConfirmFallbackBody({
+      ...base,
+      mutation_result: "recorded",
+      execution_observation: "unavailable",
+    });
+    expect(recorded).toContain("That change was saved");
+    expect(recorded.toLowerCase()).not.toContain("unchanged");
+    expect(recorded).not.toContain(ANGELA_PREV);
+    const unknown = buildSolGoalChangePendingConfirmFallbackBody({
+      ...base,
+      mutation_result: "unknown",
+      execution_observation: "unknown",
+    });
+    expect(unknown.toLowerCase()).not.toContain("unchanged");
+    expect(unknown).toContain("could not confirm");
+    expect(unknown).not.toContain("That change was saved");
+    const pending = buildSolGoalChangePendingConfirmFallbackBody({
+      ...base,
+      goal_change_confirmation_authorized: true,
+      pending_state: "awaiting_confirmation",
+      candidate_behavior_statement: ANGELA_NEW,
+      canonical_behavior_statement: ANGELA_PREV,
+      mutation_result: "pending",
+    });
+    expect(pending.toLowerCase()).toContain("do you want");
+  });
 });
 
 describe("Slice 7D temp applied writer truth", () => {

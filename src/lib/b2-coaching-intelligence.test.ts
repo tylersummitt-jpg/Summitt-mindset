@@ -19,6 +19,7 @@ const readGoalForMember = vi.hoisted(() => vi.fn());
 const runGoalOperation = vi.hoisted(() => vi.fn());
 const loadCommitmentById = vi.hoisted(() => vi.fn());
 const releaseObsoleteBlockerWindowForRefine = vi.hoisted(() => vi.fn());
+const refreshDrafts = vi.hoisted(() => vi.fn(async () => undefined));
 
 vi.mock("server-only", () => ({}));
 
@@ -32,7 +33,7 @@ vi.mock("@/lib/supabase-server", () => ({
 }));
 
 vi.mock("@/lib/sol-goal-change-tto-draft-refresh", () => ({
-  refreshUnsentTtoDraftsAfterRelationshipChange: vi.fn(async () => undefined),
+  refreshUnsentTtoDraftsAfterRelationshipChange: refreshDrafts,
 }));
 
 vi.mock("@/lib/v2-goal-operations", async (importOriginal) => {
@@ -201,6 +202,7 @@ beforeEach(() => {
   runGoalOperation.mockReset();
   loadCommitmentById.mockReset();
   releaseObsoleteBlockerWindowForRefine.mockReset();
+  refreshDrafts.mockClear();
   rpc.mockResolvedValue({ data: [{ outcome: "applied", current_updated_at: "T3" }], error: null });
   readCoachedGoalCap.mockResolvedValue({ ok: true, cap: 3 });
   readAllNonDeletedGoals.mockResolvedValue({ ok: true, goals: [] });
@@ -1169,5 +1171,394 @@ describe("one goal operation", () => {
       "I want to finish my certification by June."
     );
     expect(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT).toContain("Do not guess daily");
+  });
+});
+
+describe("execution result is not collapsed into unchanged", () => {
+  function proveMatch(statement = "Lift weights three times a week") {
+    readGoalForMember.mockResolvedValue({
+      ok: true,
+      goal: { ...memberGoal("goal-new", statement), cadenceKind: "non_daily" },
+    });
+    loadCommitmentById.mockResolvedValue({
+      ok: true,
+      commitment: commitment({ id: "goal-new", statement }),
+    });
+  }
+
+  function createDecision(extra: Partial<SolGoalChangeSemanticGoalChange> = {}) {
+    return decision({
+      goalChange: {
+        intent: "add_coached",
+        candidate_behavior_statement: "Lift weights three times a week",
+        cadence: "non_daily",
+        needs_clarification: false,
+        ...extra,
+      },
+    });
+  }
+
+  async function create(extra: Partial<SolGoalChangeSemanticGoalChange> = {}) {
+    return applyAcceptedGoalChange({
+      clerkUserId: "user-1",
+      messageSid: "SMturn",
+      inboundText: "I want to lift weights three times a week.",
+      onboardingCompleted: true,
+      decision: createDecision(extra),
+      turn: TURN,
+    });
+  }
+
+  it("keeps a newly committed goal authorized when the reread matches", async () => {
+    proveMatch();
+    runGoalOperation.mockResolvedValue(
+      applied({
+        outcome: "created",
+        operation: "create_active",
+        commitmentId: "goal-new",
+        statement: "Lift weights three times a week",
+      })
+    );
+    const result = await create();
+    expect(result.goal_change_apply_authorized).toBe(true);
+    expect(result.mutation_result).toBe("applied");
+    expect(result.execution_observation).toBe("verified");
+    expect(result.canonical_behavior_statement).toBe("Lift weights three times a week");
+    expect(refreshDrafts).toHaveBeenCalledTimes(1);
+    expect(runGoalOperation).toHaveBeenCalledTimes(1);
+    expect(runGoalOperation.mock.calls[0]?.[0]).toEqual(
+      expect.objectContaining({ requestId: "req-1" })
+    );
+  });
+
+  it("records a committed create when the current goal cannot be reread, and does not attach an aim", async () => {
+    readGoalForMember.mockResolvedValue({ ok: false, goal: null });
+    runGoalOperation.mockResolvedValue(
+      applied({
+        outcome: "created",
+        operation: "create_active",
+        commitmentId: "goal-new",
+        statement: "Lift weights three times a week",
+      })
+    );
+    const result = await create({
+      objective_posture: "established",
+      objective_text: "Get stronger",
+      objective_goal_id: null,
+    });
+    expect(result.goal_change_apply_authorized).toBe(false);
+    expect(result.mutation_result).toBe("recorded");
+    expect(result.execution_observation).toBe("unavailable");
+    expect(result.canonical_behavior_statement).toBe("");
+    expect(result.objective_outcome).toBe("skipped");
+    expect(rpc).not.toHaveBeenCalled();
+    expect(refreshDrafts).toHaveBeenCalledTimes(1);
+    expect(runGoalOperation).toHaveBeenCalledTimes(1);
+  });
+
+  it("records a committed create when the reread shows a different goal", async () => {
+    proveMatch("A different goal");
+    runGoalOperation.mockResolvedValue(
+      applied({
+        outcome: "created",
+        operation: "create_active",
+        commitmentId: "goal-new",
+        statement: "Lift weights three times a week",
+      })
+    );
+    const result = await create();
+    expect(result.goal_change_apply_authorized).toBe(false);
+    expect(result.mutation_result).toBe("recorded");
+    expect(result.execution_observation).toBe("differs");
+    expect(result.canonical_behavior_statement).toBe("");
+    expect(refreshDrafts).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats a verified replay as already committed, and does not refresh an unverified replay", async () => {
+    proveMatch();
+    runGoalOperation.mockResolvedValue({
+      status: "replayed",
+      outcome: "replayed",
+      operation: "create_active",
+      original: {
+        commitmentId: "goal-new",
+        behaviorStatement: "Lift weights three times a week",
+        previousBehaviorStatement: null,
+        goalStatus: "active",
+        updatedAt: "T2",
+        incomingCommitmentId: null,
+        incomingBehaviorStatement: null,
+        incomingGoalStatus: null,
+        incomingUpdatedAt: null,
+        appliedAt: "T2",
+      },
+      current: {
+        behaviorStatement: "Lift weights three times a week",
+        goalStatus: "active",
+        updatedAt: "T2",
+        deleted: false,
+        incomingBehaviorStatement: null,
+        incomingGoalStatus: null,
+        incomingUpdatedAt: null,
+        incomingDeleted: false,
+        activeCount: 1,
+      },
+    });
+    const verified = await create();
+    expect(verified.goal_change_apply_authorized).toBe(true);
+    expect(verified.mutation_result).toBe("replayed");
+    expect(verified.execution_observation).toBe("verified");
+    expect(refreshDrafts).toHaveBeenCalledTimes(1);
+
+    refreshDrafts.mockClear();
+    readGoalForMember.mockResolvedValue({
+      ok: true,
+      goal: { ...memberGoal("goal-new", "Something else"), cadenceKind: "non_daily" },
+    });
+    const moved = await create();
+    expect(moved.goal_change_apply_authorized).toBe(false);
+    expect(moved.mutation_result).toBe("recorded");
+    expect(moved.execution_observation).toBe("differs");
+    expect(moved.canonical_behavior_statement).toBe("");
+    expect(refreshDrafts).not.toHaveBeenCalled();
+  });
+
+  it("does not announce an unchanged receipt as a new commit", async () => {
+    proveMatch();
+    runGoalOperation.mockResolvedValue({
+      status: "unchanged",
+      outcome: "unchanged",
+      operation: "create_active",
+      original: {
+        commitmentId: "goal-new",
+        behaviorStatement: "Lift weights three times a week",
+        previousBehaviorStatement: null,
+        goalStatus: "active",
+        updatedAt: "T2",
+        incomingCommitmentId: null,
+        incomingBehaviorStatement: null,
+        incomingGoalStatus: null,
+        incomingUpdatedAt: null,
+        appliedAt: null,
+      },
+      current: {
+        behaviorStatement: "Lift weights three times a week",
+        goalStatus: "active",
+        updatedAt: "T2",
+        deleted: false,
+        incomingBehaviorStatement: null,
+        incomingGoalStatus: null,
+        incomingUpdatedAt: null,
+        incomingDeleted: false,
+        activeCount: 1,
+      },
+    });
+    const same = await create();
+    expect(same.goal_change_apply_authorized).toBe(false);
+    expect(same.mutation_result).toBe("unchanged");
+    expect(same.execution_observation).toBe("verified");
+    expect(refreshDrafts).not.toHaveBeenCalled();
+
+    refreshDrafts.mockClear();
+    readGoalForMember.mockResolvedValue({ ok: false, goal: null });
+    const unread = await create();
+    expect(unread.mutation_result).toBe("unchanged");
+    expect(unread.execution_observation).toBe("unavailable");
+    expect(unread.canonical_behavior_statement).toBe("");
+    expect(unread.goal_change_apply_authorized).toBe(false);
+    expect(refreshDrafts).not.toHaveBeenCalled();
+  });
+
+  it("keeps a lost database response unknown and does not mint another attempt", async () => {
+    runGoalOperation.mockResolvedValue({ status: "failed", error: "database_failure" });
+    const lost = await create();
+    expect(lost.goal_change_apply_authorized).toBe(false);
+    expect(lost.mutation_result).toBe("unknown");
+    expect(lost.execution_observation).toBe("unknown");
+    expect(lost.canonical_behavior_statement).toBe("");
+    expect(refreshDrafts).not.toHaveBeenCalled();
+    expect(runGoalOperation).toHaveBeenCalledTimes(1);
+
+    runGoalOperation.mockResolvedValue({ status: "invalid_response", error: "invalid_database_response" });
+    const missing = await create();
+    expect(missing.mutation_result).toBe("unknown");
+    expect(refreshDrafts).not.toHaveBeenCalled();
+  });
+
+  it("keeps a definitive rejection and a lost processing turn distinct from a save", async () => {
+    runGoalOperation.mockResolvedValue({
+      status: "rejected",
+      outcome: "conflict_stale",
+      operation: "create_active",
+      current: {
+        behaviorStatement: null,
+        goalStatus: null,
+        updatedAt: null,
+        deleted: null,
+        incomingBehaviorStatement: null,
+        incomingGoalStatus: null,
+        incomingUpdatedAt: null,
+        incomingDeleted: null,
+        activeCount: null,
+      },
+    });
+    const stale = await create();
+    expect(stale.goal_change_apply_authorized).toBe(false);
+    expect(stale.mutation_result).toBe("unchanged");
+    expect(stale.execution_observation).toBeUndefined();
+    expect(refreshDrafts).not.toHaveBeenCalled();
+
+    runGoalOperation.mockRejectedValue(new Error("inbound_turn_lost"));
+    await expect(create()).rejects.toThrow("inbound_turn_lost");
+  });
+});
+
+describe("historical create replay purpose", () => {
+  function armRoster() {
+    readActiveGoals.mockResolvedValue({ ok: true, goals: [] });
+    readAllNonDeletedGoals.mockResolvedValue({ ok: true, goals: [] });
+    readGoalForMember.mockResolvedValue({
+      ok: true,
+      goal: memberGoal("goal-new", CANDIDATE, "active", "daily"),
+    });
+  }
+
+  function liveRow(posture: string | null, objective: string | null, updatedAt = "T9") {
+    loadCommitmentById.mockResolvedValue({
+      ok: true,
+      commitment: commitment({
+        id: "goal-new",
+        statement: CANDIDATE,
+        posture,
+        objective,
+        updatedAt,
+      }),
+    });
+  }
+
+  function createdReceipt(status: "applied" | "replayed") {
+    const receipt = applied({
+      outcome: "created",
+      operation: "create_active",
+      commitmentId: "goal-new",
+      statement: CANDIDATE,
+    });
+    if (status === "applied") return receipt;
+    return { ...receipt, status: "replayed" as const, outcome: "replayed" as const };
+  }
+
+  async function createWithAim() {
+    return applyAcceptedGoalChange({
+      clerkUserId: "user-1",
+      messageSid: "SMturn",
+      inboundText: "I want to lose 30 pounds, so I will walk",
+      onboardingCompleted: true,
+      decision: decision({
+        goalChange: {
+          intent: "add_coached",
+          candidate_behavior_statement: CANDIDATE,
+          cadence: "daily",
+          needs_clarification: false,
+          objective_posture: "established",
+          objective_text: "Lose 30 pounds",
+          objective_goal_id: null,
+        },
+      }),
+      turn: TURN,
+    });
+  }
+
+  it("still associates a purpose on a newly authorized create when the live posture is deferred", async () => {
+    armRoster();
+    liveRow("deferred", null);
+    runGoalOperation.mockResolvedValue(createdReceipt("applied"));
+    const result = await createWithAim();
+    expect(result.mutation_result).toBe("applied");
+    expect(result.goal_change_apply_authorized).toBe(true);
+    expect(result.objective_outcome).toBe("applied");
+    expect(rpc).toHaveBeenCalledWith(
+      "v2_apply_goal_objective",
+      expect.objectContaining({
+        p_clerk_user_id: "user-1",
+        p_commitment_id: "goal-new",
+        p_posture: "established",
+        p_objective_text: "Lose 30 pounds",
+        p_expected_updated_at: "T9",
+      })
+    );
+  });
+
+  it("recovers a missing purpose on a verified create replay and keeps the live version", async () => {
+    armRoster();
+    liveRow(null, null, "T9");
+    runGoalOperation.mockResolvedValue(createdReceipt("replayed"));
+    const result = await createWithAim();
+    expect(result.mutation_result).toBe("replayed");
+    expect(result.goal_change_apply_authorized).toBe(true);
+    expect(result.objective_outcome).toBe("applied");
+    expect(rpc).toHaveBeenCalledWith(
+      "v2_apply_goal_objective",
+      expect.objectContaining({
+        p_clerk_user_id: "user-1",
+        p_commitment_id: "goal-new",
+        p_expected_updated_at: "T9",
+      })
+    );
+  });
+
+  it("does not overwrite a newer recorded purpose during a verified create replay", async () => {
+    const recorded: Array<{ posture: string; objective: string | null }> = [
+      { posture: "deferred", objective: null },
+      { posture: "established", objective: "Run a marathon" },
+      { posture: "achieved", objective: "Finish a race" },
+      { posture: "declined", objective: null },
+      { posture: "none", objective: null },
+    ];
+    for (const item of recorded) {
+      rpc.mockClear();
+      armRoster();
+      liveRow(item.posture, item.objective);
+      runGoalOperation.mockResolvedValue(createdReceipt("replayed"));
+      const result = await createWithAim();
+      expect(result.objective_outcome, item.posture).toBe("stale");
+      expect(rpc, item.posture).not.toHaveBeenCalled();
+    }
+  });
+
+  it("recognizes an identical purpose without another write", async () => {
+    armRoster();
+    liveRow("established", "Lose 30 pounds");
+    runGoalOperation.mockResolvedValue(createdReceipt("replayed"));
+    const result = await createWithAim();
+    expect(result.objective_outcome).toBe("replayed");
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  it("does not associate a purpose when the create replay is unverified", async () => {
+    armRoster();
+    readGoalForMember.mockResolvedValue({
+      ok: true,
+      goal: memberGoal("goal-new", "A different goal", "active", "daily"),
+    });
+    liveRow("deferred", null);
+    runGoalOperation.mockResolvedValue(createdReceipt("replayed"));
+    const result = await createWithAim();
+    expect(result.goal_change_apply_authorized).toBe(false);
+    expect(result.mutation_result).toBe("recorded");
+    expect(result.objective_outcome).toBe("skipped");
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  it("leaves a concurrent purpose change stale instead of applying it", async () => {
+    armRoster();
+    liveRow(null, null, "T9");
+    runGoalOperation.mockResolvedValue(createdReceipt("replayed"));
+    rpc.mockResolvedValue({ data: [{ outcome: "stale", current_updated_at: "T10" }], error: null });
+    const result = await createWithAim();
+    expect(result.objective_outcome).toBe("stale");
+    expect(rpc).toHaveBeenCalledWith(
+      "v2_apply_goal_objective",
+      expect.objectContaining({ p_expected_updated_at: "T9" })
+    );
   });
 });

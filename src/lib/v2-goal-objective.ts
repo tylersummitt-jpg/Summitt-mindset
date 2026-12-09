@@ -165,11 +165,14 @@ function bindingFromDecision(decision: AcceptedCoachingDecision): {
 /**
  * Applies an objective already accepted on this inbound turn.
  * A missing turn token writes nothing. A newer member objective writes nothing.
+ * historicalCreateReplay limits recovery to a goal with no recorded purpose.
+ * It does not change the placeholder rule used for a new conversation.
  */
 export async function applyAcceptedObjectiveUpdate(args: {
   clerkUserId: string;
   decision: AcceptedCoachingDecision;
   turn?: { messageSid: string; token: string } | null;
+  historicalCreateReplay?: boolean;
 }): Promise<ObjectiveApplyOutcome> {
   const change = args.decision.goal_change?.goal_change;
   const requested = normalizeObjectiveRequest(change?.objective_posture, change?.objective_text);
@@ -195,6 +198,9 @@ export async function applyAcceptedObjectiveUpdate(args: {
   });
   if (decision === "replay") return "replayed";
   if (decision === "refuse") return "stale";
+  // A recorded posture, including deferred, is a member decision.
+  // Historical recovery may fill only a goal that has none.
+  if (args.historicalCreateReplay && live.objectivePosture != null) return "stale";
   const applied = await applyGoalObjective({
     clerkUserId: args.clerkUserId,
     commitmentId: binding.goalId,

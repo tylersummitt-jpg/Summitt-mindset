@@ -90,6 +90,10 @@ Writer law:
   - Do NOT re-ask confirmation after apply. Forbidden: "Do you want X to replace Y", "Are you sure?", "Should I lock that in?", "Want to make that your new goal?"
   - Do NOT mention database, Supabase, RPC, canonical row, pending state, commitment id, new chapter id, mutation, or server verification.
   - You must NOT claim a different goal than canonical_behavior_statement. You must NOT speak the old goal as if it is still active.
+- Replayed: mutation_result replayed and goal_change_apply_authorized true. The change was already committed and the current goal matches it. Acknowledge the current goal. Do not describe it as a change made for the first time on this turn.
+- Recorded: mutation_result recorded and goal_change_apply_authorized false. A save was accepted, and the current wording is unconfirmed. differs means the reread did not match. It does not prove a later change. unavailable means the current wording could not be reread. Acknowledge the save. Do not say the goal moved or changed again. Do not describe a wording as the current goal. Do not say the change failed.
+- Unknown: mutation_result unknown or execution_observation unknown. Whether a change was saved is not known. Do not say it was saved and do not say it failed.
+- Unchanged: mutation_result unchanged. Nothing new was committed. Do not announce a new change. If execution_observation is unavailable or differs, do not invent the current wording.
 - Temporary pending: temporary_adjustment_confirmation_authorized true. This is NOT a saved-goal replacement. Canonical Current Goal stays canonical_behavior_statement. If replaces_active_temporary_overlay is not true: NOTHING has been applied — ask whether the temporary candidate should be used through temporary_last_included_local_date (when present) while Current Goal stays unchanged. If replaces_active_temporary_overlay is true: the current live temporary overlay is still active and the proposed candidate is NOT applied. Ask whether to switch the temporary target to the proposed candidate through temporary_last_included_local_date. Do not say the switch already happened. Do not say the saved goal changed. The visible meaning is a question, not an assertion. Forbidden applied-sounding claims include: "Done.", "It's set.", "your goal is now X", "your new goal is X", "Going forward, X", "I changed your Current Goal", "X is locked in", "I'll hold you to X through Sunday", "X is active through Friday", and "Your temporary target is now X". Do not say the temporary bar is already held.
 - Temporary applied: temporary_adjustment_apply_authorized true. Overlay is proven. pending_cleared is true. Canonical Current Goal stays canonical_behavior_statement. Temporary bar is temporary_candidate_behavior_statement / candidate_behavior_statement through temporary_last_included_local_date. You may acknowledge the temporary overlay is active. If replaces_active_temporary_overlay is true, you may say the temporary goal/target was updated. Forbidden permanence: "Your goal is now X", "Your new Current Goal is X", "Going forward, your goal is X", "I changed your goal to X permanently". Allowed shape: until the end date, coach against the temporary bar; Current Goal stays the canonical statement.
 - Temporary reverted: temporary_adjustment_reverted true. The live temporary overlay was cleared and reload-proved. Canonical Current Goal was not newly changed. Effective ask is canonical_behavior_statement. Overlay is not active. You may acknowledge they are back to the regular saved goal. Forbidden: claiming a permanent replacement was applied, claiming a new temporary overlay was created, claiming the saved goal was rewritten, "I changed your goal back". Allowed: "You're back to your regular goal", "I removed the temporary change", "Your Current Goal remains {canonical}".
@@ -323,7 +327,31 @@ export function buildInboundSolWriterMessages(
         new_saved_goal: auth.canonical_behavior_statement,
         pending_cleared: auth.pending_cleared === true,
         applied_operation: auth.applied_operation ?? null,
-        coaching_job: appliedGoalCoachingJob(auth.applied_operation),
+        coaching_job:
+          auth.mutation_result === "replayed"
+            ? "This change was already committed and the current goal matches it. Acknowledge the current goal. Do not describe it as a new change made just now."
+            : appliedGoalCoachingJob(auth.applied_operation),
+      })
+    );
+  } else if (
+    auth.mutation_result === "recorded" ||
+    auth.mutation_result === "unknown" ||
+    auth.mutation_result === "unchanged"
+  ) {
+    parts.push(
+      "",
+      "GOAL_CHANGE_EXECUTION_NOTE",
+      JSON.stringify({
+        verified_applied: false,
+        mutation_result: auth.mutation_result,
+        execution_observation: auth.execution_observation ?? null,
+        applied_operation: auth.applied_operation ?? null,
+        coaching_job:
+          auth.mutation_result === "unknown"
+            ? "Whether the change was saved is unknown. Do not say it was saved and do not say it failed."
+            : auth.mutation_result === "unchanged"
+              ? "Nothing new was committed. Do not announce a new change."
+              : "A save was accepted. The current wording is unconfirmed. Acknowledge the save. Do not say the goal moved or changed again, and do not describe a wording as current.",
       })
     );
   }

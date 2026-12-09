@@ -57,6 +57,7 @@ import {
   buildAppliedGoalChangeAuthorization,
   buildAuthorizedAppliedGoalAck,
   buildAuthorizedPendingConfirmationAsk,
+  recordedOrUnknownExecutionFallback,
   SOL_GOAL_CHANGE_CONFIRMATION_UNAUTHORIZED,
   type SolGoalChangeConfirmationAuthorization,
 } from "@/lib/sol-goal-change-confirmation-guard";
@@ -309,6 +310,8 @@ export function buildSolGoalChangePendingConfirmFallbackBody(
   ) {
     return AUTHORIZED_AWAITING_CANDIDATE_ELICITATION_ASK;
   }
+  const recorded = recordedOrUnknownExecutionFallback(authorization);
+  if (recorded) return recorded;
   const canon = (authorization.canonical_behavior_statement ?? "").trim().replace(/\.+$/, "");
   if (canon) {
     return `Got it. Your current goal is unchanged: ${canon}.`;

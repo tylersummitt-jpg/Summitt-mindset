@@ -165,26 +165,107 @@ function bindingMatches(
   return sameText(binding.candidate, payload.candidate_behavior_statement);
 }
 
-async function prove(args: {
+type ExecutionObservation = "verified" | "differs" | "unavailable";
+
+/**
+ * Current-state reread. It does not decide whether the mutation committed.
+ * A failed read is unavailable. A row that does not match is differs.
+ */
+async function observeCurrent(args: {
   clerkUserId: string;
   goalId: string;
-  status: string;
+  expectAbsent?: boolean;
+  status?: string;
   statement?: string | null;
   cadence?: "daily" | "non_daily" | null;
   title?: string | null;
-}): Promise<boolean> {
+}): Promise<ExecutionObservation> {
   const read = await readGoalForMember(args.clerkUserId, args.goalId);
-  if (!read.ok || !read.goal || read.goal.status !== args.status) return false;
-  if (args.statement && !sameText(read.goal.behaviorStatement, args.statement)) return false;
-  if (args.cadence && read.goal.cadenceKind !== args.cadence) return false;
-  if (args.title && !sameText(read.goal.title, args.title)) return false;
+  if (!read.ok) return "unavailable";
+  if (args.expectAbsent) return read.goal ? "differs" : "verified";
+  if (!read.goal || (args.status && read.goal.status !== args.status)) return "differs";
+  if (args.statement && !sameText(read.goal.behaviorStatement, args.statement)) return "differs";
+  if (args.cadence && read.goal.cadenceKind !== args.cadence) return "differs";
+  if (args.title && !sameText(read.goal.title, args.title)) return "differs";
   const row = await loadCommitmentById({
     clerkUserId: args.clerkUserId,
     commitmentId: args.goalId,
   });
-  if (!row.ok || !row.commitment) return false;
-  if (isSmsInboundPendingResolutionActionable(row.commitment)) return false;
-  return true;
+  if (!row.ok) return "unavailable";
+  if (!row.commitment) return "differs";
+  if (isSmsInboundPendingResolutionActionable(row.commitment)) return "differs";
+  return "verified";
+}
+
+function unknownExecution(statement = ""): SolGoalChangeConfirmationAuthorization {
+  return {
+    ...SOL_GOAL_CHANGE_CONFIRMATION_UNAUTHORIZED,
+    canonical_behavior_statement: statement,
+    mutation_result: "unknown",
+    execution_observation: "unknown",
+  };
+}
+
+/**
+ * Refresh unsent drafts from the live roster after a real commit.
+ * A verified replay may recover a refresh the first attempt did not finish.
+ * An unchanged receipt and an unverified replay do not. The refresh does not
+ * write goal wording.
+ */
+function shouldReconsiderDrafts(
+  status: "applied" | "replayed" | "unchanged",
+  observation: ExecutionObservation
+): boolean {
+  if (status === "applied") return true;
+  return status === "replayed" && observation === "verified";
+}
+
+async function settleAcceptedOperation(args: {
+  clerkUserId: string;
+  status: "applied" | "replayed" | "unchanged";
+  observation: ExecutionObservation;
+  operation: NonNullable<SolGoalChangeConfirmationAuthorization["applied_operation"]>;
+  statement: string;
+  previous: string | null;
+  goalId: string | null;
+  previousGoalId: string | null;
+}): Promise<SolGoalChangeConfirmationAuthorization> {
+  if (args.status === "unchanged") {
+    const verified = args.observation === "verified";
+    return {
+      ...unauthorized(verified ? args.statement : ""),
+      mutation_result: "unchanged",
+      execution_observation: args.observation,
+      applied_operation: args.operation,
+      active_commitment_id: verified ? args.goalId : null,
+      previous_behavior_statement: args.previous,
+      previous_commitment_id: args.previousGoalId,
+    };
+  }
+  if (shouldReconsiderDrafts(args.status, args.observation)) {
+    await refreshDrafts(args.clerkUserId);
+  }
+  if (args.observation === "verified") {
+    return {
+      ...appliedAuth({
+        operation: args.operation,
+        statement: args.statement,
+        previous: args.previous,
+        goalId: args.goalId,
+        previousGoalId: args.previousGoalId,
+      }),
+      mutation_result: args.status === "replayed" ? "replayed" : "applied",
+      execution_observation: "verified",
+    };
+  }
+  return {
+    ...unauthorized(""),
+    mutation_result: "recorded",
+    execution_observation: args.observation,
+    applied_operation: args.operation,
+    previous_behavior_statement: args.previous,
+    previous_commitment_id: args.previousGoalId,
+  };
 }
 
 export async function capturePendingBinding(args: {
@@ -323,6 +404,7 @@ async function finishWithObjective(
     clerkUserId: args.clerkUserId,
     decision,
     turn: args.turn,
+    historicalCreateReplay: !named && auth.mutation_result === "replayed",
   });
   if (outcome === "failed") throw new Error("objective_write_failed");
   return {
@@ -591,20 +673,25 @@ async function applyAcceptedGoalOperation(args: {
       requestId: args.decision.goal_request_id,
       ...(cadence ? { cadenceKind: cadence } : {}),
     }, args.turn);
-    if (!goalOperationRecordAccepted(result)) return unauthorized();
-    const goalId = result.original.commitmentId;
-    const expectedStatus = kind === "create_active" ? "active" : "paused";
-    if (!(await prove({
-      clerkUserId: args.clerkUserId,
-      goalId,
-      status: expectedStatus,
-      statement: candidate,
-      cadence,
-    }))) {
+    if (!goalOperationRecordAccepted(result)) {
+      if (result.status === "failed" || result.status === "invalid_response") return unknownExecution();
       return unauthorized();
     }
-    await refreshDrafts(args.clerkUserId);
-    return appliedAuth({
+    const goalId = result.original.commitmentId;
+    const expectedStatus = kind === "create_active" ? "active" : "paused";
+    const observation = goalId
+      ? await observeCurrent({
+          clerkUserId: args.clerkUserId,
+          goalId,
+          status: expectedStatus,
+          statement: candidate,
+          cadence,
+        })
+      : "unavailable";
+    return settleAcceptedOperation({
+      clerkUserId: args.clerkUserId,
+      status: result.status,
+      observation,
       operation: kind,
       statement: candidate,
       previous: null,
@@ -957,6 +1044,9 @@ async function confirmPending(args: {
   if (!input) return pendingAuth(args.host.behavior_statement, candidate || null, false, asPendingOperation(intent));
   const result = await runGoalOperation(input, args.turn);
   if (!goalOperationRecordAccepted(result)) {
+    if (result.status === "failed" || result.status === "invalid_response") {
+      return unknownExecution();
+    }
     return pendingAuth(args.host.behavior_statement, candidate || null, false, asPendingOperation(intent));
   }
   const operation =
@@ -993,33 +1083,37 @@ async function confirmPending(args: {
     });
     if (!cleared) throw new Error("pending_clear_failed");
   }
-  if (operation === "delete") {
-    const gone = await readGoalForMember(args.clerkUserId, goalId);
-    if (!gone.ok || gone.goal) return unauthorized(args.host.behavior_statement);
-  } else if (
-    !provedStatus ||
-    !(await prove({
-      clerkUserId: args.clerkUserId,
-      goalId: provedId,
-      status: provedStatus,
-      statement:
-        operation === "refine" || (operation === "replace" && input.kind === "replace_with_new")
-          ? candidate
-          : null,
-      cadence:
-        operation === "refine" || (operation === "replace" && input.kind === "replace_with_new")
-          ? storedCadence
-          : null,
-    }))
-  ) {
-    return unauthorized(args.host.behavior_statement);
-  }
-  await refreshDrafts(args.clerkUserId);
-  return appliedAuth({
+  const statement = candidate || hostRead.goal.behaviorStatement;
+  const observation =
+    operation === "delete"
+      ? await observeCurrent({
+          clerkUserId: args.clerkUserId,
+          goalId,
+          expectAbsent: true,
+        })
+      : !provedStatus || !provedId
+        ? "unavailable"
+        : await observeCurrent({
+            clerkUserId: args.clerkUserId,
+            goalId: provedId,
+            status: provedStatus,
+            statement:
+              operation === "refine" || (operation === "replace" && input.kind === "replace_with_new")
+                ? candidate
+                : null,
+            cadence:
+              operation === "refine" || (operation === "replace" && input.kind === "replace_with_new")
+                ? storedCadence
+                : null,
+          });
+  return settleAcceptedOperation({
+    clerkUserId: args.clerkUserId,
+    status: result.status,
+    observation,
     operation,
-    statement: candidate || hostRead.goal.behaviorStatement,
+    statement,
     previous: hostRead.goal.behaviorStatement,
-    goalId: provedId,
+    goalId: provedId || null,
     previousGoalId: operation === "replace" ? pauseId : goalId,
   });
 }
