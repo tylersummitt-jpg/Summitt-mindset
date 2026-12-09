@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { InboundCoachSmsEligibilityResult } from "@/lib/account-deletion/inbound-coach-send-eligibility";
 
 import { buildInboundSolBriefExactContractPromptAppendix } from "@/lib/inbound-sol-brief-json-schema";
 import { parseInboundSolBriefExtras } from "@/lib/inbound-sol-coaching-brief";
@@ -171,9 +172,17 @@ describe("opt-out review hold wiring", () => {
 
   it("repair will not rewrite a review row that has an outbound id", () => {
     const repair = route.indexOf("async function repairOutboundSidWithoutSentAt");
-    const block = route.slice(repair, repair + 700);
-    expect(block).toContain('.in("status", ["provider_uncertain", "sending"])');
+    const block = route.slice(repair, repair + 900);
+    expect(block).toContain("INBOUND_PROVIDER_ACCEPTANCE_STATUSES");
     expect(block).not.toContain("awaiting_sms_opt_out_review");
+    const statuses = read("src/lib/operator-sms-qa-view.ts");
+    const list = statuses.slice(
+      statuses.indexOf("export const INBOUND_PROVIDER_ACCEPTANCE_STATUSES"),
+      statuses.indexOf("] as const", statuses.indexOf("export const INBOUND_PROVIDER_ACCEPTANCE_STATUSES"))
+    );
+    expect(list).toContain("provider_uncertain");
+    expect(list).toContain("sending");
+    expect(list).not.toContain("awaiting_sms_opt_out_review");
   });
 
   it("review status is not claimable and not in-flight", () => {
@@ -232,6 +241,24 @@ describe("opt-out review hold wiring", () => {
     expect(weeklyCron).not.toContain("sendSMS");
   });
 
+  it("a confirmed STOP cancels the inbound job before either review acknowledgment", () => {
+    const processJob = route.indexOf("export async function processJob");
+    const gate = route.indexOf('typeof identity.stopped_at === "string"', processJob);
+    const handler = route.indexOf("handleV2SmsInboundCoachJob(", processJob);
+    expect(processJob).toBeGreaterThan(0);
+    expect(gate).toBeGreaterThan(processJob);
+    expect(handler).toBeGreaterThan(gate);
+    expect(route).toContain('lastError: "sms_disabled"');
+    const firstAck = route.indexOf("await sendSmsOptOutReviewAcknowledgment(");
+    const secondAck = route.indexOf("await sendSmsOptOutReviewAcknowledgment(", firstAck + 1);
+    expect(secondAck).toBeGreaterThan(firstAck);
+    const helper = read("src/lib/sms-opt-out-review-hold.ts");
+    expect(helper).toContain('body: SMS_OPT_OUT_REVIEW_ACK_BODY');
+    expect(helper).not.toContain("commitAndSendInboundCoachReply");
+    expect(helper).not.toContain("writeMorningTtoBody");
+    expect(helper).not.toContain('status: "sent"');
+  });
+
   it("exact STOP and START copy stay the same, and review cleanup is a separate write", () => {
     expect(twilioInbound).toContain("async function runStopFlow");
     expect(twilioInbound).toContain("async function runStartFlow");
@@ -254,6 +281,19 @@ describe("opt-out review hold wiring", () => {
     expect(twilioInbound).toContain("await closeOpenSmsOptOutReviewsAfterMemberStart(userId)");
   });
 });
+
+const eligibilityMock = vi.hoisted(() =>
+  vi.fn(
+    async (..._args: unknown[]): Promise<InboundCoachSmsEligibilityResult> => ({
+      ok: true,
+      reason: "eligible",
+    })
+  )
+);
+
+vi.mock("@/lib/account-deletion/inbound-coach-send-eligibility", () => ({
+  checkInboundCoachSmsEligibility: (...args: unknown[]) => eligibilityMock(...args),
+}));
 
 const db = vi.hoisted(() => ({
   jobs: [] as Array<{ message_sid: string; clerk_user_id: string; status: string }>,
@@ -331,6 +371,8 @@ describe("hasAwaitingSmsOptOutReview", () => {
     db.jobs = [];
     db.lookupError = null;
     db.updates = [];
+    eligibilityMock.mockReset();
+    eligibilityMock.mockResolvedValue({ ok: true, reason: "eligible" });
   });
 
   afterEach(() => {
@@ -395,6 +437,52 @@ describe("hasAwaitingSmsOptOutReview", () => {
     });
     expect(db.updates).toHaveLength(0);
     const { sendSMSChunked } = await import("@/lib/twilio");
+    expect(sendSMSChunked).not.toHaveBeenCalled();
+  });
+
+  it("a STOP that arrives before the acknowledgment does not send", async () => {
+    const { sendSmsOptOutReviewAcknowledgment, AWAITING_SMS_OPT_OUT_REVIEW_STATUS } =
+      await import("@/lib/sms-opt-out-review-hold");
+    eligibilityMock.mockResolvedValueOnce({
+      ok: false,
+      reason: "sms_stopped",
+      lastErrorCode: "sms_not_eligible",
+    });
+    const result = await sendSmsOptOutReviewAcknowledgment({
+      messageSid: "SM1",
+      clerkUserId: "user_1",
+      toPhone: "+15555550100",
+    });
+    expect(result).toEqual({ ok: false, outcome: "ack_failed", error: "sms_not_eligible" });
+    const { sendSMSChunked } = await import("@/lib/twilio");
+    expect(sendSMSChunked).not.toHaveBeenCalled();
+    expect(db.updates.some((u) => u.status === "sent")).toBe(false);
+    expect(db.updates.some((u) => u.status === AWAITING_SMS_OPT_OUT_REVIEW_STATUS)).toBe(true);
+  });
+
+  it("a disabled identity, phone mismatch, deletion, or failed lookup does not send", async () => {
+    const { sendSmsOptOutReviewAcknowledgment } = await import("@/lib/sms-opt-out-review-hold");
+    const { sendSMSChunked } = await import("@/lib/twilio");
+    for (const lastErrorCode of ["sms_not_eligible", "account_deleting"] as const) {
+      eligibilityMock.mockResolvedValueOnce({
+        ok: false,
+        reason: lastErrorCode === "account_deleting" ? "account_deleting" : "phone_mismatch",
+        lastErrorCode,
+      });
+      const result = await sendSmsOptOutReviewAcknowledgment({
+        messageSid: "SM1",
+        clerkUserId: "user_1",
+        toPhone: "+15555550100",
+      });
+      expect(result.ok).toBe(false);
+    }
+    eligibilityMock.mockRejectedValueOnce(new Error("db down"));
+    const failed = await sendSmsOptOutReviewAcknowledgment({
+      messageSid: "SM1",
+      clerkUserId: "user_1",
+      toPhone: "+15555550100",
+    });
+    expect(failed).toEqual({ ok: false, outcome: "ack_failed", error: "eligibility_lookup_failed" });
     expect(sendSMSChunked).not.toHaveBeenCalled();
   });
 

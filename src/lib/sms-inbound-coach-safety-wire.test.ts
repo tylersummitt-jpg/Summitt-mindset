@@ -14,22 +14,24 @@ describe("sms-inbound-coach — backup safety guard wire", () => {
 
   it("runs safety guard after tapback and before processV2NormalInboundOutcome", () => {
     const handlerStart = src.indexOf("async function handleV2SmsInboundCoachJob");
-    const handlerSlice = src.slice(handlerStart, handlerStart + 3500);
-    const tapbackIdx = handlerSlice.indexOf("isAppleMessengerTapbackLine");
-    const safetyIdx = handlerSlice.indexOf("processInboundSmsSafetyShortCircuit");
-    const normalIdx = handlerSlice.indexOf("processV2NormalInboundOutcome");
-    expect(tapbackIdx).toBeGreaterThanOrEqual(0);
+    const tapbackIdx = src.indexOf("isAppleMessengerTapbackLine", handlerStart);
+    const safetyIdx = src.indexOf("processInboundSmsSafetyShortCircuit", tapbackIdx);
+    const normalIdx = src.indexOf("processV2NormalInboundOutcome", safetyIdx);
+    expect(handlerStart).toBeGreaterThanOrEqual(0);
+    expect(tapbackIdx).toBeGreaterThan(handlerStart);
     expect(safetyIdx).toBeGreaterThan(tapbackIdx);
     expect(normalIdx).toBeGreaterThan(safetyIdx);
   });
 
   it("cancels unsafe jobs and checks outbound before send", () => {
     const fnStart = src.indexOf("async function processInboundSmsSafetyShortCircuit");
-    const fnSlice = src.slice(fnStart, fnStart + 2200);
+    const fnEnd = src.indexOf("\nasync function ", fnStart + 1);
+    const fnSlice = src.slice(fnStart, fnEnd);
     expect(fnSlice).toContain('status: "cancelled"');
     expect(fnSlice).toContain("inbound_safety_cron_short_circuit");
     expect(fnSlice).toContain("!job.sent_at");
     expect(fnSlice).toContain("!job.outbound_message_sid");
+    expect(fnSlice.indexOf("!job.sent_at")).toBeLessThan(fnSlice.indexOf("sendSMSChunked"));
   });
 
   it("requires the current membership projection before an ordinary coaching send", () => {

@@ -12462,5 +12462,16 @@ export async function GET(req: Request) {
     // Indexing is optional and must not change the coaching result.
   }
 
+  console.info(
+    JSON.stringify({
+      event: "inbound_coach_capacity",
+      scanned: stats.scanned,
+      claimed: stats.claimed,
+      completed: stats.completed,
+      errors: stats.errors,
+      duration_ms: Date.now() - (tickDeadline - INBOUND_TICK_BUDGET_MS),
+    })
+  );
+
   return NextResponse.json(stats);
 }

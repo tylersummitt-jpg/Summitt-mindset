@@ -243,8 +243,17 @@ describe("applyUnifiedSmsFinalProductLawGuard", () => {
     expect(nearDupMock).not.toHaveBeenCalled();
     expect(r.should_send).toBe(true);
     expect(r.body).toBe("STOP acknowledged.");
-    expect(r.checks_run).toEqual([]);
+    expect(r.checks_run).toEqual(["final_sentence_integrity"]);
     expect(r.checks_skipped.every((s) => s.reason === "hard_route_bypass")).toBe(true);
+
+    const broken = await applyUnifiedSmsFinalProductLawGuard({
+      mode: "hard_route_bypass",
+      surface: "inbound",
+      candidateBody: "STOP acknowledged and",
+    });
+    expect(delegateMock).not.toHaveBeenCalled();
+    expect(broken.should_send).toBe(false);
+    expect(broken.no_send_reason).toBe("final_sentence_integrity_failed");
   });
 
   it("1: transactional_coaching_limited runs near-duplicate", async () => {
@@ -440,13 +449,20 @@ describe("PR 2.1b route wiring invariants", () => {
     expect(helperBlock).toMatch(/unifiedFinalGuard\?: InboundLaneUnifiedFinalGuardConfig/);
   });
 
-  it("14: daily C1 wired; weekly wired to outbound_weekly", () => {
+  it("14: scheduled owner authorizes the body before Twilio; weekly stays retired", () => {
     expect(src).not.toContain('surface: "daily"');
     expect(src).not.toContain('surface: "weekly"');
     const dailySrc = fs.readFileSync(DAILY_ROUTE, "utf8");
     const weeklySrc = fs.readFileSync(WEEKLY_ROUTE, "utf8");
-    expect(dailySrc).toContain('mode: "outbound_daily"');
-    expect(dailySrc).toContain("isOutboundDailyWiredRoutePurpose");
+    const sendSrc = fs.readFileSync(
+      path.join(process.cwd(), "src/lib/tyler-text-overview-send.ts"),
+      "utf8"
+    );
+    expect(dailySrc).toContain("deliverScheduledDailyCoaching");
+    const authorize = sendSrc.indexOf("scheduledDailyBodyAuthorization(");
+    const provider = sendSrc.indexOf("await sendSMS(", authorize);
+    expect(authorize).toBeGreaterThan(0);
+    expect(provider).toBeGreaterThan(authorize);
     expect(weeklySrc).toContain("weekly_delivery_retired");
     expect(weeklySrc).not.toContain('mode: "outbound_weekly"');
     expect(weeklySrc).not.toContain("buildWeeklyOutboundUnifiedGuardCtx");

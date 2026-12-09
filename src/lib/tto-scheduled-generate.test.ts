@@ -4364,6 +4364,60 @@ describe("stage 7 reliability corrections", () => {
     expect(recordedInstantsMatch(null, "2026-01-15T13:00:00.000Z")).toBe(false);
   });
 
+  it("holds pending, unconsidered, boundary-changed, and machine-refused drafts before a provider call", () => {
+    const due = "2026-01-15T14:01:00.000Z";
+    const live = {
+      utcInstant: "2026-01-15T14:00:00.000Z",
+      effectiveLocalMinute: 540,
+      timeZone: "America/New_York",
+      memberLocalDate: "2026-01-15",
+      owner: "morning" as const,
+    };
+    const draft = {
+      generationId: "11111111-1111-4111-8111-111111111111",
+      body: "Walk after lunch.",
+      bodyHash: "hash-current",
+      bodySource: "machine",
+      editedByTyler: false,
+      editedAt: null,
+    };
+    const base = {
+      now: new Date(due),
+      live,
+      draft,
+      machineShouldSend: true,
+      machineNoSendReason: null,
+      messageRequiredToday: null,
+      metadata: null as Record<string, unknown> | null,
+      currentGoal: "Walk after lunch",
+      goalReadOk: true,
+      conversation: "same" as const,
+      retrievalOk: true,
+    };
+    expect(scheduledDailyBodyAuthorization({ ...base, occurrenceState: "pending" })).toEqual({
+      action: "hold",
+      reason: "occurrence_pending",
+    });
+    expect(scheduledDailyBodyAuthorization({ ...base, occurrenceState: "generated", conversation: "new" })).toEqual({
+      action: "hold",
+      reason: "unconsidered_member_information",
+    });
+    expect(scheduledDailyBodyAuthorization({
+      ...base,
+      occurrenceState: "generated",
+      memoryBoundaryEpoch: 2,
+      metadata: { input_evidence: { memory_boundary_epoch: 1 } },
+    })).toEqual({ action: "hold", reason: "memory_boundary_changed" });
+    expect(scheduledDailyBodyAuthorization({
+      ...base,
+      occurrenceState: "generated",
+      machineShouldSend: false,
+    })).toEqual({ action: "hold", reason: "machine_should_not_send" });
+    const sendSrc = readFileSync(join(process.cwd(), "src/lib/tyler-text-overview-send.ts"), "utf8");
+    const authorize = sendSrc.indexOf("scheduledDailyBodyAuthorization(");
+    expect(sendSrc.indexOf("await sendSMS(", authorize)).toBeGreaterThan(authorize);
+  });
+
   it("refuses a nonblank body that has no hash", () => {
     const decision = scheduledDailyBodyAuthorization({
       now: new Date(dueInstant),

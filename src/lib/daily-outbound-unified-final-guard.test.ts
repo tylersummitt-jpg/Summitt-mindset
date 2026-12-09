@@ -433,48 +433,41 @@ describe("Phase 2.3-C1 daily route wiring invariants", () => {
   const dailySrc = fs.readFileSync(DAILY_ROUTE, "utf8");
   const inboundSrc = fs.readFileSync(INBOUND_ROUTE, "utf8");
   const weeklySrc = fs.readFileSync(WEEKLY_ROUTE, "utf8");
-  const northStarFnStart = dailySrc.indexOf("async function withNorthStarDailyGate");
-  const northStarFnEnd = dailySrc.indexOf("function dailySmsSentEventVoiceMetadata");
-  const northStarBlock = dailySrc.slice(northStarFnStart, northStarFnEnd);
+  const sendSrc = fs.readFileSync(path.join(process.cwd(), "src/lib/tyler-text-overview-send.ts"), "utf8");
+  const production = dailySrc.slice(dailySrc.indexOf("export async function GET"));
+  const authorize = sendSrc.indexOf("scheduledDailyBodyAuthorization(");
+  const provider = sendSrc.indexOf("await sendSMS(", authorize);
 
-  it("11: main_active_accountability calls outbound_daily guard before Twilio", () => {
-    expect(dailySrc).toContain('mode: "outbound_daily"');
-    expect(dailySrc).toContain("isOutboundDailyWiredRoutePurpose(built.dailyUnifiedGuardCtx.routeKind)");
-    const twilioIdx = dailySrc.indexOf("await sendSMS({");
-    const guardIdx = dailySrc.indexOf('mode: "outbound_daily"');
-    expect(guardIdx).toBeGreaterThan(-1);
-    expect(guardIdx).toBeLessThan(twilioIdx);
+  it("11: scheduled owner authorizes the body before Twilio", () => {
+    expect(production).toContain("deliverScheduledDailyCoaching");
+    expect(production).not.toContain("attemptMorningTtoTwilioSend(");
+    expect(authorize).toBeGreaterThan(0);
+    expect(provider).toBeGreaterThan(authorize);
+    expect(sendSrc).not.toContain("chat.completions");
   });
 
-  it("12: low_pressure_reactivation supplies dailyUnifiedGuardCtx", () => {
-    expect(dailySrc).toContain('routeKind: "low_pressure_reactivation"');
-    expect(dailySrc).toContain("dailyUnifiedGuardCtx:");
+  it("12: reactivation is not a second daily send path", () => {
+    expect(production).not.toContain('routeKind: "low_pressure_reactivation"');
+    expect(production).not.toContain("dailyUnifiedGuardCtx:");
+    expect(production).toContain("deliverScheduledDailyCoaching");
   });
 
-  it("13: contract_prompt sets dailyUnifiedGuardCtx in main return", () => {
-    const contractCtxIdx = dailySrc.indexOf(
-      'routeKind === "contract_prompt" &&\n              contractProposalKind'
-    );
-    expect(contractCtxIdx).toBeGreaterThan(-1);
-    const slice = dailySrc.slice(contractCtxIdx, contractCtxIdx + 900);
-    expect(slice).toContain('routeKind: "contract_prompt"');
-    expect(slice).toContain("contractSemanticFacts");
-    expect(slice).not.toContain("pending_resolution");
+  it("13: contract prompts are not built by the daily cron", () => {
+    expect(production).not.toContain('routeKind: "contract_prompt"');
+    expect(production).not.toContain("contractSemanticFacts");
+    expect(sendSrc).not.toContain("onV2StandardCheckSentOutboundSendSuccess");
   });
 
-  it("14: pending_resolution branch sets dailyUnifiedGuardCtx", () => {
-    const pendingCtxIdx = dailySrc.indexOf(
-      'dailyUnifiedGuardCtx: buildDailyOutboundUnifiedGuardCtx({\n          routeKind: "pending_resolution"'
-    );
-    expect(pendingCtxIdx).toBeGreaterThan(-1);
-    const slice = dailySrc.slice(pendingCtxIdx, pendingCtxIdx + 700);
-    expect(slice).toContain("pendingResolutionFacts");
+  it("14: pending resolution is not a daily cron branch", () => {
+    expect(production).not.toContain('routeKind: "pending_resolution"');
+    expect(production).not.toContain("pendingResolutionFacts");
+    expect(sendSrc).not.toContain("persistPendingResolutionTruthOnNoSend");
   });
 
-  it("15: refresh_identity / refresh_commitment set dailyUnifiedGuardCtx", () => {
-    expect(dailySrc).toContain('routeKind: "refresh_identity"');
-    expect(dailySrc).toContain('routeKind: "refresh_commitment"');
-    expect(dailySrc).toContain("refreshGuardFacts");
+  it("15: refresh identity and commitment are not daily cron branches", () => {
+    expect(production).not.toContain('routeKind: "refresh_identity"');
+    expect(production).not.toContain('routeKind: "refresh_commitment"');
+    expect(production).not.toContain("refreshGuardFacts");
   });
 
   it("16: weekly route is retired and does not wire outbound_weekly", () => {
@@ -489,163 +482,122 @@ describe("Phase 2.3-C1 daily route wiring invariants", () => {
     expect(inboundSrc).not.toContain("dailyUnifiedGuardCtx");
   });
 
-  it("18: unified guard body becomes smsBody", () => {
-    expect(northStarBlock).toContain("finalReplyBody = unifiedGuard.body");
-    expect(northStarBlock).toContain("smsBody: finalShouldSend ? finalReplyBody : \"\"");
+  it("18: the authorized body is what reaches Twilio", () => {
+    const decision = sendSrc.indexOf("const decision = scheduledDailyBodyAuthorization");
+    const bodyUse = sendSrc.indexOf("decision.body", decision);
+    expect(bodyUse).toBeGreaterThan(decision);
+    expect(bodyUse).toBeLessThan(provider);
   });
 
-  it("19: no body mutation after unified guard before return", () => {
-    const guardIdx = northStarBlock.indexOf('mode: "outbound_daily"');
-    const returnIdx = northStarBlock.indexOf("return out", guardIdx);
-    const afterGuard = northStarBlock.slice(guardIdx, returnIdx);
-    expect(afterGuard).toContain("finalReplyBody = unifiedGuard.body");
-    expect(afterGuard).not.toContain("applyFinalVoiceOwnershipGate");
-    expect(afterGuard).not.toContain("applyDailyStaleAskGuard");
-    expect(afterGuard).not.toContain("finalizeNorthStarCoachSmsAsync");
+  it("19: send does not run a second voice or repair model", () => {
+    const between = sendSrc.slice(authorize, provider);
+    expect(between).not.toContain("applyFinalVoiceOwnershipGate");
+    expect(between).not.toContain("applyDailyStaleAskGuard");
+    expect(between).not.toContain("finalizeNorthStarCoachSmsAsync");
+    expect(between).not.toContain("chat.completions");
   });
 
-  it("20: unified guard no-send metadata includes visible_sent=false", () => {
-    expect(northStarBlock).toContain("visible_sent: false");
-    expect(northStarBlock).toContain("twilio_send_attempted: false");
-    expect(dailySrc).toContain("unified_final_guard_no_send");
+  it("20: a hold or silence is decided before the provider call", () => {
+    const hold = sendSrc.indexOf('decision.action === "hold"');
+    const silence = sendSrc.indexOf('decision.action === "silence"');
+    expect(hold).toBeGreaterThan(authorize);
+    expect(silence).toBeGreaterThan(authorize);
+    expect(hold).toBeLessThan(provider);
+    expect(silence).toBeLessThan(provider);
   });
 
-  it("21: C1 successful send metadata gated on unifiedGuardTelemetry", () => {
-    const successBranchIdx = northStarBlock.indexOf("finalShouldSend\n        ? {");
-    expect(successBranchIdx).toBeGreaterThan(-1);
-    const successBranch = northStarBlock.slice(successBranchIdx, successBranchIdx + 450);
-    expect(successBranch).toContain("unifiedGuardTelemetry");
-    expect(successBranch).toContain("final_body_authority: UNIFIED_FINAL_BODY_AUTHORITY");
-    expect(successBranch).toContain("sent_body_equals_guard_body: true");
-    expect(successBranch).toContain("unified_final_product_law_guard: unifiedGuardTelemetry");
-    // Authority fields must not be set unconditionally on success.
-    expect(successBranch).not.toMatch(
-      /finalShouldSend\s*\?\s*\{\s*final_body_authority:\s*UNIFIED_FINAL_BODY_AUTHORITY/
-    );
+  it("21: acceptance is stored only after Twilio returns", () => {
+    expect(sendSrc.indexOf("await persistProviderAcceptance(", provider)).toBeGreaterThan(provider);
+    expect(sendSrc).toContain("trustworthyAcceptedMessageSid");
   });
 
-  it("21b: C1 main_active_accountability success path sets ctx for guard telemetry", () => {
-    expect(dailySrc).toContain('routeKind === "main_active_accountability"');
-    expect(dailySrc).toContain("dailyUnifiedGuardCtx:");
-    expect(northStarBlock).toContain("built.dailyUnifiedGuardCtx");
+  it("21b: the live cron does not keep the retired main accountability branch", () => {
+    expect(production).not.toContain('routeKind === "main_active_accountability"');
+    expect(production).not.toContain("dailyUnifiedGuardCtx:");
   });
 
-  it("21c: C1 low_pressure_reactivation success path sets ctx for guard telemetry", () => {
-    const reactivationCtxIdx = dailySrc.indexOf(
-      'dailyUnifiedGuardCtx: buildDailyOutboundUnifiedGuardCtx({\n          routeKind: "low_pressure_reactivation"'
-    );
-    expect(reactivationCtxIdx).toBeGreaterThan(-1);
+  it("21c: the live cron does not keep the reactivation context", () => {
+    expect(production).not.toContain('routeKind: "low_pressure_reactivation"');
   });
 
-  it("21d: C1 unified-guard no-send metadata includes authority and visible_sent=false", () => {
-    const noSendBranchIdx = northStarBlock.indexOf(": {\n            visible_sent: false");
-    expect(noSendBranchIdx).toBeGreaterThan(-1);
-    const noSendBranch = northStarBlock.slice(noSendBranchIdx, noSendBranchIdx + 500);
-    expect(noSendBranch).toContain("twilio_send_attempted: false");
-    expect(noSendBranch).toContain("unifiedGuardTelemetry");
-    expect(noSendBranch).toContain("final_body_authority: UNIFIED_FINAL_BODY_AUTHORITY");
-    expect(noSendBranch).toContain("no_send_reason: unifiedGuardNoSendReason");
+  it("21d: a pre-provider stop releases the attempt flag", () => {
+    expect(sendSrc).toContain("tto_release_proven_pre_provider");
+    expect(sendSrc.indexOf("tto_release_proven_pre_provider")).toBeLessThan(provider);
   });
 
-  it("21e: contract_prompt success does NOT unconditionally claim unified guard authority", () => {
-    const mainCtxIdx = dailySrc.indexOf(
-      'dailyUnifiedGuardCtx:\n        routeKind === "main_active_accountability"'
-    );
-    expect(mainCtxIdx).toBeGreaterThan(-1);
-    const mainCtxSlice = dailySrc.slice(mainCtxIdx, mainCtxIdx + 400);
-    expect(mainCtxSlice).toContain(": null");
-    const successBranch = northStarBlock.slice(
-      northStarBlock.indexOf("finalShouldSend\n        ? {"),
-      northStarBlock.indexOf("finalShouldSend\n        ? {") + 450
-    );
-    expect(successBranch).toContain("unifiedGuardTelemetry");
-    expect(successBranch).not.toMatch(
-      /finalShouldSend\s*\?\s*\{\s*final_body_authority:\s*UNIFIED_FINAL_BODY_AUTHORITY/
-    );
+  it("21e: the scheduled send does not claim the retired unified-guard authority", () => {
+    expect(sendSrc).not.toContain("unifiedGuardTelemetry");
+    expect(sendSrc).not.toContain("UNIFIED_FINAL_BODY_AUTHORITY");
   });
 
-  it("21f: pending_resolution branch sets dailyUnifiedGuardCtx", () => {
-    expect(dailySrc).toContain('routeKind: "pending_resolution"');
-    expect(dailySrc).toContain("pendingResolutionFacts");
+  it("21f: the live cron does not build a pending-resolution guard context", () => {
+    expect(production).not.toContain('routeKind: "pending_resolution"');
+    expect(production).not.toContain("pendingResolutionFacts");
   });
 
-  it("21g: refresh_identity / refresh_commitment set dailyUnifiedGuardCtx", () => {
-    expect(dailySrc).toContain('routeKind: "refresh_identity"');
-    expect(dailySrc).toContain('routeKind: "refresh_commitment"');
+  it("21g: the live cron does not build a refresh guard context", () => {
+    expect(production).not.toContain('routeKind: "refresh_identity"');
+    expect(production).not.toContain('routeKind: "refresh_commitment"');
   });
 
-  it("21h: non-C1 success does not set sent_body_equals_guard_body without unifiedGuardTelemetry", () => {
-    const successBranch = northStarBlock.slice(
-      northStarBlock.indexOf("finalShouldSend\n        ? {"),
-      northStarBlock.indexOf("finalShouldSend\n        ? {") + 450
-    );
-    expect(successBranch).toContain("unifiedGuardTelemetry");
-    expect(successBranch).not.toContain("sent_body_equals_guard_body: true,\n          }");
-    expect(successBranch).not.toMatch(
-      /\?\s*\{\s*sent_body_equals_guard_body:\s*true/
-    );
+  it("21h: provider acceptance is not labeled as carrier delivery", () => {
+    expect(sendSrc).toContain('outcome: "sent"');
+    expect(sendSrc).not.toContain('status: "delivered"');
   });
 
-  it("21i: C1 body/send chain unchanged", () => {
-    expect(northStarBlock).toContain("finalReplyBody = unifiedGuard.body");
-    expect(northStarBlock).toContain("smsBody: finalShouldSend ? finalReplyBody : \"\"");
-    const guardIdx = dailySrc.indexOf('mode: "outbound_daily"');
-    const twilioIdx = dailySrc.indexOf("await sendSMS({");
-    expect(guardIdx).toBeLessThan(twilioIdx);
+  it("21i: authorization stays before the provider call", () => {
+    expect(authorize).toBeLessThan(provider);
+    expect(production).toContain("deliverScheduledDailyCoaching");
   });
 
-  it("21j: body/send chain — smsBody from withNorthStarDailyGate only", () => {
-    expect(dailySrc).toContain("await withNorthStarDailyGate(builtMainRaw");
-    expect(dailySrc).toContain("const smsBody = builtMain.smsBody");
-    expect(dailySrc).toContain("onV2StandardCheckSentOutboundSendSuccess");
+  it("21j: the live cron does not call the retired north-star gate", () => {
+    expect(production).not.toContain("withNorthStarDailyGate");
+    expect(production).not.toContain("onV2StandardCheckSentOutboundSendSuccess");
   });
 
-  it("29: proposal state not written before send", () => {
-    const postSendIdx = dailySrc.lastIndexOf("await onV2StandardCheckSentOutboundSendSuccess");
-    const twilioIdx = dailySrc.indexOf("await sendSMS({");
-    expect(postSendIdx).toBeGreaterThan(-1);
-    expect(twilioIdx).toBeLessThan(postSendIdx);
+  it("29: proposal state is not written by the scheduled send", () => {
+    expect(sendSrc).not.toContain("onV2StandardCheckSentOutboundSendSuccess");
+    expect(sendSrc).not.toContain("contractOverlayProposal");
+    expect(production).not.toContain("onV2StandardCheckSentOutboundSendSuccess");
   });
 
-  it("30: onV2StandardCheckSentOutboundSendSuccess unchanged in post-send block", () => {
-    expect(dailySrc).toContain("await onV2StandardCheckSentOutboundSendSuccess");
-    expect(dailySrc).toContain("contractOverlayProposal:");
-    expect(dailySrc).toContain('builtMain.v2ContractProposalMode ? "proposal_yes_no"');
+  it("30: the scheduled send does not record a contract proposal", () => {
+    const submit = sendSrc.slice(sendSrc.indexOf("async function submitScheduledDailyDelivery"));
+    expect(submit).not.toContain("v2ContractProposalMode");
+    expect(submit).not.toContain("contractOverlayProposal");
+    expect(production).not.toContain("contractOverlayProposal:");
   });
 
-  it("22: post-FVG daily stale ask is detect-only (no OpenAI repair)", () => {
-    expect(dailySrc).toContain("applyDailyPostFvgStaleAskDetectOnly");
-    expect(dailySrc).toContain("daily_post_final_voice_gate");
-    expect(dailySrc).not.toContain("applyDailyStaleAskGuard");
+  it("22: the scheduled send does not call an OpenAI repair", () => {
+    expect(sendSrc).not.toContain("applyDailyPostFvgStaleAskDetectOnly");
+    expect(sendSrc).not.toContain("applyDailyStaleAskGuard");
+    expect(sendSrc).not.toContain("chat.completions");
   });
 
-  it("23: existing FVG remains present", () => {
-    expect(dailySrc).toContain("applyFinalVoiceOwnershipGate");
-    expect(northStarBlock.indexOf("applyFinalVoiceOwnershipGate")).toBeLessThan(
-      northStarBlock.indexOf('mode: "outbound_daily"')
-    );
+  it("23: the final-voice gate is not a second pass on the scheduled send", () => {
+    expect(sendSrc.slice(authorize, provider)).not.toContain("applyFinalVoiceOwnershipGate");
   });
 
-  it("24: existing lane validators remain (produceDailyV3RelationshipSms)", () => {
-    expect(dailySrc).toContain("produceDailyV3RelationshipSms");
+  it("24: the retired daily lane writer is not the scheduled owner", () => {
+    expect(production).not.toContain("produceDailyV3RelationshipSms");
+    expect(production).toContain("deliverScheduledDailyCoaching");
   });
 
-  it("25: no Twilio/send internals changed in daily route", () => {
-    expect(dailySrc).toContain("await sendSMS({");
+  it("25: the live cron delegates sending and does not define sendSMS", () => {
+    expect(production).toContain("deliverScheduledDailyCoaching");
+    expect(production).not.toContain("await sendSMS(");
     expect(dailySrc).not.toMatch(/async function sendSMS/);
   });
 
-  it("26: no persistence enum changes in C1 guard slice", () => {
-    const guardSlice = dailySrc.slice(
-      dailySrc.indexOf("dailyUnifiedGuardCtx"),
-      dailySrc.indexOf("dailyUnifiedGuardCtx") + 2500
-    );
-    expect(guardSlice).not.toMatch(/event_type:\s*"/);
+  it("26: the scheduled send does not invent an event type", () => {
+    const submit = sendSrc.slice(sendSrc.indexOf("async function submitScheduledDailyDelivery"));
+    expect(submit).not.toMatch(/event_type:\s*"/);
   });
 
-  it("27: no hard-coded SMS in guard wiring", () => {
-    expect(northStarBlock).not.toContain('smsBody: "');
-    expect(northStarBlock).not.toContain('reply_body: "');
+  it("27: the scheduled send does not hard-code a coaching body", () => {
+    const submit = sendSrc.slice(authorize, provider);
+    expect(submit).not.toContain('smsBody: "');
+    expect(submit).not.toContain('reply_body: "');
   });
 });
 
@@ -775,26 +727,18 @@ describe("Phase 2.3-C2 outbound_daily contract_prompt guard", () => {
     expect(r.should_send).toBe(false);
   });
 
-  it("24: C2 no-send metadata fields in route", () => {
+  it("24: the live cron does not write contract proposal state", () => {
     const dailySrc = fs.readFileSync(DAILY_ROUTE, "utf8");
-    expect(dailySrc).toContain("proposal_state_written_before_sms: false");
-    expect(dailySrc).toContain("v2_contract_proposal_kind");
-    expect(dailySrc).toContain("proposal_no_send_reason");
+    const production = dailySrc.slice(dailySrc.indexOf("export async function GET"));
+    expect(production).not.toContain("proposal_state_written_before_sms");
+    expect(production).not.toContain("v2_contract_proposal_kind");
+    expect(production).toContain("deliverScheduledDailyCoaching");
   });
 
-  it("28: non-C2 daily success does not falsely claim unified authority", () => {
-    const dailySrc = fs.readFileSync(DAILY_ROUTE, "utf8");
-    const northStarFnStart = dailySrc.indexOf("async function withNorthStarDailyGate");
-    const northStarFnEnd = dailySrc.indexOf("function dailySmsSentEventVoiceMetadata");
-    const northStarBlock = dailySrc.slice(northStarFnStart, northStarFnEnd);
-    const successBranch = northStarBlock.slice(
-      northStarBlock.indexOf("finalShouldSend\n        ? {"),
-      northStarBlock.indexOf("finalShouldSend\n        ? {") + 450
-    );
-    expect(successBranch).toContain("unifiedGuardTelemetry");
-    expect(successBranch).not.toMatch(
-      /finalShouldSend\s*\?\s*\{\s*final_body_authority:\s*UNIFIED_FINAL_BODY_AUTHORITY/
-    );
+  it("28: the scheduled send does not claim retired unified authority", () => {
+    const sendSrc = fs.readFileSync(path.join(process.cwd(), "src/lib/tyler-text-overview-send.ts"), "utf8");
+    expect(sendSrc).not.toContain("unifiedGuardTelemetry");
+    expect(sendSrc).not.toContain("UNIFIED_FINAL_BODY_AUTHORITY");
   });
 });
 
@@ -974,39 +918,28 @@ describe("Phase 2.3-C3 outbound_daily pending/refresh guard", () => {
     expect(r.no_send_reason).toBe(UNSUPPORTED_ACCOUNTABILITY_CLAIM_NO_SEND);
   });
 
-  it("25: C3 no-send metadata fields in route", () => {
+  it("25: the live cron does not write pending or refresh state", () => {
     const dailySrc = fs.readFileSync(DAILY_ROUTE, "utf8");
-    expect(dailySrc).toContain("pending_state_written_before_sms: false");
-    expect(dailySrc).toContain("refresh_session_written_before_sms: false");
-    expect(dailySrc).toContain("pending_reminder_no_send_reason");
-    expect(dailySrc).toContain("refresh_no_send_reason");
+    const production = dailySrc.slice(dailySrc.indexOf("export async function GET"));
+    expect(production).not.toContain("pending_state_written_before_sms");
+    expect(production).not.toContain("refresh_session_written_before_sms");
+    expect(production).not.toContain("onV2RefreshOutboundSendSuccess");
   });
 
-  it("29: onV2RefreshOutboundSendSuccess remains after Twilio", () => {
-    const dailySrc = fs.readFileSync(DAILY_ROUTE, "utf8");
-    const postSendIdx = dailySrc.lastIndexOf("await onV2RefreshOutboundSendSuccess");
-    const twilioIdx = dailySrc.indexOf("await sendSMS({");
-    expect(postSendIdx).toBeGreaterThan(twilioIdx);
+  it("29: the scheduled send does not call the refresh success writer", () => {
+    const sendSrc = fs.readFileSync(path.join(process.cwd(), "src/lib/tyler-text-overview-send.ts"), "utf8");
+    expect(sendSrc).not.toContain("onV2RefreshOutboundSendSuccess");
   });
 
-  it("30: pending reminder does not call pending RPC on success path", () => {
-    const dailySrc = fs.readFileSync(DAILY_ROUTE, "utf8");
-    expect(dailySrc).toContain("daily_sms_pending_resolution_reminder");
-    expect(dailySrc).not.toContain("persistPendingResolutionTruthOnNoSend");
+  it("30: the scheduled send does not call the pending-resolution RPC", () => {
+    const sendSrc = fs.readFileSync(path.join(process.cwd(), "src/lib/tyler-text-overview-send.ts"), "utf8");
+    expect(sendSrc).not.toContain("daily_sms_pending_resolution_reminder");
+    expect(sendSrc).not.toContain("persistPendingResolutionTruthOnNoSend");
   });
 
-  it("33: non-C3 success does not falsely claim unified authority", () => {
-    const dailySrc = fs.readFileSync(DAILY_ROUTE, "utf8");
-    const northStarFnStart = dailySrc.indexOf("async function withNorthStarDailyGate");
-    const northStarFnEnd = dailySrc.indexOf("function dailySmsSentEventVoiceMetadata");
-    const northStarBlock = dailySrc.slice(northStarFnStart, northStarFnEnd);
-    const successBranch = northStarBlock.slice(
-      northStarBlock.indexOf("finalShouldSend\n        ? {"),
-      northStarBlock.indexOf("finalShouldSend\n        ? {") + 450
-    );
-    expect(successBranch).toContain("unifiedGuardTelemetry");
-    expect(successBranch).not.toMatch(
-      /finalShouldSend\s*\?\s*\{\s*final_body_authority:\s*UNIFIED_FINAL_BODY_AUTHORITY/
-    );
+  it("33: the scheduled send does not claim retired unified authority", () => {
+    const sendSrc = fs.readFileSync(path.join(process.cwd(), "src/lib/tyler-text-overview-send.ts"), "utf8");
+    expect(sendSrc).not.toContain("unifiedGuardTelemetry");
+    expect(sendSrc).not.toContain("final_body_authority: UNIFIED_FINAL_BODY_AUTHORITY");
   });
 });

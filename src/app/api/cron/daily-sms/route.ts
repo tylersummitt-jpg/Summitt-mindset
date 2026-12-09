@@ -35,6 +35,7 @@ import {
   type MorningTtoExactBodyFailure,
   type TylerTextOverviewSendContext,
 } from "@/lib/tyler-text-overview-send";
+import { dispatchCapacityLog } from "@/lib/operational-capacity";
 import { SMS_DAILY_PRODUCTION_SEND_SLOT, isTylerTextOverviewEnabled } from "@/lib/tyler-text-overview-types";
 import { savedProactiveSentenceOutgrownByRealConversation } from "@/lib/tto-draft-fresh-for-send";
 import { hasAwaitingManualPatAnswer } from "@/lib/has-awaiting-manual-pat-answer";
@@ -922,7 +923,12 @@ export async function GET(req: Request) {
     })),
     sendSlot: SMS_DAILY_PRODUCTION_SEND_SLOT,
   });
-  const tickDeadline = Date.now() + SCHEDULED_SEND_TICK_BUDGET_MS;
+  const tickStarted = Date.now();
+  const tickDeadline = tickStarted + SCHEDULED_SEND_TICK_BUDGET_MS;
+  let expiredWithoutSend = 0;
+  let deferredMemberBudget = 0;
+  let uncertainProvider = 0;
+  let acceptanceNotDurable = 0;
   const audienceById = new Map(audienceUsers.map((audienceUser) => [audienceUser.clerk_user_id, audienceUser]));
   let dueCursor = 0;
   async function sendNextDueMember(): Promise<void> {
@@ -957,6 +963,15 @@ export async function GET(req: Request) {
         stats.skippedUnexpected += 1;
         continue;
       }
+      if (
+        (scheduledDelivery.outcome === "missed" && scheduledDelivery.reason === "grace_elapsed")
+        || (scheduledDelivery.outcome === "deferred" && scheduledDelivery.reason === "grace")
+      ) expiredWithoutSend += 1;
+      if (scheduledDelivery.outcome === "deferred" && (scheduledDelivery.reason === "member_budget" || scheduledDelivery.reason === "execution_expired")) {
+        deferredMemberBudget += 1;
+      }
+      if (scheduledDelivery.outcome === "uncertain" && scheduledDelivery.reason === "acceptance_not_durable") acceptanceNotDurable += 1;
+      else if (scheduledDelivery.outcome === "uncertain") uncertainProvider += 1;
       if (scheduledDelivery.outcome === "sent") stats.sent += 1;
       else if (scheduledDelivery.outcome === "dry_run") stats.dryRun += 1;
       else if (scheduledDelivery.outcome === "not_due" || scheduledDelivery.outcome === "not_this_owner") stats.skippedNotTime += 1;
@@ -997,6 +1012,22 @@ export async function GET(req: Request) {
     console.error("[daily-sms] sms_daily_stats upsert failed:", err);
   }
 
+  console.log(
+    JSON.stringify(
+      dispatchCapacityLog({
+        slot: "morning",
+        due: dueIds.length,
+        membersStarted: stats.scanned,
+        sent: stats.sent,
+        expiredWithoutSend,
+        deferredMemberBudget,
+        uncertainProvider,
+        acceptanceNotDurable,
+        notStarted: Math.max(0, dueIds.length - dueCursor),
+        durationMs: Date.now() - tickStarted,
+      })
+    )
+  );
   console.log("[daily-sms] run summary", {
     scanned: stats.scanned,
     audienceSelfHealMerged: stats.audienceSelfHealMerged,

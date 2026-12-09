@@ -369,7 +369,7 @@ describe("Phase 2.1g-A pending resolution — engagement-on-no-send cleanup", ()
     expect(src).not.toContain("processV2BlockerCapture(");
   });
 
-  it("19: weekly wired to outbound_weekly; daily C1 only for outbound_daily", () => {
+  it("19: scheduled owner authorizes before Twilio; weekly does not send an outbound_daily body", () => {
     const dailySrc = fs.readFileSync(
       path.join(process.cwd(), "src/app/api/cron/daily-sms/route.ts"),
       "utf8"
@@ -378,7 +378,13 @@ describe("Phase 2.1g-A pending resolution — engagement-on-no-send cleanup", ()
       path.join(process.cwd(), "src/app/api/cron/weekly-sms/route.ts"),
       "utf8"
     );
-    expect(dailySrc).toContain("isOutboundDailyWiredRoutePurpose");
+    const sendSrc = fs.readFileSync(
+      path.join(process.cwd(), "src/lib/tyler-text-overview-send.ts"),
+      "utf8"
+    );
+    expect(dailySrc).toContain("deliverScheduledDailyCoaching");
+    const authorize = sendSrc.indexOf("scheduledDailyBodyAuthorization(");
+    expect(sendSrc.indexOf("await sendSMS(", authorize)).toBeGreaterThan(authorize);
     expect(weeklySrc).toContain("weekly_delivery_retired");
     expect(weeklySrc).not.toContain('mode: "outbound_weekly"');
     expect(weeklySrc).not.toContain('mode: "outbound_daily"');

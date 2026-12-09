@@ -35,7 +35,7 @@ import {
   readStoredProactiveQuestionFullBody,
   weekdayLongFromLocalDayKey,
 } from "@/lib/morning-tto-relationship-packet";
-import { classifyTwilioSendFailure, isTwilioReady, sendSMS } from "@/lib/twilio";
+import { classifyTwilioSendFailure, isTwilioReady, sendSMS, trustworthyAcceptedMessageSid } from "@/lib/twilio";
 import { recordedInstantsMatch, successfulConsiderationEvidence } from "@/lib/tyler-text-overview-generate";
 import {
   acceptedSendLifetimeEvidencePatch,
@@ -2522,12 +2522,17 @@ async function submitScheduledDailyDelivery(
       });
       return { outcome: "blocked", reason: "provider_rejected" };
     }
-    console.error("[scheduled-daily] provider outcome uncertain", {
-      clerk_user_id: ready.clerkUserId,
-      event_id: eventId,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return { outcome: "uncertain", reason: "provider_outcome_uncertain" };
+    const recoveredSid = trustworthyAcceptedMessageSid(error);
+    if (!recoveredSid) {
+      console.error("[scheduled-daily] provider outcome uncertain", {
+        clerk_user_id: ready.clerkUserId,
+        event_id: eventId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return { outcome: "uncertain", reason: "provider_outcome_uncertain" };
+    }
+    messageSid = recoveredSid;
+    acceptedAt = new Date();
   }
   const acceptanceDurable = await persistProviderAcceptance({
     eventId,

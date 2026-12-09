@@ -30,6 +30,8 @@ export const PRODUCTION_SMS_SEND_CALLER_ALLOWLIST = new Set<string>([
   "src/lib/tyler-text-overview-evening-send.ts",
   "src/lib/v2-adaptive-contract.ts",
   "src/lib/victory-media/inbound-mms-d2b.ts",
+  "src/lib/admin-manual-pat-answers.ts",
+  "src/lib/sms-opt-out-review-hold.ts",
 ]);
 
 const SEND_SMS_CALL = /\bsendSMS\s*\(/;
@@ -233,13 +235,22 @@ describe("Phase 4.0 — production SMS send surface allowlist (4G)", () => {
       const content = fs.readFileSync(abs, "utf8");
       chunked.push(...findSendHits(rel, content).filter((h) => h.kind === "sendSMSChunked"));
     }
-    const unexpected = chunked.filter(
-      (h) =>
-        h.file !== "src/lib/twilio.ts" &&
-        h.file !== "src/app/api/cron/sms-inbound-coach/route.ts" &&
-        h.file !== "src/lib/victory-media/inbound-mms-d2b.ts"
-    );
+    const reviewed = new Set([
+      "src/lib/twilio.ts",
+      "src/app/api/cron/sms-inbound-coach/route.ts",
+      "src/lib/victory-media/inbound-mms-d2b.ts",
+      "src/lib/admin-manual-pat-answers.ts",
+      "src/lib/sms-opt-out-review-hold.ts",
+    ]);
+    const unexpected = chunked.filter((h) => !reviewed.has(h.file));
     expect(unexpected).toEqual([]);
+    const manual = fs.readFileSync(path.join(REPO_ROOT, "src/lib/admin-manual-pat-answers.ts"), "utf8");
+    const review = fs.readFileSync(path.join(REPO_ROOT, "src/lib/sms-opt-out-review-hold.ts"), "utf8");
+    expect(manual.indexOf("checkInboundCoachSmsEligibility")).toBeLessThan(manual.indexOf("sendSMSChunked"));
+    expect(manual.indexOf("readClerkMembershipProjection")).toBeLessThan(manual.indexOf("sendSMSChunked"));
+    expect(review).toContain("SMS_OPT_OUT_REVIEW_ACK_BODY");
+    expect(review).not.toContain("commitAndSendInboundCoachReply");
+    expect(review).not.toContain('status: "sent"');
   });
 });
 

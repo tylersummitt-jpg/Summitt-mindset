@@ -22,6 +22,7 @@ import {
   SCHEDULED_SEND_MEMBER_BUDGET_MS,
   SCHEDULED_SEND_TICK_BUDGET_MS,
 } from "@/lib/tyler-text-overview-send";
+import { dispatchCapacityLog } from "@/lib/operational-capacity";
 import { SMS_DAILY_EVENING_PREVIEW_SEND_SLOT } from "@/lib/tyler-text-overview-types";
 
 export const runtime = "nodejs";
@@ -216,7 +217,12 @@ export async function GET(req: Request) {
     })),
     sendSlot: SMS_DAILY_EVENING_PREVIEW_SEND_SLOT,
   });
-  const tickDeadline = Date.now() + SCHEDULED_SEND_TICK_BUDGET_MS;
+  const tickStarted = Date.now();
+  const tickDeadline = tickStarted + SCHEDULED_SEND_TICK_BUDGET_MS;
+  let expiredWithoutSend = 0;
+  let deferredMemberBudget = 0;
+  let uncertainProvider = 0;
+  let acceptanceNotDurable = 0;
   const audienceById = new Map(rows.map((audienceUser) => [audienceUser.clerk_user_id, audienceUser]));
   let dueCursor = 0;
   async function sendNextDueMember(): Promise<void> {
@@ -263,6 +269,15 @@ export async function GET(req: Request) {
       stats.skippedOther += 1;
       continue;
     }
+    if (
+      (scheduledDelivery.outcome === "missed" && scheduledDelivery.reason === "grace_elapsed")
+      || (scheduledDelivery.outcome === "deferred" && scheduledDelivery.reason === "grace")
+    ) expiredWithoutSend += 1;
+    if (scheduledDelivery.outcome === "deferred" && (scheduledDelivery.reason === "member_budget" || scheduledDelivery.reason === "execution_expired")) {
+      deferredMemberBudget += 1;
+    }
+    if (scheduledDelivery.outcome === "uncertain" && scheduledDelivery.reason === "acceptance_not_durable") acceptanceNotDurable += 1;
+    else if (scheduledDelivery.outcome === "uncertain") uncertainProvider += 1;
     if (scheduledDelivery.outcome === "sent") stats.sent += 1;
     else if (scheduledDelivery.outcome === "dry_run") stats.dryRun += 1;
     else if (scheduledDelivery.outcome === "not_due" || scheduledDelivery.outcome === "not_this_owner") stats.skippedNotTime += 1;
@@ -273,6 +288,23 @@ export async function GET(req: Request) {
   await Promise.all(
     Array.from({ length: Math.min(SCHEDULED_SEND_CONCURRENCY, Math.max(dueIds.length, 1)) }, () =>
       sendNextDueMember()
+    )
+  );
+
+  console.log(
+    JSON.stringify(
+      dispatchCapacityLog({
+        slot: "evening",
+        due: dueIds.length,
+        membersStarted: stats.scanned,
+        sent: stats.sent,
+        expiredWithoutSend,
+        deferredMemberBudget,
+        uncertainProvider,
+        acceptanceNotDurable,
+        notStarted: Math.max(0, dueIds.length - dueCursor),
+        durationMs: Date.now() - tickStarted,
+      })
     )
   );
 

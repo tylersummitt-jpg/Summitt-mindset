@@ -1,5 +1,6 @@
 import "server-only";
 
+import { checkInboundCoachSmsEligibility } from "@/lib/account-deletion/inbound-coach-send-eligibility";
 import { supabaseServer } from "@/lib/supabase-server";
 import { isTwilioReady, sendSMSChunked } from "@/lib/twilio";
 
@@ -152,6 +153,23 @@ export async function sendSmsOptOutReviewAcknowledgment(args: {
   if (!isTwilioReady()) {
     await noteAckFailure(messageSid, "twilio_not_configured");
     return { ok: false, outcome: "ack_failed", error: "twilio_not_configured" };
+  }
+
+  let eligibility: Awaited<ReturnType<typeof checkInboundCoachSmsEligibility>>;
+  try {
+    eligibility = await checkInboundCoachSmsEligibility({
+      clerkUserId,
+      destinationPhone: toPhone,
+      messageSid,
+      expectedJobStatuses: [AWAITING_SMS_OPT_OUT_REVIEW_STATUS],
+    });
+  } catch {
+    await noteAckFailure(messageSid, "eligibility_lookup_failed");
+    return { ok: false, outcome: "ack_failed", error: "eligibility_lookup_failed" };
+  }
+  if (!eligibility.ok) {
+    await noteAckFailure(messageSid, eligibility.lastErrorCode);
+    return { ok: false, outcome: "ack_failed", error: eligibility.lastErrorCode };
   }
 
   let outboundSid: string | null = null;

@@ -40,6 +40,28 @@ const PRE_ACCEPTANCE_REFUSAL_CODES = new Set([
  * Timeout, 408, 409, 429, 5xx, a missing code, or an error that already
  * carries a message SID do not prove non-acceptance.
  */
+const ACCEPTED_MESSAGE_STATUSES = new Set(["queued", "accepted", "sending", "sent"]);
+
+/**
+ * A Twilio Message resource from the create response.
+ * A bare identifier, an HTTP status, or a later delivery failure is not acceptance.
+ */
+export function trustworthyAcceptedMessageSid(error: unknown): string | null {
+  if (!error || typeof error !== "object") return null;
+  const record = error as {
+    providerMessageBody?: unknown;
+    response?: { data?: unknown };
+  };
+  const body = record.providerMessageBody ?? record.response?.data;
+  if (!body || typeof body !== "object") return null;
+  const message = body as { sid?: unknown; status?: unknown };
+  const sid = typeof message.sid === "string" ? message.sid.trim() : "";
+  const status = typeof message.status === "string" ? message.status.trim().toLowerCase() : "";
+  if (!/^SM[0-9a-f]{32}$/i.test(sid)) return null;
+  if (!ACCEPTED_MESSAGE_STATUSES.has(status)) return null;
+  return sid;
+}
+
 export function classifyTwilioSendFailure(error: unknown): "rejected" | "uncertain" {
   if (!error || typeof error !== "object") return "uncertain";
   const record = error as { status?: unknown; code?: unknown; sid?: unknown };
@@ -359,9 +381,13 @@ export async function sendSMS({
   } catch (error) {
     const raw = client.lastProviderBody();
     const parsed = typeof raw === "string" ? safeJson(raw) : raw;
-    const sid = parsed && typeof parsed === "object" && "sid" in parsed ? String((parsed as { sid?: unknown }).sid ?? "") : "";
-    if (sid.trim() && error && typeof error === "object" && !("sid" in error && (error as { sid?: unknown }).sid)) {
-      (error as { sid?: string }).sid = sid.trim();
+    if (parsed && typeof parsed === "object" && error && typeof error === "object") {
+      const carrier = error as { sid?: unknown; providerMessageBody?: unknown };
+      carrier.providerMessageBody = parsed;
+      const sid = "sid" in parsed ? String((parsed as { sid?: unknown }).sid ?? "") : "";
+      if (sid.trim() && !(typeof carrier.sid === "string" && carrier.sid.trim())) {
+        carrier.sid = sid.trim();
+      }
     }
     throw error;
   }

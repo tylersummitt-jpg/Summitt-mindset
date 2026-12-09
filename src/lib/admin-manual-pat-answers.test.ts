@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { AccountDeletionOutboundSmsError } from "@/lib/account-deletion/deletion-guards";
+
 const sendSMSChunked = vi.hoisted(() => vi.fn());
 const isTwilioReady = vi.hoisted(() => vi.fn(() => true));
 const eligibilityMock = vi.hoisted(() => vi.fn());
@@ -397,6 +399,42 @@ describe("admin manual Pat answers", () => {
     await sendManualPatCoachReply("SMpark1");
     const rows = await listManualPatAnswers();
     expect(rows).toEqual([]);
+  });
+
+  it("cancels a manual reply when the account is being deleted", async () => {
+    seedJob({ reply_body: "Yes." });
+    eligibilityMock.mockResolvedValue({
+      ok: false,
+      reason: "account_deleting",
+      lastErrorCode: "account_deleting",
+    });
+    const result = await sendManualPatCoachReply("SMpark1");
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.status).toBe(409);
+    expect(sendSMSChunked).not.toHaveBeenCalled();
+    expect(db.jobs[0]?.status).toBe("cancelled");
+    expect(db.jobs[0]?.reply_body).toBe("Yes.");
+  });
+
+  it("cancels a manual reply when transport refuses a deleting account", async () => {
+    seedJob({ reply_body: "Yes." });
+    sendSMSChunked.mockRejectedValueOnce(new AccountDeletionOutboundSmsError("blocked_due_to_deletion"));
+    const result = await sendManualPatCoachReply("SMpark1");
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.status).toBe(409);
+    expect(db.jobs[0]?.status).toBe("cancelled");
+    expect(db.jobs[0]?.sent_at).toBeNull();
+  });
+
+  it("returns a manual reply to waiting when deletion lookup fails", async () => {
+    seedJob({ reply_body: "Yes." });
+    sendSMSChunked.mockRejectedValueOnce(new AccountDeletionOutboundSmsError("lookup_failed"));
+    const result = await sendManualPatCoachReply("SMpark1");
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.status).toBe(502);
+    expect(db.jobs[0]?.status).toBe("awaiting_manual_pat_answer");
+    expect(db.jobs[0]?.reply_body).toBe("Yes.");
+    expect(db.jobs[0]?.sent_at).toBeNull();
   });
 
   it("21: STOP / ineligible cancels and does not Twilio", async () => {
