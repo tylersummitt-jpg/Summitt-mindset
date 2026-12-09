@@ -3,6 +3,8 @@ import "server-only";
 import {
   productFactsNotInReport,
   RETENTION_DAY_MS,
+  summarizeTextingPreferences,
+  type RetentionHit,
   type RetentionProductFacts,
 } from "@/lib/retention-intelligence";
 import { supabaseServer } from "@/lib/supabase-server";
@@ -10,6 +12,28 @@ import { isSmsComplianceOnlyInbound } from "@/lib/v2-commitment-sms-thread-memor
 
 const PAGE = 500;
 const CEILING = 20000;
+
+type PaidWindow = {
+  startMs: number;
+  endMs: number | null;
+  open: boolean;
+  endKnown: boolean;
+};
+
+function yesDuringMembership(
+  clerk: string,
+  atMs: number,
+  windows: Map<string, PaidWindow[]> | undefined
+): boolean {
+  if (!windows) return true;
+  const list = windows.get(clerk);
+  if (!list || list.length === 0) return true;
+  return list.some(
+    (window) =>
+      atMs >= window.startMs &&
+      (window.open || !window.endKnown || window.endMs == null || atMs < window.endMs)
+  );
+}
 
 const GOAL_EVENT_LABELS: Record<string, string> = {
   goal_created_active: "Additional or new coached goal recorded",
@@ -33,13 +57,15 @@ export async function loadRetentionProductFacts(args: {
   currentClerkIds: string[];
   historicalClerkIds: string[];
   paidStartByClerk: Map<string, number>;
+  paidWindowsByClerk?: Map<string, PaidWindow[]>;
   historyRemovedClerkIds?: string[] | null;
   deadlineMs?: number;
-}): Promise<RetentionProductFacts> {
-  const unavailable = (reason: string): RetentionProductFacts => ({
+}): Promise<RetentionProductFacts & { journeyHits: RetentionHit[] }> {
+  const unavailable = (reason: string): RetentionProductFacts & { journeyHits: RetentionHit[] } => ({
     ...productFactsNotInReport(),
     status: "unavailable",
     reason,
+    journeyHits: [],
   });
   if (args.deadlineMs != null && Date.now() >= args.deadlineMs) {
     return unavailable("Member-success counts did not finish. They are not shown as zero.");
@@ -50,6 +76,7 @@ export async function loadRetentionProductFacts(args: {
       status: "ready",
       reason: null,
       notes: ["No paid members were in this read."],
+      journeyHits: [],
     };
   }
 
@@ -84,10 +111,13 @@ export async function loadRetentionProductFacts(args: {
       ...unavailable("Goal or accountability rows could not be fully read. They are not shown as zero."),
       pausedPreferenceMembers: preferences.paused,
       savedScheduleMembers: preferences.savedSchedule,
-      defaultScheduleMembers: preferences.defaultSchedule,
+      defaultScheduleMembers: preferences.storedDefault,
+      noPreferenceRowMembers: preferences.noRow,
+      preferenceOpenChains: preferences.openChains,
       acceptedSendsWithLifetimeEvidence: lifetime.withEvidence,
       acceptedSendsWithoutLifetimeRecord: lifetime.withoutRecord,
       lifetimeReplyNote: lifetime.note,
+      journeyHits: [],
     };
   }
 
@@ -112,6 +142,7 @@ export async function loadRetentionProductFacts(args: {
     else buckets.more += 1;
   }
 
+  const journeyHits: RetentionHit[] = [];
   const eventMembers = new Map<string, Set<string>>();
   const eventCounts = new Map<string, number>();
   const yesAt = new Map<string, number>();
@@ -124,10 +155,28 @@ export async function loadRetentionProductFacts(args: {
     const members = eventMembers.get(eventType) ?? new Set<string>();
     members.add(clerk);
     eventMembers.set(eventType, members);
+    const occurredAt = Date.parse(text(row.occurred_at) ?? "");
+    if (
+      Number.isFinite(occurredAt) &&
+      (eventType === "goal_created_active" || eventType === "goal_created_saved")
+    ) {
+      journeyHits.push({ clerkUserId: clerk, atMs: occurredAt, signal: "initial_goal" });
+    }
+    if (
+      Number.isFinite(occurredAt) &&
+      (eventType === "goal_completed_by_member" || eventType === "completed")
+    ) {
+      journeyHits.push({ clerkUserId: clerk, atMs: occurredAt, signal: "goal_completed" });
+    }
     if (eventType === "user_yes") {
       const at = Date.parse(text(row.occurred_at) ?? "");
       const start = args.paidStartByClerk.get(clerk);
-      if (Number.isFinite(at) && start != null && at >= start) {
+      if (
+        Number.isFinite(at) &&
+        start != null &&
+        at >= start &&
+        yesDuringMembership(clerk, at, args.paidWindowsByClerk)
+      ) {
         const current = yesAt.get(clerk);
         if (current == null || at < current) yesAt.set(clerk, at);
       }
@@ -168,7 +217,7 @@ export async function loadRetentionProductFacts(args: {
       "A zero event count means no row of that type was read. It does not prove the action never happened before the event existed.",
       "Yes, no, and partial are recorded outcomes. Silence is not a miss. There is no success percentage because there is no denominator of questions asked.",
       "A Goal Win is not counted here as a yes.",
-      "Preference counts are the current row. They are not the schedule a member had on an earlier day.",
+      "Preference counts cover every open Stripe paid chain. A missing row uses the product default schedule. It is not a saved choice. A paused member is counted only as paused.",
       "Lifetime-memory counts use lifetime_evidence_ids on provider-accepted sends, including members who later canceled. A missing field is not proof that no memory was used. Fifteen sends is only the display threshold, not proof of an effect.",
     ],
     activeGoalMembers: goals.incomplete || goalColumnMissing ? null : buckets,
@@ -190,8 +239,8 @@ export async function loadRetentionProductFacts(args: {
     membersWithOutcomesOnSeveralGoals: events.incomplete ? null : several,
     medianDaysToFirstYes:
       yesDays.length === 0
-        ? "Not available. No yes outcome after paid start was read. That is not zero."
-        : `${median(yesDays)} days among ${yesDays.length} members with a yes. Members without one are not counted as slow.`,
+        ? "Not available. No yes during the first continuous paid period was read. A yes during a later rejoin is not included. That is not zero."
+        : `${median(yesDays)} days among ${yesDays.length} members with a yes during the first continuous paid period. A yes during a later rejoin is not included. Members without one are not counted as slow.`,
     medianDaysToFirstAcceptedText:
       goals.incomplete || events.incomplete
         ? "Not available. This read did not finish. That is not zero."
@@ -210,7 +259,10 @@ export async function loadRetentionProductFacts(args: {
         : "Calculated with the Proud Moments in this report.",
     pausedPreferenceMembers: preferences.paused,
     savedScheduleMembers: preferences.savedSchedule,
-    defaultScheduleMembers: preferences.defaultSchedule,
+    defaultScheduleMembers: preferences.storedDefault,
+    noPreferenceRowMembers: preferences.noRow,
+    preferenceOpenChains: preferences.openChains,
+    journeyHits,
     acceptedSendsWithLifetimeEvidence: lifetime.withEvidence,
     acceptedSendsWithoutLifetimeRecord: lifetime.withoutRecord,
     lifetimeReplyNote: lifetime.note,
@@ -220,8 +272,20 @@ export async function loadRetentionProductFacts(args: {
 async function readPreferenceCounts(
   clerkIds: string[],
   deadlineMs?: number
-): Promise<{ paused: number | null; savedSchedule: number | null; defaultSchedule: number | null }> {
-  const empty = { paused: null, savedSchedule: null, defaultSchedule: null };
+): Promise<{
+  paused: number | null;
+  savedSchedule: number | null;
+  storedDefault: number | null;
+  noRow: number | null;
+  openChains: number | null;
+}> {
+  const empty = {
+    paused: null,
+    savedSchedule: null,
+    storedDefault: null,
+    noRow: null,
+    openChains: null,
+  };
   if (deadlineMs != null && Date.now() >= deadlineMs) return empty;
   const rows = await readMemberRows(
     "v2_user_sms_comms_preferences",
@@ -230,21 +294,23 @@ async function readPreferenceCounts(
     deadlineMs
   );
   if (!rows.ok || rows.incomplete) return empty;
-  let paused = 0;
-  let saved = 0;
-  let defaults = 0;
-  const seen = new Set<string>();
-  for (const row of rows.rows) {
-    const clerk = text(row.clerk_user_id);
-    if (!clerk || seen.has(clerk)) continue;
-    seen.add(clerk);
-    const until = text(row.pause_until);
-    const timed = until != null && Date.parse(until) > Date.now();
-    if (row.pause_indefinite === true || timed) paused += 1;
-    if (row.weekly_schedule == null) defaults += 1;
-    else saved += 1;
-  }
-  return { paused, savedSchedule: saved, defaultSchedule: defaults };
+  const summary = summarizeTextingPreferences(
+    clerkIds,
+    rows.rows.map((row) => ({
+      clerkUserId: text(row.clerk_user_id),
+      pauseUntil: text(row.pause_until),
+      pauseIndefinite: row.pause_indefinite === true,
+      hasSchedule: row.weekly_schedule != null,
+    })),
+    Date.now()
+  );
+  return {
+    paused: summary.paused,
+    savedSchedule: summary.savedSchedule,
+    storedDefault: summary.storedDefault,
+    noRow: summary.noRow,
+    openChains: summary.openChains,
+  };
 }
 
 async function readLifetimeSendCounts(

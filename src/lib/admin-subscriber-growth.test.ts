@@ -1026,6 +1026,31 @@ describe("payment-dated acquisition", () => {
     expect(result.asOfNow.stripeMrrCents).toBe(1000);
   });
 
+  it("does not count past due or pause for a member who is also active", () => {
+    const result = snapshot({
+      stripeSubs: [
+        stripeSub({ id: "active_side", status: "active", metadata: { userId: "both" } }),
+        stripeSub({ id: "due_side", status: "past_due", metadata: { userId: "both" } }),
+        stripeSub({
+          id: "pause_side",
+          status: "active",
+          metadata: { userId: "both" },
+          pause_collection: { behavior: "void" },
+        }),
+        stripeSub({
+          id: "ended_pause",
+          status: "canceled",
+          metadata: { userId: "ended_only" },
+          pause_collection: { behavior: "void" },
+          ended_at: NOW_UNIX - 86_400,
+        }),
+      ],
+    });
+    expect(result.asOfNow.activePaid).toBe(1);
+    expect(result.asOfNow.paymentFailed).toBe(0);
+    expect(result.asOfNow.billingPaused).toBe(0);
+  });
+
   it("counts reactivation only after a paid subscription fully ended", () => {
     const result = withPayments({
       stripeSubs: [

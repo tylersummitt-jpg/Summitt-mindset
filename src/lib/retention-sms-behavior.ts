@@ -36,11 +36,35 @@ export function smsBehaviorFromRows(args: {
   hits: RetentionHit[];
   signals: Array<{ id: string; label: string }>;
   gaps: string[];
+  delivery: {
+    accepted: number | null;
+    delivered: number | null;
+    failedOrUndelivered: number | null;
+    nonComplianceInbound: number | null;
+  };
 } {
   const hits: RetentionHit[] = [];
   const signals: Array<{ id: string; label: string }> = [];
   const gaps: string[] = [];
   const acceptedSends = args.sends?.filter(isAcceptedSend) ?? [];
+  let accepted: number | null = null;
+  let delivered: number | null = null;
+  let failedOrUndelivered: number | null = null;
+  if (args.sends != null) {
+    accepted = 0;
+    delivered = 0;
+    failedOrUndelivered = 0;
+    for (const row of args.sends) {
+      if (text(row.message_sid) == null) continue;
+      const status = text(row.status);
+      if (status === "failed" || status === "undelivered") failedOrUndelivered += 1;
+      else {
+        accepted += 1;
+        if (status === "delivered") delivered += 1;
+      }
+    }
+  }
+  let nonComplianceInbound: number | null = null;
 
   if (args.sends == null) {
     gaps.push(SMS_COACHING_GAP);
@@ -63,12 +87,14 @@ export function smsBehaviorFromRows(args: {
     gaps.push(SMS_INBOUND_GAP);
   } else {
     signals.push({ id: "reply", label: ANY_INBOUND_LABEL });
+    nonComplianceInbound = 0;
     for (const row of args.inbound) {
       const clerkUserId = text(row.clerk_user_id);
       const atMs = isoMs(row.received_at);
       const body = text(row.raw_body) ?? "";
       if (!clerkUserId || atMs == null) continue;
       if (isSmsComplianceOnlyInbound(body)) continue;
+      nonComplianceInbound += 1;
       hits.push({ clerkUserId, atMs, signal: "reply" });
     }
   }
@@ -106,7 +132,12 @@ export function smsBehaviorFromRows(args: {
     }
   }
 
-  return { hits, signals, gaps };
+  return {
+    hits,
+    signals,
+    gaps,
+    delivery: { accepted, delivered, failedOrUndelivered, nonComplianceInbound },
+  };
 }
 
 function isAcceptedSend(row: Record<string, unknown>): boolean {

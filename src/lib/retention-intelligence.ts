@@ -42,6 +42,15 @@ import {
   youreInVideoNotInReport,
   type YoureInVideoEngagement,
 } from "@/lib/youre-in-video";
+import {
+  buildCustomerJourney,
+  customerJourneyNotInReport,
+  formatCustomerJourney,
+  type CustomerJourney,
+  type JourneyHit,
+  type JourneyMember,
+  type JourneySmsDelivery,
+} from "@/lib/retention-journey";
 
 export const RETENTION_DAY_MS = 86_400_000;
 const CONTINUITY_SLACK_MS = RETENTION_DAY_MS;
@@ -96,6 +105,10 @@ export type CurrentMembershipAccess = {
   entitledUnclassified: number | null;
   pastDue: number | null;
   billingPaused: number | null;
+  /** Included in pastDue. No confirmed paid invoice, so not in survival. */
+  pastDueWithoutPaidInvoice: number | null;
+  /** Included in billingPaused. No confirmed paid invoice, so not in survival. */
+  billingPausedWithoutPaidInvoice: number | null;
   cancellationIntentStillEntitled: number | null;
   trialingWithPaidInvoice: number | null;
 };
@@ -167,6 +180,17 @@ export type RetentionIntelligenceInput = {
   /** Paid invoices whose date is invoice creation because Stripe paid_at was missing. */
   invoicesWithoutPaidAt?: number;
   productFacts?: RetentionProductFacts;
+  accessSupplements?: AccessSupplement[];
+  trialJourneyMembers?: JourneyMember[];
+  journeySms?: JourneySmsDelivery;
+  journeyWithheldSignals?: string[];
+  trialOmittedByCeiling?: number;
+};
+
+export type AccessSupplement = {
+  kind: "past_due" | "billing_paused";
+  clerkUserId: string | null;
+  subscriptionId: string;
 };
 
 export type RetentionMilestone = {
@@ -279,6 +303,7 @@ export type RetentionIntelligence = {
   /** Count only. Deleted member ids are not stored in the report. */
   historyRemovedMembers?: number | null;
   productFacts?: RetentionProductFacts;
+  customerJourney?: CustomerJourney;
 };
 
 export type RetentionProductFacts = {
@@ -310,6 +335,11 @@ export type RetentionProductFacts = {
   pausedPreferenceMembers: number | null;
   savedScheduleMembers: number | null;
   defaultScheduleMembers: number | null;
+  /** Open chains with no preference row. The product uses the default schedule. */
+  noPreferenceRowMembers: number | null;
+  preferenceOpenChains: number | null;
+  /** Present when first-event times use the first hit on or after paid start. */
+  timingRule?: "on_or_after_paid_start";
   acceptedSendsWithLifetimeEvidence: number | null;
   acceptedSendsWithoutLifetimeRecord: number | null;
   lifetimeReplyNote: string;
@@ -339,6 +369,8 @@ export function productFactsNotInReport(): RetentionProductFacts {
     pausedPreferenceMembers: null,
     savedScheduleMembers: null,
     defaultScheduleMembers: null,
+    noPreferenceRowMembers: null,
+    preferenceOpenChains: null,
     acceptedSendsWithLifetimeEvidence: null,
     acceptedSendsWithoutLifetimeRecord: null,
     lifetimeReplyNote: "Not in this saved report. That is not zero.",
@@ -359,6 +391,8 @@ export function currentAccessNotInReport(): CurrentMembershipAccess {
     entitledUnclassified: null,
     pastDue: null,
     billingPaused: null,
+    pastDueWithoutPaidInvoice: null,
+    billingPausedWithoutPaidInvoice: null,
     cancellationIntentStillEntitled: null,
     trialingWithPaidInvoice: null,
   };
@@ -696,7 +730,11 @@ export function buildRetentionIntelligence(
     cohortBuckets: input.acquisitionReadable ? cohortBuckets(chainsByClerk, input) : [],
     sourceHiddenSmall: grouped.sources.hiddenSmall,
     appleNote: appleNote(input.appleRows),
-    currentAccess: summarizeCurrentAccess(input.spells),
+    currentAccess: applyAccessSupplements(
+      summarizeCurrentAccess(input.spells),
+      input.spells,
+      input.accessSupplements ?? []
+    ),
     annual,
     unclassifiedMembers: partition.unclassifiedMembers,
     limitations,
@@ -707,6 +745,26 @@ export function buildRetentionIntelligence(
     youreInVideo: input.youreInVideo ?? youreInVideoNotInReport(),
     historyRemovedMembers,
     productFacts: withFirstTimes(input.productFacts ?? productFactsNotInReport(), behaviorChains, input.hits),
+    customerJourney: buildCustomerJourney({
+      nowMs: input.nowMs,
+      members: [
+        ...paidJourneyMembers("monthly_paid", behaviorChains, removed, unreadable),
+        ...paidJourneyMembers("annual_paid", annualBehaviorChains, removed, unreadable),
+        ...(input.trialJourneyMembers ?? []),
+      ],
+      hits: journeyHits(input.hits, input.achievementFacts),
+      sms: input.journeySms ?? {
+        accepted: null,
+        delivered: null,
+        failedOrUndelivered: null,
+        nonComplianceInbound: null,
+      },
+      trialOmittedByCeiling: input.trialOmittedByCeiling ?? 0,
+      withheldSignals: [
+        ...(input.journeyWithheldSignals ?? []),
+        ...(input.achievementFacts == null ? ["goal_win", "proud_moment", "onboarding_proud"] : []),
+      ],
+    }),
   };
 }
 
@@ -721,6 +779,7 @@ function withFirstTimes(
     medianDaysToFirstCoachingReply: medianDaysToFirst(chainsByClerk, hits, "coaching_reply"),
     medianDaysToFirstGoalWin: medianDaysToFirst(chainsByClerk, hits, "goal_win"),
     medianDaysToFirstProudMoment: medianDaysToFirst(chainsByClerk, hits, "proud_moment"),
+    timingRule: "on_or_after_paid_start",
   };
 }
 
@@ -729,21 +788,68 @@ function medianDaysToFirst(
   hits: RetentionHit[],
   signal: string
 ): string {
-  const firstHit = new Map<string, number>();
+  const hitsByMember = new Map<string, number[]>();
   for (const hit of hits) {
     if (hit.signal !== signal) continue;
-    const current = firstHit.get(hit.clerkUserId);
-    if (current == null || hit.atMs < current) firstHit.set(hit.clerkUserId, hit.atMs);
+    const list = hitsByMember.get(hit.clerkUserId) ?? [];
+    list.push(hit.atMs);
+    hitsByMember.set(hit.clerkUserId, list);
   }
   const days: number[] = [];
+  let onlyBeforePaidStart = 0;
+  let onlyAfterMembership = 0;
   for (const [clerkUserId, chains] of chainsByClerk) {
     const start = chains[0]?.startMs;
-    const at = firstHit.get(clerkUserId);
-    if (start == null || at == null || at < start) continue;
-    days.push(Math.floor((at - start) / RETENTION_DAY_MS));
+    if (start == null) continue;
+    const times = hitsByMember.get(clerkUserId) ?? [];
+    let firstAfter: number | null = null;
+    let sawBefore = false;
+    let sawAfterEnd = false;
+    for (const at of times) {
+      if (at < start) {
+        sawBefore = true;
+        continue;
+      }
+      if (!eventDuringFirstChain(at, chains[0])) {
+        sawAfterEnd = true;
+        continue;
+      }
+      if (firstAfter == null || at < firstAfter) firstAfter = at;
+    }
+    if (sawBefore && firstAfter == null && !sawAfterEnd) onlyBeforePaidStart += 1;
+    if (sawAfterEnd && firstAfter == null) onlyAfterMembership += 1;
+    if (firstAfter == null) continue;
+    days.push(Math.floor((firstAfter - start) / RETENTION_DAY_MS));
   }
-  if (days.length === 0) return "Not available. No recorded first event in this read. That is not zero.";
-  return `${medianText(days)} among ${days.length} members who have the event. Members without it are not counted as slow.`;
+  const afterEnd = `${onlyAfterMembership} members have a recorded event only after the paid membership ended and are not in this median.`;
+  if (days.length === 0) {
+    return `Not available. No recorded event during the first continuous paid period. ${onlyBeforePaidStart} members have a recorded event only before paid start. ${afterEnd} A later rejoin is not included. That is not zero and they are not slow.`;
+  }
+  return `${medianText(days)} among ${days.length} members whose first recorded event is on or after paid start and before that first continuous paid period ended. ${onlyBeforePaidStart} members have a recorded event only before paid start and are not in this median. ${afterEnd} A later rejoin is not included. Members with no recorded event are not counted as slow.`;
+}
+
+function eventDuringFirstChain(atMs: number, chain: Chain | undefined): boolean {
+  if (!chain || atMs < chain.startMs) return false;
+  if (chain.open || !chain.endKnown || chain.endMs == null) return true;
+  return atMs < chain.endMs;
+}
+
+/** Windows for the first continuous paid period only. A later rejoin is outside this window. */
+export function firstContinuousPaidWindows(
+  spells: RetentionSpell[]
+): Map<string, Array<{ startMs: number; endMs: number | null; open: boolean; endKnown: boolean }>> {
+  const windows = new Map<
+    string,
+    Array<{ startMs: number; endMs: number | null; open: boolean; endKnown: boolean }>
+  >();
+  for (const [clerkUserId, chains] of chainsByClerkFromSpells(spells)) {
+    const first = chains[0];
+    if (!first) continue;
+    windows.set(clerkUserId, [
+      { startMs: first.startMs, endMs: first.endMs, open: first.open, endKnown: first.endKnown },
+    ]);
+  }
+  return windows;
 }
 
 export type RetentionFactsContext = {
@@ -933,6 +1039,8 @@ export function formatRetentionIntelligence(intel: RetentionIntelligence): strin
   lines.push(...groupFactLines("Content", intel.content, intel.acquisitionReadable ? "No content rows in this read." : "Content could not be joined."));
   lines.push(...groupFactLines("Landing page", intel.landings, intel.landingReadable ? "No landing-page rows in this read." : "Landing page could not be joined."));
   lines.push(...groupFactLines("Controlled experiment", intel.experiments, intel.experimentReadable ? "No experiment rows in this read." : "Experiment exposure could not be joined."));
+  lines.push(...formatStoredProductFacts(intel.productFacts));
+  lines.push(...formatCustomerJourney(intel.customerJourney));
   lines.push("KNOWN MEASUREMENT GAPS");
   for (const limitation of intel.limitations) lines.push(limitation);
   lines.push(intel.appleNote);
@@ -964,6 +1072,121 @@ function firstMemberships(chainsByClerk: Map<string, Chain[]>) {
   return memberships;
 }
 
+function paidJourneyMembers(
+  population: "monthly_paid" | "annual_paid",
+  chainsByClerk: Map<string, Chain[]>,
+  removed: Set<string>,
+  unreadable: Set<string>
+): JourneyMember[] {
+  const members: JourneyMember[] = [];
+  for (const [clerkUserId, chains] of chainsByClerk) {
+    const first = chains[0];
+    if (!first) continue;
+    members.push({
+      key: clerkUserId,
+      clerkUserId,
+      clockMs: first.startMs,
+      population,
+      endMs: first.endMs,
+      endKnown: first.endKnown,
+      open: first.open,
+      deleted: removed.has(clerkUserId),
+      unreadable: unreadable.has(clerkUserId),
+    });
+  }
+  return members;
+}
+
+function journeyHits(
+  hits: RetentionHit[],
+  facts: AchievementFact[] | null | undefined
+): JourneyHit[] {
+  const kept: JourneyHit[] = hits.filter((hit) => hit.signal !== "goal_win" && hit.signal !== "proud_moment");
+  if (facts == null) return kept;
+  for (const fact of facts) {
+    if (fact.kind === "goal_win") {
+      kept.push({ clerkUserId: fact.clerkUserId, atMs: fact.atMs, signal: "goal_win" });
+    } else if (fact.milestone) {
+      kept.push({ clerkUserId: fact.clerkUserId, atMs: fact.atMs, signal: "onboarding_proud" });
+    } else {
+      kept.push({ clerkUserId: fact.clerkUserId, atMs: fact.atMs, signal: "proud_moment" });
+    }
+  }
+  return kept;
+}
+
+function applyAccessSupplements(
+  access: CurrentMembershipAccess,
+  spells: RetentionSpell[],
+  supplements: AccessSupplement[]
+): CurrentMembershipAccess {
+  if (access.status !== "ready") return access;
+  const entitled = new Set<string>();
+  for (const spell of spells) {
+    if (!spell.open || spellAccess(spell) !== "entitled") continue;
+    entitled.add(spell.clerkUserId ?? `subscription:${spell.id}`);
+  }
+  const seen = new Set<string>();
+  let pastDueWithoutPaidInvoice = 0;
+  let billingPausedWithoutPaidInvoice = 0;
+  let pastDue = access.pastDue ?? 0;
+  let billingPaused = access.billingPaused ?? 0;
+  for (const row of supplements) {
+    const key = row.clerkUserId ?? `subscription:${row.subscriptionId}`;
+    if (entitled.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    if (row.kind === "past_due") {
+      pastDue += 1;
+      pastDueWithoutPaidInvoice += 1;
+    } else {
+      billingPaused += 1;
+      billingPausedWithoutPaidInvoice += 1;
+    }
+  }
+  return { ...access, pastDue, billingPaused, pastDueWithoutPaidInvoice, billingPausedWithoutPaidInvoice };
+}
+
+export function summarizeTextingPreferences(
+  openClerkIds: readonly string[],
+  rows: ReadonlyArray<{
+    clerkUserId: string | null;
+    pauseUntil: string | null;
+    pauseIndefinite: boolean;
+    hasSchedule: boolean;
+  }>,
+  nowMs: number
+): {
+  paused: number;
+  savedSchedule: number;
+  storedDefault: number;
+  noRow: number;
+  openChains: number;
+} {
+  const open = [...new Set(openClerkIds.filter((id) => id.trim().length > 0))];
+  const byClerk = new Map<string, (typeof rows)[number]>();
+  for (const row of rows) {
+    if (!row.clerkUserId || byClerk.has(row.clerkUserId)) continue;
+    byClerk.set(row.clerkUserId, row);
+  }
+  let paused = 0;
+  let savedSchedule = 0;
+  let storedDefault = 0;
+  let noRow = 0;
+  for (const clerk of open) {
+    const row = byClerk.get(clerk);
+    if (!row) {
+      noRow += 1;
+      continue;
+    }
+    const until = row.pauseUntil == null ? Number.NaN : Date.parse(row.pauseUntil);
+    const timed = Number.isFinite(until) && until > nowMs;
+    if (row.pauseIndefinite || timed) paused += 1;
+    else if (row.hasSchedule) savedSchedule += 1;
+    else storedDefault += 1;
+  }
+  return { paused, savedSchedule, storedDefault, noRow, openChains: open.length };
+}
+
 function behaviorMemberships(chainsByClerk: Map<string, Chain[]>): BehaviorMembership[] {
   const memberships: BehaviorMembership[] = [];
   for (const [clerkUserId, chains] of chainsByClerk) {
@@ -976,6 +1199,7 @@ function behaviorMemberships(chainsByClerk: Map<string, Chain[]>): BehaviorMembe
       endKnown: first.endKnown,
       open: first.open,
       hasLater: chains.length > 1,
+      endReason: first.open ? null : first.reason,
     });
   }
   return memberships;
@@ -1203,7 +1427,11 @@ function buildComparisons(args: {
       const window = args.window === "paid" ? paidWeek(first) : trialWindow(first);
       if (!window) continue;
       const used = (hitsByMember.get(clerkUserId) ?? []).some(
-        (hit) => hit.signal === signal.id && hit.atMs >= window.start && hit.atMs < window.end
+        (hit) =>
+          hit.signal === signal.id &&
+          hit.atMs >= window.start &&
+          hit.atMs < window.end &&
+          (args.window === "trial" || eventDuringFirstChain(hit.atMs, first))
       );
       const retained = outcome === "retained";
       if (used) {
@@ -1457,6 +1685,8 @@ function summarizeCurrentAccess(spells: RetentionSpell[]): CurrentMembershipAcce
     entitledUnclassified: 0,
     pastDue: 0,
     billingPaused: 0,
+    pastDueWithoutPaidInvoice: 0,
+    billingPausedWithoutPaidInvoice: 0,
     cancellationIntentStillEntitled: 0,
     trialingWithPaidInvoice: 0,
   };
@@ -1489,6 +1719,50 @@ function summarizeCurrentAccess(spells: RetentionSpell[]): CurrentMembershipAcce
   return { status: "ready", ...counts };
 }
 
+function formatStoredProductFacts(facts: RetentionProductFacts | undefined): string[] {
+  if (!facts || facts.status === "not_in_report") {
+    return [
+      "MEMBER SUCCESS",
+      "Member-success counts are not in this saved report. That is not zero. Generate the report again.",
+    ];
+  }
+  const lines = ["MEMBER SUCCESS", ...(facts.notes ?? [])];
+  if (facts.reason) lines.push(facts.reason);
+  const goals = facts.activeGoalMembers;
+  if (goals) {
+    lines.push(
+      `Open Stripe paid chains now: none ${goals.zero}, one ${goals.one}, two ${goals.two}, three ${goals.three}, more than three ${goals.more}. This is today's goal count, not the number of goals a member had on an earlier day.`
+    );
+  }
+  lines.push(
+    `Yes ${facts.yesMembers ?? "Not available"} members, ${facts.yesEvents ?? "Not available"} events. No ${facts.noMembers ?? "Not available"} members. Partial ${facts.partialMembers ?? "Not available"} members. Outcomes on more than one goal: ${facts.membersWithOutcomesOnSeveralGoals ?? "Not available"}. Silence is not a miss.`
+  );
+  lines.push(`Time to first yes during the paid membership: ${facts.medianDaysToFirstYes}`);
+  if (facts.timingRule !== "on_or_after_paid_start") {
+    lines.push(
+      "Time to first accepted text, coaching reply, Goal Win, and Proud Moment used an earlier rule in this saved report. Generate the report again before quoting those times."
+    );
+  } else {
+    lines.push(`Time to first accepted coaching text: ${facts.medianDaysToFirstAcceptedText}`);
+    lines.push(`Time to first coaching reply: ${facts.medianDaysToFirstCoachingReply}`);
+    lines.push(`Time to first Goal Win: ${facts.medianDaysToFirstGoalWin}`);
+    lines.push(`Time to first Proud Moment: ${facts.medianDaysToFirstProudMoment}`);
+  }
+  if (facts.noPreferenceRowMembers == null) {
+    lines.push(
+      "Texting preferences in this saved report counted only members with a preference row. Members with no row were omitted. Generate the report again."
+    );
+  } else {
+    lines.push(
+      `Texting preferences among ${facts.preferenceOpenChains ?? "Not available"} open Stripe paid chains: paused ${facts.pausedPreferenceMembers ?? "Not available"}, saved weekday schedule ${facts.savedScheduleMembers ?? "Not available"}, stored empty schedule ${facts.defaultScheduleMembers ?? "Not available"}, no preference row ${facts.noPreferenceRowMembers}. A missing row uses the product default schedule. It is not a saved choice.`
+    );
+  }
+  lines.push(
+    `Lifetime-memory reference on accepted texts: ${facts.acceptedSendsWithLifetimeEvidence ?? "Not available"}. Unknown association: ${facts.acceptedSendsWithoutLifetimeRecord ?? "Not available"}. ${facts.lifetimeReplyNote}`
+  );
+  return lines;
+}
+
 function formatCurrentAccess(access: CurrentMembershipAccess | undefined): string[] {
   if (!access || access.status !== "ready") {
     return [
@@ -1498,10 +1772,11 @@ function formatCurrentAccess(access: CurrentMembershipAccess | undefined): strin
   }
   return [
     "CURRENT PRODUCT ACCESS",
-    "These counts are today's Stripe status on paid subscriptions. They are not the milestone denominators. Apple is not included. A past-due or billing-paused membership is not entitled and is not an ending.",
+    "These counts are today's Stripe status. They are not the milestone denominators. A membership with no confirmed paid invoice is included here and is not in survival. Apple is not included. A past-due or billing-paused membership is not entitled and is not an ending.",
     `Entitled now, monthly: ${access.entitledMonthly}. Entitled now, annual: ${access.entitledAnnual}. Entitled now, interval not classified: ${access.entitledUnclassified}.`,
-    `Past due now, not entitled, subscription not ended: ${access.pastDue}.`,
-    `Billing paused now, not entitled, subscription not ended: ${access.billingPaused}.`,
+    `Past due now, not entitled, subscription not ended: ${access.pastDue}. Of those, ${access.pastDueWithoutPaidInvoice ?? 0} have no confirmed paid invoice and are not in the survival milestones.`,
+    `Billing paused now, not entitled, subscription not ended: ${access.billingPaused}. Of those, ${access.billingPausedWithoutPaidInvoice ?? 0} have no confirmed paid invoice and are not in the survival milestones.`,
+    "A member who also has an active subscription is counted as entitled, not as past due or paused. The live grid uses the same rule.",
     `Cancellation requested and paid access remains: ${access.cancellationIntentStillEntitled}.`,
     `Trialing with an earlier paid invoice: ${access.trialingWithPaidInvoice}.`,
   ];

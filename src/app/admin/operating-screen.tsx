@@ -24,6 +24,7 @@ import {
   formatCompleteRetentionFacts,
   type RetentionProductFacts,
 } from "@/lib/retention-intelligence";
+import { formatCustomerJourney } from "@/lib/retention-journey";
 import { formatYoureInVideoEngagement, type YoureInVideoEngagement } from "@/lib/youre-in-video";
 import { formatChurnSurveyLines } from "@/lib/churn-survey-facts";
 import type { CancellationCommentView } from "@/lib/cancellation-comments.server";
@@ -1097,6 +1098,56 @@ function BehaviorRetentionBlock({ report }: { report: BehaviorRetention }) {
   );
 }
 
+function FirstEventTimes({ facts }: { facts: RetentionProductFacts }) {
+  if (facts.timingRule !== "on_or_after_paid_start") {
+    return (
+      <p>
+        Time to first accepted text, coaching reply, Goal Win, and Proud Moment used an earlier
+        rule in this saved report. A trial event before payment removed the member from the median.
+        Generate the report again before quoting those times.
+      </p>
+    );
+  }
+  return (
+    <>
+      <p>
+        These times use the first recorded event on or after paid start and before that first
+        continuous paid period ended. An earlier trial event does not remove the member. An event
+        after that period ended, including activity during a later rejoin, does not enter the
+        median. Members with no recorded event are not counted as slow.
+      </p>
+      <p>Time to first accepted coaching text: {facts.medianDaysToFirstAcceptedText}</p>
+      <p>Time to first coaching reply: {facts.medianDaysToFirstCoachingReply}</p>
+      <p>Time to first Goal Win: {facts.medianDaysToFirstGoalWin}</p>
+      <p>Time to first Proud Moment: {facts.medianDaysToFirstProudMoment}</p>
+    </>
+  );
+}
+
+function PreferenceCoverage({ facts }: { facts: RetentionProductFacts }) {
+  if (facts.noPreferenceRowMembers == null) {
+    return (
+      <p>
+        Texting preferences in this saved report counted only members with a preference row:
+        paused {facts.pausedPreferenceMembers ?? "Not available"}, saved weekday schedule{" "}
+        {facts.savedScheduleMembers ?? "Not available"}, no saved schedule{" "}
+        {facts.defaultScheduleMembers ?? "Not available"}. Members with no row were omitted.
+        Generate the report again. A missing row uses the product default schedule.
+      </p>
+    );
+  }
+  return (
+    <p>
+      Texting preferences among {facts.preferenceOpenChains ?? "Not available"} open Stripe paid
+      chains, one count each: paused {facts.pausedPreferenceMembers ?? "Not available"}, saved
+      weekday schedule {facts.savedScheduleMembers ?? "Not available"}, stored empty schedule{" "}
+      {facts.defaultScheduleMembers ?? "Not available"}, no preference row{" "}
+      {facts.noPreferenceRowMembers}. A missing row uses the product default schedule. It is not a
+      saved choice. These counts are not the schedule on the day someone canceled.
+    </p>
+  );
+}
+
 function MemberSuccessBlock({
   facts,
 }: {
@@ -1114,16 +1165,8 @@ function MemberSuccessBlock({
     return (
       <div className="space-y-2">
         <p>{facts.reason ?? "Member-success counts could not be read. They are not zero."}</p>
-        <p>Time to first accepted coaching text: {facts.medianDaysToFirstAcceptedText}</p>
-        <p>Time to first coaching reply: {facts.medianDaysToFirstCoachingReply}</p>
-        <p>Time to first Goal Win: {facts.medianDaysToFirstGoalWin}</p>
-        <p>Time to first Proud Moment: {facts.medianDaysToFirstProudMoment}</p>
-        <p>
-          Texting preferences for those open Stripe chains, not on the day someone canceled: paused{" "}
-          {facts.pausedPreferenceMembers ?? "Not available"}, saved weekday schedule{" "}
-          {facts.savedScheduleMembers ?? "Not available"}, no saved schedule{" "}
-          {facts.defaultScheduleMembers ?? "Not available"}.
-        </p>
+        <FirstEventTimes facts={facts} />
+        <PreferenceCoverage facts={facts} />
       </div>
     );
   }
@@ -1160,17 +1203,9 @@ function MemberSuccessBlock({
         goal: {facts.membersWithOutcomesOnSeveralGoals ?? "Not available"}. Silence is not a miss.
         There is no daily success percentage.
       </p>
-      <p>Time to first yes after paid start: {facts.medianDaysToFirstYes}</p>
-      <p>Time to first accepted coaching text: {facts.medianDaysToFirstAcceptedText}</p>
-      <p>Time to first coaching reply: {facts.medianDaysToFirstCoachingReply}</p>
-      <p>Time to first Goal Win: {facts.medianDaysToFirstGoalWin}</p>
-      <p>Time to first Proud Moment: {facts.medianDaysToFirstProudMoment}</p>
-      <p>
-        Texting preferences for those open Stripe chains, not on the day someone canceled: paused{" "}
-        {facts.pausedPreferenceMembers ?? "Not available"}, saved weekday schedule{" "}
-        {facts.savedScheduleMembers ?? "Not available"}, no saved schedule{" "}
-        {facts.defaultScheduleMembers ?? "Not available"}.
-      </p>
+      <p>Time to first yes during the paid membership: {facts.medianDaysToFirstYes}</p>
+      <FirstEventTimes facts={facts} />
+      <PreferenceCoverage facts={facts} />
       <p>
         Historical provider-accepted texts with a recorded lifetime-memory reference:{" "}
         {facts.acceptedSendsWithLifetimeEvidence ?? "Not available"}. Accepted texts whose evidence
@@ -1325,12 +1360,12 @@ function RetentionBody({
         <Metric
           label="Stripe past due now"
           value={r.pastDueNow}
-          note="Not entitled. The subscription has not ended. This is not churn."
+          note="Not entitled. A member who also has an active subscription is not counted here. An ended subscription is not counted here. This is not churn."
         />
         <Metric
           label="Billing paused now"
           value={r.billingPausedNow}
-          note="Stripe pause collection. Not entitled. Not an ending."
+          note="Stripe pause collection on a membership that has not ended. A member who also has an active subscription is not counted here. Not entitled. Not an ending. The saved report splits out pauses with no confirmed paid invoice."
         />
         <Metric
           label="Cancellation requested, access remains"
@@ -1531,6 +1566,9 @@ function RetentionBody({
             })}
 
             <MemberSuccessBlock facts={intel.productFacts} />
+            {formatCustomerJourney(intel.customerJourney).map((line, index) => (
+              <p key={`journey-${index}`}>{line}</p>
+            ))}
             {intel.historyRemovedMembers != null && intel.historyRemovedMembers > 0 ? (
               <p>
                 {intel.historyRemovedMembers} paid members completed account deletion. Their

@@ -20,6 +20,7 @@ import {
   buildRetentionIntelligence,
   formatCompleteRetentionFacts,
   formatRetentionIntelligence,
+  summarizeTextingPreferences,
   acceptedSendSignalIds,
   retentionIntervalFromPrice,
   RETENTION_DAY_MS,
@@ -227,6 +228,130 @@ describe("paid retention cohorts", () => {
     expect(text).toContain("not entitled");
     expect(text).toContain("not written backward");
     expect(text).toContain("not the expected lifetime");
+  });
+
+  it("counts a past-due membership that has no paid invoice without calling it survival", () => {
+    const report = buildRetentionIntelligence(
+      input({
+        accessSupplements: [{ kind: "past_due", clerkUserId: "user_due", subscriptionId: "sub_due" }],
+      })
+    );
+    expect(report.currentAccess.pastDue).toBe(1);
+    expect(report.currentAccess.pastDueWithoutPaidInvoice).toBe(1);
+    expect(report.milestones.find((row) => row.days === 30)?.retained).toBe(0);
+    const text = formatRetentionIntelligence(report).join("\n");
+    expect(text).toContain("no confirmed paid invoice");
+  });
+
+  it("uses the first accepted text on or after paid start", () => {
+    const start = daysAgo(40);
+    const report = buildRetentionIntelligence(
+      input({
+        spells: [spell({ id: "s1", clerkUserId: "user_paid", paidStartMs: start })],
+        hits: [
+          { clerkUserId: "user_paid", atMs: start - 5 * RETENTION_DAY_MS, signal: "coaching" },
+          { clerkUserId: "user_paid", atMs: start + 2 * RETENTION_DAY_MS, signal: "coaching" },
+        ],
+        achievementFacts: [],
+      })
+    );
+    expect(report.productFacts?.timingRule).toBe("on_or_after_paid_start");
+    expect(report.productFacts?.medianDaysToFirstAcceptedText).toContain("2 days among 1 members");
+    expect(report.productFacts?.medianDaysToFirstAcceptedText).toContain("0 members have a recorded event only before paid start");
+  });
+
+  it("leaves an event after the membership ended out of the median and the first paid week", () => {
+    const start = daysAgo(40);
+    const report = buildRetentionIntelligence(
+      input({
+        spells: [
+          spell({
+            id: "s1",
+            clerkUserId: "user_end",
+            paidStartMs: start,
+            open: false,
+            endedAtMs: start + 2 * RETENTION_DAY_MS,
+          }),
+        ],
+        hits: [{ clerkUserId: "user_end", atMs: start + 5 * RETENTION_DAY_MS, signal: "coaching" }],
+        measuredSignals: [{ id: "coaching", label: "Coaching text" }],
+        achievementFacts: [],
+      })
+    );
+    expect(report.productFacts?.medianDaysToFirstAcceptedText).toContain(
+      "1 members have a recorded event only after the paid membership ended"
+    );
+    expect(report.productFacts?.medianDaysToFirstAcceptedText).not.toContain("5 days among");
+    const week = report.engagement.find((row) => row.label === "Coaching text");
+    expect(week?.usedMature).toBe(0);
+    expect(week?.unusedMature).toBe(1);
+  });
+
+  it("does not count a later rejoin as activity in the first paid week", () => {
+    const start = daysAgo(40);
+    const report = buildRetentionIntelligence(
+      input({
+        spells: [
+          spell({
+            id: "s1",
+            clerkUserId: "user_rejoin",
+            paidStartMs: start,
+            open: false,
+            endedAtMs: start + RETENTION_DAY_MS,
+          }),
+          spell({
+            id: "s2",
+            clerkUserId: "user_rejoin",
+            paidStartMs: start + 4 * RETENTION_DAY_MS,
+          }),
+        ],
+        hits: [{ clerkUserId: "user_rejoin", atMs: start + 5 * RETENTION_DAY_MS, signal: "coaching" }],
+        measuredSignals: [{ id: "coaching", label: "Coaching text" }],
+        achievementFacts: [],
+      })
+    );
+    expect(report.productFacts?.medianDaysToFirstAcceptedText).toContain(
+      "1 members have a recorded event only after the paid membership ended"
+    );
+    expect(report.productFacts?.medianDaysToFirstAcceptedText).toContain("A later rejoin is not included");
+    expect(report.productFacts?.medianDaysToFirstAcceptedText).not.toContain("5 days among");
+    const week = report.engagement.find((row) => row.label === "Coaching text");
+    expect(week?.usedMature).toBe(0);
+    expect(week?.unusedMature).toBe(1);
+  });
+
+  it("covers open chains that have no texting preference row", () => {
+    const summary = summarizeTextingPreferences(
+      ["user_paused", "user_saved", "user_empty", "user_missing"],
+      [
+        {
+          clerkUserId: "user_paused",
+          pauseUntil: null,
+          pauseIndefinite: true,
+          hasSchedule: true,
+        },
+        {
+          clerkUserId: "user_saved",
+          pauseUntil: null,
+          pauseIndefinite: false,
+          hasSchedule: true,
+        },
+        {
+          clerkUserId: "user_empty",
+          pauseUntil: null,
+          pauseIndefinite: false,
+          hasSchedule: false,
+        },
+      ],
+      NOW
+    );
+    expect(summary).toEqual({
+      paused: 1,
+      savedSchedule: 1,
+      storedDefault: 1,
+      noRow: 1,
+      openChains: 4,
+    });
   });
 
   it("names invoice creation time when paid_at is missing", () => {

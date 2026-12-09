@@ -3,9 +3,12 @@ import "server-only";
 import Stripe from "stripe";
 
 import {
+  becamePaidAfterTrial,
+  cancelledDuringFreeTrial,
   humanFirstTouchLabel,
   isLikelySummittStripeSubscription,
   organicSocialPlatformLabel,
+  trialPaymentOutcomeUnresolved,
   type GrowthStripeSubscription,
 } from "@/lib/admin-subscriber-growth-pure";
 import { parseContentProduction } from "@/lib/content-production";
@@ -14,13 +17,16 @@ import {
   buildRetentionIntelligence,
   partitionRetentionSpells,
   retentionIntervalFromPrice,
+  firstContinuousPaidWindows,
   spellFromSubscription,
   unreadableRetentionIntelligence,
+  type AccessSupplement,
   type RetentionAcquisition,
   type RetentionHit,
   type RetentionIntelligence,
   type RetentionInterval,
 } from "@/lib/retention-intelligence";
+import type { JourneyMember, JourneyTrialOutcome } from "@/lib/retention-journey";
 import { getRecognizedSummittPriceIds } from "@/lib/stripe-recognized-price-ids";
 import {
   classifyActiveAchievement,
@@ -141,6 +147,7 @@ export async function loadRetentionIntelligence(
     const recognized = new Set(getRecognizedSummittPriceIds());
     const spells = [];
     const feedbackSpellIds = new Set<string>();
+    const accessSupplements: AccessSupplement[] = [];
     let activeWithoutPayment = 0;
     for (const row of subscriptions.rows) {
       if (!isLikelySummittStripeSubscription(row.growth, recognized)) continue;
@@ -158,10 +165,23 @@ export async function loadRetentionIntelligence(
         cancelAtPeriodEnd: row.growth.cancel_at_period_end === true,
       });
       if (!spell) {
-        if (
-          (row.growth.status === "active" || row.growth.status === "past_due") &&
-          !row.paused
-        ) {
+        const ended =
+          row.endedAtMs != null ||
+          row.growth.status === "canceled" ||
+          row.growth.status === "incomplete_expired";
+        if (!ended && row.paused) {
+          accessSupplements.push({
+            kind: "billing_paused",
+            clerkUserId: row.clerkUserId,
+            subscriptionId: row.id,
+          });
+        } else if (!ended && row.growth.status === "past_due") {
+          accessSupplements.push({
+            kind: "past_due",
+            clerkUserId: row.clerkUserId,
+            subscriptionId: row.id,
+          });
+        } else if (row.growth.status === "active" && !row.paused) {
           activeWithoutPayment += 1;
         }
         continue;
@@ -188,14 +208,35 @@ export async function loadRetentionIntelligence(
     let youreInVideo = youreInVideoUnavailable(
       "You're In! video events could not be read. They are not shown as zero."
     );
+    let welcomeVideoHits: RetentionHit[] = [];
     try {
-      youreInVideo = await loadYoureInVideoEvents(deadlineMs);
+      const video = await loadYoureInVideoEvents(deadlineMs);
+      youreInVideo = video.engagement;
+      welcomeVideoHits = video.hits;
     } catch (err) {
       console.warn("[retention] you're in video read failed", {
         message: err instanceof Error ? err.name : "youre_in_video_read_failed",
       });
     }
-    const engagement = await loadEngagement(clerkIds, deadlineMs);
+    const trialJourney = trialJourneyMembers({
+      rows: subscriptions.rows,
+      recognized,
+      paidAtBySubscription,
+      nowMs: now.getTime(),
+    });
+    const paidClerkSet = new Set(clerkIds);
+    const trialOnlyClerks = [
+      ...new Set(
+        trialJourney.members
+          .map((member) => member.clerkUserId)
+          .filter((id): id is string => Boolean(id && !paidClerkSet.has(id)))
+      ),
+    ];
+    const trialRoom = Math.max(0, ENGAGEMENT_MEMBER_CEILING - clerkIds.length);
+    const includedTrialClerks = trialOnlyClerks.slice(0, trialRoom);
+    const trialOmittedByCeiling = trialOnlyClerks.length - includedTrialClerks.length;
+    const includedTrialSet = new Set(includedTrialClerks);
+    const engagement = await loadEngagement([...clerkIds, ...includedTrialClerks], deadlineMs);
     const deletedClerkIds = await loadCompletedDeletionClerkIds(deadlineMs);
     const paidStartByClerk = new Map<string, number>();
     for (const spell of spells) {
@@ -203,12 +244,13 @@ export async function loadRetentionIntelligence(
       const current = paidStartByClerk.get(spell.clerkUserId);
       if (current == null || spell.paidStartMs < current) paidStartByClerk.set(spell.clerkUserId, spell.paidStartMs);
     }
-    let productFacts: RetentionProductFacts | undefined;
+    let productFacts: (RetentionProductFacts & { journeyHits: RetentionHit[] }) | undefined;
     try {
       productFacts = await loadRetentionProductFacts({
         currentClerkIds,
-        historicalClerkIds: clerkIds,
+        historicalClerkIds: [...new Set([...clerkIds, ...includedTrialClerks])],
         paidStartByClerk,
+        paidWindowsByClerk: firstContinuousPaidWindows(spells),
         historyRemovedClerkIds: deletedClerkIds,
         deadlineMs,
       });
@@ -220,6 +262,7 @@ export async function loadRetentionIntelligence(
         ...productFactsNotInReport(),
         status: "unavailable",
         reason: "Member-success counts could not be read. They are not shown as zero.",
+        journeyHits: [],
       };
     }
     const acquisition =
@@ -227,6 +270,22 @@ export async function loadRetentionIntelligence(
         ? { readable: false, landingReadable: false, experimentReadable: false, rows: [] as RetentionAcquisition[] }
         : await loadAcquisition(clerkIds, deadlineMs);
 
+    const removed = new Set(deletedClerkIds ?? []);
+    const unreadable = new Set(engagement.unreadableClerkIds);
+    const trialMembers = trialJourney.members.map((member) => ({
+      ...member,
+      deleted: member.clerkUserId != null && removed.has(member.clerkUserId),
+      unreadable:
+        member.unreadable ||
+        (member.clerkUserId != null &&
+          (unreadable.has(member.clerkUserId) ||
+            (!paidClerkSet.has(member.clerkUserId) && !includedTrialSet.has(member.clerkUserId)))),
+    }));
+    const journeyWithheld = [
+      ...(youreInVideo.status === "ready" ? [] : ["welcome_video"]),
+      ...(productFacts.status === "unavailable" ? ["initial_goal", "goal_completed"] : []),
+    ];
+    const { journeyHits: productJourneyHits, ...productFactFields } = productFacts;
     return buildRetentionIntelligence({
       nowMs: now.getTime(),
       partial: !subscriptions.complete,
@@ -240,7 +299,7 @@ export async function loadRetentionIntelligence(
       customerFeedbackCount,
       engagementReadable: engagement.readable,
       engagementGaps: engagement.gaps,
-      hits: engagement.hits,
+      hits: [...engagement.hits, ...welcomeVideoHits, ...productJourneyHits],
       mobileActivity: engagement.mobileActivity,
       mobileTiming: engagement.mobileTiming,
       achievementFacts: engagement.achievementFacts,
@@ -254,8 +313,13 @@ export async function loadRetentionIntelligence(
       youreInVideo,
       historyRemovedClerkIds: deletedClerkIds,
       unreadableHistoryClerkIds: engagement.unreadableClerkIds,
-      productFacts,
+      productFacts: productFactFields,
       invoicesWithoutPaidAt: invoices.invoicesWithoutPaidAt,
+      accessSupplements,
+      trialJourneyMembers: trialMembers,
+      journeySms: engagement.delivery,
+      journeyWithheldSignals: journeyWithheld,
+      trialOmittedByCeiling,
     });
   } catch (err) {
     console.warn("[retention] billing read failed", {
@@ -292,6 +356,106 @@ function fromGrowthSubscription(sub: GrowthStripeSubscription): ListedSubscripti
     customerFeedback: feedback.length > 0,
     trialStartMs: typeof sub.trial_start === "number" ? sub.trial_start * 1000 : null,
   };
+}
+
+function trialJourneyMembers(args: {
+  rows: ListedSubscription[];
+  recognized: ReadonlySet<string>;
+  paidAtBySubscription: ReadonlyMap<string, number[]>;
+  nowMs: number;
+}): { members: JourneyMember[] } {
+  const byKey = new Map<string, JourneyMember>();
+  for (const row of args.rows) {
+    if (!isLikelySummittStripeSubscription(row.growth, args.recognized)) continue;
+    if (row.trialStartMs == null) continue;
+    const paidAt = args.paidAtBySubscription.get(row.id) ?? [];
+    const paid = paidAt.length > 0;
+    const outcome = trialOutcome(row, paid, args.nowMs);
+    const end = trialEndMs(row, outcome);
+    const convertedAtMs = outcome === "converted" && paidAt.length > 0 ? Math.min(...paidAt) : null;
+    const next: JourneyMember = {
+      key: row.id,
+      clerkUserId: row.clerkUserId,
+      clockMs: row.trialStartMs,
+      population: "trial",
+      endMs: end.endMs,
+      endKnown: end.endKnown,
+      open: end.open,
+      deleted: false,
+      unreadable: false,
+      trialOutcome: outcome,
+      convertedAtMs,
+      attemptEndMs: attemptEndMs(row, outcome, convertedAtMs),
+    };
+    const existing = byKey.get(row.id);
+    if (
+      existing &&
+      (existing.clockMs !== next.clockMs ||
+        existing.trialOutcome !== next.trialOutcome ||
+        existing.convertedAtMs !== next.convertedAtMs ||
+        existing.attemptEndMs !== next.attemptEndMs)
+    ) {
+      byKey.set(row.id, {
+        ...existing,
+        trialOutcome: "unresolved",
+        open: false,
+        endMs: null,
+        endKnown: false,
+        convertedAtMs: null,
+        attemptEndMs: null,
+      });
+      continue;
+    }
+    byKey.set(row.id, next);
+  }
+  return { members: [...byKey.values()] };
+}
+
+function trialOutcome(row: ListedSubscription, paid: boolean, nowMs: number): JourneyTrialOutcome {
+  if (paid || becamePaidAfterTrial(row.growth, paid)) return "converted";
+  if (cancelledDuringFreeTrial(row.growth)) return "canceled";
+  if (row.growth.status === "trialing" && (row.growth.trial_end == null || row.growth.trial_end * 1000 > nowMs)) {
+    return "running";
+  }
+  if (trialPaymentOutcomeUnresolved(row.growth, paid)) return "unresolved";
+  return "ended_unpaid";
+}
+
+function trialEndMs(
+  row: ListedSubscription,
+  outcome: JourneyTrialOutcome
+): { endMs: number | null; endKnown: boolean; open: boolean } {
+  if (outcome === "converted" || outcome === "running") {
+    return { endMs: null, endKnown: true, open: true };
+  }
+  if (outcome === "unresolved") return { endMs: null, endKnown: false, open: false };
+  const bound = trialBoundMs(row);
+  if (bound == null) return { endMs: null, endKnown: false, open: false };
+  return { endMs: bound, endKnown: true, open: false };
+}
+
+function attemptEndMs(
+  row: ListedSubscription,
+  outcome: JourneyTrialOutcome,
+  convertedAtMs: number | null
+): number | null {
+  const trialEnd = typeof row.growth.trial_end === "number" ? row.growth.trial_end * 1000 : null;
+  if (outcome === "converted") {
+    if (trialEnd == null || convertedAtMs == null) return null;
+    return Math.min(trialEnd, convertedAtMs);
+  }
+  if (outcome === "running") return trialEnd;
+  return trialBoundMs(row);
+}
+
+function trialBoundMs(row: ListedSubscription): number | null {
+  const canceled = typeof row.growth.canceled_at === "number" ? row.growth.canceled_at * 1000 : null;
+  const trialEnd = typeof row.growth.trial_end === "number" ? row.growth.trial_end * 1000 : null;
+  const times = [canceled, row.endedAtMs, trialEnd].filter(
+    (value): value is number => value != null && Number.isFinite(value)
+  );
+  if (times.length === 0) return null;
+  return Math.min(...times);
 }
 
 async function listPaidInvoices(
@@ -608,6 +772,12 @@ async function loadEngagement(clerkIds: string[], deadlineMs?: number): Promise<
   signals: Array<{ id: string; label: string }>;
   gaps: string[];
   unreadableClerkIds: string[];
+  delivery: {
+    accepted: number | null;
+    delivered: number | null;
+    failedOrUndelivered: number | null;
+    nonComplianceInbound: number | null;
+  };
 }> {
   if (clerkIds.length === 0) {
     return {
@@ -619,6 +789,7 @@ async function loadEngagement(clerkIds: string[], deadlineMs?: number): Promise<
       signals: [],
       gaps: [],
       unreadableClerkIds: [],
+      delivery: { accepted: null, delivered: null, failedOrUndelivered: null, nonComplianceInbound: null },
     };
   }
   if (clerkIds.length > ENGAGEMENT_MEMBER_CEILING) {
@@ -631,6 +802,7 @@ async function loadEngagement(clerkIds: string[], deadlineMs?: number): Promise<
       signals: [],
       gaps: ["Member product history was too large to read. It is not shown as zero."],
       unreadableClerkIds: [],
+      delivery: { accepted: null, delivered: null, failedOrUndelivered: null, nonComplianceInbound: null },
     };
   }
   const hits: RetentionHit[] = [];
@@ -844,6 +1016,7 @@ async function loadEngagement(clerkIds: string[], deadlineMs?: number): Promise<
     signals,
     gaps,
     unreadableClerkIds: [...new Set(unreadableClerkIds)],
+    delivery: sms.delivery,
   };
 }
 
@@ -971,15 +1144,19 @@ function experimentLabel(visits: Array<Record<string, unknown>>): string {
   return "Not in a controlled experiment";
 }
 
-async function loadYoureInVideoEvents(deadlineMs?: number): Promise<YoureInVideoEngagement> {
+async function loadYoureInVideoEvents(deadlineMs?: number): Promise<{
+  engagement: YoureInVideoEngagement;
+  hits: RetentionHit[];
+}> {
   const unavailable = youreInVideoUnavailable(
     "You're In! video events could not be fully read. They are not shown as zero."
   );
-  if (deadlineMs != null && Date.now() >= deadlineMs) return unavailable;
+  if (deadlineMs != null && Date.now() >= deadlineMs) return { engagement: unavailable, hits: [] };
   const rows: Array<{ clerkUserId: string; eventType: string }> = [];
+  const hits: RetentionHit[] = [];
   let from = 0;
   for (let page = 0; page < 40; page += 1) {
-    if (deadlineMs != null && Date.now() >= deadlineMs) return unavailable;
+    if (deadlineMs != null && Date.now() >= deadlineMs) return { engagement: unavailable, hits: [] };
     const { data, error } = await supabaseServer
       .from("v2_event")
       .select("clerk_user_id, event_type, occurred_at, idempotency_key")
@@ -991,22 +1168,27 @@ async function loadYoureInVideoEvents(deadlineMs?: number): Promise<YoureInVideo
       console.warn("[retention] you're in video read failed", {
         code: error.code ?? "youre_in_video_read_failed",
       });
-      return unavailable;
+      return { engagement: unavailable, hits: [] };
     }
     const batch = (data ?? []) as Array<{
       clerk_user_id?: unknown;
       event_type?: unknown;
+      occurred_at?: unknown;
     }>;
     for (const row of batch) {
       const clerkUserId = typeof row.clerk_user_id === "string" ? row.clerk_user_id : "";
       const eventType = typeof row.event_type === "string" ? row.event_type : "";
       if (!clerkUserId || !eventType) continue;
       rows.push({ clerkUserId, eventType });
+      const atMs = isoMs(row.occurred_at);
+      if (atMs != null) hits.push({ clerkUserId, atMs, signal: "welcome_video" });
     }
-    if (batch.length < ENGAGEMENT_PAGE_ROWS) return aggregateYoureInVideoMembers(rows);
+    if (batch.length < ENGAGEMENT_PAGE_ROWS) {
+      return { engagement: aggregateYoureInVideoMembers(rows), hits };
+    }
     from += ENGAGEMENT_PAGE_ROWS;
   }
-  return unavailable;
+  return { engagement: unavailable, hits: [] };
 }
 
 async function readVisitorEvents(

@@ -276,6 +276,16 @@ export function isLikelySummittStripeSubscription(
   return Boolean(price?.id && recognizedPriceIds.has(price.id));
 }
 
+function isCurrentBillingStatus(status: string): boolean {
+  return (
+    status === "active" ||
+    status === "past_due" ||
+    status === "trialing" ||
+    status === "unpaid" ||
+    status === "incomplete"
+  );
+}
+
 export function isStripePaidActive(sub: GrowthStripeSubscription): boolean {
   if (sub.status !== "active") return false;
   if (hasPauseCollection(sub)) return false;
@@ -2399,13 +2409,18 @@ export function computeGrowthSnapshot(input: {
   const cancelIntentIdentities = new Set<string>();
   for (const sub of summitSubs) {
     const identity = stripeSubscriberIdentity(sub);
+    if (!isCurrentBillingStatus(sub.status)) continue;
     if (sub.status === "past_due") pastDueIdentities.add(identity);
     if (hasPauseCollection(sub)) billingPausedIdentities.add(identity);
     if (isStripePaidActive(sub) && sub.cancel_at_period_end === true) {
       cancelIntentIdentities.add(identity);
     }
   }
-  for (const identity of paidStripeByIdentity.keys()) billingPausedIdentities.delete(identity);
+  for (const identity of paidStripeByIdentity.keys()) {
+    billingPausedIdentities.delete(identity);
+    pastDueIdentities.delete(identity);
+  }
+  for (const identity of pastDueIdentities) billingPausedIdentities.delete(identity);
 
   const paymentHistoryReady = input.qualifyingInvoiceListComplete === true;
   const paymentHistoryWithheld = input.qualifyingInvoiceListComplete === false;

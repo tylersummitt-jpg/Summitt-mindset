@@ -21,6 +21,7 @@ function member(patch: {
   endKnown?: boolean;
   open?: boolean;
   hasLater?: boolean;
+  endReason?: string | null;
 } = {}) {
   return {
     clerkUserId: "user_a",
@@ -505,5 +506,41 @@ describe("first 30 paid days achievement retention", () => {
     expect(text).toContain("not zero");
     expect(text).not.toContain("Neither");
     expect(text).not.toContain("Active Goal Wins");
+  });
+});
+
+describe("activity before a voluntary ending", () => {
+  it("keeps involuntary endings out of the voluntary comparison", () => {
+    const nowMs = START + 40 * DAY;
+    const report = buildBehaviorRetention({
+      population: "Monthly",
+      nowMs,
+      memberships: [
+        member({
+          clerkUserId: "left",
+          open: false,
+          endMs: START + 20 * DAY,
+          endReason: "cancellation_requested",
+        }),
+        member({
+          clerkUserId: "failed",
+          open: false,
+          endMs: START + 20 * DAY,
+          endReason: "payment_failed",
+        }),
+        member({ clerkUserId: "stayed" }),
+      ],
+      hits: [
+        { clerkUserId: "left", atMs: START + 18 * DAY, signal: "coaching_reply" },
+        { clerkUserId: "stayed", atMs: nowMs - 2 * DAY, signal: "coaching_reply" },
+      ],
+      unavailableSignalIds: [],
+    });
+    const reply = report.beforeLeaving?.find((row) => row.signalLabel === "Attributed coaching reply");
+    expect(reply).toMatchObject({ leaversUsed: 1, leavers: 1, stayersUsed: 1, stayers: 1, involuntary: 1 });
+    expect(reply?.sentence).toContain("not dissatisfaction");
+    expect(reply?.sentence).toContain("not the same membership age");
+    expect(reply?.sentence).toContain("not a prediction that someone will cancel");
+    expect(reply?.sentence).toContain("Small sample");
   });
 });

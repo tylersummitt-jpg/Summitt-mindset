@@ -7,6 +7,7 @@ vi.mock("@/lib/supabase-server", () => ({
 }));
 
 import { LIFETIME_INCREMENTAL_INDEX_NOT_BEFORE } from "@/lib/lifetime-memory";
+import { JOURNEY_MEMORY_INDEX_FLOOR_MS } from "@/lib/retention-journey";
 import {
   draftRecordsRestrictedSource,
   omitExcludedAnsweredLinks,
@@ -34,6 +35,7 @@ describe("lifetime exclusion reads fail closed", () => {
 
   it("activates ongoing indexing at the approved cutover", () => {
     expect(LIFETIME_INCREMENTAL_INDEX_NOT_BEFORE).toBe("2026-12-08T15:39:22.000Z");
+    expect(JOURNEY_MEMORY_INDEX_FLOOR_MS).toBe(Date.parse("2026-12-08T15:39:22.000Z"));
   });
 
   it("does not treat a failed boundary read as an empty restriction list", async () => {

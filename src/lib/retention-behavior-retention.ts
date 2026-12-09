@@ -22,6 +22,7 @@ export type BehaviorMembership = {
   endKnown: boolean;
   open: boolean;
   hasLater: boolean;
+  endReason?: string | null;
 };
 
 export type BehaviorGroup = {
@@ -66,17 +67,29 @@ export type DisengagementFact = {
   sentence: string | null;
 };
 
+export type BeforeLeavingComparison = {
+  signalLabel: string;
+  leaversUsed: number;
+  leavers: number;
+  stayersUsed: number;
+  stayers: number;
+  involuntary: number;
+  small: boolean;
+  sentence: string;
+};
+
 export type BehaviorRetention = {
   population: "Monthly" | "Annual";
   notes: string[];
   windows: BehaviorWindow[];
   disengagement: DisengagementFact[];
+  beforeLeaving?: BeforeLeavingComparison[];
 };
 
 const DISENGAGEMENT_SIGNALS = ["coaching_reply", "victory_room_visited"] as const;
 
 export function emptyBehaviorRetention(population: "Monthly" | "Annual"): BehaviorRetention {
-  return { population, notes: [], windows: [], disengagement: [] };
+  return { population, notes: [], windows: [], disengagement: [], beforeLeaving: [] };
 }
 
 /** Later retention day for one observation window. The first window is Day 30. Later windows are 30 days after the window's last day. */
@@ -131,6 +144,11 @@ export function buildBehaviorRetention(args: {
       hitsByMember,
       unavailable,
     }),
+    beforeLeaving: buildBeforeLeaving({
+      nowMs: args.nowMs,
+      memberships: args.memberships,
+      hitsByMember,
+    }),
   };
 }
 
@@ -157,6 +175,15 @@ export function formatBehaviorRetention(report: BehaviorRetention): string[] {
   if (report.disengagement.length === 0) {
     lines.push("No comparable completed periods in this read.");
   }
+  if (!report.beforeLeaving) {
+    lines.push(
+      "Activity before a voluntary ending is not in this saved report. That is not zero. Generate the report again."
+    );
+  } else if (report.beforeLeaving.length === 0) {
+    lines.push("No voluntary ending had 14 days of membership to compare.");
+  } else {
+    for (const row of report.beforeLeaving) lines.push(row.sentence);
+  }
   for (const row of report.disengagement) {
     if (row.status === "unavailable") {
       lines.push(
@@ -182,7 +209,73 @@ function formatSignal(signal: BehaviorSignalRow): string {
         `${group.label}: ${group.retained} of ${group.eligible} (${group.rate}).${group.small ? " Small sample." : ""}`
     )
     .join(" ");
-  return `${signal.label}. ${groups}${signal.definition ? ` ${signal.definition}` : ""}${signal.warning ? ` ${signal.warning}` : ""}`;
+  const intensity = intensitySentence(signal.groups);
+  return `${signal.label}. ${groups}${signal.definition ? ` ${signal.definition}` : ""}${intensity ? ` ${intensity}` : ""}${signal.warning ? ` ${signal.warning}` : ""}`;
+}
+
+function intensitySentence(groups: BehaviorGroup[]): string | null {
+  const some = groups.find((group) => group.label.startsWith("Some ("));
+  const frequent = groups.find((group) => group.label.startsWith("Frequent ("));
+  if (!some || !frequent) return null;
+  if (some.eligible < SMALL_SAMPLE || frequent.eligible < SMALL_SAMPLE) {
+    return "There are not enough members in both groups to judge whether doing it more often differs from doing it once.";
+  }
+  return "Both groups have at least 15 members. A difference in retained counts is not proof that doing it more often caused someone to stay.";
+}
+
+function buildBeforeLeaving(args: {
+  nowMs: number;
+  memberships: BehaviorMembership[];
+  hitsByMember: Map<string, ActivityHit[]>;
+}): BeforeLeavingComparison[] {
+  const windowMs = 14 * DAY_MS;
+  const signals = [
+    { id: "coaching", label: "Accepted coaching text" },
+    { id: "coaching_reply", label: "Attributed coaching reply" },
+  ];
+  return signals.map((signal) => {
+    let leavers = 0;
+    let leaversUsed = 0;
+    let stayers = 0;
+    let stayersUsed = 0;
+    let involuntary = 0;
+    for (const membership of args.memberships) {
+      if (!membership.endKnown) continue;
+      const end = membership.open ? args.nowMs : membership.endMs;
+      if (end == null || end < membership.startMs + windowMs) continue;
+      const windowStart = end - windowMs;
+      const used = (args.hitsByMember.get(membership.clerkUserId) ?? []).some(
+        (hit) =>
+          hit.signal === signal.id &&
+          hit.atMs >= windowStart &&
+          hit.atMs < end &&
+          hit.atMs >= membership.startMs
+      );
+      if (!membership.open && membership.endReason === "cancellation_requested") {
+        leavers += 1;
+        if (used) leaversUsed += 1;
+      } else if (
+        !membership.open &&
+        (membership.endReason === "payment_failed" || membership.endReason === "payment_disputed")
+      ) {
+        involuntary += 1;
+      } else if (membership.open) {
+        stayers += 1;
+        if (used) stayersUsed += 1;
+      }
+    }
+    const small = leavers < SMALL_SAMPLE || stayers < SMALL_SAMPLE;
+    return {
+      signalLabel: signal.label,
+      leaversUsed,
+      leavers,
+      stayersUsed,
+      stayers,
+      involuntary,
+      small,
+      sentence: `${signal.label} in the 14 days before a voluntary ending: ${leaversUsed} of ${leavers}. Members still subscribed, latest 14 days: ${stayersUsed} of ${stayers}. Involuntary payment endings, not mixed into those counts: ${involuntary}. These windows are the same length. They are not the same membership age: a member who leaves on day 20 is compared with the latest 14 days of members who are still subscribed, and those members may be much older. A quiet stretch is not dissatisfaction. This is not a prediction that someone will cancel.${small ? " Small sample." : ""}`,
+    };
+  });
 }
 
 function countText(group: BehaviorGroup): string {
