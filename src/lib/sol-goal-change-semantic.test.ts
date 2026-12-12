@@ -29,6 +29,8 @@ import {
   parseSolGoalChangeSemanticResult,
   SOL_GOAL_CHANGE_INTENTS,
   SOL_GOAL_CHANGE_SEMANTIC_VERSION,
+  SOL_GOAL_CHANGE_THREAD_BODY_MAX_CHARS,
+  SOL_GOAL_CHANGE_THREAD_MAX_MESSAGES,
   SOL_GOAL_CHANGE_TEMPORARY_DURATION_KINDS,
   SOL_GOAL_CHANGE_TEMPORARY_WEEKDAYS,
   type SolGoalChangeAuthoritativePending,
@@ -1308,5 +1310,154 @@ describe("one-brain answer allocation", () => {
       { ...statedSchedule, schedule: "none", time_authority: "keep" },
       false,
     )).toBe(false);
+  });
+});
+
+describe("packet thread keeps the conversation Call 2 already has", () => {
+  const purposes =
+    "Three larger purposes: become steadier in my faith, be present with my family, and build a durable business.";
+  const actions =
+    "Faith action: read one page of scripture every morning. Family action: call home every evening. Business action: write one proposal every weekday.";
+  const privateFact = "PRIVATE_EXCLUDED_SENTENCE about the lake house.";
+  const futureFact = "FUTURE_MESSAGE_NOT_YET_RECEIVED about a later arrival.";
+  const longNote = `Schedule note ${"x".repeat(SOL_GOAL_CHANGE_THREAD_BODY_MAX_CHARS + 40)}`;
+
+  const history: Array<{ sender: "coach" | "user"; body: string }> = [
+    { sender: "user", body: purposes },
+    { sender: "coach", body: "What concrete action belongs under each purpose?" },
+    { sender: "user", body: actions },
+    { sender: "coach", body: "Those three actions are specific. They are not coached goals yet." },
+    { sender: "user", body: "Make those three actions my coached goals." },
+    { sender: "coach", body: "There is only one open spot. Which current goals should pause?" },
+    { sender: "user", body: "Pause both current goals and replace them with what I just told you." },
+    { sender: "coach", body: "Understood. That replacement was not applied." },
+    { sender: "user", body: "Yes, make the change." },
+    { sender: "coach", body: "The replacement was not applied. The two current goals remain." },
+    { sender: "user", body: "How did the stretch go yesterday?" },
+    { sender: "coach", body: "The morning stretch is still one of the two active goals." },
+    { sender: "user", body: "And the inbox goal?" },
+    { sender: "coach", body: "Clearing the inbox is the other active goal." },
+    { sender: "user", body: "Thanks, that is all I needed about those two." },
+    { sender: "coach", body: "Both remain active." },
+    { sender: "user", body: longNote },
+    { sender: "coach", body: "Noted." },
+  ];
+
+  const packet = {
+    latest_inbound_text:
+      "Pause both of my current goals and replace them with the three daily actions I previously gave you. Keep each one tied to the larger purpose I gave you.",
+    exact_thread: {
+      window_days: 21 as const,
+      max_messages: 30 as const,
+      omitted_older_turn_count: 0,
+      messages: history.map((message, index) => ({
+        sender: message.sender,
+        body: message.body,
+        source_id: `hist-${index}`,
+        sent_at_utc: `2026-12-01T${String(index).padStart(2, "0")}:00:00.000Z`,
+        sent_at_local: `2026-12-01 ${index}:00`,
+        local_day_key: "2026-12-01",
+        local_weekday: "Tuesday",
+        day_relation_to_message: "earlier_day",
+      })),
+    },
+    current_goal: { text: "" },
+    hard_state: { pending_goal_change: null, open_coach_question: null },
+    message_for: {
+      timezone: "America/New_York",
+      local_date: "2026-12-12",
+      local_weekday: "Saturday",
+      daypart: "inbound" as const,
+      current_local_time: "06:57",
+    },
+    coached_goals: [
+      {
+        goal_id: "stretch",
+        statement: "Do the morning stretch.",
+        effective_ask: null,
+        pending_goal_change: null,
+        active_overlay: null,
+        open_question: null,
+        recent_wins: [{
+          win_id: "win-stretch",
+          goal_id: "stretch",
+          occurred_on: "2026-12-08",
+          kind: "goal_win",
+          grounded: "Finished the stretch on Monday.",
+        }],
+        overarching_objective: null,
+        objective_posture: null,
+        cadence_kind: "daily" as const,
+        updated_at: "2026-12-01T00:00:00.000Z",
+      },
+      {
+        goal_id: "inbox",
+        statement: "Clear the inbox before noon.",
+        effective_ask: null,
+        pending_goal_change: null,
+        active_overlay: null,
+        open_question: null,
+        recent_wins: [{
+          win_id: "win-inbox",
+          goal_id: "inbox",
+          occurred_on: "2026-12-09",
+          kind: "goal_win",
+          grounded: "Cleared the inbox on Tuesday.",
+        }],
+        overarching_objective: null,
+        objective_posture: null,
+        cadence_kind: "daily" as const,
+        updated_at: "2026-12-01T00:00:00.000Z",
+      },
+    ],
+    saved_goals: { complete: true, omitted_count: 0, goals: [] },
+    goal_capacity: { cap: 3, active_count: 2, at_capacity: false },
+    private_memory: privateFact,
+    future_arrival: futureFact,
+  };
+
+  it("gives Call 1 the bounded packet thread and leaves other callers at eight messages", () => {
+    const built = buildSolGoalChangeSemanticInputFromPacket({
+      packet,
+      canonicalBehaviorStatement: "",
+    });
+    const call1 = JSON.stringify(buildSolGoalChangeSemanticInterpreterUserPayload(built));
+    const previousEight = history.slice(-SOL_GOAL_CHANGE_THREAD_MAX_MESSAGES).map((message) => message.body).join("\n");
+
+    expect(call1).toContain(purposes);
+    expect(call1).toContain(actions);
+    expect(previousEight).not.toContain(purposes);
+    expect(previousEight).not.toContain("scripture");
+    expect(previousEight).not.toContain("call home");
+    expect(previousEight).not.toContain("proposal");
+
+    const bodies = built.recent_exact_thread.map((message) => message.body);
+    expect(bodies.indexOf(purposes)).toBeLessThan(bodies.indexOf(actions));
+    expect(bodies.indexOf(actions)).toBeLessThan(bodies.findIndex((body) => body.includes("only one open spot")));
+    expect(bodies.at(-1)).toBe("Noted.");
+    expect(built.recent_exact_thread).toHaveLength(history.length);
+
+    const trimmed = bodies.find((body) => body.startsWith("Schedule note "));
+    expect(trimmed?.length).toBe(SOL_GOAL_CHANGE_THREAD_BODY_MAX_CHARS);
+    expect(call1).not.toContain(longNote);
+
+    expect(built.goal_roster?.map((goal) => goal.statement)).toEqual([
+      "Do the morning stretch.",
+      "Clear the inbox before noon.",
+    ]);
+    expect(built.goal_roster?.every((goal) => goal.pending_operation == null)).toBe(true);
+    expect(built.authoritative_pending).toBeNull();
+    expect(built.pending_goal_plans ?? []).toEqual([]);
+    expect(call1).not.toContain("goal_plan_held");
+    expect(call1).not.toContain(privateFact);
+    expect(call1).not.toContain(futureFact);
+    expect(call1).not.toContain("Finished the stretch on Monday.");
+
+    const shared = input({
+      latestInboundText: "Yes",
+      recentExactThread: history.map((message) => ({ sender: message.sender, body: message.body })),
+    });
+    expect(shared.recent_exact_thread).toHaveLength(SOL_GOAL_CHANGE_THREAD_MAX_MESSAGES);
+    expect(shared.recent_exact_thread.map((message) => message.body).join("\n")).not.toContain(purposes);
   });
 });

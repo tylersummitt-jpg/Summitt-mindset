@@ -549,19 +549,27 @@ export function normalizeSolGoalChangeTemporaryDuration(
   return failClosed();
 }
 
-function capThread(
-  messages: SolGoalChangeSemanticThreadMessage[] | null | undefined
+function sanitizeThread(
+  messages: SolGoalChangeSemanticThreadMessage[] | null | undefined,
+  maxMessages: number | null
 ): SolGoalChangeSemanticThreadMessage[] {
   if (!Array.isArray(messages) || messages.length === 0) return [];
-  const sliced = messages.slice(-SOL_GOAL_CHANGE_THREAD_MAX_MESSAGES);
+  const bounded = maxMessages == null ? messages : messages.slice(-maxMessages);
   const out: SolGoalChangeSemanticThreadMessage[] = [];
-  for (const m of sliced) {
+  for (const m of bounded) {
     if (!m || (m.sender !== "coach" && m.sender !== "user")) continue;
     const body = trimOrNull(m.body, SOL_GOAL_CHANGE_THREAD_BODY_MAX_CHARS);
     if (!body) continue;
     out.push({ sender: m.sender, body });
   }
   return out;
+}
+
+/** Other Goal Change callers still use the short thread. The inbound packet is already bounded. */
+function capThread(
+  messages: SolGoalChangeSemanticThreadMessage[] | null | undefined
+): SolGoalChangeSemanticThreadMessage[] {
+  return sanitizeThread(messages, SOL_GOAL_CHANGE_THREAD_MAX_MESSAGES);
 }
 
 export function isBareGoalChangeConfirmationTurn(raw: string): boolean {
@@ -813,7 +821,7 @@ export function buildSolGoalChangeSemanticInputFromPacket(args: {
     body: m.body,
   }));
 
-  return buildSolGoalChangeSemanticInput({
+  const built = buildSolGoalChangeSemanticInput({
     canonicalSavedBehaviorStatement: args.canonicalBehaviorStatement,
     effectiveCoachingAsk: args.packet.current_goal.text,
     authoritativePending: args.authoritativePending ?? fromPacket,
@@ -862,6 +870,10 @@ export function buildSolGoalChangeSemanticInputFromPacket(args: {
     },
     goalCapacity: args.packet.goal_capacity,
   });
+  return {
+    ...built,
+    recent_exact_thread: sanitizeThread(thread, null),
+  };
 }
 
 function emptyResult(): SolGoalChangeSemanticResult {
