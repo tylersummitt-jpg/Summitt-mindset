@@ -5,7 +5,20 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("@/lib/supabase-server", () => ({
   supabaseServer: { from: vi.fn() },
 }));
+import { authorizedTemporaryChoice, temporaryAdjustmentReadyToApply } from "@/lib/sol-goal-change-temporary-confirm";
 import {
+  acceptInterpretedGoalAuthority,
+  buildGoalPlanFromSemantic,
+  decisionFromInterpretedAuthority,
+  omitTemporaryGoalChangeBesidePlan,
+} from "@/lib/goal-plan-from-semantic";
+import { toInboundInterpreterRelationshipPacket } from "@/lib/inbound-sol-brief-interpreter";
+import type { InboundRelationshipPacket } from "@/lib/inbound-relationship-packet";
+import {
+  accomplishmentSurvivesAllocation,
+  allocationAllowsSchedule,
+  independentScheduleSurvivesAllocation,
+  allocationAllowsTemporary,
   applySolGoalChangeSemanticAuthorityLaws,
   buildSolGoalChangeSemanticInput,
   buildSolGoalChangeSemanticInputFromPacket,
@@ -43,7 +56,10 @@ const PENDING_1030: SolGoalChangeAuthoritativePending = {
   candidate_behavior_statement: "10:30",
 };
 
-function input(overrides: Parameters<typeof buildSolGoalChangeSemanticInput>[0]) {
+function input(
+  overrides: Partial<Parameters<typeof buildSolGoalChangeSemanticInput>[0]> &
+    Pick<Parameters<typeof buildSolGoalChangeSemanticInput>[0], "latestInboundText">
+) {
   return buildSolGoalChangeSemanticInput({
     canonicalSavedBehaviorStatement: ANGELA_CANONICAL,
     latestInboundText: overrides.latestInboundText,
@@ -68,6 +84,12 @@ function modelJson(
       accountability_update: false,
       ...concurrent,
     },
+    disposition: "conversation",
+    operations: [],
+    confirms_plan_id: null,
+    supersedes_plan_id: null,
+    roster_scope: "named",
+    answer_target: { kind: "none", plan_id: null, goal_id: null },
   };
 }
 
@@ -76,7 +98,17 @@ describe("sol goal change semantic schema", () => {
     const schema = SOL_GOAL_CHANGE_SEMANTIC_OPENAI_JSON_SCHEMA_V1;
     expect(SOL_GOAL_CHANGE_SEMANTIC_JSON_SCHEMA_NAME).toBe("sol_goal_change_semantic_v1");
     expect(schema.additionalProperties).toBe(false);
-    expect(schema.required).toEqual(["version", "goal_change", "concurrent_meaning"]);
+    expect(schema.required).toEqual([
+      "version",
+      "goal_change",
+      "concurrent_meaning",
+      "disposition",
+      "operations",
+      "confirms_plan_id",
+      "supersedes_plan_id",
+      "roster_scope",
+      "answer_target",
+    ]);
     expect(schema.properties.goal_change.properties.intent.enum).toEqual([
       ...SOL_GOAL_CHANGE_INTENTS,
     ]);
@@ -181,7 +213,7 @@ describe("sol goal change semantic prompt laws", () => {
     const prompt = SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT;
     expect(prompt).toContain("NOT mutually exclusive");
     expect(prompt).toContain("revise the goal to 10:30");
-    expect(prompt).toContain("Do not drop saved replace because travel is present");
+    expect(prompt).toContain("Do not drop a goal instruction because travel is present");
     expect(prompt).toContain("I think I need to revise it to 10:30");
     expect(prompt).toContain("Keep my normal goal, but this week let's do 10:30");
     expect(prompt).toContain("Never output UTC timestamps");
@@ -472,6 +504,22 @@ describe("sol goal change semantic cases", () => {
     expect(applied.concurrent_meaning.planned_interruption).toBe(true);
   });
 
+  it("a lexical interruption cue does not override a model judgment of no interruption", () => {
+    const applied = applySolGoalChangeSemanticAuthorityLaws(
+      modelJson({
+        intent: "none",
+        member_meaning_summary: "Dad had surgery. He knew I was there.",
+        concurrent: { planned_interruption: false, accountability_update: false },
+      }),
+      input({
+        latestInboundText: "Dad's surgery was today. He knew I was there.",
+        plannedInterruptionKnown: true,
+      })
+    );
+    expect(applied.concurrent_meaning.planned_interruption).toBe(false);
+    expect(applied.goal_change.intent).toBe("none");
+  });
+
   it("omitted reverts_active_temporary_overlay defaults false", () => {
     const parsed = parseSolGoalChangeSemanticJson(
       JSON.stringify({
@@ -487,12 +535,36 @@ describe("sol goal change semantic cases", () => {
           member_meaning_summary: "Ordinary coaching.",
         },
         concurrent_meaning: { planned_interruption: false, accountability_update: false },
+        disposition: "conversation",
+        operations: [],
+        confirms_plan_id: null,
+        supersedes_plan_id: null,
+        roster_scope: "named",
+        answer_target: { kind: "none", plan_id: null, goal_id: null },
       }),
       input({ latestInboundText: "I had a great workout" })
     );
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
     expect(parsed.result.goal_change.reverts_active_temporary_overlay).toBe(false);
+    const malformed = parseSolGoalChangeSemanticJson(
+      JSON.stringify({
+        version: SOL_GOAL_CHANGE_SEMANTIC_VERSION,
+        goal_change: {
+          intent: "pause",
+          candidate_behavior_statement: null,
+          needs_clarification: false,
+          requires_confirmation: false,
+          confirms_existing_pending: false,
+          rejects_existing_pending: false,
+          modifies_existing_pending_candidate: false,
+          member_meaning_summary: "Pause it.",
+        },
+        concurrent_meaning: { planned_interruption: false, accountability_update: false },
+      }),
+      input({ latestInboundText: "Pause it" })
+    );
+    expect(malformed.ok).toBe(false);
   });
 
   it("authority clamps revert unless live overlay is active and no pending owns the turn", () => {
@@ -976,5 +1048,265 @@ describe("sol goal change semantic module isolation", () => {
       "utf8"
     );
     expect(route).not.toContain("runSolGoalChangeSemanticInterpreter");
+  });
+});
+
+describe("one-brain answer allocation", () => {
+  const planId = "11111111-1111-4111-8111-111111111111";
+  const input = {
+    canonical_saved_behavior_statement: "Read for 20 minutes",
+    effective_coaching_ask: null,
+    authoritative_pending: null,
+    authoritative_active_overlay: null,
+    latest_inbound_text: "Yes",
+    recent_exact_thread: [],
+    planned_interruption_known: false,
+    remembered_plans: [],
+    timezone: null,
+    local_daypart: null,
+    local_calendar: null,
+    known_goal_ids: ["read-goal"],
+    pending_goal_plans: [{
+      plan_id: planId,
+      originating_message_sid: "SMorigin",
+      summary: "Delete the reading goal.",
+    }],
+  };
+  const model = {
+    version: "sol_goal_change_semantic_v1",
+    goal_change: {
+      intent: "none",
+      candidate_behavior_statement: null,
+      needs_clarification: false,
+      requires_confirmation: false,
+      confirms_existing_pending: false,
+      rejects_existing_pending: false,
+      modifies_existing_pending_candidate: false,
+      member_meaning_summary: "Yes.",
+    },
+    concurrent_meaning: { planned_interruption: false, accountability_update: true },
+    disposition: "authorized",
+    confirms_plan_id: planId,
+    supersedes_plan_id: planId,
+    roster_scope: "named",
+    answer_target: { kind: "goal_plan", plan_id: planId, goal_id: null },
+    operations: [],
+  };
+
+  it("keeps a deletion affirmative from also recording an accountability reply", () => {
+    const parsed = parseSolGoalChangeSemanticResult(model, input);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.result?.answer_target?.kind).toBe("goal_plan");
+    expect(parsed.result?.confirms_plan_id).toBe(planId);
+    expect(accomplishmentSurvivesAllocation(parsed.result?.answer_target, { attribution: "accountability_reply" })).toBe(false);
+    expect(allocationAllowsSchedule(parsed.result?.answer_target)).toBe(false);
+    expect(allocationAllowsTemporary(parsed.result?.answer_target)).toBe(false);
+    const packet = toInboundInterpreterRelationshipPacket({
+      semantic_allocation: parsed.result?.answer_target,
+      coach_relationship_memory: null,
+    } as InboundRelationshipPacket);
+    expect(packet.semantic_allocation).toEqual(parsed.result?.answer_target);
+  });
+
+  it("does not let an accountability answer confirm a deletion", () => {
+    const parsed = parseSolGoalChangeSemanticResult({
+      ...model,
+      answer_target: { kind: "accountability", plan_id: null, goal_id: "read-goal" },
+    }, input);
+    expect(parsed.result?.confirms_plan_id).toBeNull();
+    expect(parsed.result?.answer_target?.kind).toBe("accountability");
+    expect(accomplishmentSurvivesAllocation(parsed.result?.answer_target, { attribution: "accountability_reply" })).toBe(true);
+    const held = buildGoalPlanFromSemantic({
+      planId: "22222222-2222-4222-8222-222222222222",
+      originatingMessageSid: "SMorigin",
+      semantic: {
+        ...model,
+        confirms_plan_id: null,
+        supersedes_plan_id: null,
+        answer_target: { kind: "none", plan_id: null, goal_id: null },
+        operations: [{
+          op_id: "d1", type: "delete", authority: "proposal", action: null, title: null, cadence: null,
+          goal_id: "22222222-2222-4222-8222-222222222222", alias: null, target_alias: null, incoming_goal_id: null, incoming_alias: null,
+          purpose_posture: null, purpose_text: null, depends_on: [], missing: null, group: "drop",
+        }],
+      } as unknown as SolGoalChangeSemanticResult,
+      goals: [{ id: "22222222-2222-4222-8222-222222222222", updated_at: "2026-12-10T12:00:00+00:00", status: "active", statement: "Read for 20 minutes", title: "Read", cadence: "daily" }],
+      activeGoalIds: ["22222222-2222-4222-8222-222222222222"],
+      nowMs: Date.parse("2026-12-10T12:00:00.000Z"),
+      suppliedPlanIds: [],
+    });
+    expect(held.kind).toBe("held");
+    if (held.kind !== "held") return;
+    const authority = acceptInterpretedGoalAuthority({
+      planId: "33333333-3333-4333-8333-333333333333",
+      messageSid: "SMyes",
+      interpreted: parsed.result!,
+      goals: [],
+      activeGoalIds: [],
+      nowMs: Date.parse("2026-12-10T12:05:00.000Z"),
+      suppliedPlanIds: [planId],
+      originHeld: held.held,
+    });
+    expect(authority.goal_plan_authorization).toBeNull();
+  });
+
+  it("does not guess between competing unresolved targets", () => {
+    const parsed = parseSolGoalChangeSemanticResult({
+      ...model,
+      answer_target: { kind: "ambiguous", plan_id: planId, goal_id: "read-goal" },
+    }, input);
+    expect(parsed.result?.answer_target).toEqual({ kind: "ambiguous", plan_id: null, goal_id: null });
+    expect(parsed.result?.confirms_plan_id).toBeNull();
+    expect(parsed.result?.supersedes_plan_id).toBeNull();
+    expect(accomplishmentSurvivesAllocation(parsed.result?.answer_target, { attribution: "accountability_reply" })).toBe(false);
+    expect(allocationAllowsSchedule(parsed.result?.answer_target)).toBe(false);
+    expect(allocationAllowsTemporary(parsed.result?.answer_target)).toBe(false);
+  });
+
+  it("keeps an independent goal win beside an authorized goal change", () => {
+    expect(accomplishmentSurvivesAllocation(
+      { kind: "goal_plan", plan_id: planId, goal_id: null },
+      { attribution: "independent" }
+    )).toBe(true);
+    expect(accomplishmentSurvivesAllocation(
+      { kind: "none", plan_id: null, goal_id: null },
+      { attribution: "explicit" }
+    )).toBe(true);
+  });
+
+  const statedSchedule = {
+    inquiry: "none",
+    schedule: "enabled_time",
+    time_authority: "stated",
+    pause: "none",
+    timezone_action: "none",
+  };
+
+  it("keeps an explicit schedule when the same message also changes a goal", () => {
+    const ambiguous = { kind: "ambiguous" as const, plan_id: null, goal_id: null };
+    expect(allocationAllowsSchedule(ambiguous)).toBe(false);
+    expect(independentScheduleSurvivesAllocation(ambiguous, statedSchedule, false)).toBe(true);
+    expect(independentScheduleSurvivesAllocation(
+      { kind: "goal_plan", plan_id: planId, goal_id: null },
+      statedSchedule,
+      false,
+    )).toBe(true);
+  });
+
+  it("keeps an independent temporary adjustment beside an authorized permanent pause", () => {
+    const walk = "349b2045-37e0-40f5-acbc-692b0c2b0981";
+    const read = "cc76cdf8-4498-43c0-a05d-451b1bf1e177";
+    const interpreted = {
+      ...modelJson({
+        intent: "temporary_adjustment",
+        candidate_behavior_statement: "Walk for 10 minutes",
+        temporary_duration_kind: "remaining_local_day",
+        goal_id: walk,
+        member_meaning_summary: "Ten minutes today, and pause reading.",
+      }),
+      disposition: "authorized" as const,
+      answer_target: { kind: "temporary" as const, plan_id: null, goal_id: walk },
+      operations: [{
+        op_id: "a1",
+        type: "pause" as const,
+        authority: "authorized" as const,
+        action: null,
+        title: null,
+        cadence: null,
+        goal_id: read,
+        alias: null,
+        target_alias: null,
+        incoming_goal_id: null,
+        incoming_alias: null,
+        purpose_posture: null,
+        purpose_text: null,
+        depends_on: [],
+        missing: null,
+        group: null,
+      }],
+    };
+    const authority = acceptInterpretedGoalAuthority({
+      planId: "11111111-1111-4111-8111-111111111111",
+      messageSid: "SMboth",
+      interpreted,
+      goals: [
+        { id: walk, updated_at: "2026-12-11T12:00:00.000Z", status: "active", statement: "Walk for 20 minutes", title: "Walk", cadence: "daily" },
+        { id: read, updated_at: "2026-12-11T12:00:00.000Z", status: "active", statement: "Read for 15 minutes", title: "Read", cadence: "daily" },
+      ],
+      activeGoalIds: [walk, read],
+      nowMs: Date.parse("2026-12-11T12:00:00.000Z"),
+      suppliedPlanIds: [],
+    });
+    expect(authority.goal_plan_authorization?.canonical.operations.map((operation) => operation.type)).toEqual(["pause"]);
+    expect(authority.goal_change?.goal_change.intent).toBe("temporary_adjustment");
+    expect(authority.goal_change?.goal_change.candidate_behavior_statement).toBe("Walk for 10 minutes");
+    const stored = omitTemporaryGoalChangeBesidePlan(decisionFromInterpretedAuthority("SMboth", authority));
+    expect(stored.omitted).toBe(true);
+    expect(stored.decision.goal_change).toBeNull();
+    expect((stored.decision as { goal_interpretation?: { goal_change?: { intent?: string } } }).goal_interpretation?.goal_change?.intent).toBe("temporary_adjustment");
+    expect(stored.decision.goal_plan_authorization).toBeTruthy();
+    const recovered = temporaryAdjustmentReadyToApply(
+      (stored.decision as { goal_interpretation?: SolGoalChangeSemanticResult }).goal_interpretation
+    );
+    expect(recovered).toBe(true);
+    expect(temporaryAdjustmentReadyToApply({
+      ...interpreted,
+      disposition: "proposal",
+    })).toBe(false);
+    expect(temporaryAdjustmentReadyToApply({
+      ...interpreted,
+      goal_change: { ...interpreted.goal_change, needs_clarification: true },
+    })).toBe(false);
+    expect(authorizedTemporaryChoice({
+      ...interpreted,
+      goal_change: { ...interpreted.goal_change, needs_clarification: true },
+    })).toBe(true);
+    expect(temporaryAdjustmentReadyToApply({
+      ...interpreted,
+      disposition: null,
+    } as unknown as SolGoalChangeSemanticResult)).toBe(false);
+    expect(authorizedTemporaryChoice({
+      ...interpreted,
+      goal_change: { ...interpreted.goal_change, temporary_duration_kind: "unspecified" },
+    })).toBe(true);
+    expect(temporaryAdjustmentReadyToApply({
+      ...interpreted,
+      goal_change: { ...interpreted.goal_change, temporary_duration_kind: "unspecified" },
+    })).toBe(false);
+    expect(temporaryAdjustmentReadyToApply({
+      ...interpreted,
+      disposition: "correction",
+    })).toBe(true);
+    expect(authorizedTemporaryChoice({
+      ...interpreted,
+      disposition: "correction",
+      goal_change: { ...interpreted.goal_change, requires_confirmation: true },
+    })).toBe(false);
+    expect(temporaryAdjustmentReadyToApply({
+      ...interpreted,
+      disposition: "confirmation",
+    })).toBe(false);
+    expect(temporaryAdjustmentReadyToApply({
+      ...interpreted,
+      goal_change: { ...interpreted.goal_change, rejects_existing_pending: true },
+    })).toBe(false);
+  });
+
+  it("keeps a stated schedule beside an unresolved question and blocks a default clock and a non-instruction", () => {
+    expect(independentScheduleSurvivesAllocation(
+      { kind: "ambiguous", plan_id: null, goal_id: null },
+      statedSchedule,
+      true,
+    )).toBe(true);
+    expect(independentScheduleSurvivesAllocation(
+      { kind: "ambiguous", plan_id: null, goal_id: null },
+      { ...statedSchedule, time_authority: "default" },
+      true,
+    )).toBe(false);
+    expect(independentScheduleSurvivesAllocation(
+      { kind: "ambiguous", plan_id: null, goal_id: null },
+      { ...statedSchedule, schedule: "none", time_authority: "keep" },
+      false,
+    )).toBe(false);
   });
 });

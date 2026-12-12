@@ -28,7 +28,10 @@ import {
   type V2PendingResolutionPayload,
   type V2SmsPendingResolutionPayload,
 } from "@/lib/v2-guided-resolution";
+import { decisionCarriesGoalPlan } from "@/lib/goal-plan-contract";
+import { supabaseServer } from "@/lib/supabase-server";
 import {
+  mapGoalPlanExecutionResult,
   SOL_GOAL_CHANGE_CONFIRMATION_UNAUTHORIZED,
   type SolGoalChangeConfirmationAuthorization,
 } from "@/lib/sol-goal-change-confirmation-guard";
@@ -352,6 +355,18 @@ function clarificationAuth(
   };
 }
 
+function unchangedClarification(
+  decision: { goal_interpretation?: SolGoalChangeSemanticResult | null }
+): SolGoalChangeConfirmationAuthorization {
+  const interpreted = decision.goal_interpretation;
+  const summary =
+    interpreted?.goal_change.needs_clarification === true
+      ? interpreted.goal_change.member_meaning_summary?.trim() || ""
+      : "";
+  if (!summary) return unauthorized();
+  return { ...unauthorized(), goal_change_clarification_summary: summary };
+}
+
 /**
  * The goal operation uses the version captured before this turn wrote.
  * The objective write happens after that, on the named goal, and does not
@@ -361,7 +376,7 @@ async function finishWithObjective(
   args: {
     clerkUserId: string;
     decision: AcceptedCoachingDecision;
-    turn?: { messageSid: string; token: string } | null;
+    turn?: { messageSid: string; token: string | null } | null;
   },
   auth: SolGoalChangeConfirmationAuthorization
 ): Promise<SolGoalChangeConfirmationAuthorization> {
@@ -416,6 +431,49 @@ async function finishWithObjective(
   };
 }
 
+async function applyStoredGoalPlan(args: {
+  clerkUserId: string;
+  messageSid: string;
+  decision: AcceptedCoachingDecision;
+  turn?: { messageSid: string; token: string | null } | null;
+}): Promise<SolGoalChangeConfirmationAuthorization> {
+  const stored = args.decision.goal_plan_authorization;
+  const state = stored && typeof stored === "object" ? String((stored as { state?: unknown }).state ?? "") : "";
+  const planId = stored && typeof stored === "object" ? String((stored as { plan_id?: unknown }).plan_id ?? "") : "";
+  if (state === "pending") {
+    return {
+      ...unauthorized(),
+      goal_change_confirmation_authorized: true,
+      goal_change_apply_authorized: false,
+      pending_state: "awaiting_confirmation",
+      pending_operation: "delete",
+      mutation_result: "pending",
+      goal_plan: { plan_id: planId, outcome: "pending" },
+    };
+  }
+  if (state !== "authorized" || !args.turn?.token || args.decision.revision == null) {
+    return {
+      ...unauthorized(),
+      mutation_result: "unknown",
+      goal_plan: { plan_id: planId, outcome: "unknown" },
+    };
+  }
+  const executed = await supabaseServer.rpc("v2_execute_goal_plan", {
+    p_clerk_user_id: args.clerkUserId,
+    p_message_sid: args.messageSid,
+    p_turn_token: args.turn.token,
+    p_expected_revision: args.decision.revision,
+  });
+  if (executed.error || !executed.data || typeof executed.data !== "object") {
+    return {
+      ...unauthorized(),
+      mutation_result: "unknown",
+      goal_plan: { plan_id: planId, outcome: "unknown" },
+    };
+  }
+  return mapGoalPlanExecutionResult(executed.data, planId);
+}
+
 export async function applyAcceptedGoalChange(args: {
   clerkUserId: string;
   messageSid: string;
@@ -424,10 +482,16 @@ export async function applyAcceptedGoalChange(args: {
   onboardingCompleted: boolean;
   timezone?: string | null;
   plannedInterruptionKnown?: boolean;
-  turn?: { messageSid: string; token: string } | null;
+  turn?: { messageSid: string; token: string | null } | null;
 }): Promise<SolGoalChangeConfirmationAuthorization> {
+  // A stored plan uses the coordinator. The singular path must not also run it.
+  if (decisionCarriesGoalPlan(args.decision)) {
+    if (!args.onboardingCompleted) return unauthorized();
+    return applyStoredGoalPlan(args);
+  }
   const semantic = args.decision.goal_change;
-  if (!semantic || !args.onboardingCompleted) return unauthorized();
+  if (!args.onboardingCompleted) return unauthorized();
+  if (!semantic) return unchangedClarification(args.decision);
   const goalAuth = await applyAcceptedGoalOperation(args);
   return finishWithObjective(args, goalAuth);
 }
@@ -440,7 +504,7 @@ async function applyAcceptedGoalOperation(args: {
   onboardingCompleted: boolean;
   timezone?: string | null;
   plannedInterruptionKnown?: boolean;
-  turn?: { messageSid: string; token: string } | null;
+  turn?: { messageSid: string; token: string | null } | null;
 }): Promise<SolGoalChangeConfirmationAuthorization> {
   const semantic = args.decision.goal_change;
   if (!semantic || !args.onboardingCompleted) return unauthorized();
@@ -608,6 +672,7 @@ async function applyAcceptedGoalOperation(args: {
       messageSid: args.messageSid,
       timezone: args.timezone,
       semantic,
+      memberTurnToken: args.turn?.token ?? null,
     });
     if (legacy) return legacy;
   }
@@ -754,6 +819,7 @@ async function continueLegacyPending(args: {
   messageSid: string;
   timezone?: string | null;
   semantic: NonNullable<AcceptedCoachingDecision["goal_change"]>;
+  memberTurnToken?: string | null;
 }): Promise<SolGoalChangeConfirmationAuthorization | null> {
   const shared = {
     clerkUserId: args.clerkUserId,
@@ -771,7 +837,10 @@ async function continueLegacyPending(args: {
     return hallway.handled ? hallway.authorization : null;
   }
   if (isSolOwnedTemporaryOverlayPending(args.host)) {
-    const confirm = await runSolTemporaryOverlayConfirmForInbound(shared);
+    const confirm = await runSolTemporaryOverlayConfirmForInbound({
+      ...shared,
+      memberTurnToken: args.memberTurnToken ?? null,
+    });
     return confirm.handled ? confirm.authorization : null;
   }
   const confirmed = await runSolGoalChangePendingConfirmForInbound(shared);
@@ -953,7 +1022,7 @@ async function confirmPending(args: {
   activeIds: Set<string>;
   activeCount: number;
   cap: number;
-  turn?: { messageSid: string; token: string } | null;
+  turn?: { messageSid: string; token: string | null } | null;
 }): Promise<SolGoalChangeConfirmationAuthorization> {
   const pending = getPendingResolutionOrNull(args.host);
   const payload = pending?.payload?.source === "sms_inbound" ? pending.payload : null;

@@ -28,11 +28,20 @@ const clearPendingResolution = vi.hoisted(() => vi.fn());
 const setPendingResolution = vi.hoisted(() => vi.fn());
 const persistContractOverlayProposed = vi.hoisted(() => vi.fn());
 const activateAdaptiveOverlayFromProposal = vi.hoisted(() => vi.fn());
+const activateSmsTemporaryOverlay = vi.hoisted(() => vi.fn());
 const clearStaleAdaptiveContractColumns = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/supabase-server", () => ({
   supabaseServer: { from: vi.fn(), rpc: vi.fn() },
 }));
+
+vi.mock("@/lib/inbound-sol-accepted-decision", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/inbound-sol-accepted-decision")>();
+  return {
+    ...actual,
+    persistTemporaryAuthority: vi.fn(async () => ({ ok: true })),
+  };
+});
 
 vi.mock("server-only", () => ({}));
 
@@ -72,6 +81,7 @@ vi.mock("@/lib/v2-adaptive-contract", async (importOriginal) => {
     ...actual,
     persistContractOverlayProposed,
     activateAdaptiveOverlayFromProposal,
+    activateSmsTemporaryOverlay,
     clearStaleAdaptiveContractColumns,
   };
 });
@@ -583,11 +593,11 @@ describe("runSolTemporaryOverlayConfirmForInbound", () => {
       };
       return { ok: true, updatedAt: live.updated_at };
     });
-    activateAdaptiveOverlayFromProposal.mockImplementation(
-      async (args: { proposalText: string; overlayExpiresAt?: string | null }) => {
+    activateSmsTemporaryOverlay.mockImplementation(
+      async (args: { candidateText: string; overlayExpiresAt?: string | null }) => {
         live = {
           ...live,
-          adaptive_ask_text: args.proposalText,
+          adaptive_ask_text: args.candidateText,
           adaptive_ask_active_from: NOW.toISOString(),
           adaptive_ask_expires_at: args.overlayExpiresAt ?? weekExpiry().expires_at_utc,
           adaptive_proposal_text: null,
@@ -618,6 +628,7 @@ describe("runSolTemporaryOverlayConfirmForInbound", () => {
       timezone: NY,
       now: extras?.now ?? NOW,
       mutationClock: extras?.mutationClock ?? (() => NOW.getTime()),
+      memberTurnToken: "11111111-1111-4111-8111-111111111111",
     });
   }
 
@@ -682,16 +693,17 @@ describe("runSolTemporaryOverlayConfirmForInbound", () => {
     expect(live.id).toBe("cmt_angela");
     expect(live.adaptive_ask_text).toBe(CANDIDATE);
     expect(live.adaptive_ask_expires_at).toBe(week.expires_at_utc);
-    expect(persistContractOverlayProposed).toHaveBeenCalledTimes(1);
-    expect(activateAdaptiveOverlayFromProposal).toHaveBeenCalledTimes(1);
-    const actArgs = activateAdaptiveOverlayFromProposal.mock.calls[0]![0] as {
+    expect(persistContractOverlayProposed).not.toHaveBeenCalled();
+    expect(activateAdaptiveOverlayFromProposal).not.toHaveBeenCalled();
+    expect(activateSmsTemporaryOverlay).toHaveBeenCalledTimes(1);
+    const actArgs = activateSmsTemporaryOverlay.mock.calls[0]![0] as {
       overlayExpiresAt: string;
-      contractKind: string;
-      inboundMessageSid: string;
+      messageSid: string;
+      turnToken: string;
     };
     expect(actArgs.overlayExpiresAt).toBe(week.expires_at_utc);
-    expect(actArgs.contractKind).toBe(SOL_TEMPORARY_OVERLAY_CONTRACT_KIND);
-    expect(actArgs.inboundMessageSid).toBe("SMyes");
+    expect(actArgs.messageSid).toBe("SMyes");
+    expect(actArgs.turnToken).toBe("11111111-1111-4111-8111-111111111111");
     expect(getEffectiveCoachingAsk(live, NOW.getTime())).toBe(CANDIDATE);
     expect(refreshUnsentTtoDraftsAfterRelationshipChange).toHaveBeenCalledTimes(1);
     expect(refreshUnsentTtoDraftsAfterRelationshipChange).toHaveBeenCalledWith({
@@ -706,7 +718,7 @@ describe("runSolTemporaryOverlayConfirmForInbound", () => {
     const r = await run("Absolutely");
     expect(r.consequence).toBe("applied");
     expect(r.authorization.temporary_adjustment_apply_authorized).toBe(true);
-    expect(activateAdaptiveOverlayFromProposal).toHaveBeenCalled();
+    expect(activateSmsTemporaryOverlay).toHaveBeenCalled();
   });
 
   it("exact No rejects, clears pending, does not touch overlay or canonical", async () => {
@@ -924,16 +936,16 @@ describe("runSolTemporaryOverlayConfirmForInbound", () => {
 
   it("RPC already_applied still requires reload proof", async () => {
     const week = weekExpiry();
-    activateAdaptiveOverlayFromProposal.mockImplementation(async (args: { proposalText: string }) => {
+    activateSmsTemporaryOverlay.mockImplementation(async (args: { candidateText: string }) => {
       live = {
         ...live,
-        adaptive_ask_text: args.proposalText,
+        adaptive_ask_text: args.candidateText,
         adaptive_ask_active_from: NOW.toISOString(),
         adaptive_ask_expires_at: week.expires_at_utc,
         adaptive_proposal_text: null,
         updated_at: "2026-09-07T12:02:00.000Z",
       };
-      return { ok: false, error: "contract_overlay_activate_already_applied", result: "already_applied" };
+      return { ok: true, result: "already_applied", updatedAt: live.updated_at };
     });
     runSolGoalChangeSemanticInterpreter.mockResolvedValue(
       interpreterOk(semantic({ confirms_existing_pending: true }))
@@ -945,7 +957,7 @@ describe("runSolTemporaryOverlayConfirmForInbound", () => {
   });
 
   it("RPC success with bad reload does not authorize applied ack", async () => {
-    activateAdaptiveOverlayFromProposal.mockImplementation(async () => {
+    activateSmsTemporaryOverlay.mockImplementation(async () => {
       live = {
         ...live,
         adaptive_ask_text: CANDIDATE_1015,
@@ -1054,10 +1066,10 @@ describe("runSolTemporaryOverlayConfirmForInbound", () => {
     );
     const r = await run("Yes", "SMprerpc", {
       now: turn,
-      mutationClock: sequentialClock([preApply, preRpc]),
+      mutationClock: sequentialClock([preApply, preApply, preRpc]),
     });
-    expect(persistContractOverlayProposed).toHaveBeenCalled();
-    expect(activateAdaptiveOverlayFromProposal).not.toHaveBeenCalled();
+    expect(persistContractOverlayProposed).not.toHaveBeenCalled();
+    expect(activateSmsTemporaryOverlay).not.toHaveBeenCalled();
     expect(r.authorization.temporary_adjustment_apply_authorized).not.toBe(true);
     expect(r.consequence).not.toBe("applied");
     expect(r.forensics.reload_fail_reason).toBe("expiry_race_before_rpc");
@@ -1077,9 +1089,9 @@ describe("runSolTemporaryOverlayConfirmForInbound", () => {
     );
     const r = await run("Yes", "SMproof", {
       now: turn,
-      mutationClock: sequentialClock([preApply, preRpc, proof]),
+      mutationClock: sequentialClock([preApply, preApply, preRpc, proof]),
     });
-    expect(activateAdaptiveOverlayFromProposal).toHaveBeenCalled();
+    expect(activateSmsTemporaryOverlay).toHaveBeenCalled();
     expect(r.consequence).toBe("reload_mismatch");
     expect(r.forensics.reload_fail_reason).toBe("reload_overlay_not_active");
     expect(r.authorization.temporary_adjustment_apply_authorized).not.toBe(true);

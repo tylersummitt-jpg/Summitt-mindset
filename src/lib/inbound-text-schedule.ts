@@ -362,6 +362,8 @@ const CONFIRMED_ERRORS = [
   "inbound_receipt_not_persisted",
   "account_deletion",
   "missing_clerk_user_id",
+  "sms_consent",
+  "receipt_missing",
 ];
 
 export function parseTextScheduleDecision(raw: unknown): TextScheduleDecision | null {

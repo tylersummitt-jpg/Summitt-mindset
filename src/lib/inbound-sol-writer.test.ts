@@ -8,6 +8,8 @@ import {
   writeInboundSolBody,
 } from "@/lib/inbound-sol-writer";
 import { parseInboundCoachingBriefV1 } from "@/lib/inbound-sol-coaching-brief";
+import { runInboundSolBriefInterpreter } from "@/lib/inbound-sol-brief-interpreter";
+import { buildTextSchedulePlan, EMPTY_TEXT_SCHEDULE } from "@/lib/inbound-text-schedule";
 import { MORNING_COACHING_BRIEF_VERSION } from "@/lib/morning-tto-coaching-brief-v1";
 import type { InboundRelationshipPacket } from "@/lib/inbound-relationship-packet";
 import type { PatSourceEvidencePacketV1 } from "@/lib/inbound-pat-source-evidence";
@@ -23,6 +25,7 @@ function packet(latest: string): InboundRelationshipPacket {
       daypart: "inbound",
       current_local_time: "11:00",
     },
+    local_calendar: null,
     preferred_name: "Brooke",
     current_goal: { text: "Lift 30 minutes" },
     coached_goals: [],
@@ -51,8 +54,8 @@ function packet(latest: string): InboundRelationshipPacket {
   };
 }
 
-function brief() {
-  return parseInboundCoachingBriefV1({
+function briefRaw(textSchedule?: Record<string, unknown>) {
+  return {
     version: MORNING_COACHING_BRIEF_VERSION,
     confidence: "high",
     human_situation: {
@@ -123,8 +126,13 @@ function brief() {
         occurred_on: null,
         one_sentence_summary: null,
       },
+      ...(textSchedule ? { text_schedule: textSchedule } : {}),
     },
-  })!;
+  };
+}
+
+function brief(textSchedule?: Record<string, unknown>) {
+  return parseInboundCoachingBriefV1(briefRaw(textSchedule))!;
 }
 
 function mockClient(contents: string[]): OpenAI {
@@ -653,5 +661,194 @@ describe("writer prompt contract (semantic fixtures, not live GPT)", () => {
     expect(user).toContain('"active_commitment_id":"goal-read"');
     expect(user).toContain('"objective_outcome":"applied"');
     expect(user).toContain('"objective_goal_id":"goal-read"');
+  });
+
+  it("keeps a committed goal plan separate from a failed schedule and an unconfirmed deletion", () => {
+    const prompt = INBOUND_SOL_WRITER_SYSTEM_PROMPT;
+    expect(prompt).toContain("committed means the whole plan was saved");
+    expect(prompt).toContain("Cadence is not coaching status");
+    expect(prompt).toContain("coaching active means that action is coached now, including when cadence is non_daily");
+    expect(prompt).toContain("A follow-up question after a committed change is optional");
+    expect(prompt).toContain("pending means a deletion is waiting for confirmation");
+    expect(prompt).toContain("verified is the only observation that may be spoken as the current roster");
+    expect(prompt).toContain("failed, stale, and uncertain are not success");
+    const committed = String(
+      buildInboundSolWriterMessages(
+        packet("Move my text to 8 and pause the walk."),
+        brief(),
+        null,
+        {
+          goal_change_confirmation_authorized: false,
+          goal_change_apply_authorized: false,
+          candidate_behavior_statement: null,
+          canonical_behavior_statement: "Walk for 20 minutes",
+          pending_state: null,
+          previous_behavior_statement: null,
+          active_commitment_id: null,
+          previous_commitment_id: null,
+          pending_cleared: false,
+          mutation_result: "applied",
+          execution_observation: "verified",
+          goal_plan: {
+            plan_id: "11111111-1111-4111-8111-111111111111",
+            outcome: "committed",
+            operations: [{ type: "pause", op_id: "p1", outcome: "paused" }],
+          },
+        },
+        null,
+        null,
+        {
+          transport: "confirmed_failure",
+          inquiry: "none",
+          receipt: null,
+          current: null,
+          confirmed_schedule: null,
+          current_schedule: null,
+          confirmed_error: "stale",
+        }
+      )[1]?.content ?? ""
+    );
+    expect(committed).toContain('"outcome":"committed"');
+    expect(committed).toContain('"type":"pause"');
+    expect(committed).not.toContain('"type":"delete"');
+    expect(committed).toContain('"transport":"confirmed_failure"');
+    expect(committed).toContain('"confirmed_error":"stale"');
+    const pending = String(
+      buildInboundSolWriterMessages(
+        packet("Delete the reading goal."),
+        brief(),
+        null,
+        {
+          goal_change_confirmation_authorized: true,
+          goal_change_apply_authorized: false,
+          candidate_behavior_statement: null,
+          canonical_behavior_statement: "Read for 20 minutes",
+          pending_state: "awaiting_confirmation",
+          pending_operation: "delete",
+          previous_behavior_statement: null,
+          active_commitment_id: null,
+          previous_commitment_id: null,
+          pending_cleared: false,
+          mutation_result: "pending",
+          goal_plan: { plan_id: "22222222-2222-4222-8222-222222222222", outcome: "pending" },
+        }
+      )[1]?.content ?? ""
+    );
+    expect(pending).toContain('"outcome":"pending"');
+    expect(pending).toContain('"pending_operation":"delete"');
+    expect(pending).not.toContain('"outcome":"committed"');
+  });
+});
+
+describe("stated schedule missing a minute", () => {
+  const malformed = {
+    ...EMPTY_TEXT_SCHEDULE,
+    schedule: "enabled_time",
+    time_authority: "stated",
+    days: [],
+  };
+  const corrected = {
+    ...malformed,
+    days: [
+      { weekday: "monday", local_minute: 390 },
+      { weekday: "tuesday", local_minute: 390 },
+      { weekday: "wednesday", local_minute: 390 },
+      { weekday: "thursday", local_minute: 390 },
+      { weekday: "friday", local_minute: 390 },
+      { weekday: "saturday", local_minute: 390 },
+      { weekday: "sunday", local_minute: 390 },
+    ],
+  };
+
+  it("retries once and accepts the repaired minute", async () => {
+    const client = mockClient([
+      JSON.stringify(briefRaw(malformed)),
+      JSON.stringify(briefRaw(corrected)),
+    ]);
+    const result = await runInboundSolBriefInterpreter({ packet: packet("Text me at 6:30."), client });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.capture.retry_occurred).toBe(true);
+    expect(result.brief.inbound.text_schedule?.days[0]?.local_minute).toBe(390);
+    const plan = buildTextSchedulePlan({
+      decision: result.brief.inbound.text_schedule!,
+      now: {
+        readable: true,
+        explicit: true,
+        timezone: "America/New_York",
+        timezone_known: true,
+        timezone_source: "schedule",
+        days: ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"].map((weekday) => ({
+          weekday: weekday as "monday",
+          local_minute: 420,
+        })),
+        paused: "no",
+        pause_until: null,
+        legacy_cadence: null,
+        weekend_restriction: null,
+        seen: {
+          weekly_schedule: { monday: 420, tuesday: 420, wednesday: 420, thursday: 420, friday: 420, saturday: 420, sunday: 420 },
+          schedule_timezone: "America/New_York",
+          pause_until: null,
+          pause_indefinite: false,
+          cadence_override: null,
+          weekend_send_policy: null,
+        },
+        local_date: "2026-12-10",
+        zone_local_dates: { "America/New_York": "2026-12-10" },
+      },
+      messageSid: "SMrepair",
+      turnToken: "11111111-1111-4111-8111-111111111111",
+      expectedRevision: 1,
+      anchoredAt: "2026-12-10T19:00:00.000Z",
+    });
+    expect(plan.commit).toBeTruthy();
+  });
+
+  it("does not invent a minute when the repair stays incomplete", async () => {
+    const client = mockClient([
+      JSON.stringify(briefRaw(malformed)),
+      JSON.stringify(briefRaw(malformed)),
+    ]);
+    const result = await runInboundSolBriefInterpreter({ packet: packet("Text me at 6:30."), client });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.capture.retry_occurred).toBe(true);
+    expect(result.brief.inbound.text_schedule?.days).toEqual([]);
+    const plan = buildTextSchedulePlan({
+      decision: result.brief.inbound.text_schedule!,
+      now: {
+        readable: true,
+        explicit: true,
+        timezone: "America/New_York",
+        timezone_known: true,
+        timezone_source: "schedule",
+        days: ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"].map((weekday) => ({
+          weekday: weekday as "monday",
+          local_minute: 420,
+        })),
+        paused: "no",
+        pause_until: null,
+        legacy_cadence: null,
+        weekend_restriction: null,
+        seen: {
+          weekly_schedule: { monday: 420, tuesday: 420, wednesday: 420, thursday: 420, friday: 420, saturday: 420, sunday: 420 },
+          schedule_timezone: "America/New_York",
+          pause_until: null,
+          pause_indefinite: false,
+          cadence_override: null,
+          weekend_send_policy: null,
+        },
+        local_date: "2026-12-10",
+        zone_local_dates: { "America/New_York": "2026-12-10" },
+      },
+      messageSid: "SMrepair2",
+      turnToken: "11111111-1111-4111-8111-111111111111",
+      expectedRevision: 1,
+      anchoredAt: "2026-12-10T19:00:00.000Z",
+    });
+    expect(plan.commit?.replacement_schedule).toBeNull();
+    expect(plan.commit?.day_patch).toBeNull();
+    expect(plan.commit?.schedule_mode).toBe("clarify");
   });
 });

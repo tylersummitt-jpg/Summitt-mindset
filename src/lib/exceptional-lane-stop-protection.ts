@@ -33,8 +33,12 @@ export function selectExceptionalStopLane(args: {
   relationshipExitSuppressesOrdinaryCoaching: boolean;
   pendingCompletionSelected: boolean;
 }): ExceptionalStopLane | null {
-  if (args.identityEditLaneActive) return "identity_edit";
-  if (args.relationshipExitSuppressesOrdinaryCoaching) return "relationship_exit";
+  // Frustration, identity discouragement, and billing-shaped phrases are not
+  // conclusive. The ordinary relationship turn already judges a real text stop
+  // before it commits a goal, a win, or a schedule. Running this brief as well
+  // would be a second interpreter on the same turn.
+  void args.identityEditLaneActive;
+  void args.relationshipExitSuppressesOrdinaryCoaching;
   if (args.pendingCompletionSelected) return "pending_completion";
   return null;
 }

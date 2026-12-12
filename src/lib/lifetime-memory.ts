@@ -1410,6 +1410,8 @@ export type LifetimeBoundaryGate = {
   withhold: boolean;
   /** A recognized boundary is not durably stored yet. Optional lifetime retrieval stays off. */
   pending: boolean;
+  /** The unstored request is a member-wide historical withhold, not one subject. */
+  pendingWithhold: boolean;
   /** Recent decisions could not be read, so optional lifetime retrieval stays off. */
   recentUnreadable: boolean;
   epoch: number;
@@ -1434,6 +1436,7 @@ export async function readLifetimeBoundaryGate(
     missing: stored.missing,
     withhold: stored.withhold,
     pending: false,
+    pendingWithhold: false,
     recentUnreadable: false,
     epoch: stored.epoch,
     lastRequestId: stored.lastRequestId,
@@ -1490,9 +1493,17 @@ export async function readLifetimeBoundaryGate(
     gate.lastRequestId = again.lastRequestId;
     gate.updatedAt = again.updatedAt;
     gate.pending = again.lastRequestId !== requestJob.sid;
+    gate.pendingWithhold =
+      gate.pending &&
+      (again.withhold ||
+        requestJob.request.withhold_historical_retrieval ||
+        requestJob.request.lift_withhold === true);
     return gate;
   }
   gate.pending = persisted !== "account_deletion_blocked";
+  gate.pendingWithhold =
+    gate.pending &&
+    (requestJob.request.withhold_historical_retrieval || requestJob.request.lift_withhold === true);
   return gate;
 }
 

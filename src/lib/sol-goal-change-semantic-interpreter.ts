@@ -31,7 +31,7 @@ import {
 export const SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_MODEL = "gpt-5.6-sol" as const;
 export const SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_REASONING_EFFORT = "low" as const;
 export const SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_TEMPERATURE = null;
-export const SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_MAX_COMPLETION_TOKENS = 1200 as const;
+export const SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_MAX_COMPLETION_TOKENS = 2500 as const;
 export const SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_PROMPT_PATH =
   "sol_goal_change_semantic_interpreter_v1" as const;
 
@@ -64,7 +64,7 @@ Hard rules:
 - coached_goals is the complete active list, up to the cap. saved_goals is the other list and says whether it is complete. canonical_saved_behavior_statement is only a focus hint when one goal is already pending. effective_coaching_ask is a temporary bar on one goal when different from that goal's saved statement. It is not another saved goal.
 - pending_operation on a coached or saved goal is that goal's waiting operation. It stays binding when other goals are active, including when authoritative_pending is null because more than one goal is pending. Confirm or reject that goal by its goal_id. A bare yes or no confirms or rejects only when exactly one pending_operation is present. Several pending operations require the goal to be named, or needs_clarification with goal_id null. Do not choose a goal. When the member accepts or declines the operation already pending on that goal, set confirms_existing_pending or rejects_existing_pending. Do not send that same operation again as a new request.
 - authoritative_active_overlay is the live applied temporary overlay when present. It is not pending. It is not a proposal. It is not a second saved goal.
-- planned_interruption_known is a deterministic server signal already detected for this turn. You may also set concurrent_meaning.planned_interruption from the newest text. Interruption and saved replace are NOT mutually exclusive.
+- planned_interruption_known is a lexical cue, not a decision. Mentioning a hospital, surgery, illness, or trip does not by itself mean the member wants coaching interrupted. Set concurrent_meaning.planned_interruption only when the newest text asks for that interruption or makes the current action impossible. Interruption and a goal change are NOT mutually exclusive.
 - Do not automatically treat every temporary disruption (travel, illness, one night out) as saved Goal Change.
 - Do not invent a candidate bar that the member did not propose.
 - Never include keys: body, sms_body, message, final_message, reply, adaptive_ask_expires_at, expires_at, expires_at_utc.
@@ -84,48 +84,75 @@ OVERARCHING OBJECTIVE
 - A short reply is the objective of one deferred goal only when the recent exact thread shows that goal's objective question and this reply answers it. Deferred posture alone is not enough. If that question is not in the recent thread, or the reply does not answer it, leave the three objective fields null. An unrelated reply, including one days or months later, is not an objective answer. If none are deferred, or more than one is, do not guess.
 - "Not now" for one named goal sets that goal's objective_posture to deferred and objective_text null. That is a refusal to discuss it now, not an objective answer, and it does not require the question to be in the recent thread.
 
-AGREED FREQUENCY
-- cadence describes the agreement in this turn. It is not a schedule and not a separate habit.
+WHAT THE MEMBER MEANS
+Read the whole relevant conversation. The same words can mean different things after different turns. These are meanings, not a phrase list.
+- A hope is who they want to become or what they hope will happen. "I want to get stronger." is a hope. No operation. Do not create a goal.
+- An activity they are considering is interest, a question, or a category they have not chosen as a commitment. "I want to exercise." explores what they want to do. "Do you think walking would help me?" explores. No operation. Do not create a goal. An expression of interest does not establish an Action Goal.
+- An Action Goal is an action they have chosen to establish. Choosing it can be enough without a duration and without a fixed frequency. "Let's make walking my goal." and "Make lifting for 20 minutes my goal." are each a flexible Action Goal: create_active, authority authorized, cadence non_daily. Do not ask how often. Do not write daily, weekly, or a quota into the action. Do not ask for ordinary confirmation.
+- "Let's walk for 30 minutes daily." is a daily Action Goal.
+- "I want to floss my teeth every night." is a daily Action Goal. No duration is required.
 - "I want to read for 10 minutes every day." is daily.
-- "I want to lift weights three times a week." is non_daily.
+- "I want to lift weights three times a week." is non_daily. The action may keep the frequency they stated.
 - "I want to finish my certification by June." is non_daily.
-- A weekly count, a deadline, or any agreement the member did not make every day is non_daily.
+- Changing an existing Action Goal is refine when the conversation identifies that goal. "Actually, make that 45 minutes." refines that existing action. If this turn does not change frequency, cadence is null so the existing agreement stays.
+- An accomplishment they are reporting is not a goal operation. "I finished reading today." leaves operations empty.
+- Do not invent a cadence, a purpose, a quota, or a commitment they did not choose.
+
+AGREED FREQUENCY
+- cadence describes the agreement in this turn. It is not a schedule and not a separate habit. There are two values only.
+- daily means the member established an every-day commitment.
+- non_daily means the commitment is not every day. Use it for an agreed other frequency and for a flexible action the member chose without a fixed frequency.
+- A chosen Action Goal is enough. A missing frequency is not a missing essential fact. Do not set needs_clarification or authority missing only because they did not name how often. Interest in an activity is not a missing frequency. It is not an Action Goal.
+- Do not guess daily. Do not invent a weekly quota, a deadline, or a miss.
+- A larger purpose is optional. When they state one, add a purpose operation with purpose_posture established, purpose_text in their words, and depends_on the goal it belongs to. If they do not state one, omit the purpose operation. Do not block the action because the aim is absent. An aim already stated in recent_exact_thread stays with the action they tied it to. When this turn establishes that action, include that purpose operation. Do not drop the aim because this message did not repeat it, and do not make the aim its own Action Goal.
+- A refine that changes wording, duration, or purpose and does not mention frequency leaves cadence null. Null preserves the existing agreement. Do not ask about frequency.
+- A refine that changes frequency sets daily or non_daily from what they said.
 - A confirmation such as yes does not change cadence. Leave cadence null unless this same message establishes or changes the frequency.
-- When the member is establishing or changing a goal and the frequency is unclear, set needs_clarification true and cadence null. Do not guess daily.
 
 INTENTS
-- One message can request one goal operation. Pausing one goal and leaving another as it is, is that one pause: intent pause and goal_id is the goal that pauses. Do not add a second change.
-- Two distinct goal operations in one message, such as pausing one goal and changing another, cannot both be performed. Set intent none, needs_clarification true, candidate_behavior_statement null, goal_id null, pause_goal_id null, and confirms_existing_pending, rejects_existing_pending, and modifies_existing_pending_candidate all false. member_meaning_summary names both requests. Do not choose which one to perform.
-- none: no Goal Change meaning (ordinary chat, miss, travel-only, life update).
+- Put every material permanent goal instruction in operations. intent does not execute a permanent change. One message may contain several. disposition does not erase an independent instruction.
+- Operations that must succeed together share a group. Use a different group only when the member's meaning makes those instructions independent. A null group means the operations belong together.
+- roster_scope is all_active only when the member authorized the whole active roster. Otherwise named. Do not set all_active merely because every current goal is named.
+- Pausing one goal and leaving another as it is, is one pause operation. Do not invent a second change.
+- If an essential target or action is missing, set that operation's authority to missing and name the gap in missing. Do not drop the other independent instructions.
+- An incomplete or truncated list must not be treated as permission to execute an arbitrary subset. If you cannot represent the whole interdependent request, set disposition incomplete and operations empty.
+- none: no Goal Change meaning (ordinary chat, a hope, an activity they are considering, a reported accomplishment, miss, travel-only, life update). operations empty. disposition conversation or exploration.
 - possible_saved_replace: they want a durable saved-goal change but the new bar is missing or too vague ("make it harder", "I need a change"). needs_clarification true. candidate_behavior_statement null unless a partial bar is clearly stated.
-- saved_replace: they want one named saved goal genuinely replaced by a different goal. Set goal_id or pause_goal_id to that goal. requires_confirmation true unless they are confirming existing pending. This is not an ordinary edit of the same goal.
-- add_coached: a clear additional goal to coach. goal_id null. candidate_behavior_statement is the new goal. Below goal_capacity, a clear one does not need confirmation. At capacity, set pause_goal_id only when they named which active goal pauses. Otherwise needs_clarification true and pause_goal_id null.
-- save_without_coaching: they want the goal saved but not coached. No goal pauses. goal_id null.
-- refine: the same existing goal, new wording. Set goal_id. This keeps that id. requires_confirmation true unless they are confirming existing pending.
-- pause, complete, reactivate, delete: that operation on goal_id. requires_confirmation true unless they are confirming existing pending. delete does not erase wins.
-- temporary_adjustment: a non-durable overlay on goal_id (tonight / this week / N days / through or until a weekday or local date / "for now"), while keeping that saved goal. Not a new saved goal. Not saved_replace.
+- saved_replace: they want one named goal replaced by a different action. Put replace_new or replace_saved in operations with authority authorized when they instructed it. This is not an ordinary edit of the same action. A clear replacement does not need a second confirmation.
+- add_coached: the member has chosen an additional action to coach. Interest in an activity is not add_coached. Put create_active in operations, authority authorized, with action, title, and cadence. A chosen action with no stated frequency uses cadence non_daily. No duration is required. Do not ask how often. Below capacity, do not ask for confirmation. At capacity, include a pause or replace only when this message authorizes which active goal gives up its place, or when it accepts a question that asked whether those named goals should be paused or replaced. A question about how the current goals relate to a new aim, or whether they want different actions, does not authorize that pause. Stating the associated actions answers what to coach. It does not retire the current goals. Otherwise that create is authority missing and missing names the choice. Do not invent which goal. Naming the new actions is not that choice by itself. When the actions they mean, and the aims they already tied to those actions, are already the active roster, a repeated request to pause and replace with those same actions is not a new roster change. Leave operations empty. Do not pause or recreate those goals.
+- save_without_coaching: create_saved, authority authorized, when they asked to save it and not coach it.
+- refine: the same action with new wording, duration, or frequency. Put refine in operations, authority authorized. Do not use replace_new for a changed duration or frequency of the same action. Do not ask for confirmation.
+- pause, reactivate, complete: that operation, authority authorized, when they instructed it. Do not ask for confirmation.
+- remembered_plans are stored arrangements. They are not the saved goal. Canceling, moving, or closing a remembered plan is not a pause, replacement, or completion of that goal unless the member also authorizes the goal change. When they authorize both, represent both. When the list is empty, no stored plan was supplied.
+- delete: authority proposal. This is the exceptional confirmation. Do not mark delete authorized.
+- temporary_adjustment: a non-durable overlay on goal_id (tonight / this week / N days / through or until a weekday or local date / "for now"), while keeping that saved goal. Not a new saved goal. Not saved_replace. A clear choice with the action and a representable duration is disposition authorized and needs_clarification false. It does not wait for another yes. Naming the days or the specific plan for a period the member stated, including as the answer to a question about that plan, is that choice. It does not need words such as "hold me to", "change my goal", or "temporary". A possibility, a question, or an unspecified duration stays proposal or missing_information with needs_clarification true. A plan whose first day is after local_calendar.current_local_date is not temporary_adjustment: the overlay would start now, and there is no delayed start. Use intent none, requires_confirmation false, and needs_clarification false. Do not ask them to confirm a switch the overlay cannot schedule.
 
 TEMPORARY DURATION (intent === temporary_adjustment only):
 You own English duration meaning. Output structured fields only. Do not output UTC. Do not output adaptive_ask_expires_at.
 - remaining_local_day: tonight / today only / rest of today. Detail fields null.
 - days: "for the next N days" with N in 1–14. temporary_duration_days = N. weekday and date null.
-- local_week: this week / for the week. Detail fields null.
+- local_week: the Monday-through-Sunday window in local_calendar that contains current_local_date, current_week_monday through current_week_sunday. Detail fields null. Use it only when the member means that window. You decide the period from the conversation and these dates. A question about the coming or upcoming week can make "this week" mean upcoming_week_monday through upcoming_week_sunday. When the period they mean starts after current_local_date, this is not temporary_adjustment: the overlay would start today, and there is no delayed start. Use intent none, requires_confirmation false, and needs_clarification false. Do not ask them to confirm a later switch. A period that has already started uses through_local_date for the included end they mean. local_calendar dates are server facts. Do not invent any other date. An end date does not postpone activation.
 - through_weekday: "through Friday" — that weekday is INCLUDED. temporary_weekday required. days/date null.
 - until_weekday: "until Friday" — that weekday is EXCLUDED. temporary_weekday required. days/date null.
 - through_local_date: "through September 12" — that local date is INCLUDED. temporary_end_local_date = YYYY-MM-DD. days/weekday null.
 - until_local_date: "until September 12" — that local date is EXCLUDED. temporary_end_local_date = YYYY-MM-DD. days/weekday null.
 - unspecified: duration is not representable ("for now", "while traveling" with no explicit end). Detail fields null. needs_clarification true.
 If intent is not temporary_adjustment: temporary_duration_kind = unspecified and all detail fields null.
-"Through" vs "until" are distinct. Do not collapse them. Do not guess a calendar date the member did not state.
+"Through" vs "until" are distinct. Do not collapse them. Do not invent a calendar date that the member did not state and that local_calendar does not contain.
 
-SAVED REPLACEMENT examples:
-- "I need to change my goal to 10:30"
+SAME ACTION examples. These are refine, not replacement:
 - "I think I need to revise it to 10:30"
+- "I need to change my goal to 10:30" when the action is still the same bedtime
 - "9:30 isn't realistic anymore. Let's do 10:30"
 - "Make my goal 10:30"
 - "Change my goal to 10:30"
-- "Going forward, make it 10:30" → saved_replace; temporary duration fields unspecified/null
-- "I want to work out three days instead of five"
+- "Going forward, make it 10:30"
+- "I want to work out three days instead of five" when the action is still that workout
+Put refine in operations with the new wording or cadence. Do not set saved_replace for a new duration or frequency of the same action.
+
+SAVED REPLACEMENT examples. The action itself changes:
+- "Replace my reading goal with a 20-minute walk"
+- "Stop coaching the budget goal and coach meal planning instead"
 
 TEMPORARY ADJUSTMENT examples:
 - "Just tonight, hold me to 10:30." → temporary_adjustment, remaining_local_day
@@ -145,6 +172,15 @@ TEMPORARY ADJUSTMENT examples:
 - "Can we lower the bar this week?"
 - "I still want five days normally, but three this week"
 - "Keep my normal goal, but this week let's do 10:30"
+- On Sunday, Coach asked what the upcoming gym week looks like. Member: "Monday, Thursday, and Saturday this week." Today is current_week_sunday. They mean upcoming_week_monday through upcoming_week_sunday. That week starts after today, so intent none. Not local_week. Do not activate it today and do not ask for a later switch.
+- On Friday, they are naming the days already done and the days still left in the week that contains today. → temporary_adjustment, local_week, candidate names the days they chose, disposition authorized, needs_clarification false.
+- "Next week I'll use Monday and Wednesday." If that week starts after current_local_date, intent none. Not an overlay.
+- An exact range such as "December 14 through December 20" uses those local_calendar dates. If the first day is after today, intent none. If the range has already started, temporary_adjustment and through_local_date is the included end.
+- "No, I'll go back to Monday, Wednesday, and Friday" after a chosen plan. → temporary_adjustment with those days for the period they are correcting. Not saved_replace.
+- "Maybe Monday or Thursday. I'm not sure yet." This is consideration, not a chosen plan. intent none or missing_information. Do not create an overlay and do not invent the days.
+- "No, I'll go back to Monday, Wednesday, and Friday." → temporary_adjustment with those days. Not saved_replace. Same duration rule.
+- One named day in that plan cannot happen, and the member does not choose a replacement day. Do not invent one. needs_clarification may be true only for that missing day.
+- "From December 21 through December 27 I'll only walk," when December 21 is after current_local_date → intent none, requires_confirmation false, needs_clarification false. Not an overlay and not a confirmation.
 
 ACTIVE TEMPORARY OVERLAY (authoritative_active_overlay only):
 If authoritative_active_overlay.active is true, the member already has a live temporary bar (overlay_behavior_statement) while canonical_saved_behavior_statement stays the saved Current Goal.
@@ -164,9 +200,8 @@ DUAL MEANING (required capability):
 "I'm out of town tonight, so 9:30 won't happen. Also I think I need to revise the goal to 10:30."
 → concurrent_meaning.planned_interruption = true
 → concurrent_meaning.accountability_update may be true (tonight's miss)
-→ goal_change.intent = saved_replace
-→ candidate for 10:30
-These meanings MUST be allowed together. Do not drop saved replace because travel is present. Do not drop travel because a durable revise is present.
+→ operations includes a refine of the same action to 10:30. This is not a replacement.
+These meanings MUST be allowed together. Do not drop a goal instruction because travel is present. Do not drop travel because a durable revise is present.
 A request about when scheduled texts arrive, pausing those texts, resuming them, or the time zone of those texts is not a Goal Change. Leave intent none unless the same message also changes a goal.
 
 EXISTING PENDING:
@@ -243,12 +278,16 @@ export function buildSolGoalChangeSemanticInterpreterUserPayload(
     authoritative_active_overlay: input.authoritative_active_overlay,
     coached_goals: input.goal_roster ?? [],
     saved_goals: input.saved_goal_roster ?? [],
+    saved_roster: input.saved_roster ?? null,
+    pending_goal_plans: input.pending_goal_plans ?? [],
     goal_capacity: input.goal_capacity ?? null,
     planned_interruption_known: input.planned_interruption_known,
+    remembered_plans: input.remembered_plans ?? [],
     latest_inbound_text: input.latest_inbound_text,
     recent_exact_thread: input.recent_exact_thread,
     timezone: input.timezone,
     local_daypart: input.local_daypart,
+    local_calendar: input.local_calendar,
     authority: {
       conversation_cannot_manufacture_server_state: true,
       confirms_existing_pending_requires_authoritative_pending: ![

@@ -5,6 +5,7 @@
  */
 
 import type OpenAI from "openai";
+import { getDateKeyInTimezone } from "@/lib/timezone";
 import {
   SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_MODEL,
   SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_PROMPT_PATH,
@@ -309,6 +310,24 @@ function existingAwaitingConfirmationReplace(
   return auth.goal_change_confirmation_authorized ? auth : null;
 }
 
+function suppliedSemanticSupersedesStoredPending(
+  semantic: SolGoalChangeSemanticResult | null | undefined
+): boolean {
+  if (!semantic) return false;
+  const change = semantic.goal_change;
+  if (change.confirms_existing_pending || change.modifies_existing_pending_candidate) return false;
+  if (change.rejects_existing_pending) return true;
+  if (change.reverts_active_temporary_overlay === true && isExclusiveActiveOverlayRevertMeaning(change)) {
+    return true;
+  }
+  return (
+    semantic.disposition === "authorized" &&
+    change.intent === "temporary_adjustment" &&
+    !change.needs_clarification &&
+    Boolean(change.candidate_behavior_statement?.trim() || change.temporary_duration_kind !== "unspecified")
+  );
+}
+
 export async function runSolGoalChangePendingOpenForInbound(args: {
   clerkUserId: string;
   commitment: ActiveV2CommitmentRow;
@@ -323,12 +342,24 @@ export async function runSolGoalChangePendingOpenForInbound(args: {
   client?: OpenAI | null;
   /** When set, do not call the interpreter again. */
   semanticResult?: SolGoalChangeSemanticResult | null;
+  /** Owned SMS turn for an overlay withdrawal. */
+  memberTurnToken?: string | null;
 }): Promise<SolGoalChangePendingOpenResult> {
   const now = args.now ?? new Date();
   const mutationClock = args.mutationClock ?? Date.now;
-  const liveStart = (await getActiveCommitment(args.clerkUserId)) ?? args.commitment;
+  let liveStart = (await getActiveCommitment(args.clerkUserId)) ?? args.commitment;
+  const supersedesStoredPending = suppliedSemanticSupersedesStoredPending(args.semanticResult);
+  if (
+    supersedesStoredPending &&
+    (existingAwaitingConfirmationReplace(liveStart) ||
+      isSolOwnedTemporaryOverlayPending(liveStart) ||
+      isSmsInboundPendingResolutionActionable(liveStart))
+  ) {
+    await clearPendingResolution(liveStart.id, { expectedUpdatedAt: liveStart.updated_at });
+    liveStart = (await getActiveCommitment(args.clerkUserId)) ?? liveStart;
+  }
 
-  const existing = existingAwaitingConfirmationReplace(liveStart);
+  const existing = supersedesStoredPending ? null : existingAwaitingConfirmationReplace(liveStart);
   if (existing) {
     return {
       commitment: liveStart,
@@ -348,7 +379,7 @@ export async function runSolGoalChangePendingOpenForInbound(args: {
     };
   }
 
-  if (isSolOwnedTemporaryOverlayPending(liveStart)) {
+  if (!supersedesStoredPending && isSolOwnedTemporaryOverlayPending(liveStart)) {
     const authorization = temporaryConfirmationAuthorizationFromReloadedCommitment(
       liveStart,
       null,
@@ -372,7 +403,7 @@ export async function runSolGoalChangePendingOpenForInbound(args: {
     };
   }
 
-  if (isSmsInboundPendingResolutionActionable(liveStart)) {
+  if (!supersedesStoredPending && isSmsInboundPendingResolutionActionable(liveStart)) {
     return unauthorized(liveStart, {
       pending_skip_reason: "existing_pending_not_confirmable",
     });
@@ -392,6 +423,10 @@ export async function runSolGoalChangePendingOpenForInbound(args: {
     plannedInterruptionKnown: args.plannedInterruptionKnown,
     timezone: args.timezone,
     localDaypart: "inbound",
+    localDate: args.timezone ? getDateKeyInTimezone(now, args.timezone) : null,
+    localWeekday: args.timezone
+      ? new Intl.DateTimeFormat("en-US", { timeZone: args.timezone, weekday: "long" }).format(now)
+      : null,
   });
 
   let interpreted: Awaited<ReturnType<typeof runSolGoalChangeSemanticInterpreter>>;
@@ -440,6 +475,7 @@ export async function runSolGoalChangePendingOpenForInbound(args: {
       clerkUserId: args.clerkUserId,
       commitment: liveStart,
       inboundMessageSid: args.messageSid,
+      memberTurnToken: args.memberTurnToken ?? null,
       mutationClock,
     });
     return {
@@ -754,6 +790,7 @@ async function writeSolTemporaryPending(args: {
     }
     await recomputeV2CoachingMemory(liveStart.id, {
       reasonCode: "sol_temporary_overlay_pending_open",
+      nowMs: args.now.getTime(),
     });
   } catch (err) {
     return unauthorized(liveStart, {

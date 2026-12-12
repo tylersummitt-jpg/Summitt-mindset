@@ -20,15 +20,18 @@
 import type OpenAI from "openai";
 import type { ActiveV2CommitmentRow } from "@/lib/v2-commitment";
 import { loadCommitmentById } from "@/lib/v2-commitment";
+import { supabaseServer } from "@/lib/supabase-server";
 import { readActiveGoals } from "@/lib/v2-goal-operations";
 import {
-  activateAdaptiveOverlayFromProposal,
+  activateSmsTemporaryOverlay,
   clearStaleAdaptiveContractColumns,
+  replaceSmsTemporaryOverlay,
   getEffectiveCoachingAsk,
   isV2AdaptiveOverlayActive,
   persistContractOverlayProposed,
 } from "@/lib/v2-adaptive-contract";
 import { recomputeV2CoachingMemory } from "@/lib/v2-coaching-memory";
+import { persistTemporaryAuthority } from "@/lib/inbound-sol-accepted-decision";
 import {
   clearPendingResolution,
   getPendingResolutionOrNull,
@@ -47,7 +50,6 @@ import {
 } from "@/lib/sol-goal-change-semantic";
 import {
   liveOverlayMatchesReplacementSnapshot,
-  replaceActiveTemporaryOverlay,
 } from "@/lib/sol-goal-change-temporary-replace";
 import { runSolGoalChangeSemanticInterpreter } from "@/lib/sol-goal-change-semantic-interpreter";
 import { confirmationAuthorizationFromReloadedCommitment } from "@/lib/sol-goal-change-pending-open";
@@ -60,6 +62,7 @@ import {
   type SolGoalChangeConfirmationAuthorization,
 } from "@/lib/sol-goal-change-confirmation-guard";
 import { refreshUnsentTtoDraftsAfterRelationshipChange } from "@/lib/sol-goal-change-tto-draft-refresh";
+import { buildAuthoritativeActiveOverlaySnapshot } from "@/lib/sol-goal-change-temporary-revert";
 import {
   applySolTemporaryHallwayMerge,
   canPromoteSolTemporaryConfirmation,
@@ -70,6 +73,7 @@ import {
   isSolOwnedTemporaryOverlayPending,
   isTemporaryExpiryStillConfirmable,
   normalizeSemanticTemporaryCandidate,
+  resolveActiveOverlayReplacementFill,
   resolveSolTemporaryHallwayFrozenDuration,
   runSolTemporaryOverlayHoldingForInbound,
   semanticSuppliesTemporaryDuration,
@@ -357,6 +361,470 @@ export function proveTemporaryOverlayApply(args: {
   return { ok: true };
 }
 
+const TEMPORARY_APPLY_BLOCKED_DISPOSITIONS = new Set([
+  "conversation",
+  "exploration",
+  "missing_information",
+  "proposal",
+  "confirmation",
+  "incomplete",
+  "withdrawal",
+]);
+
+/**
+ * A complete temporary adjustment survives a plan posture that does not
+ * withhold it. authorized is a clear choice. correction is that choice while
+ * the plan posture records a correction. confirmation, proposal, withdrawal,
+ * clarification, and rejection do not execute a new temporary change.
+ */
+function temporaryPostureKeepsAdjustment(
+  semantic: { disposition?: string | null; goal_change?: { requires_confirmation?: boolean; rejects_existing_pending?: boolean } }
+): boolean {
+  const change = semantic.goal_change;
+  if (!change || change.requires_confirmation || change.rejects_existing_pending) return false;
+  return semantic.disposition === "authorized" || semantic.disposition === "correction";
+}
+
+/**
+ * A clear temporary choice is ordinary and reversible.
+ * OpenAI's structured interpretation supplies the choice.
+ * Proposal, exploration, and missing duration stay on the existing pending path.
+ */
+/** Authorized temporary choice. A live overlay may supply an omitted target or duration. */
+export function authorizedTemporaryChoice(
+  semantic: SolGoalChangeSemanticResult | null | undefined
+): boolean {
+  const change = semantic?.goal_change;
+  if (!semantic || !change) return false;
+  if (change.intent !== "temporary_adjustment") return false;
+  if (change.confirms_existing_pending || change.rejects_existing_pending || change.modifies_existing_pending_candidate) {
+    return false;
+  }
+  if (change.reverts_active_temporary_overlay) return false;
+  return temporaryPostureKeepsAdjustment(semantic);
+}
+
+export function temporaryAdjustmentReadyToApply(
+  semantic: SolGoalChangeSemanticResult | null | undefined
+): boolean {
+  const change = semantic?.goal_change;
+  if (!semantic || !change) return false;
+  if (change.intent !== "temporary_adjustment") return false;
+  if (change.needs_clarification) return false;
+  if (change.confirms_existing_pending || change.rejects_existing_pending || change.modifies_existing_pending_candidate) {
+    return false;
+  }
+  if (change.reverts_active_temporary_overlay) return false;
+  if (!change.goal_id?.trim() || !change.candidate_behavior_statement?.trim()) return false;
+  if (change.temporary_duration_kind === "unspecified") return false;
+  if (semantic.disposition && TEMPORARY_APPLY_BLOCKED_DISPOSITIONS.has(semantic.disposition)) return false;
+  return temporaryPostureKeepsAdjustment(semantic);
+}
+
+export async function applyClearSolTemporaryOverlayForInbound(args: {
+  clerkUserId: string;
+  commitment: ActiveV2CommitmentRow;
+  inboundRaw: string;
+  messageSid: string;
+  memberTurnToken?: string | null;
+  timezone?: string | null;
+  now?: Date;
+  semantic: SolGoalChangeSemanticResult;
+}): Promise<{
+  applied: boolean;
+  replayed: boolean;
+  authorization: SolGoalChangeConfirmationAuthorization;
+  commitment: ActiveV2CommitmentRow;
+  reason: string | null;
+}> {
+  const now = args.now ?? new Date();
+  const nowMs = now.getTime();
+  const canonical = (args.commitment.behavior_statement ?? "").trim();
+  const notApplied = (commitment: ActiveV2CommitmentRow, reason: string) => ({
+    applied: false,
+    replayed: false,
+    authorization: {
+      ...SOL_GOAL_CHANGE_CONFIRMATION_UNAUTHORIZED,
+      canonical_behavior_statement: canonical,
+      active_commitment_id: commitment.id,
+      mutation_result: "unknown" as const,
+    },
+    commitment,
+    reason,
+  });
+  if (!authorizedTemporaryChoice(args.semantic)) {
+    return notApplied(args.commitment, "not_ready");
+  }
+  let current = await reloadRequired(args.clerkUserId, args.commitment.id);
+  if (!current) return notApplied(args.commitment, "goal_read_failed");
+  if (current.status !== "active") return notApplied(current, "goal_not_active");
+  const remembered = await rememberedTemporaryReplacement({
+    commitmentId: current.id,
+    messageSid: args.messageSid,
+  });
+  const priorInstruction = remembered?.candidate ?? await priorTemporaryCandidate({
+    commitmentId: current.id,
+    messageSid: args.messageSid,
+  });
+  const overlay = buildAuthoritativeActiveOverlaySnapshot(current, nowMs, args.timezone);
+  if (
+    priorInstruction &&
+    overlay?.active &&
+    normalizeBarKey(overlay.overlay_behavior_statement ?? "") !== normalizeBarKey(priorInstruction) &&
+    normalizeBarKey(overlay.overlay_behavior_statement ?? "") !== normalizeBarKey(remembered?.replaced ?? "")
+  ) {
+    return notApplied(current, "active_overlay");
+  }
+  if (remembered && overlay?.active && normalizeBarKey(overlay.overlay_behavior_statement ?? "") === normalizeBarKey(remembered.candidate)) {
+    const same = matchingActiveOverlay(
+      current,
+      remembered.candidate,
+      remembered.expiresAt,
+      nowMs,
+      remembered.lastIncluded
+    );
+    if (same) return same;
+  }
+  if (
+    remembered &&
+    overlay?.active &&
+    normalizeBarKey(overlay.overlay_behavior_statement ?? "") !== normalizeBarKey(remembered.replaced) &&
+    normalizeBarKey(overlay.overlay_behavior_statement ?? "") !== normalizeBarKey(remembered.candidate)
+  ) {
+    return notApplied(current, "active_overlay");
+  }
+  let candidate = "";
+  let expiresAt = "";
+  let lastIncluded: string | null = null;
+  let replacedLiveOverlay = false;
+  let atomicReplacement = false;
+  let replacementRestore: { text: string; activeFrom: string | null; expiresAt: string } | null = null;
+  const failAfterReplacement = async (commitment: ActiveV2CommitmentRow, reason: string) => {
+    const replacementLanded = normalizeBarKey(commitment.adaptive_ask_text ?? "") === normalizeBarKey(candidate);
+    if (replacementRestore && !replacementLanded && commitment.status === "active") {
+      await restorePreviousTemporaryOverlay({
+        commitmentId: commitment.id,
+        clerkUserId: args.clerkUserId,
+        previous: replacementRestore,
+        expectedUpdatedAt: commitment.updated_at,
+        now,
+      });
+      const restored = await reloadRequired(args.clerkUserId, commitment.id);
+      if (restored) return notApplied(restored, reason);
+    }
+    return notApplied(commitment, reason);
+  };
+  if (overlay?.active && (!remembered || normalizeBarKey(overlay.overlay_behavior_statement ?? "") === normalizeBarKey(remembered.replaced))) {
+    const fill = remembered && normalizeBarKey(overlay.overlay_behavior_statement ?? "") === normalizeBarKey(remembered.replaced)
+      ? {
+          ok: true as const,
+          candidate: remembered.candidate,
+          frozen: {
+            temporary_expires_at: remembered.expiresAt,
+            temporary_last_included_local_date: remembered.lastIncluded,
+          },
+        }
+      : resolveActiveOverlayReplacementFill({
+          semantic: args.semantic,
+          overlay,
+          canonicalBehaviorStatement: canonical,
+          timezone: args.timezone ?? null,
+          now,
+        });
+    if (!fill.ok && fill.reason === "replacement_matches_current_overlay") {
+      const same = matchingActiveOverlay(
+        current,
+        overlay.overlay_behavior_statement?.trim() || "",
+        overlay.overlay_expires_at?.trim() || "",
+        nowMs,
+        overlay.overlay_last_included_local_date
+      );
+      if (same) return same;
+    }
+    if (!fill.ok) return notApplied(current, fill.reason);
+    candidate = fill.candidate;
+    expiresAt = fill.frozen.temporary_expires_at ?? "";
+    lastIncluded = fill.frozen.temporary_last_included_local_date;
+    const alreadyReplaced = matchingActiveOverlay(current, candidate, expiresAt, nowMs, lastIncluded);
+    if (alreadyReplaced) return alreadyReplaced;
+    const previousOverlay = {
+      text: overlay.overlay_behavior_statement?.trim() || "",
+      activeFrom: current.adaptive_ask_active_from,
+      expiresAt: overlay.overlay_expires_at?.trim() || "",
+    };
+    const noted = await persistContractOverlayProposed({
+      commitmentId: current.id,
+      clerkUserId: args.clerkUserId,
+      proposalText: candidate,
+      dayKey: getDateKeyInTimezone(now, "UTC"),
+      messageSid: args.messageSid,
+      contractKind: SOL_TEMPORARY_OVERLAY_CONTRACT_KIND,
+      idempotencySuffix: `sol_temp_direct:${args.messageSid}`,
+      eventOnly: true,
+      now,
+      eventPayloadExtras: {
+        overlay_expires_at: expiresAt,
+        overlay_last_included_local_date: lastIncluded,
+        replaced_overlay_behavior_statement: overlay.overlay_behavior_statement,
+      },
+    });
+    if (!noted.ok) return notApplied(current, noted.error);
+    if (!args.memberTurnToken || !current.updated_at) return notApplied(current, "turn_lost");
+    const replacementAuthority = await persistTemporaryAuthority({
+      messageSid: args.messageSid,
+      turnToken: args.memberTurnToken,
+      authority: {
+        operation: "replace",
+        goal_id: current.id,
+        candidate,
+        expires_at: expiresAt,
+        goal_updated_at: current.updated_at,
+      },
+    });
+    if (!replacementAuthority.ok) return notApplied(current, "turn_lost");
+    const replaced = await replaceSmsTemporaryOverlay({
+      clerkUserId: args.clerkUserId,
+      commitmentId: current.id,
+      messageSid: args.messageSid,
+      turnToken: args.memberTurnToken,
+      expectedUpdatedAt: current.updated_at,
+      candidateText: candidate,
+      overlayExpiresAt: expiresAt,
+      now,
+    });
+    if (!replaced.ok) return notApplied(current, replaced.result);
+    const afterReplace = await reloadRequired(args.clerkUserId, current.id);
+    if (!afterReplace) return notApplied(current, "goal_read_failed");
+    if (afterReplace.status !== "active") return notApplied(afterReplace, "goal_not_active");
+    current = afterReplace;
+    replacedLiveOverlay = true;
+    atomicReplacement = true;
+    replacementRestore = previousOverlay;
+  } else if (remembered && !overlay?.active) {
+    candidate = remembered.candidate;
+    expiresAt = remembered.expiresAt;
+    lastIncluded = remembered.lastIncluded;
+  } else {
+    if (!temporaryAdjustmentReadyToApply(args.semantic)) {
+      return notApplied(current, "not_ready");
+    }
+    const normalized = normalizeSemanticTemporaryCandidate({
+      semanticCandidate: args.semantic.goal_change.candidate_behavior_statement,
+      canonicalBehaviorStatement: canonical,
+    });
+    if (!normalized.ok) return notApplied(current, normalized.reason);
+    const frozen = freezeTemporaryDurationFromSemantic({
+      semantic: args.semantic,
+      timezone: args.timezone ?? null,
+      now,
+    });
+    if (
+      frozen.resolver_threw ||
+      !frozen.frozen.duration_supported ||
+      frozen.frozen.duration_clarification_required ||
+      !frozen.frozen.temporary_expires_at
+    ) {
+      return notApplied(current, "duration_not_established");
+    }
+    candidate = normalized.candidate;
+    expiresAt = frozen.frozen.temporary_expires_at;
+    lastIncluded = frozen.frozen.temporary_last_included_local_date;
+  }
+  if (atomicReplacement) {
+    const proved = matchingActiveOverlay(current, candidate, expiresAt, nowMs, lastIncluded);
+    if (!proved) return notApplied(current, "reload_did_not_prove_overlay");
+    return { ...proved, replayed: false };
+  }
+  if (!args.memberTurnToken || !current.updated_at) return notApplied(current, "turn_lost");
+  const activationAuthority = await persistTemporaryAuthority({
+    messageSid: args.messageSid,
+    turnToken: args.memberTurnToken,
+    authority: {
+      operation: "activate",
+      goal_id: current.id,
+      candidate,
+      expires_at: expiresAt,
+      goal_updated_at: current.updated_at,
+    },
+  });
+  if (!activationAuthority.ok) return notApplied(current, "turn_lost");
+  const activatedSms = await activateSmsTemporaryOverlay({
+    clerkUserId: args.clerkUserId,
+    commitmentId: current.id,
+    messageSid: args.messageSid,
+    turnToken: args.memberTurnToken,
+    expectedUpdatedAt: current.updated_at,
+    candidateText: candidate,
+    overlayExpiresAt: expiresAt,
+    now,
+  });
+  if (!activatedSms.ok) return notApplied(current, activatedSms.result);
+  const provedSms = await reloadRequired(args.clerkUserId, current.id);
+  if (!provedSms) return notApplied(current, "goal_read_failed");
+  if (!overlayAlreadyMatchesConfirmedTemp({ commitment: provedSms, candidate, expiresAt, nowMs })) {
+    return notApplied(provedSms, "reload_did_not_prove_overlay");
+  }
+  return {
+    applied: true,
+    replayed: activatedSms.result === "already_applied",
+    authorization: buildTemporaryAppliedAuthorization({
+      commitment: provedSms,
+      candidate,
+      expiresAt,
+      lastIncludedLocalDate: lastIncluded,
+    }),
+    commitment: provedSms,
+    reason: null,
+  };
+}
+
+function matchingActiveOverlay(
+  commitment: ActiveV2CommitmentRow,
+  candidate: string,
+  expiresAt: string,
+  nowMs: number,
+  lastIncludedLocalDate: string | null
+) {
+  if (!overlayAlreadyMatchesConfirmedTemp({ commitment, candidate, expiresAt, nowMs })) return null;
+  return {
+    applied: true,
+    replayed: true,
+    authorization: buildTemporaryAppliedAuthorization({
+      commitment,
+      candidate,
+      expiresAt,
+      lastIncludedLocalDate,
+    }),
+    commitment,
+    reason: null,
+  };
+}
+
+async function reloadRequired(
+  clerkUserId: string,
+  commitmentId: string
+): Promise<ActiveV2CommitmentRow | null> {
+  const loaded = await loadCommitmentById({ clerkUserId, commitmentId });
+  if (!loaded.ok || !loaded.commitment) return null;
+  if (loaded.commitment.clerk_user_id !== clerkUserId) return null;
+  return loaded.commitment;
+}
+
+async function restorePreviousTemporaryOverlay(args: {
+  commitmentId: string;
+  clerkUserId: string;
+  previous: { text: string; activeFrom: string | null; expiresAt: string };
+  expectedUpdatedAt: string | null;
+  now: Date;
+}): Promise<void> {
+  let query = supabaseServer
+    .from("v2_commitment")
+    .update({
+      adaptive_ask_text: args.previous.text,
+      adaptive_ask_active_from: args.previous.activeFrom,
+      adaptive_ask_expires_at: args.previous.expiresAt,
+      adaptive_proposal_text: null,
+      adaptive_proposal_created_at: null,
+      adaptive_proposal_expires_at: null,
+      updated_at: args.now.toISOString(),
+    })
+    .eq("id", args.commitmentId)
+    .eq("clerk_user_id", args.clerkUserId)
+    .eq("status", "active")
+    .is("adaptive_ask_text", null);
+  if (typeof args.expectedUpdatedAt === "string" && args.expectedUpdatedAt.trim()) {
+    query = query.eq("updated_at", args.expectedUpdatedAt.trim());
+  }
+  await query;
+}
+
+async function priorTemporaryCandidate(args: {
+  commitmentId: string;
+  messageSid: string;
+}): Promise<string | null> {
+  const { data, error } = await supabaseServer
+    .from("v2_commitment_event")
+    .select("payload_json, idempotency_key")
+    .eq("commitment_id", args.commitmentId)
+    .eq("event_type", "contract_overlay_proposed")
+    .order("occurred_at", { ascending: false })
+    .limit(12);
+  if (error || !Array.isArray(data)) return null;
+  for (const row of data) {
+    const payload = row.payload_json;
+    const record = payload && typeof payload === "object" ? payload as Record<string, unknown> : null;
+    const text = typeof record?.proposal_text === "string" ? record.proposal_text.trim() : "";
+    const sid = typeof record?.message_sid === "string" ? record.message_sid : "";
+    const key = typeof row.idempotency_key === "string" ? row.idempotency_key : "";
+    if (text && (sid === args.messageSid || key.endsWith(`sol_temp_direct:${args.messageSid}`))) return text;
+  }
+  return null;
+}
+
+async function rememberedTemporaryReplacement(args: {
+  commitmentId: string;
+  messageSid: string;
+}): Promise<{ candidate: string; expiresAt: string; lastIncluded: string | null; replaced: string } | null> {
+  const { data, error } = await supabaseServer
+    .from("v2_commitment_event")
+    .select("payload_json, idempotency_key")
+    .eq("commitment_id", args.commitmentId)
+    .eq("event_type", "contract_overlay_proposed")
+    .order("occurred_at", { ascending: false })
+    .limit(12);
+  if (error || !Array.isArray(data)) return null;
+  for (const row of data) {
+    const payload = row.payload_json;
+    const record = payload && typeof payload === "object" ? payload as Record<string, unknown> : null;
+    const text = typeof record?.proposal_text === "string" ? record.proposal_text.trim() : "";
+    const expiresAt = typeof record?.overlay_expires_at === "string" ? record.overlay_expires_at.trim() : "";
+    const replaced = typeof record?.replaced_overlay_behavior_statement === "string"
+      ? record.replaced_overlay_behavior_statement.trim()
+      : "";
+    const sid = typeof record?.message_sid === "string" ? record.message_sid : "";
+    const key = typeof row.idempotency_key === "string" ? row.idempotency_key : "";
+    const lastIncluded = typeof record?.overlay_last_included_local_date === "string"
+      ? record.overlay_last_included_local_date
+      : null;
+    if (!text || !expiresAt || !replaced) continue;
+    if (sid === args.messageSid || key.endsWith(`sol_temp_direct:${args.messageSid}`)) {
+      return { candidate: text, expiresAt, lastIncluded, replaced };
+    }
+  }
+  return null;
+}
+
+async function reservedByThisTemporaryInstruction(args: {
+  commitmentId: string;
+  messageSid: string;
+  candidate: string;
+}): Promise<boolean> {
+  const { data, error } = await supabaseServer
+    .from("v2_commitment_event")
+    .select("payload_json, idempotency_key")
+    .eq("commitment_id", args.commitmentId)
+    .eq("event_type", "contract_overlay_proposed")
+    .order("occurred_at", { ascending: false })
+    .limit(12);
+  if (error || !Array.isArray(data)) return false;
+  return data.some((row) => {
+    const payload = row.payload_json;
+    const record = payload && typeof payload === "object" ? payload as Record<string, unknown> : null;
+    const text = typeof record?.proposal_text === "string" ? record.proposal_text.trim() : "";
+    const sid = typeof record?.message_sid === "string" ? record.message_sid : "";
+    const key = typeof row.idempotency_key === "string" ? row.idempotency_key : "";
+    return text === args.candidate && (sid === args.messageSid || key.endsWith(`sol_temp_direct:${args.messageSid}`));
+  });
+}
+
+async function reloadById(
+  clerkUserId: string,
+  commitment: ActiveV2CommitmentRow
+): Promise<ActiveV2CommitmentRow> {
+  const loaded = await loadCommitmentById({ clerkUserId, commitmentId: commitment.id });
+  return loaded.ok && loaded.commitment ? loaded.commitment : commitment;
+}
+
 export function buildTemporaryAppliedAuthorization(args: {
   commitment: ActiveV2CommitmentRow;
   candidate: string;
@@ -625,6 +1093,8 @@ export async function runSolTemporaryOverlayConfirmForInbound(args: {
   client?: OpenAI | null;
   /** Already accepted interpretation. Skips another interpreter call. */
   semanticResult?: SolGoalChangeSemanticResult | null;
+  /** Owned SMS turn. Required before an overlay write. */
+  memberTurnToken?: string | null;
 }): Promise<SolTemporaryConfirmResult> {
   const inbound = args.inboundRaw.trim();
   const now = args.now ?? new Date();
@@ -943,6 +1413,7 @@ export async function runSolTemporaryOverlayConfirmForInbound(args: {
     liveStart,
     startPayload,
     inboundSid: args.messageSid,
+    memberTurnToken: args.memberTurnToken ?? null,
     mutationClock,
     baseForensics,
     timezone: args.timezone,
@@ -954,6 +1425,7 @@ async function applyConfirmedTemporaryOverlayReplacement(args: {
   liveStart: ActiveV2CommitmentRow;
   startPayload: V2SmsPendingResolutionPayload;
   inboundSid: string;
+  memberTurnToken?: string | null;
   mutationClock: () => number;
   baseForensics: SolTemporaryConfirmForensics;
   timezone?: string | null;
@@ -1090,15 +1562,56 @@ async function applyConfirmedTemporaryOverlayReplacement(args: {
     }
   }
 
-  const replaced = await replaceActiveTemporaryOverlay({
+  if (!args.memberTurnToken?.trim() || !liveBefore.updated_at) {
+    return {
+      ...handledBase,
+      commitment: liveBefore,
+      authorization: pendingAuthFromLive(liveBefore, mutationNowMs),
+      consequence: "rpc_failed",
+      forensics: {
+        ...args.baseForensics,
+        mutation_attempted: false,
+        rpc_ok: false,
+        rpc_code: "turn_lost",
+        overlay_expires_at_passed: expiresAt,
+      },
+    };
+  }
+  const replacementAuthority = await persistTemporaryAuthority({
+    messageSid: args.inboundSid,
+    turnToken: args.memberTurnToken,
+    authority: {
+      operation: "replace",
+      goal_id: liveBefore.id,
+      candidate,
+      expires_at: expiresAt,
+      goal_updated_at: liveBefore.updated_at,
+    },
+  });
+  if (!replacementAuthority.ok) {
+    return {
+      ...handledBase,
+      commitment: liveBefore,
+      authorization: pendingAuthFromLive(liveBefore, mutationNowMs),
+      consequence: "rpc_failed",
+      forensics: {
+        ...args.baseForensics,
+        mutation_attempted: false,
+        rpc_ok: false,
+        rpc_code: "turn_lost",
+        overlay_expires_at_passed: expiresAt,
+      },
+    };
+  }
+  const replaced = await replaceSmsTemporaryOverlay({
+    clerkUserId: args.clerkUserId,
     commitmentId: liveBefore.id,
+    messageSid: args.inboundSid,
+    turnToken: args.memberTurnToken,
     expectedUpdatedAt: liveBefore.updated_at,
-    expectedCanonical: snapshot,
-    expectedOverlayText,
-    expectedOverlayExpiresAt,
-    nextOverlayText: candidate,
-    nextOverlayExpiresAt: expiresAt,
-    nowMs: mutationNowMs,
+    candidateText: candidate,
+    overlayExpiresAt: expiresAt,
+    now: new Date(mutationNowMs),
   });
   if (!replaced.ok) {
     const afterFail = await reloadBoundTemporaryGoal(args.clerkUserId, liveBefore);
@@ -1140,7 +1653,7 @@ async function applyConfirmedTemporaryOverlayReplacement(args: {
         ...args.baseForensics,
         mutation_attempted: true,
         rpc_ok: false,
-        rpc_code: replaced.error,
+        rpc_code: replaced.result,
         overlay_expires_at_passed: expiresAt,
       },
     };
@@ -1171,6 +1684,7 @@ async function applyConfirmedTemporaryOverlay(args: {
   liveStart: ActiveV2CommitmentRow;
   startPayload: V2SmsPendingResolutionPayload;
   inboundSid: string;
+  memberTurnToken?: string | null;
   mutationClock: () => number;
   baseForensics: SolTemporaryConfirmForensics;
   timezone?: string | null;
@@ -1181,7 +1695,7 @@ async function applyConfirmedTemporaryOverlay(args: {
 
   const handledBase = { handled: true as const };
   const mutationClock = args.mutationClock;
-  await clearStaleAdaptiveContractColumns(args.liveStart.id);
+  await clearStaleAdaptiveContractColumns(args.liveStart.id, mutationClock());
   const liveBefore = await reloadBoundTemporaryGoal(args.clerkUserId, args.liveStart);
   const payload = smsTempPayload(liveBefore) ?? args.startPayload;
   const lastIncluded = payload.temporary_last_included_local_date ?? null;
@@ -1284,72 +1798,10 @@ async function applyConfirmedTemporaryOverlay(args: {
     });
   }
 
-  const proposalAlready =
-    normalizeBarKey(liveBefore.adaptive_proposal_text ?? "") === normalizeBarKey(candidate);
-  if (!proposalAlready) {
-    const dayKey = getDateKeyInTimezone(new Date(mutationNowMs), "UTC");
-    const persisted = await persistContractOverlayProposed({
-      commitmentId: liveBefore.id,
-      clerkUserId: args.clerkUserId,
-      proposalText: candidate,
-      dayKey,
-      messageSid: args.inboundSid,
-      contractKind: SOL_TEMPORARY_OVERLAY_CONTRACT_KIND,
-      idempotencySuffix: `sol_temp_overlay:${args.inboundSid}`,
-      expectedUpdatedAt: liveBefore.updated_at,
-      requireFreshProposalSlot: true,
-      skipEventWrite: false,
-    });
-    if (!persisted.ok) {
-      const afterFail = await reloadBoundTemporaryGoal(args.clerkUserId, liveBefore);
-      if (
-        overlayAlreadyMatchesConfirmedTemp({
-          commitment: afterFail,
-          candidate,
-          expiresAt,
-          nowMs: mutationNowMs,
-        })
-      ) {
-        return finishProvenOverlay({
-          clerkUserId: args.clerkUserId,
-          before: liveBefore,
-          candidate,
-          expiresAt,
-          lastIncluded,
-          snapshot,
-          mutationClock,
-          baseForensics: {
-            ...args.baseForensics,
-            mutation_attempted: true,
-            rpc_ok: true,
-            rpc_code: "already_applied_state",
-            overlay_expires_at_passed: expiresAt,
-          },
-          skipRpc: true,
-        });
-      }
-      if (normalizeBarKey(afterFail.adaptive_proposal_text ?? "") !== normalizeBarKey(candidate)) {
-        return {
-          ...handledBase,
-          commitment: afterFail,
-          authorization: pendingAuthFromLive(afterFail, mutationNowMs),
-          consequence: "rpc_failed",
-          forensics: {
-            ...args.baseForensics,
-            mutation_attempted: true,
-            rpc_ok: false,
-            rpc_code: persisted.error,
-          },
-        };
-      }
-    }
-  }
-
-  const afterProposal = await reloadBoundTemporaryGoal(args.clerkUserId, liveBefore);
   const preRpcNowMs = mutationClock();
   if (!isTemporaryExpiryStillConfirmable(expiresAt, preRpcNowMs)) {
     const held = await runSolTemporaryOverlayHoldingForInbound({
-      commitment: afterProposal,
+      commitment: liveBefore,
       nowMs: preRpcNowMs,
     });
     return {
@@ -1364,30 +1816,70 @@ async function applyConfirmedTemporaryOverlay(args: {
       },
     };
   }
-
-  const act = await activateAdaptiveOverlayFromProposal({
-    commitmentId: afterProposal.id,
-    clerkUserId: args.clerkUserId,
-    proposalText: candidate,
-    inboundMessageSid: args.inboundSid,
-    contractKind: SOL_TEMPORARY_OVERLAY_CONTRACT_KIND,
-    expectedProposalExpiresAt: afterProposal.adaptive_proposal_expires_at,
-    expectedUpdatedAt: afterProposal.updated_at,
-    overlayExpiresAt: expiresAt,
-  });
-
-  const rpcOk = act.ok || act.result === "already_applied";
-  if (!rpcOk) {
+  if (!args.memberTurnToken?.trim() || !liveBefore.updated_at) {
     return {
       ...handledBase,
-      commitment: afterProposal,
-      authorization: pendingAuthFromLive(afterProposal, preRpcNowMs),
+      commitment: liveBefore,
+      authorization: pendingAuthFromLive(liveBefore, preRpcNowMs),
+      consequence: "rpc_failed",
+      forensics: {
+        ...args.baseForensics,
+        mutation_attempted: false,
+        rpc_ok: false,
+        rpc_code: "turn_lost",
+        overlay_expires_at_passed: expiresAt,
+      },
+    };
+  }
+
+  const activationAuthority = await persistTemporaryAuthority({
+    messageSid: args.inboundSid,
+    turnToken: args.memberTurnToken,
+    authority: {
+      operation: "activate",
+      goal_id: liveBefore.id,
+      candidate,
+      expires_at: expiresAt,
+      goal_updated_at: liveBefore.updated_at,
+    },
+  });
+  if (!activationAuthority.ok) {
+    return {
+      ...handledBase,
+      commitment: liveBefore,
+      authorization: pendingAuthFromLive(liveBefore, preRpcNowMs),
+      consequence: "rpc_failed",
+      forensics: {
+        ...args.baseForensics,
+        mutation_attempted: false,
+        rpc_ok: false,
+        rpc_code: "turn_lost",
+        overlay_expires_at_passed: expiresAt,
+      },
+    };
+  }
+  const act = await activateSmsTemporaryOverlay({
+    commitmentId: liveBefore.id,
+    clerkUserId: args.clerkUserId,
+    messageSid: args.inboundSid,
+    turnToken: args.memberTurnToken,
+    expectedUpdatedAt: liveBefore.updated_at,
+    candidateText: candidate,
+    overlayExpiresAt: expiresAt,
+    now: new Date(preRpcNowMs),
+  });
+
+  if (!act.ok) {
+    return {
+      ...handledBase,
+      commitment: liveBefore,
+      authorization: pendingAuthFromLive(liveBefore, preRpcNowMs),
       consequence: "rpc_failed",
       forensics: {
         ...args.baseForensics,
         mutation_attempted: true,
         rpc_ok: false,
-        rpc_code: act.error ?? "activate_failed",
+        rpc_code: act.result,
         overlay_expires_at_passed: expiresAt,
       },
     };

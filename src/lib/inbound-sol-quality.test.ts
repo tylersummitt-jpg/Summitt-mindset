@@ -8,6 +8,7 @@ import {
   INBOUND_SOL_INTERPRETER_SYSTEM_PROMPT,
   INBOUND_SOL_INTERPRETER_MODEL,
   INBOUND_SOL_INTERPRETER_REASONING_EFFORT,
+  statedScheduleOmitsMinute,
 } from "@/lib/inbound-sol-brief-interpreter";
 import {
   INBOUND_SOL_WRITER_SYSTEM_PROMPT,
@@ -33,6 +34,7 @@ function packet(latest: string, threadBodies: string[]): InboundRelationshipPack
       daypart: "inbound",
       current_local_time: "11:00",
     },
+    local_calendar: null,
     preferred_name: "Robin",
     current_goal: { text: "Lift 30 minutes" },
     coached_goals: [],
@@ -1054,5 +1056,28 @@ describe("coalesced inbound U appears once in thread", () => {
     );
     expect(kept).toHaveLength(1);
     expect(kept[0]?.message_sid).toBe("SMold");
+  });
+});
+
+describe("stated schedule without a minute", () => {
+  it("is incomplete when enabled_time is stated and no day has a minute", () => {
+    expect(statedScheduleOmitsMinute({
+      inquiry: "none",
+      schedule: "enabled_time",
+      time_authority: "stated",
+      days: [],
+    })).toBe(true);
+    expect(statedScheduleOmitsMinute({
+      inquiry: "none",
+      schedule: "enabled_time",
+      time_authority: "stated",
+      days: [{ local_minute: 390 }],
+    })).toBe(false);
+    expect(statedScheduleOmitsMinute({
+      inquiry: "none",
+      schedule: "clarify",
+      time_authority: "stated",
+      days: [],
+    })).toBe(false);
   });
 });

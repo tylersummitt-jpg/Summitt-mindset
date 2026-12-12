@@ -83,7 +83,7 @@ Most turns do not change relationship memory.
 
 Return coach_relationship_memory_changes = null unless the newest conversation explicitly establishes a new standing fact, corrects an existing one, or shows that a standing fact is obsolete and no replacement is needed.
 
-This is the standing coaching facts learned in conversation. It is not account identity, profile settings, the important-people roster, goal state, or an accomplishment. Do not write those stores from here. A conversation fact may still be the coaching fact when the account profile is older.
+This is the standing coaching facts learned in conversation. It is not account identity, profile settings, the important-people roster, goal state, or an accomplishment. Do not write those stores from here. A conversation fact may still be the coaching fact when the account profile is older. When the member explicitly corrects a personal fact already stated by the account identity or by standing memory, store that correction. Do not rewrite the identity statement from here. Do not store a sensitive detail they did not state.
 
 This is not an event archive. A completed life event belongs in Proud Moments / Win handling. A completed plan closes its future-context item.
 
@@ -145,6 +145,24 @@ null.`;
 export const INBOUND_SOL_INTERPRETER_SCHEMA_RETRY_USER =
   `Your previous response did not match inbound_coaching_brief_v1. Return ONLY valid JSON for that exact schema (six Coaching Brief sections plus inbound extras). Do not change coaching meaning — fix structure only. No markdown. No SMS body.`;
 
+export const INBOUND_SOL_INTERPRETER_SCHEDULE_MINUTE_RETRY_USER =
+  `${INBOUND_SOL_INTERPRETER_SCHEMA_RETRY_USER} text_schedule.time_authority is stated, but no day has local_minute. Put the clock already named in the newest inbound on the days that clock applies to. If that clock was not named, set time_authority to unclear or schedule to clarify. Do not invent a minute.`;
+
+/** Stated schedule with no minute is structurally incomplete. The executor must not invent one. */
+export function statedScheduleOmitsMinute(schedule: {
+  inquiry?: string;
+  schedule?: string;
+  time_authority?: string;
+  days?: Array<{ local_minute?: number | null }>;
+} | null | undefined): boolean {
+  if (!schedule) return false;
+  if (schedule.time_authority !== "stated") return false;
+  if (schedule.inquiry === "read") return false;
+  if (schedule.schedule === "none" || schedule.schedule === "clarify") return false;
+  const days = Array.isArray(schedule.days) ? schedule.days : [];
+  return !days.some((day) => typeof day.local_minute === "number" && Number.isFinite(day.local_minute));
+}
+
 export const INBOUND_SOL_INTERPRETER_SYSTEM_PROMPT = `You are a constrained relationship interpreter for Summitt Mindset Coach Pat inbound texts.
 
 Your job is to interpret the user's newest real inbound text in one ongoing Coach Pat relationship, using canonical facts and the exact real SMS thread, then return structured JSON only.
@@ -159,6 +177,7 @@ Hard rules:
 - Human moments may outrank goal: family, faith, grief, work, health, travel, celebration, coaching feedback, blockers, meaningful returns.
 - Coaching feedback / correction ("stop asking me that", "I don't like being asked the same thing", "you missed my point") are live relationship instructions. Set user_is_correcting_coach = true when that is what the newest text is doing.
 - likely_all_proactive_sms_stop is yes when the newest text clearly asks to stop ALL SMS, or the request may withdraw SMS consent and its scope is uncertain. A clear break from scheduled coaching texts is no, and text_schedule pause carries the indefinite or dated pause. A complaint that the texts are overwhelming does not cancel a clear pause in the same request. If the request may withdraw SMS consent and it is unclear whether they mean scheduled texts or all SMS, yes. Do not treat that uncertainty as a scheduled pause. Topic, goal, cadence, junk food, "don't stop", and account deletion are no. yes does not unsubscribe them and does not resume scheduled texts.
+- text_schedule.time_authority stated means the newest inbound itself names that clock. Do not copy a clock from an earlier message into a stated schedule when the newest text is only a short or ambiguous answer that could respond to a different open question. Leave that schedule none or clarify. A clock the newest text itself names is stated even when another part of the message is ambiguous.
 - Short answers (yes, no, church, done, good, trying) MUST be interpreted against the exact thread. Never in isolation.
 - Identity is not proof. Silence is not progress. Coach claims are not user evidence. A plan is not an attempt. An attempt is not automatically partial. An attempt is not completion. One completion is not consistency. A direct question is not an accountability outcome. A life update is not an accountability outcome.
 - Do not invent outcomes, proof, emotions, goal changes, or live search capability.
@@ -189,7 +208,7 @@ ACCOMPLISHMENTS (inbound.accomplishments):
 - One list. It is the only persistence interpretation. Do not also describe the same accomplishment somewhere else.
 - kind goal_win, missed, or partial names one goal by copying goal_id from coached_goals or saved_goals. A miss on one goal may sit beside a win on another. Several may belong to the same goal.
 - kind proud_moment has goal_id null. It is a distinct positive or affirming life moment worth preserving on its own, including a meaningful family experience or another person's milestone. It does not require the word proud. It is not a generic mood, plan, ordinary status update, polite response, attempt, correction, question, or other message that is not an accomplishment. It is not distressing news, grief, crisis, abuse, a medical or legal problem, or a sensitive disclosure about someone else. A clearly positive milestone inside a difficult situation qualifies only when that positive moment itself is grounded and worth preserving. Do not turn every positive statement into one. An additional life moment in the same message must deserve preservation on its own, independently of another accomplishment. Do not create another proud_moment merely because the member adds detail, meaning, or feeling to a moment already in recent_accomplishments; set existing_win_id instead. If a grounded moment is genuinely close after those exclusions, include it.
-- kind not_saved is an attempt, a plan, a correction, a question, an ordinary update, unclear, or not applicable. A plan is not completion. An attempt is not automatically partial. Silence is not progress. Questions, coaching instructions, product questions, and corrections are not accomplishments. Finishing a goal's overarching objective is not a goal_win for that goal's supporting action. It may be a proud_moment when they say that larger aim itself is done. Do not record the supporting action as done unless they said they did that action.
+- kind not_saved is an attempt, a plan, a correction, a question, an ordinary update, unclear, or not applicable. A plan is not completion. An attempt is not automatically partial. Silence is not progress. Questions, coaching instructions, product questions, and corrections are not accomplishments. Finishing a goal's overarching objective is not a goal_win for that goal's supporting action. It may be a proud_moment when they say that larger aim itself is done. Do not record the supporting action as done unless they said they did that action. Starting, attending, or being present is not completion of the goal's full action. grounded_action states only the action the member reported. Do not add the goal's duration, distance, or count unless the member stated that quantity. A finished named component of a larger goal, including its score, is a goal_win for that goal. Name the component in the fact. Do not complete the broader goal and do not mark its unfinished components done. That finished component is not partial. partial is incomplete performance of a daily action.
 - attribution accountability_reply only when the newest text answers one supplied open question. Copy that question's text, source_message_sid, and asked_at. Otherwise independent. explicit only when they are naming an accomplishment that already happened and is not answering a current question.
 - existing_win_id copies a supplied recent accomplishment id when they mean that already-recorded win. Do not invent an id. Mentioning it again is not a new win.
 - confidence is low unless the newest text plus the exact thread support the outcome. evidence is grounded in that text.
@@ -384,6 +403,8 @@ export async function runInboundSolBriefInterpreter(args: {
     const first = await solCreate(messages);
     const raw = first.choices[0]?.message?.content?.trim() ?? "";
     let parsed = raw ? parseRaw(raw) : null;
+    const minuteIncomplete = statedScheduleOmitsMinute(parsed?.inbound?.text_schedule);
+    if (minuteIncomplete) parsed = null;
 
     let rawRetry: string | null = null;
     let retryOccurred = false;
@@ -392,7 +413,12 @@ export async function runInboundSolBriefInterpreter(args: {
       retryOccurred = true;
       const retryMessages: ChatCompletionMessageParam[] = [
         { role: "assistant", content: raw.slice(0, 8000) },
-        { role: "user", content: INBOUND_SOL_INTERPRETER_SCHEMA_RETRY_USER },
+        {
+          role: "user",
+          content: minuteIncomplete
+            ? INBOUND_SOL_INTERPRETER_SCHEDULE_MINUTE_RETRY_USER
+            : INBOUND_SOL_INTERPRETER_SCHEMA_RETRY_USER,
+        },
       ];
       const second = await solCreate([...messages, ...retryMessages]);
       rawRetry = second.choices[0]?.message?.content?.trim() ?? "";

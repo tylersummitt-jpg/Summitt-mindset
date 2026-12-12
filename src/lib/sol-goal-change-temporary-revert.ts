@@ -14,6 +14,7 @@ import { getActiveCommitment } from "@/lib/v2-commitment";
 import {
   getEffectiveCoachingAsk,
   isV2AdaptiveOverlayActive,
+  withdrawSmsTemporaryOverlay,
 } from "@/lib/v2-adaptive-contract";
 import { recomputeV2CoachingMemory } from "@/lib/v2-coaching-memory";
 import { supabaseServer } from "@/lib/supabase-server";
@@ -25,6 +26,7 @@ import {
   type SolGoalChangeConfirmationAuthorization,
 } from "@/lib/sol-goal-change-confirmation-guard";
 import { refreshUnsentTtoDraftsAfterRelationshipChange } from "@/lib/sol-goal-change-tto-draft-refresh";
+import { persistTemporaryAuthority } from "@/lib/inbound-sol-accepted-decision";
 
 export type ClearActiveTemporaryOverlayResult =
   | { ok: true; alreadyCleared: boolean; updatedAt: string | null }
@@ -195,6 +197,7 @@ export async function applySolActiveTemporaryOverlayRevert(args: {
   clerkUserId: string;
   commitment: ActiveV2CommitmentRow;
   inboundMessageSid: string;
+  memberTurnToken?: string | null;
   mutationClock?: () => number;
 }): Promise<SolActiveTemporaryOverlayRevertResult> {
   void args.inboundMessageSid;
@@ -264,23 +267,68 @@ export async function applySolActiveTemporaryOverlayRevert(args: {
     };
   }
 
-  const cleared = await clearActiveTemporaryOverlay({
-    commitmentId: liveStart.id,
-    expectedUpdatedAt: liveStart.updated_at,
-    nowMs: mutationNowMs,
+  const expectedAsk = (liveStart.adaptive_ask_text ?? "").trim();
+  if (!args.memberTurnToken?.trim() || !liveStart.updated_at || !expectedAsk) {
+    return {
+      commitment: liveStart,
+      authorization: neitherAuth(liveStart),
+      forensics: {
+        overlay_revert_attempted: false,
+        overlay_revert_proved: false,
+        overlay_revert_reason: "turn_lost",
+        already_cleared: false,
+      },
+    };
+  }
+  const withdrawalAuthority = await persistTemporaryAuthority({
+    messageSid: args.inboundMessageSid,
+    turnToken: args.memberTurnToken,
+    authority: {
+      operation: "withdraw",
+      goal_id: liveStart.id,
+      candidate: expectedAsk,
+      expires_at: null,
+      goal_updated_at: liveStart.updated_at,
+    },
   });
-  if (!cleared.ok) {
+  if (!withdrawalAuthority.ok) {
+    return {
+      commitment: liveStart,
+      authorization: neitherAuth(liveStart),
+      forensics: {
+        overlay_revert_attempted: false,
+        overlay_revert_proved: false,
+        overlay_revert_reason: "turn_lost",
+        already_cleared: false,
+      },
+    };
+  }
+  const withdrawn = await withdrawSmsTemporaryOverlay({
+    clerkUserId: args.clerkUserId,
+    commitmentId: liveStart.id,
+    messageSid: args.inboundMessageSid,
+    turnToken: args.memberTurnToken,
+    expectedUpdatedAt: liveStart.updated_at,
+    expectedAskText: expectedAsk,
+    now: new Date(mutationNowMs),
+  });
+  if (!withdrawn.ok) {
     return {
       commitment: liveStart,
       authorization: neitherAuth(liveStart),
       forensics: {
         overlay_revert_attempted: true,
         overlay_revert_proved: false,
-        overlay_revert_reason: `clear_failed:${cleared.error}`,
+        overlay_revert_reason: withdrawn.result,
         already_cleared: false,
       },
     };
   }
+  const cleared = {
+    ok: true as const,
+    alreadyCleared: withdrawn.result === "already_applied",
+    updatedAt: withdrawn.updatedAt,
+  };
 
   const after = (await getActiveCommitment(args.clerkUserId)) ?? liveStart;
   const proofNowMs = mutationClock();

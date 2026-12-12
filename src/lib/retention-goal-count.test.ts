@@ -2,9 +2,14 @@ import { describe, expect, it } from "vitest";
 
 import {
   MULTI_GOAL_INDEX_MIGRATION_MS,
+  assessCompoundEvent,
+  replacementRoleFromEvidence,
   buildGoalCountTimelines,
+  canonicalGoalOpKey,
   describeGoalCounts,
   goalCountKind,
+  parseCompoundGoalRequest,
+  pgCharLength,
   replayGoalCount,
   type GoalCountEvent,
   type GoalCountMember,
@@ -525,5 +530,424 @@ describe("goal-count history", () => {
     expect(missing.behavior[0]).toContain("not zero");
     expect(stopped.behavior[0]).toContain("unavailable");
     expect(stopped.limit).toContain("20,000-row");
+  });
+
+  it("reads one committed compound plan as one roster transition", () => {
+    const plan = "11111111-1111-4111-8111-111111111111";
+    const base = START + DAY;
+    const event = (
+      ordinal: number,
+      size: number,
+      pair: 0 | 1,
+      opId: string,
+      commitmentId: string,
+      kind: GoalCountEvent["kind"],
+      atMs: number,
+      incoming = false
+    ): GoalCountEvent => ({
+      clerkUserId: "compound",
+      commitmentId,
+      atMs,
+      kind,
+      eventId: `${opId}-${incoming ? "in" : "out"}`,
+      replacementRole: incoming ? "incoming" : null,
+      compound: { planId: plan, ordinal, groupSize: size, pair, opId, incoming },
+    });
+    const zeroToThree = replayGoalCount("compound", [
+      event(1, 3, 0, "a", "g1", "activate", base),
+      event(2, 3, 0, "b", "g2", "activate", base + 5_000),
+      event(3, 3, 0, "c", "g3", "activate", base + 9_000),
+    ]);
+    expect(zeroToThree.status).toBe("known");
+    expect(zeroToThree.samples.map((sample) => sample.count)).toEqual([3]);
+    expect(zeroToThree.samples[0]?.atMs).toBe(base + 9_000);
+    expect(zeroToThree.countChanges).toBe(0);
+
+    const twoToThree = replayGoalCount("compound", [
+      transition("compound", "old-a", base, "activate", "old-a"),
+      transition("compound", "old-b", base, "activate", "old-b"),
+      event(1, 5, 0, "p1", "old-a", "pause", base + DAY),
+      event(2, 5, 0, "p2", "old-b", "pause", base + DAY + 1_000),
+      event(3, 5, 0, "n1", "new-a", "activate", base + DAY + 2_000),
+      event(4, 5, 0, "n2", "new-b", "activate", base + DAY + 3_000),
+      event(5, 5, 0, "n3", "new-c", "activate", base + DAY + 4_000),
+    ]);
+    expect(twoToThree.samples.map((sample) => sample.count)).toEqual([2, 3]);
+    expect(twoToThree.samples[1]?.atMs).toBe(base + DAY + 4_000);
+    expect(twoToThree.countChanges).toBe(1);
+
+    const refined = replayGoalCount("compound", [
+      transition("compound", "goal", base, "activate", "start"),
+      event(1, 3, 0, "r1", "goal", "refine", base + DAY),
+      { ...event(2, 3, 0, "u1", "goal", "pause", base + DAY + 1_000), countNeutral: true },
+      { ...event(3, 3, 0, "u2", "goal", "refine", base + DAY + 2_000), countNeutral: true },
+    ]);
+    expect(refined.samples.map((sample) => sample.count)).toEqual([1]);
+    expect(refined.countChanges).toBe(0);
+
+    const neutral = replayGoalCount("compound", [
+      { ...event(1, 1, 0, "u1", "goal", "pause", base), countNeutral: true },
+    ]);
+    expect(neutral.status).toBe("unknown");
+    expect(neutral.samples).toEqual([]);
+
+    const replaced = replayGoalCount("compound", [
+      transition("compound", "old", base, "activate", "start"),
+      event(1, 1, 1, "n1", "old", "replace", base + DAY, false),
+      event(1, 1, 1, "n1", "new", "replace", base + DAY + 1_000, true),
+    ]);
+    expect(replaced.samples.map((sample) => sample.count)).toEqual([1]);
+    expect(replaced.replacements).toBe(1);
+    expect(replaced.countChanges).toBe(0);
+  });
+
+  it("stops at incomplete compound evidence without inventing the missing roster", () => {
+    const plan = "22222222-2222-4222-8222-222222222222";
+    const base = START + DAY;
+    const event = (
+      ordinal: number,
+      size: number,
+      commitmentId: string,
+      kind: GoalCountEvent["kind"],
+      atMs: number,
+      pair: 0 | 1 = 0,
+      incoming = false
+    ): GoalCountEvent => ({
+      clerkUserId: "gap",
+      commitmentId,
+      atMs,
+      kind,
+      eventId: `${ordinal}-${incoming ? "in" : commitmentId}`,
+      replacementRole: incoming ? "incoming" : null,
+      compound: { planId: plan, ordinal, groupSize: size, pair, opId: `op${ordinal}`, incoming },
+    });
+    const started = transition("gap", "kept", base, "activate", "kept");
+    const missingOrdinal = replayGoalCount("gap", [
+      started,
+      event(1, 3, "a", "activate", base + DAY),
+      event(3, 3, "c", "activate", base + DAY + 2_000),
+    ]);
+    expect(missingOrdinal.status).toBe("partial");
+    expect(missingOrdinal.samples.map((sample) => sample.count)).toEqual([1]);
+    expect(missingOrdinal.knownUntilMs).toBe(base + DAY);
+
+    const missingIncoming = replayGoalCount("gap", [
+      started,
+      event(1, 1, "old", "replace", base + DAY, 1, false),
+    ]);
+    expect(missingIncoming.status).toBe("partial");
+    expect(missingIncoming.replacements).toBe(0);
+
+    const missingPrimary = replayGoalCount("gap", [
+      started,
+      event(1, 1, "new", "replace", base + DAY, 1, true),
+    ]);
+    expect(missingPrimary.status).toBe("partial");
+
+    const conflicting = replayGoalCount("gap", [
+      started,
+      event(1, 1, "a", "activate", base + DAY),
+      { ...event(1, 1, "b", "activate", base + DAY + 1), eventId: "dup" },
+    ]);
+    expect(conflicting.status).toBe("partial");
+
+    const inconsistentSize = replayGoalCount("gap", [
+      started,
+      event(1, 2, "a", "activate", base + DAY),
+      { ...event(2, 1, "b", "activate", base + DAY + 1), eventId: "size" },
+    ]);
+    expect(inconsistentSize.status).toBe("partial");
+
+    const malformed = replayGoalCount("gap", [
+      started,
+      {
+        ...transition("gap", "later", base + DAY, "activate", "bad"),
+        malformedCompound: true,
+        compound: null,
+      },
+    ]);
+    expect(malformed.status).toBe("partial");
+    expect(malformed.samples.map((sample) => sample.count)).toEqual([1]);
+
+    const otherMember = buildGoalCountTimelines([
+      { ...event(1, 1, "a", "activate", base), clerkUserId: "one" },
+      { ...event(1, 1, "b", "activate", base), clerkUserId: "two", eventId: "two" },
+    ]);
+    expect(otherMember.get("one")?.status).toBe("known");
+    expect(otherMember.get("two")?.status).toBe("known");
+    expect(otherMember.get("one")?.samples.map((sample) => sample.count)).toEqual([1]);
+
+    const pageBoundary = replayGoalCount("gap", [
+      started,
+      event(1, 2, "a", "pause", base + DAY),
+    ]);
+    expect(pageBoundary.status).toBe("partial");
+    expect(pageBoundary.samples.map((sample) => sample.count)).toEqual([1]);
+
+    const windowBoundary = replayGoalCount("gap", [
+      started,
+      event(2, 2, "b", "activate", base + 40 * DAY),
+    ]);
+    expect(windowBoundary.status).toBe("partial");
+    expect(windowBoundary.knownUntilMs).toBe(base + 40 * DAY);
+
+    const sameGoal = replayGoalCount("gap", [
+      started,
+      event(1, 2, "kept", "pause", base + DAY),
+      event(2, 2, "kept", "reactivate", base + DAY + 1_000),
+    ]);
+    expect(sameGoal.status).toBe("known");
+    expect(sameGoal.samples.map((sample) => sample.count)).toEqual([1]);
+    expect(sameGoal.countChanges).toBe(0);
+
+    expect(parseCompoundGoalRequest(`gp2:${plan}:1/2:0:op1`)).toMatchObject({ ordinal: 1, groupSize: 2, pair: 0 });
+    expect(parseCompoundGoalRequest("goal_op:v1:plain")).toBeNull();
+    expect(parseCompoundGoalRequest("gp2:not-a-plan:1/1:0:op1")).toBe("malformed");
+    expect(parseCompoundGoalRequest(null)).toBeNull();
+
+    const purposeOnly = replayGoalCount("purpose", []);
+    expect(purposeOnly.status).toBe("unknown");
+    expect(purposeOnly.reason).toContain("not zero");
+    expect(purposeOnly.samples).toEqual([]);
+
+    const inside = replayGoalCount("gap", [
+      started,
+      event(1, 2, "kept", "pause", base + DAY),
+      event(2, 2, "kept", "reactivate", base + 3 * DAY),
+      transition("gap", "other", base + 2 * DAY, "activate", "between"),
+    ]);
+    expect(inside.status).toBe("partial");
+    expect(inside.knownUntilMs).toBe(base + DAY);
+    expect(inside.samples.map((sample) => sample.count)).toEqual([1]);
+
+    const standaloneUnchanged = replayGoalCount("gap", [
+      { ...transition("gap", "missing", base, "pause", "old-pause"), countNeutral: true },
+    ]);
+    expect(standaloneUnchanged.status).toBe("unknown");
+    expect(standaloneUnchanged.reason).toContain("not recorded as active");
+  });
+
+  it("rejects a repeated operation id and a replacement that is not a pair", () => {
+    const plan = "33333333-3333-4333-8333-333333333333";
+    const base = START + DAY;
+    const event = (
+      ordinal: number,
+      size: number,
+      pair: 0 | 1,
+      opId: string,
+      commitmentId: string,
+      kind: GoalCountEvent["kind"],
+      atMs: number,
+      incoming = false
+    ): GoalCountEvent => ({
+      clerkUserId: "repeat",
+      commitmentId,
+      atMs,
+      kind,
+      eventId: `${opId}-${ordinal}-${incoming ? "in" : "out"}`,
+      replacementRole: incoming ? "incoming" : null,
+      compound: { planId: plan, ordinal, groupSize: size, pair, opId, incoming },
+    });
+    const repeated = replayGoalCount("repeat", [
+      transition("repeat", "old-a", base, "activate", "old-a"),
+      transition("repeat", "old-b", base, "activate", "old-b"),
+      event(1, 2, 0, "p1", "old-a", "pause", base + DAY),
+      event(2, 2, 0, "p1", "new-a", "activate", base + DAY + 1_000),
+    ]);
+    expect(repeated.status).toBe("partial");
+    expect(repeated.samples.map((sample) => sample.count)).toEqual([2]);
+    expect(repeated.knownUntilMs).toBe(base + DAY);
+
+    const notAPair = replayGoalCount("repeat", [
+      transition("repeat", "old", base, "activate", "start"),
+      event(1, 1, 1, "n1", "old", "pause", base + DAY, false),
+      { ...event(1, 1, 1, "n1", "new", "activate", base + DAY + 1_000, true), eventId: "not-replace" },
+    ]);
+    expect(notAPair.status).toBe("partial");
+    expect(notAPair.replacements).toBe(0);
+    expect(notAPair.samples.map((sample) => sample.count)).toEqual([1]);
+
+    const bothIncoming = replayGoalCount("repeat", [
+      transition("repeat", "old", base, "activate", "start"),
+      event(1, 1, 1, "n1", "old", "replace", base + DAY, true),
+      { ...event(1, 1, 1, "n1", "new", "replace", base + DAY + 1_000, true), eventId: "both-in" },
+    ]);
+    expect(bothIncoming.status).toBe("partial");
+    expect(bothIncoming.replacements).toBe(0);
+    expect(bothIncoming.samples.map((sample) => sample.count)).toEqual([1]);
+  });
+
+  it("treats the first reactivation of a saved goal as its first activation", () => {
+    const saved = replayGoalCount("saved-first", [
+      transition("saved-first", "walk", START, "saved", "saved"),
+      transition("saved-first", "walk", START + DAY, "reactivate", "first"),
+    ]);
+    expect(saved.status).toBe("known");
+    expect(saved.samples.map((sample) => sample.count)).toEqual([1]);
+    expect(saved.reactivations).toBe(0);
+    expect(saved.distinctActivated).toBe(1);
+    expect(saved.distinctSaved).toBe(1);
+    expect(saved.samples.some((sample) => sample.count === 0)).toBe(false);
+
+    const returned = replayGoalCount("saved-return", [
+      transition("saved-return", "walk", START, "saved", "saved"),
+      transition("saved-return", "walk", START + DAY, "reactivate", "first"),
+      transition("saved-return", "walk", START + 2 * DAY, "pause", "pause"),
+      transition("saved-return", "walk", START + 3 * DAY, "reactivate", "return"),
+    ]);
+    expect(returned.samples.map((sample) => sample.count)).toEqual([1, 0, 1]);
+    expect(returned.reactivations).toBe(1);
+  });
+
+  it("does not reduce the active count when a known inactive goal is completed or deleted", () => {
+    const completed = replayGoalCount("inactive-complete", [
+      transition("inactive-complete", "read", START, "activate", "read"),
+      transition("inactive-complete", "saved", START, "saved", "saved"),
+      transition("inactive-complete", "saved", START + DAY, "complete", "done"),
+    ]);
+    expect(completed.status).toBe("known");
+    expect(completed.samples.map((sample) => sample.count)).toEqual([1]);
+    expect(completed.completions).toBe(1);
+
+    const deleted = replayGoalCount("inactive-delete", [
+      transition("inactive-delete", "read", START, "activate", "read"),
+      transition("inactive-delete", "read", START + DAY, "pause", "pause"),
+      transition("inactive-delete", "read", START + 2 * DAY, "delete", "delete"),
+    ]);
+    expect(deleted.status).toBe("known");
+    expect(deleted.samples.map((sample) => sample.count)).toEqual([1, 0]);
+    expect(deleted.reason).toBeNull();
+  });
+
+  it("does not publish a compound ordinal that fails after an earlier ordinal", () => {
+    const plan = "33333333-3333-4333-8333-333333333333";
+    const base = START + DAY;
+    const event = (ordinal: number, id: string, kind: GoalCountEvent["kind"]): GoalCountEvent => ({
+      clerkUserId: "rollback",
+      commitmentId: id,
+      atMs: base + ordinal * 1000,
+      kind,
+      eventId: `${ordinal}-${id}`,
+      compound: { planId: plan, ordinal, groupSize: 2, pair: 0, opId: `op${ordinal}`, incoming: false },
+    });
+    const timeline = replayGoalCount("rollback", [
+      transition("rollback", "kept", START, "activate", "kept"),
+      event(1, "extra", "activate"),
+      event(2, "missing", "reactivate"),
+    ]);
+    expect(timeline.status).toBe("partial");
+    expect(timeline.samples.map((sample) => sample.count)).toEqual([1]);
+    expect(timeline.distinctActivated).toBe(1);
+    expect(timeline.distinctSaved).toBe(0);
+  });
+
+  it("keeps an unchanged lifecycle event inside a complete compound group", () => {
+    const plan = "44444444-4444-4444-8444-444444444444";
+    const base = START + DAY;
+    const timeline = replayGoalCount("unchanged-group", [
+      transition("unchanged-group", "read", START, "activate", "read"),
+      {
+        clerkUserId: "unchanged-group",
+        commitmentId: "read",
+        atMs: base,
+        kind: "refine",
+        eventId: "unchanged",
+        countNeutral: true,
+        compound: { planId: plan, ordinal: 1, groupSize: 2, pair: 0, opId: "u1", incoming: false },
+      },
+      {
+        clerkUserId: "unchanged-group",
+        commitmentId: "walk",
+        atMs: base + 1000,
+        kind: "activate",
+        eventId: "walk",
+        compound: { planId: plan, ordinal: 2, groupSize: 2, pair: 0, opId: "c1", incoming: false },
+      },
+    ]);
+    expect(timeline.status).toBe("known");
+    expect(timeline.samples.map((sample) => sample.count)).toEqual([1, 2]);
+    expect(timeline.samples[1]?.atMs).toBe(base + 1000);
+  });
+});
+
+describe("replacement role evidence", () => {
+  it("keeps a standalone incoming role and does not recover one from a malformed compound event", () => {
+    expect(replacementRoleFromEvidence({
+      role: "incoming",
+      compoundIncoming: null,
+      malformed: false,
+    })).toBe("incoming");
+    expect(replacementRoleFromEvidence({
+      role: "incoming",
+      compoundIncoming: false,
+      malformed: false,
+    })).toBeNull();
+    expect(replacementRoleFromEvidence({
+      role: "incoming",
+      compoundIncoming: true,
+      malformed: false,
+    })).toBe("incoming");
+    expect(replacementRoleFromEvidence({
+      role: "incoming",
+      compoundIncoming: null,
+      malformed: true,
+    })).toBeNull();
+  });
+});
+
+describe("compound event identity", () => {
+  it("accepts the canonical key and rejects a loose or empty key", () => {
+    const clerk = "member_é";
+    const request = "gp2:55555555-5555-4555-8555-555555555555:1/1:0:p1";
+    const key = canonicalGoalOpKey(clerk, request, false);
+    expect(pgCharLength(clerk)).toBe(8);
+    expect(key).toBe(`goal_op:v1:${pgCharLength(clerk)}:${clerk}:${pgCharLength(request)}:${request}`);
+    const accepted = assessCompoundEvent({
+      clerkUserId: clerk,
+      requestId: request,
+      idempotencyKey: key,
+      role: null,
+      eventType: "goal_paused",
+      operation: "pause",
+    });
+    expect(accepted.malformed).toBe(false);
+    expect(accepted.compound?.opId).toBe("p1");
+    expect(accepted.kind).toBe("pause");
+
+    const emoji = "a😀";
+    const emojiRequest = "gp2:55555555-5555-4555-8555-555555555555:1/1:1:n1";
+    const loose = `goal_op:v1:${emoji.length}:${emoji}:${emojiRequest.length}:${emojiRequest}:incoming`;
+    const rejected = assessCompoundEvent({
+      clerkUserId: emoji,
+      requestId: emojiRequest,
+      idempotencyKey: loose,
+      role: "incoming",
+      eventType: "goal_replaced",
+      operation: "replace",
+    });
+    expect(rejected.malformed).toBe(true);
+    expect(emoji.length).not.toBe(pgCharLength(emoji));
+    const exact = assessCompoundEvent({
+      clerkUserId: emoji,
+      requestId: emojiRequest,
+      idempotencyKey: canonicalGoalOpKey(emoji, emojiRequest, true),
+      role: "incoming",
+      eventType: "goal_replaced",
+      operation: "replace",
+    });
+    expect(exact.malformed).toBe(false);
+    expect(exact.compound?.incoming).toBe(true);
+
+    const empty = assessCompoundEvent({
+      clerkUserId: clerk,
+      requestId: request,
+      idempotencyKey: "",
+      role: null,
+      eventType: "goal_operation_unchanged",
+      operation: "pause",
+    });
+    expect(empty.malformed).toBe(true);
+    expect(empty.countNeutral).toBe(true);
+    expect(empty.kind).toBe("refine");
   });
 });

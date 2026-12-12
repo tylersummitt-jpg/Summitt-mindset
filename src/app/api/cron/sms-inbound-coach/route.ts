@@ -519,6 +519,7 @@ import {
   buildInboundV3RelationshipExitFacts,
   detectSmsRelationshipExitIntent,
   goalChangeCommitsBeforeInboundSolBrief,
+  ordinaryInboundTextingBoundary,
   isRelationshipExitLaneActive,
   shouldDeferRelationshipExitToGoalHandoff,
 } from "@/lib/sms-relationship-exit-intent";
@@ -4215,7 +4216,14 @@ async function processV2NormalInboundOutcome(
     });
   }
 
-  if (plannedInterruptionActionable && plannedInterruptionDetection.reasonCategory) {
+  // The detector remains a signal. It does not store an interruption or
+  // override scoring. OpenAI decides whether coaching should change.
+  const lexicalPlannedInterruptionIsConclusive = false;
+  if (
+    lexicalPlannedInterruptionIsConclusive &&
+    plannedInterruptionActionable &&
+    plannedInterruptionDetection.reasonCategory
+  ) {
     await insertSmsPlannedInterruptionMemorySignal({
       commitmentId: commitment.id,
       clerkUserId: userId,
@@ -4250,8 +4258,7 @@ async function processV2NormalInboundOutcome(
     gatedDecision = applyIdentityEditGatedOverride(identityEditDetection);
   }
 
-  const textingSoftOptOutHoldJudgment =
-    relationshipExitDetection.category === "texting_soft_opt_out";
+  const textingSoftOptOutHoldJudgment = ordinaryInboundTextingBoundary(userMessage);
   const relationshipExitSuppressesOrdinaryCoaching =
     relationshipExitLaneActive && !textingSoftOptOutHoldJudgment;
   const exceptionalStopLane = selectExceptionalStopLane({
@@ -5548,10 +5555,11 @@ async function processV2NormalInboundOutcome(
         commitment,
         inboundRaw: userMessage,
         messageSid: job.message_sid,
-        plannedInterruptionKnown: plannedInterruptionActionable,
+        plannedInterruptionKnown: false,
         timezone,
         now: job.created_at ? new Date(job.created_at) : new Date(),
         recentExactThread: goalChangeRecentExactThread,
+        memberTurnToken: job.member_turn_token ?? null,
       });
       commitment = solGoalChangePendingOpen.commitment;
       goalChangeConfirmationAuthorization = solGoalChangePendingOpen.authorization;
@@ -5646,7 +5654,7 @@ async function processV2NormalInboundOutcome(
         currentTurnMessageSids: [...splitSuppressedMessageSids, job.message_sid],
         goalChangeConfirmationAuthorization,
         applyGoalChanges: true,
-        plannedInterruptionKnown: plannedInterruptionActionable,
+        plannedInterruptionKnown: false,
       });
 
       const solLaneMetadata: Record<string, unknown> = {
@@ -7837,6 +7845,7 @@ async function processV2ContractProposalConsent(
       contractKind,
       expectedProposalExpiresAt: workingCommitment.adaptive_proposal_expires_at,
       expectedUpdatedAt: workingCommitment.updated_at,
+      memberTurnToken: job.member_turn_token ?? null,
     });
 
     const yesTmplPreview = () =>
@@ -7960,6 +7969,7 @@ async function processV2ContractProposalConsent(
       contractKind,
       expectedProposalExpiresAt: workingCommitment.adaptive_proposal_expires_at,
       expectedUpdatedAt: workingCommitment.updated_at,
+      memberTurnToken: job.member_turn_token ?? null,
     });
 
     const noTmplPreview = () =>
@@ -9974,6 +9984,7 @@ async function processV2SmsInboundPendingResolution(
       timezone,
       // Semantic/turn time only. Overlay apply/proof uses Date.now() internally.
       now: job.created_at ? new Date(job.created_at) : new Date(),
+      memberTurnToken: job.member_turn_token ?? null,
     });
     console.info("[sol-temporary-overlay-confirm]", {
       message_sid: job.message_sid,
@@ -10000,7 +10011,11 @@ async function processV2SmsInboundPendingResolution(
   }
 
   const result = await tryHandleSmsInboundPendingResolution({
-    job: { message_sid: job.message_sid, raw_body: job.raw_body },
+    job: {
+      message_sid: job.message_sid,
+      raw_body: job.raw_body,
+      member_turn_token: job.member_turn_token ?? null,
+    },
     clerkUserId: userId,
     commitment: c,
   });
@@ -11483,20 +11498,7 @@ async function runDirectInboundSol(args: {
   if (await processInboundSmsSafetyShortCircuit(args.job, args.userId, null)) {
     return;
   }
-  const exitDetection = detectSmsRelationshipExitIntent(rawZero);
-  const exitActive = isRelationshipExitLaneActive({
-    detection: exitDetection,
-    deferToGoalHandoff: shouldDeferRelationshipExitToGoalHandoff({
-      detection: exitDetection,
-      plannedInterruptionActionable: isPlannedInterruptionActionable(
-        detectSmsPlannedInterruption(rawZero)
-      ),
-    }),
-  });
-  const identityActive = isIdentityEditLaneActive({
-    detection: detectSmsIdentityEditIntent(rawZero),
-    relationshipExitLaneActive: exitActive,
-  });
+  const textingSoftOptOutHoldJudgment = ordinaryInboundTextingBoundary(rawZero);
   const solTurn = await runInboundSolRelationshipTurn({
     clerkUserId: args.userId,
     timezone: args.timezone,
@@ -11505,23 +11507,19 @@ async function runDirectInboundSol(args: {
     latestInboundText: args.job.raw_body,
     messageSid: args.job.message_sid,
     recentEventsNewestFirst: [],
-    gatedDecision: exitActive
-      ? applyRelationshipExitGatedOverride(exitDetection)
-      : identityActive
-        ? applyIdentityEditGatedOverride(detectSmsIdentityEditIntent(rawZero))
-        : defaultGatedDecision(
-            "user_partial",
-            args.activeGoalCount === 0 ? "zero_active_goals" : "multiple_active_goals"
-          ),
+    gatedDecision: defaultGatedDecision(
+      "user_partial",
+      args.activeGoalCount === 0 ? "zero_active_goals" : "multiple_active_goals"
+    ),
     classifierEventType: "user_partial",
     classifierNormalizedHint: null,
-    exclusiveLaneOwnsTurn: exitActive || identityActive,
-    relationshipBoundaryTurn: exitActive,
+    exclusiveLaneOwnsTurn: textingSoftOptOutHoldJudgment,
+    relationshipBoundaryTurn: textingSoftOptOutHoldJudgment,
     memberTurnToken: args.job.member_turn_token ?? null,
     pendingConfirmationConflict: false,
     receivedAt: args.job.created_at ?? null,
     applyGoalChanges: true,
-    onboardingCompleted: true,
+    onboardingCompleted: (await getClerkPublicMetadata(args.userId)).onboardingCompleted === true,
   });
   if (solTurn.shouldSend && solTurn.body?.trim()) {
     const now = new Date().toISOString();
@@ -11628,18 +11626,27 @@ export async function commitAndSendInboundCoachReply(
     return;
   }
 
-  const { data: sendClaim } = await supabaseServer
-    .from("sms_inbound_coach_jobs")
-    .update({
-      status: "sending",
-      updated_at: new Date().toISOString(),
-    })
-    .eq("message_sid", job.message_sid)
-    .eq("status", "reply_ready")
-    .eq("member_turn_token", job.member_turn_token ?? "")
-    .gt("member_turn_lease_until", new Date().toISOString())
-    .select()
-    .maybeSingle();
+  const sendAuthority = await supabaseServer.rpc("v2_begin_ordinary_inbound_send", {
+    p_message_sid: job.message_sid,
+    p_turn_token: job.member_turn_token,
+  });
+  const sendAuthorityError = sendAuthority.error as { code?: string; message?: string } | null;
+  const sendFunctionMissing =
+    sendAuthorityError != null &&
+    (sendAuthorityError.code === "42883" ||
+      sendAuthorityError.code === "PGRST202" ||
+      /does not exist|schema cache/i.test(sendAuthorityError.message ?? ""));
+  if (sendFunctionMissing) {
+    throw new Error("sms_send_authority_unavailable");
+  }
+  let sendClaim: JobRow | null = null;
+  const authority = (sendAuthority.data ?? null) as { ok?: boolean; outcome?: string } | null;
+  if (authority?.outcome === "sms_consent" || authority?.outcome === "receipt_missing") {
+    return;
+  }
+  if (authority?.ok === true) {
+    sendClaim = ((await loadJob(job.message_sid)) as JobRow | null) ?? null;
+  }
 
   if (!sendClaim) {
     const j = (await loadJob(job.message_sid)) ?? job;
@@ -11695,6 +11702,40 @@ export async function commitAndSendInboundCoachReply(
     return;
   }
 
+  const sendConsent = await supabaseServer.rpc("v2_sms_instruction_eligible", {
+    p_clerk_user_id: userId,
+    p_phone_number: toPhone,
+    p_message_sid: job.message_sid,
+  });
+  const sendConsentError = sendConsent.error as { code?: string; message?: string } | null;
+  const sendConsentMissing =
+    sendConsentError != null &&
+    (sendConsentError.code === "42883" ||
+      sendConsentError.code === "PGRST202" ||
+      /does not exist|schema cache/i.test(sendConsentError.message ?? ""));
+  if (sendConsentMissing) {
+    await supabaseServer
+      .from("sms_inbound_coach_jobs")
+      .update({
+        status: "reply_ready",
+        next_retry_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        last_error: "sms_send_authority_unavailable",
+      })
+      .eq("message_sid", job.message_sid)
+      .eq("status", "sending");
+    throw new Error("sms_send_authority_unavailable");
+  }
+  if (sendConsentError || sendConsent.data !== "ok") {
+    await markJobFinal({
+      messageSid: job.message_sid,
+      status: "cancelled",
+      lastError: sendConsent.data === "receipt_missing" ? "receipt_missing" : "sms_consent",
+      nextRetry: farFutureIso(),
+    });
+    return;
+  }
+
   const membership = await readClerkMembershipProjection(userId);
   if (membership.status === "lookup_failed") {
     await supabaseServer
@@ -11734,16 +11775,18 @@ export async function commitAndSendInboundCoachReply(
       )
     : [];
   const boundary = await readLifetimeBoundaryGate(userId);
-  const boundaryActive = boundary.withhold || boundary.pending;
   const explicitBoundaryAcknowledgement =
     acceptedForBoundary?.outbound_reply?.boundary_acknowledgement === true &&
     boundary.boundaryMessageSid != null &&
     boundary.boundaryMessageSid === job.message_sid &&
     replyEvidenceIds.length === 0;
   const boundaryReadFailed = !boundary.ok && !boundary.missing;
+  const memberWideHold = boundary.withhold || boundary.pendingWithhold === true;
+  const historicalReply = replyEvidenceIds.length > 0;
   if (
-    (boundaryActive && !explicitBoundaryAcknowledgement) ||
-    (replyEvidenceIds.length > 0 && boundaryReadFailed)
+    (memberWideHold && !explicitBoundaryAcknowledgement) ||
+    (boundary.pending && historicalReply && !explicitBoundaryAcknowledgement) ||
+    (historicalReply && boundaryReadFailed)
   ) {
     await supabaseServer
       .from("sms_inbound_coach_jobs")
@@ -12108,6 +12151,32 @@ export async function processJob(claimedJob: JobRow): Promise<void> {
     return;
   }
 
+  const consent = await supabaseServer.rpc("v2_sms_instruction_eligible", {
+    p_clerk_user_id: userId,
+    p_phone_number: job.from_phone,
+    p_message_sid: job.message_sid,
+  });
+  const consentError = consent.error as { code?: string; message?: string } | null;
+  const consentFunctionMissing =
+    consentError != null &&
+    (consentError.code === "42883" ||
+      consentError.code === "PGRST202" ||
+      /does not exist|schema cache/i.test(consentError.message ?? ""));
+  if (consentFunctionMissing) {
+    throw new Error("sms_consent_authority_unavailable");
+  }
+  const consentOutcome = typeof consent.data === "string" ? consent.data : null;
+  if (consentError || consentOutcome !== "ok") {
+    console.log("[sms-inbound-coach] cancelled: sms consent boundary", job.message_sid);
+    await markJobFinal({
+      messageSid: job.message_sid,
+      status: "cancelled",
+      lastError: consentOutcome === "receipt_missing" ? "receipt_missing" : "sms_consent",
+      nextRetry: farFutureIso(),
+    });
+    return;
+  }
+
   const md = await getClerkPublicMetadata(userId);
   if (md.smsEnabled !== true) {
     console.log("[sms-inbound-coach] cancelled: clerk sms off", job.message_sid);
@@ -12199,10 +12268,35 @@ export async function processJob(claimedJob: JobRow): Promise<void> {
   return;
 }
 
+async function ordinaryDatabaseCapabilityReady(): Promise<boolean> {
+  const probe = await supabaseServer.rpc("v2_sms_instruction_eligible", {
+    p_clerk_user_id: "",
+    p_phone_number: "",
+    p_message_sid: "",
+  });
+  return probe.error == null && probe.data === "receipt_missing";
+}
+
 export async function GET(req: Request) {
   if (!validateCronSecret(req)) {
     console.error("[sms-inbound-coach] unauthorized");
     return NextResponse.json({ ok: false, error: "unauthorized" }, { status: 401 });
+  }
+
+  const capabilityReady = await ordinaryDatabaseCapabilityReady();
+  if (!capabilityReady) {
+    console.error(
+      "[sms-inbound-coach] ordinary processing deferred: sms consent authority unavailable"
+    );
+    return NextResponse.json({
+      ok: true,
+      deferred: "sms_consent_authority_unavailable",
+      scanned: 0,
+      claimed: 0,
+      completed: 0,
+      errors: 0,
+      repairedPartialSends: 0,
+    });
   }
 
   const stats = {
@@ -12245,7 +12339,38 @@ export async function GET(req: Request) {
     Date.now() - STALE_PROCESSING_MINUTES * 60 * 1000
   ).toISOString();
   const room = BATCH_SIZE - live;
-  const [readyResult, expiredResult] = await Promise.all([
+  const orderedCandidates = await supabaseServer.rpc("v2_list_ordinary_inbound_claim_candidates", {
+    p_limit: room,
+    p_max_attempts: MAX_ATTEMPTS,
+  });
+  const orderedError = orderedCandidates.error as { code?: string; message?: string } | null;
+  const orderedMissing =
+    orderedError != null &&
+    (orderedError.code === "42883" ||
+      orderedError.code === "PGRST202" ||
+      /does not exist|schema cache/i.test(orderedError.message ?? ""));
+  let receiptOrderedCandidates: JobRow[] | null = null;
+  if (!orderedError && Array.isArray(orderedCandidates.data)) {
+    const seenOrdered = new Set<string>();
+    receiptOrderedCandidates = (orderedCandidates.data as JobRow[]).filter((row) => {
+      const sid = typeof row.message_sid === "string" ? row.message_sid : "";
+      if (!sid || seenOrdered.has(sid)) return false;
+      seenOrdered.add(sid);
+      return true;
+    }).slice(0, room);
+  } else if (orderedError && !orderedMissing) {
+    console.error("[sms-inbound-coach] list error", orderedError);
+    if (stats.claimed === 0) {
+      return NextResponse.json(
+        { ok: false, error: orderedError.message ?? "list_failed" },
+        { status: 500 }
+      );
+    }
+    break;
+  }
+  const [readyResult, expiredResult] = receiptOrderedCandidates
+    ? [{ data: [], error: null }, { data: [], error: null }]
+    : await Promise.all([
     supabaseServer
       .from("sms_inbound_coach_jobs")
       .select("*")
@@ -12253,7 +12378,7 @@ export async function GET(req: Request) {
       .lte("next_retry_at", nowIso)
       .lt("attempt_count", MAX_ATTEMPTS)
       .order("next_retry_at", { ascending: true })
-      .order("created_at", { ascending: false })
+      .order("created_at", { ascending: true })
       .limit(room),
     supabaseServer
       .from("sms_inbound_coach_jobs")
@@ -12281,12 +12406,35 @@ export async function GET(req: Request) {
   }
 
   const seen = new Set<string>();
-  const candidates = [...(readyResult.data ?? []), ...(expiredResult.data ?? [])].filter((row) => {
+  const candidates = receiptOrderedCandidates ?? [...(readyResult.data ?? []), ...(expiredResult.data ?? [])].filter((row) => {
     const sid = typeof row.message_sid === "string" ? row.message_sid : "";
     if (!sid || seen.has(sid)) return false;
     seen.add(sid);
     return true;
   }).slice(0, room);
+  if (!receiptOrderedCandidates) {
+  const receiptLookup = await supabaseServer
+    .from("sms_inbound_messages")
+    .select("message_sid, received_at")
+    .in(
+      "message_sid",
+      candidates.map((row) => (typeof row.message_sid === "string" ? row.message_sid : "")).filter(Boolean)
+    );
+  const receivedAt = new Map(
+    (receiptLookup.data ?? []).map((row) => [row.message_sid, typeof row.received_at === "string" ? row.received_at : ""])
+  );
+  if (!receiptLookup.error) {
+    candidates.sort((left, right) => {
+      const leftSid = typeof left.message_sid === "string" ? left.message_sid : "";
+      const rightSid = typeof right.message_sid === "string" ? right.message_sid : "";
+      const leftAt = receivedAt.get(leftSid) || "";
+      const rightAt = receivedAt.get(rightSid) || "";
+      if (leftAt && rightAt && leftAt !== rightAt) return leftAt < rightAt ? -1 : 1;
+      if (leftAt !== rightAt) return leftAt ? -1 : 1;
+      return leftSid < rightSid ? -1 : leftSid > rightSid ? 1 : 0;
+    });
+  }
+  }
 
   stats.scanned += candidates.length;
   if (candidates.length === 0) break;
@@ -12303,34 +12451,21 @@ export async function GET(req: Request) {
       typeof job.created_at === "string" &&
       job.created_at.trim()
     ) {
-      const newer = await supabaseServer
-        .from("sms_inbound_coach_jobs")
-        .select("message_sid")
-        .eq("clerk_user_id", job.clerk_user_id)
-        .eq("status", "pending")
-        .neq("message_sid", job.message_sid)
-        .gt("created_at", job.created_at)
-        .lte("next_retry_at", nowIso)
-        .order("created_at", { ascending: false })
-        .limit(1)
-        .maybeSingle();
-      if (newer.error) {
-        await deferCoachJobBurstQuiet({
-          messageSid: job.message_sid,
-          lastError: "ownership_read_failed",
-        });
-        continue;
-      }
-      const newerSid = typeof newer.data?.message_sid === "string" ? newer.data.message_sid : null;
-      if (newerSid) {
+      const earlierSid = await findNewerReadyPendingCoachJobMessageSid({
+        clerkUserId: job.clerk_user_id,
+        messageSid: job.message_sid,
+        createdAt: job.created_at,
+        nowIso,
+      });
+      if (earlierSid) {
         await deferCoachJobForNewerPendingBurst({
           messageSid: job.message_sid,
-          newerMessageSid: newerSid,
+          newerMessageSid: earlierSid,
         });
-        console.info("[sms-inbound-coach] inbound_burst_newer_pending_deferred", {
+        console.info("[sms-inbound-coach] inbound_burst_earlier_pending_preferred", {
           message_sid: job.message_sid,
           clerk_user_id: job.clerk_user_id,
-          newer_message_sid: newerSid,
+          earlier_message_sid: earlierSid,
         });
         continue;
       }
@@ -12357,6 +12492,9 @@ export async function GET(req: Request) {
         messageSid: job.message_sid,
         blockingMessageSid: job.clerk_user_id,
       });
+      continue;
+    }
+    if (claimOutcome === "earlier_eligible") {
       continue;
     }
     if (claimOutcome === "account_deletion_blocked") {

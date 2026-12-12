@@ -49,6 +49,7 @@ function packet(latest: string, currentGoal: string): InboundRelationshipPacket 
       daypart: "inbound",
       current_local_time: "11:00",
     },
+    local_calendar: null,
     preferred_name: "Angela",
     current_goal: { text: currentGoal },
     coached_goals: [],

@@ -11,6 +11,7 @@ import {
   SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SCHEMA_RETRY_USER,
   SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT,
   buildSolGoalChangeSemanticInterpreterMessages,
+  buildSolGoalChangeSemanticInterpreterUserPayload,
   runSolGoalChangeSemanticInterpreter,
 } from "@/lib/sol-goal-change-semantic-interpreter";
 import { SOL_GOAL_CHANGE_SEMANTIC_RESPONSE_FORMAT } from "@/lib/sol-goal-change-semantic-json-schema";
@@ -42,8 +43,39 @@ const angelaInput = buildSolGoalChangeSemanticInput({
   plannedInterruptionKnown: true,
 });
 
-const angelaModelJson = JSON.stringify({
-  version: SOL_GOAL_CHANGE_SEMANTIC_VERSION,
+function modelJson(args: {
+  goal_change: Record<string, unknown>;
+  concurrent_meaning: Record<string, unknown>;
+  disposition?: string;
+}): string {
+  return JSON.stringify({
+    version: SOL_GOAL_CHANGE_SEMANTIC_VERSION,
+    goal_change: {
+      reverts_active_temporary_overlay: false,
+      temporary_duration_kind: "unspecified",
+      temporary_duration_days: null,
+      temporary_weekday: null,
+      temporary_end_local_date: null,
+      goal_id: null,
+      pause_goal_id: null,
+      objective_posture: null,
+      objective_text: null,
+      objective_goal_id: null,
+      cadence: null,
+      ...args.goal_change,
+    },
+    concurrent_meaning: args.concurrent_meaning,
+    disposition: args.disposition ?? "conversation",
+    operations: [],
+    confirms_plan_id: null,
+    supersedes_plan_id: null,
+    roster_scope: "named",
+    answer_target: { kind: "none", plan_id: null, goal_id: null },
+  });
+}
+
+const angelaModelJson = modelJson({
+  disposition: "proposal",
   goal_change: {
     intent: "saved_replace",
     candidate_behavior_statement: "10:30",
@@ -83,7 +115,7 @@ describe("runSolGoalChangeSemanticInterpreter", () => {
     expect(req.response_format).toEqual(SOL_GOAL_CHANGE_SEMANTIC_RESPONSE_FORMAT);
     expect(req).not.toHaveProperty("temperature");
     expect(req).not.toHaveProperty("max_tokens");
-    expect(req.max_completion_tokens).toBe(1200);
+    expect(req.max_completion_tokens).toBe(2500);
   });
 
   it("one schema retry then success", async () => {
@@ -115,8 +147,8 @@ describe("runSolGoalChangeSemanticInterpreter", () => {
         },
       ],
     });
-    const lyingModel = JSON.stringify({
-      version: SOL_GOAL_CHANGE_SEMANTIC_VERSION,
+    const lyingModel = modelJson({
+      disposition: "confirmation",
       goal_change: {
         intent: "saved_replace",
         candidate_behavior_statement: "10:30",
@@ -143,8 +175,7 @@ describe("runSolGoalChangeSemanticInterpreter", () => {
   });
 
   it("clamps revert when the model sets the flag without an active overlay", async () => {
-    const lyingModel = JSON.stringify({
-      version: SOL_GOAL_CHANGE_SEMANTIC_VERSION,
+    const lyingModel = modelJson({
       goal_change: {
         intent: "none",
         candidate_behavior_statement: null,
@@ -191,6 +222,27 @@ describe("runSolGoalChangeSemanticInterpreter", () => {
     );
   });
 
+  it("gives a Sunday conversation the current week and the upcoming Monday-through-Sunday week", () => {
+    const input = buildSolGoalChangeSemanticInput({
+      canonicalSavedBehaviorStatement: "Work out Monday, Thursday, and Saturday.",
+      latestInboundText: "This coming week, let's do Monday, Thursday, and Saturday.",
+      localDate: "2026-12-13",
+      localWeekday: "Sunday",
+      timezone: "America/New_York",
+    });
+    expect(input.local_calendar).toEqual({
+      local_date: "2026-12-13",
+      local_weekday: "Sunday",
+      current_week_monday: "2026-12-07",
+      current_week_sunday: "2026-12-13",
+      upcoming_week_monday: "2026-12-14",
+      upcoming_week_sunday: "2026-12-20",
+    });
+    const payload = JSON.stringify(buildSolGoalChangeSemanticInterpreterUserPayload(input));
+    expect(payload).toContain("2026-12-14");
+    expect(payload).toContain("2026-12-20");
+  });
+
   it("messages are interpreter-only: Sol system prompt, compact input, no SMS instruction to write", () => {
     const messages = buildSolGoalChangeSemanticInterpreterMessages(angelaInput);
     expect(messages[0]?.content).toBe(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT);
@@ -199,6 +251,19 @@ describe("runSolGoalChangeSemanticInterpreter", () => {
     expect(String(messages[1]?.content)).not.toContain("Write ONE SMS");
     expect(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_MODEL).toBe("gpt-5.6-sol");
     expect(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_REASONING_EFFORT).toBe("low");
+  });
+
+  it("rejects a response that stays malformed after the schema retry", async () => {
+    const client = mockClient(["not-json", "{\"version\":\"nope\"}"]);
+    const result = await runSolGoalChangeSemanticInterpreter({
+      input: angelaInput,
+      client,
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.capture.retry_occurred).toBe(true);
+    expect(result.capture.retry_succeeded).toBe(false);
+    expect(client.chat.completions.create).toHaveBeenCalledTimes(2);
   });
 
   it("openai_unavailable when no client and no key", async () => {

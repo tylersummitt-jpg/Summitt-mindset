@@ -12,6 +12,7 @@ import {
   detectSmsRelationshipExitIntent,
   goalChangeCommitsBeforeInboundSolBrief,
   isRelationshipExitLaneActive,
+  ordinaryInboundTextingBoundary,
 } from "@/lib/sms-relationship-exit-intent";
 import { SMS_OPT_OUT_REVIEW_ACK_BODY } from "@/lib/sms-opt-out-review-hold";
 
@@ -123,6 +124,13 @@ describe("likely_all_proactive_sms_stop contract", () => {
     const route = read("src/app/api/cron/sms-inbound-coach/route.ts");
     expect(route).toContain("textingSoftOptOutHoldJudgment");
     expect(route).toContain("relationshipBoundaryTurn: textingSoftOptOutHoldJudgment");
+    expect(route).not.toContain("relationshipBoundaryTurn: exitActive");
+    expect(route).not.toContain("exclusiveLaneOwnsTurn: exitActive || identityActive");
+    expect(ordinaryInboundTextingBoundary("I want to cancel the reading goal.")).toBe(false);
+    expect(ordinaryInboundTextingBoundary("I'm frustrated with this. Pause reading.")).toBe(false);
+    expect(ordinaryInboundTextingBoundary("Please call me Alex.")).toBe(false);
+    expect(ordinaryInboundTextingBoundary("Just for today, a ten-minute walk is enough.")).toBe(false);
+    expect(ordinaryInboundTextingBoundary("Please stop texting me.")).toBe(true);
     expect(route).not.toContain("deferred_until_after_opt_out_judgment");
     expect(route).not.toContain("openGoalChangeAfterOptOutCheck");
     expect(route).not.toContain("sendFollowupSmsOptOutReviewAcknowledgment");

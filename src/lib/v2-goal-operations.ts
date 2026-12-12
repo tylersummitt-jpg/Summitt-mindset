@@ -123,7 +123,9 @@ export type RejectedGoalOutcome =
   | "capacity_reached"
   | "conflict_single_active"
   | "idempotency_conflict"
-  | "account_deletion_blocked";
+  | "account_deletion_blocked"
+  | "sms_consent"
+  | "receipt_missing";
 
 export type GoalOperationOriginal = {
   commitmentId: string;
@@ -253,6 +255,8 @@ const REJECTED_OUTCOMES = new Set<string>([
   "conflict_single_active",
   "idempotency_conflict",
   "account_deletion_blocked",
+  "sms_consent",
+  "receipt_missing",
 ]);
 
 const OPERATION_APPLIED: Record<string, string> = {
@@ -692,9 +696,12 @@ async function callApply(args: {
   incomingCommitmentId?: string | null;
   incomingExpectedUpdatedAt?: string | null;
   cadenceKind?: "daily" | "non_daily" | null;
-  turn?: { messageSid: string; token: string } | null;
+  turn?: { messageSid: string; token: string | null } | null;
 }): Promise<GoalOperationResult> {
-  const { data, error } = await supabaseServer.rpc("v2_apply_goal_operation", {
+  const smsSid = args.turn?.messageSid?.trim() ?? "";
+  const { data, error } = await supabaseServer.rpc(
+    smsSid ? "v2_apply_sms_goal_operation" : "v2_apply_goal_operation",
+    {
     p_clerk_user_id: args.clerkUserId,
     p_operation: args.operation,
     p_request_id: args.requestId,
@@ -707,8 +714,8 @@ async function callApply(args: {
     ...(args.cadenceKind === "daily" || args.cadenceKind === "non_daily"
       ? { p_cadence_kind: args.cadenceKind }
       : {}),
-    ...(args.turn?.token
-      ? { p_turn_message_sid: args.turn.messageSid, p_turn_token: args.turn.token }
+    ...(smsSid
+      ? { p_turn_message_sid: smsSid, p_turn_token: args.turn?.token ?? null }
       : {}),
   });
   if (error) {
@@ -737,10 +744,11 @@ async function callRefine(
     confirmationMessageSid?: string | null;
     title?: string | null;
     cadenceKind?: "daily" | "non_daily" | null;
-    turn?: { messageSid: string; token: string } | null;
+    turn?: { messageSid: string; token: string | null } | null;
   }
 ): Promise<GoalOperationResult> {
-  const { data, error } = await supabaseServer.rpc("v2_refine_goal", {
+  const smsSid = input.turn?.messageSid?.trim() ?? "";
+  const { data, error } = await supabaseServer.rpc(smsSid ? "v2_refine_sms_goal" : "v2_refine_goal", {
     p_clerk_user_id: input.clerkUserId,
     p_commitment_id: input.commitmentId,
     p_behavior_statement: input.behaviorStatement,
@@ -751,8 +759,8 @@ async function callRefine(
     ...(input.cadenceKind === "daily" || input.cadenceKind === "non_daily"
       ? { p_cadence_kind: input.cadenceKind }
       : {}),
-    ...(input.turn?.token
-      ? { p_turn_message_sid: input.turn.messageSid, p_turn_token: input.turn.token }
+    ...(smsSid
+      ? { p_turn_message_sid: smsSid, p_turn_token: input.turn?.token ?? null }
       : {}),
   });
   if (error) {
@@ -770,7 +778,7 @@ async function callRefine(
 
 export async function runGoalOperation(
   input: GoalOperationInput,
-  turn?: { messageSid: string; token: string } | null
+  turn?: { messageSid: string; token: string | null } | null
 ): Promise<GoalOperationResult> {
   if (input.clerkUserId.trim() === "" || input.requestId.trim() === "") {
     return rejectedInput(input.kind);

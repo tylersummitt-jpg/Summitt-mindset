@@ -40,7 +40,7 @@ describe("twilio inbound START clears sms_audience.stopped_at", () => {
     expect(stopSrc).toContain("sms_enabled: false");
     expect(stopSrc).toContain("stopped_at:");
     expect(stopSrc).toContain("smsEnabled: false");
-    expect(stopSrc).toContain("stoppedAt: new Date().toISOString()");
+    expect(stopSrc).toContain("stoppedAt: identity.stopped_at");
     expect(stopSrc).toContain("syncSmsAudience");
   });
 

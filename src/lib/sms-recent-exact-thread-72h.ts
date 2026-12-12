@@ -339,15 +339,23 @@ export async function fetchRowsPrimarySelectStar(args: {
   clerkUserId: string;
   stats?: ThreadBuildStats;
   limit?: number;
-  /** When set, exclude rows with this column after the instant, and keep nulls. */
-  eventNotAfter?: { column: string; iso: string };
+  /**
+   * Exclude rows after this instant. A tieBreakSid keeps an equal timestamp
+   * only through that MessageSid, before the row limit.
+   */
+  eventNotAfter?: { column: string; iso: string; tieBreakSid?: string };
 }): Promise<SchemaAdaptiveFetchResult> {
   const limit = args.limit ?? SCHEMA_ADAPTIVE_FALLBACK_LIMIT;
   const primaryLabel = `${args.table}:select_star_primary`;
   let query = supabaseServer.from(args.table).select("*").eq("clerk_user_id", args.clerkUserId);
   if (args.eventNotAfter) {
-    const { column, iso } = args.eventNotAfter;
-    query = query.or(`${column}.lte."${iso}",${column}.is.null`);
+    const { column, iso, tieBreakSid } = args.eventNotAfter;
+    const sid = tieBreakSid?.trim() ?? "";
+    query = sid
+      ? query.or(
+          `${column}.lt."${iso}",and(${column}.eq."${iso}",message_sid.lte."${sid}"),${column}.is.null`
+        )
+      : query.or(`${column}.lte."${iso}",${column}.is.null`);
   }
   const { data, error } = await applyExactThreadSourceOrder(args.table, query).limit(limit);
 
@@ -986,7 +994,9 @@ function dedupeTimeline(entries: TimelineEntry[]): {
   entries: TimelineEntry[];
   excluded: ExactThreadExcludedSource[];
 } {
-  const sorted = [...entries].sort((a, b) => a.t - b.t || b.priority - a.priority);
+  const sorted = [...entries].sort(
+    (a, b) => a.t - b.t || (a.message_sid ?? "").localeCompare(b.message_sid ?? "") || b.priority - a.priority
+  );
   const sidSeen = new Set<string>();
   const out: TimelineEntry[] = [];
   const excluded: ExactThreadExcludedSource[] = [];
@@ -1001,24 +1011,33 @@ function dedupeTimeline(entries: TimelineEntry[]): {
     }
 
     let replaced = false;
-    for (let i = out.length - 1; i >= 0 && i >= out.length - 8; i--) {
-      const prev = out[i]!;
-      if (prev.role !== e.role) continue;
-      if (Math.abs(e.t - prev.t) > DEDUPE_WINDOW_MS) break;
-      if (normDedupeKey(prev.body) !== normDedupeKey(e.body)) continue;
-      if (e.priority >= prev.priority) {
-        noteExcludedSource(excluded, prev.message_sid, "near_duplicate");
-        out[i] = e;
-      } else {
-        noteExcludedSource(excluded, e.message_sid, "near_duplicate");
+    const identified = Boolean(e.message_sid);
+    if (!identified) {
+      for (let i = out.length - 1; i >= 0 && i >= out.length - 8; i--) {
+        const prev = out[i]!;
+        if (prev.message_sid) continue;
+        if (prev.role !== e.role) continue;
+        if (Math.abs(e.t - prev.t) > DEDUPE_WINDOW_MS) break;
+        if (normDedupeKey(prev.body) !== normDedupeKey(e.body)) continue;
+        if (e.priority >= prev.priority) {
+          noteExcludedSource(excluded, prev.message_sid, "near_duplicate");
+          out[i] = e;
+        } else {
+          noteExcludedSource(excluded, e.message_sid, "near_duplicate");
+        }
+        replaced = true;
+        break;
       }
-      replaced = true;
-      break;
     }
     if (!replaced) out.push(e);
   }
 
-  return { entries: out.sort((a, b) => a.t - b.t), excluded };
+  return {
+    entries: out.sort(
+      (a, b) => a.t - b.t || (a.message_sid ?? "").localeCompare(b.message_sid ?? "")
+    ),
+    excluded,
+  };
 }
 
 function toOutputMessage(entry: TimelineEntry, timezone: string): RecentExactThread72hMessage {
@@ -1099,6 +1118,16 @@ export type BuildRecentExactThreadArgs = {
    * and ranks by the effective event timestamp before the existing source limits.
    */
   excludeAfterMs?: number;
+  /**
+   * Ordinary inbound only. Rows at or before this receipt are eligible context.
+   * Applied to the inbound query before its limit. Not the scheduled discovery path.
+   */
+  causalNotAfter?: Date;
+  /**
+   * Ordinary inbound only. At causalNotAfter, a greater MessageSid is later
+   * and is not context for this turn.
+   */
+  causalMessageSid?: string;
 };
 
 function isWriterFacingThreadMessage(m: RecentExactThread72hMessage): boolean {
@@ -1327,6 +1356,12 @@ async function buildRecentExactThreadWithWindowMs(
 
   const useScheduledPacketRetrieval =
     args.excludeAfterMs != null && Number.isFinite(args.excludeAfterMs);
+  const causalNotAfter =
+    !useScheduledPacketRetrieval &&
+    args.causalNotAfter instanceof Date &&
+    Number.isFinite(args.causalNotAfter.getTime())
+      ? args.causalNotAfter
+      : null;
   let inboundMsgRows: Record<string, unknown>[] = [];
   let sendRows: Record<string, unknown>[] = [];
   let weeklyRows: Record<string, unknown>[] = [];
@@ -1375,6 +1410,15 @@ async function buildRecentExactThreadWithWindowMs(
         clerkUserId: args.clerkUserId,
         stats,
         limit: ROW_FETCH_LIMIT,
+        ...(causalNotAfter
+          ? {
+              eventNotAfter: {
+                column: "received_at",
+                iso: causalNotAfter.toISOString(),
+                tieBreakSid: args.causalMessageSid?.trim() || undefined,
+              },
+            }
+          : {}),
       }),
       fetchRowsPrimarySelectStar({
         table: "sms_send_events",
@@ -1713,7 +1757,17 @@ async function buildRecentExactThreadWithWindowMs(
     }
   }
 
-  const deduped = dedupeTimeline(rich);
+  const causalSid = args.causalMessageSid?.trim() ?? "";
+  const causallyBounded = causalNotAfter
+    ? rich.filter((entry) => {
+        const sid = entry.message_sid;
+        if (entry.t < causalNotAfter.getTime()) return true;
+        if (entry.t > causalNotAfter.getTime()) return false;
+        if (!causalSid) return true;
+        return sid != null && sid <= causalSid;
+      })
+    : rich;
+  const deduped = dedupeTimeline(causallyBounded);
   const merged = deduped.entries;
   const messages = merged.map((e) => toOutputMessage(e, tz));
   const answered_user_message_links = answeredUserMessageLinksFromCoachJobRows(

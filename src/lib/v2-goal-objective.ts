@@ -95,6 +95,8 @@ export type ObjectiveApplyOutcome =
   | "turn_lost"
   | "account_deletion_blocked"
   | "invalid_input"
+  | "sms_consent"
+  | "receipt_missing"
   | "failed";
 
 export async function applyGoalObjective(args: {
@@ -103,24 +105,24 @@ export async function applyGoalObjective(args: {
   posture: string | null;
   text: string | null;
   expectedUpdatedAt: string;
-  turn?: { messageSid: string; token: string } | null;
+  turn?: { messageSid: string; token: string | null } | null;
 }): Promise<{ outcome: ObjectiveApplyOutcome; updatedAt: string | null }> {
   const requested = normalizeObjectiveRequest(args.posture, args.text);
   const expected = args.expectedUpdatedAt.trim();
   if (!requested || !expected || !args.commitmentId.trim() || !args.clerkUserId.trim()) {
     return { outcome: "invalid_input", updatedAt: null };
   }
-  const turn = args.turn?.token?.trim()
-    ? { messageSid: args.turn.messageSid.trim(), token: args.turn.token.trim() }
-    : null;
-  const saved = await supabaseServer.rpc("v2_apply_goal_objective", {
+  const messageSid = args.turn?.messageSid?.trim() ?? "";
+  const saved = await supabaseServer.rpc(
+    messageSid ? "v2_apply_sms_goal_objective" : "v2_apply_goal_objective",
+    {
     p_clerk_user_id: args.clerkUserId.trim(),
     p_commitment_id: args.commitmentId.trim(),
     p_posture: requested.posture,
     p_objective_text: requested.text,
     p_expected_updated_at: expected,
-    p_turn_message_sid: turn?.messageSid ?? null,
-    p_turn_token: turn?.token ?? null,
+    p_turn_message_sid: messageSid || null,
+    p_turn_token: args.turn?.token?.trim() || null,
   });
   if (saved.error) return { outcome: "failed", updatedAt: null };
   const row = (Array.isArray(saved.data) ? saved.data[0] : saved.data) as
@@ -137,6 +139,8 @@ export async function applyGoalObjective(args: {
     "turn_lost",
     "account_deletion_blocked",
     "invalid_input",
+    "sms_consent",
+    "receipt_missing",
   ];
   if (!outcome || !known.includes(outcome as ObjectiveApplyOutcome)) {
     return { outcome: "failed", updatedAt: null };
@@ -171,7 +175,7 @@ function bindingFromDecision(decision: AcceptedCoachingDecision): {
 export async function applyAcceptedObjectiveUpdate(args: {
   clerkUserId: string;
   decision: AcceptedCoachingDecision;
-  turn?: { messageSid: string; token: string } | null;
+  turn?: { messageSid: string; token: string | null } | null;
   historicalCreateReplay?: boolean;
 }): Promise<ObjectiveApplyOutcome> {
   const change = args.decision.goal_change?.goal_change;

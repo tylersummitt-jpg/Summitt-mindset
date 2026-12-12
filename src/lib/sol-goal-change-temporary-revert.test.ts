@@ -24,10 +24,19 @@ const runSolGoalChangeSemanticInterpreter = vi.hoisted(() => vi.fn());
 const mergeSmsPendingResolutionPayload = vi.hoisted(() => vi.fn());
 const clearPendingResolution = vi.hoisted(() => vi.fn());
 const supabaseFrom = vi.hoisted(() => vi.fn());
+const supabaseRpc = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/supabase-server", () => ({
-  supabaseServer: { from: supabaseFrom },
+  supabaseServer: { from: supabaseFrom, rpc: supabaseRpc },
 }));
+
+vi.mock("@/lib/inbound-sol-accepted-decision", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/inbound-sol-accepted-decision")>();
+  return {
+    ...actual,
+    persistTemporaryAuthority: vi.fn(async () => ({ ok: true })),
+  };
+});
 
 vi.mock("@/lib/v2-commitment", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/v2-commitment")>();
@@ -360,6 +369,10 @@ describe("runSolGoalChangePendingOpenForInbound — 7F-1 revert", () => {
       candidate: null,
       skipReason: "not_needed",
     });
+    supabaseRpc.mockResolvedValue({
+      data: [{ result: "applied", updated_at: "2026-09-07T16:00:01.000Z" }],
+      error: null,
+    });
   });
 
   async function run(
@@ -381,6 +394,7 @@ describe("runSolGoalChangePendingOpenForInbound — 7F-1 revert", () => {
       timezone: "America/Chicago",
       now: extras.now ?? NOW,
       mutationClock: extras.mutationClock ?? (() => NOW.getTime()),
+      memberTurnToken: "11111111-1111-4111-8111-111111111111",
     });
   }
 
@@ -394,7 +408,7 @@ describe("runSolGoalChangePendingOpenForInbound — 7F-1 revert", () => {
     runSolGoalChangeSemanticInterpreter.mockResolvedValue(
       interpreterOk(semantic({ reverts_active_temporary_overlay: true }))
     );
-    const { patches } = mockClearQuery({});
+    mockClearQuery({});
     const r = await run(live);
     expect(r.authorization.temporary_adjustment_reverted).toBe(true);
     expect(r.authorization.goal_change_apply_authorized).toBe(false);
@@ -402,7 +416,10 @@ describe("runSolGoalChangePendingOpenForInbound — 7F-1 revert", () => {
     expect(r.authorization.canonical_behavior_statement).toBe(CANONICAL);
     expect(r.forensics.overlay_revert_proved).toBe(true);
     expect(r.forensics.reload_authorized).toBe(true);
-    expect(patches).toHaveLength(1);
+    expect(supabaseRpc).toHaveBeenCalledWith(
+      "v2_withdraw_sms_temporary_overlay",
+      expect.objectContaining({ p_expected_ask_text: OVERLAY, p_turn_token: "11111111-1111-4111-8111-111111111111" })
+    );
     expect(r.commitment.behavior_statement).toBe(CANONICAL);
     expect(r.commitment.id).toBe(live.id);
     expect(isV2AdaptiveOverlayActive(r.commitment, NOW.getTime())).toBe(false);
@@ -565,11 +582,11 @@ describe("runSolGoalChangePendingOpenForInbound — 7F-1 revert", () => {
     runSolGoalChangeSemanticInterpreter.mockResolvedValue(
       interpreterOk(semantic({ reverts_active_temporary_overlay: true }))
     );
-    mockClearQuery({ data: null, error: { message: "write_failed" } });
+    supabaseRpc.mockResolvedValue({ data: null, error: { message: "write_failed" } });
     const r = await run(live);
     expect(r.authorization.temporary_adjustment_reverted).not.toBe(true);
     expect(r.forensics.overlay_revert_proved).toBe(false);
-    expect(r.forensics.overlay_revert_reason).toContain("clear_failed");
+    expect(r.forensics.overlay_revert_reason).toBe("overlay_withdraw_failed");
     expect(recomputeV2CoachingMemory).not.toHaveBeenCalled();
     expect(refreshUnsentTtoDraftsAfterRelationshipChange).not.toHaveBeenCalled();
   });
@@ -603,7 +620,10 @@ describe("runSolGoalChangePendingOpenForInbound — 7F-1 revert", () => {
     const first = mockClearQuery({});
     const r1 = await run(live, { messageSid: "SMdup" });
     expect(r1.authorization.temporary_adjustment_reverted).toBe(true);
-    expect(first.patches).toHaveLength(1);
+    expect(supabaseRpc).toHaveBeenCalledWith(
+      "v2_withdraw_sms_temporary_overlay",
+      expect.objectContaining({ p_message_sid: "SMdup" })
+    );
 
     getActiveCommitment.mockResolvedValue(after);
     supabaseFrom.mockClear();
@@ -792,15 +812,16 @@ describe("Slice 7F-1 applySolActiveTemporaryOverlayRevert isolation", () => {
   it("does not authorize revert from Sol meaning without proof", async () => {
     const live = overlayRow();
     getActiveCommitment.mockResolvedValue(live);
-    mockClearQuery({ data: null });
+    supabaseRpc.mockResolvedValue({ data: [{ result: "revision_conflict", updated_at: UPDATED }], error: null });
     const r = await applySolActiveTemporaryOverlayRevert({
       clerkUserId: "user_angela",
       commitment: live,
       inboundMessageSid: "SMcas",
+      memberTurnToken: "11111111-1111-4111-8111-111111111111",
       mutationClock: () => NOW.getTime(),
     });
     expect(r.authorization.temporary_adjustment_reverted).not.toBe(true);
-    expect(r.forensics.overlay_revert_reason).toBe("cas_mismatch");
+    expect(r.forensics.overlay_revert_reason).toBe("revision_conflict");
     expect(refreshUnsentTtoDraftsAfterRelationshipChange).not.toHaveBeenCalled();
   });
 
@@ -808,17 +829,24 @@ describe("Slice 7F-1 applySolActiveTemporaryOverlayRevert isolation", () => {
     const live = overlayRow();
     const after = clearedRow(live);
     getActiveCommitment.mockResolvedValueOnce(live).mockResolvedValueOnce(after);
-    const { patches } = mockClearQuery({ data: null });
+    supabaseRpc.mockResolvedValue({
+      data: [{ result: "already_applied", updated_at: UPDATED }],
+      error: null,
+    });
     const r = await applySolActiveTemporaryOverlayRevert({
       clerkUserId: "user_angela",
       commitment: live,
       inboundMessageSid: "SMalready",
+      memberTurnToken: "11111111-1111-4111-8111-111111111111",
       mutationClock: () => NOW.getTime(),
     });
     expect(r.authorization.temporary_adjustment_reverted).toBe(true);
     expect(r.forensics.already_cleared).toBe(true);
     expect(r.forensics.overlay_revert_proved).toBe(true);
-    expect(patches).toHaveLength(1);
+    expect(supabaseRpc).toHaveBeenCalledWith(
+      "v2_withdraw_sms_temporary_overlay",
+      expect.objectContaining({ p_expected_ask_text: OVERLAY })
+    );
     expect(refreshUnsentTtoDraftsAfterRelationshipChange).toHaveBeenCalledTimes(1);
     expect(refreshUnsentTtoDraftsAfterRelationshipChange).toHaveBeenCalledWith({
       clerkUserId: "user_angela",
@@ -846,7 +874,10 @@ describe("Slice 7F-1 applySolActiveTemporaryOverlayRevert isolation", () => {
     const live = overlayRow();
     const after = clearedRow(live);
     getActiveCommitment.mockResolvedValueOnce(live).mockResolvedValueOnce(after);
-    mockClearQuery({});
+    supabaseRpc.mockResolvedValue({
+      data: [{ result: "applied", updated_at: "2026-09-07T16:00:01.000Z" }],
+      error: null,
+    });
     refreshUnsentTtoDraftsAfterRelationshipChange.mockResolvedValue({
       ok: false,
       clerkUserId: "user_angela",
@@ -857,6 +888,7 @@ describe("Slice 7F-1 applySolActiveTemporaryOverlayRevert isolation", () => {
       clerkUserId: "user_angela",
       commitment: live,
       inboundMessageSid: "SMhard",
+      memberTurnToken: "11111111-1111-4111-8111-111111111111",
       mutationClock: () => NOW.getTime(),
     });
     expect(r.authorization.temporary_adjustment_reverted).toBe(true);

@@ -93,7 +93,112 @@ export type SolGoalChangeConfirmationAuthorization = {
    * The writer uses it to name the requests. It is not itself a saved change.
    */
   goal_change_clarification_summary?: string | null;
+  /**
+   * Compound execution evidence. The writer reports this. It does not authorize anything.
+   */
+  goal_plan?: {
+    plan_id: string;
+    outcome: "committed" | "replayed" | "pending" | "rejected" | "unknown" | "superseded" | "withdrawn";
+    reason?: string | null;
+    operations?: unknown[];
+    /**
+     * Saved instruction taken from the committed plan. Cadence is not coaching status.
+     */
+    committed_actions?: GoalPlanCommittedAction[];
+  } | null;
+  /** Revision the database actually stored after a plan write. */
+  persisted_revision?: number;
 };
+
+export type GoalPlanCommittedAction = {
+  op_id: string | null;
+  type: string;
+  action: string | null;
+  cadence: "daily" | "non_daily" | null;
+  coaching: "active" | "saved" | "paused" | "completed" | "deleted" | null;
+};
+
+function coachingForCommittedType(
+  type: string
+): GoalPlanCommittedAction["coaching"] {
+  if (
+    type === "create_active" ||
+    type === "replace_new" ||
+    type === "refine" ||
+    type === "reactivate" ||
+    type === "purpose"
+  ) return "active";
+  if (type === "create_saved") return "saved";
+  if (type === "pause") return "paused";
+  if (type === "complete") return "completed";
+  if (type === "delete") return "deleted";
+  return null;
+}
+
+function committedActionsFromReceipt(receipt: unknown): GoalPlanCommittedAction[] | undefined {
+  const canonical = (receipt as { canonical?: { operations?: unknown[] } } | null)?.canonical?.operations;
+  if (!Array.isArray(canonical) || canonical.length === 0) return undefined;
+  const actions: GoalPlanCommittedAction[] = [];
+  for (const item of canonical) {
+    if (!item || typeof item !== "object") continue;
+    const row = item as Record<string, unknown>;
+    const type = typeof row.type === "string" ? row.type : "";
+    if (!type) continue;
+    actions.push({
+      op_id: typeof row.op_id === "string" ? row.op_id : null,
+      type,
+      action: typeof row.action === "string" ? row.action : null,
+      cadence: row.cadence === "daily" || row.cadence === "non_daily" ? row.cadence : null,
+      coaching: coachingForCommittedType(type),
+    });
+  }
+  return actions.length > 0 ? actions : undefined;
+}
+
+export function mapGoalPlanExecutionResult(
+  data: unknown,
+  planId: string
+): SolGoalChangeConfirmationAuthorization {
+  const body = (data ?? {}) as {
+    ok?: boolean;
+    outcome?: string;
+    reason?: string | null;
+    receipt?: { decision_revision?: number; evidence?: string; operations?: unknown[]; canonical?: { operations?: unknown[] } } | null;
+    resolution?: { decision_revision?: number; status?: string } | null;
+  };
+  const revision = body.resolution?.decision_revision;
+  const outcome = body.outcome ?? "";
+  const evidence = body.receipt;
+  const committedActions = committedActionsFromReceipt(body.receipt);
+  if (outcome === "committed" || outcome === "replayed") {
+    const fresh = outcome === "committed" && evidence?.evidence === "transaction";
+    return {
+      ...SOL_GOAL_CHANGE_CONFIRMATION_UNAUTHORIZED,
+      goal_change_apply_authorized: false,
+      goal_change_confirmation_authorized: false,
+      mutation_result: outcome === "replayed" ? "replayed" : fresh ? "applied" : "recorded",
+      execution_observation: fresh ? "verified" : "unavailable",
+      goal_plan: {
+        plan_id: planId,
+        outcome: outcome === "replayed" ? "replayed" : "committed",
+        operations: Array.isArray(evidence?.operations) ? evidence.operations : [],
+        ...(committedActions ? { committed_actions: committedActions } : {}),
+      },
+      ...(typeof revision === "number" ? { persisted_revision: revision } : {}),
+    };
+  }
+  const rejected = body.reason === "superseded" || body.resolution?.status === "superseded"
+    ? "superseded"
+    : body.reason === "withdrawn" || body.resolution?.status === "withdrawn"
+      ? "withdrawn"
+      : "rejected";
+  return {
+    ...SOL_GOAL_CHANGE_CONFIRMATION_UNAUTHORIZED,
+    mutation_result: body.ok === false ? "unchanged" : "unknown",
+    goal_plan: { plan_id: planId, outcome: rejected, reason: body.reason ?? null },
+    ...(typeof revision === "number" ? { persisted_revision: revision } : {}),
+  };
+}
 
 export const SOL_GOAL_CHANGE_CONFIRMATION_UNAUTHORIZED: SolGoalChangeConfirmationAuthorization =
   {
@@ -592,6 +697,21 @@ export function applyUnauthorizedGoalChangeBindingConfirmationGuard(args: {
   };
 }
 
+/**
+ * A verified compound receipt is permission to acknowledge that commit.
+ * It is not singular goal-change apply authority.
+ */
+function verifiedCommittedPlan(authorization: SolGoalChangeConfirmationAuthorization): boolean {
+  const plan = authorization.goal_plan;
+  return (
+    plan?.outcome === "committed" &&
+    Array.isArray(plan.operations) &&
+    plan.operations.length > 0 &&
+    authorization.mutation_result === "applied" &&
+    authorization.execution_observation === "verified"
+  );
+}
+
 export function applyFalseAppliedGoalChangeGuard(args: {
   body: string;
   applyAuthorized: boolean;
@@ -611,6 +731,9 @@ export function applyFalseAppliedGoalChangeGuard(args: {
     return { body, blocked: false, reason: null };
   }
   if (!bodyClaimsSavedGoalChangeAlreadyApplied(body)) {
+    return { body, blocked: false, reason: null };
+  }
+  if (verifiedCommittedPlan(args.confirmationAuthorization)) {
     return { body, blocked: false, reason: null };
   }
   const pendingAsk =

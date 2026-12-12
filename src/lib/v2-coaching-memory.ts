@@ -470,10 +470,12 @@ export async function recomputeV2CoachingMemory(
     promptVersion?: string | null;
     /** Bounded fragment merged into `coaching_summary` (no migration) for V3 coach notebook retention. */
     v3LearningNotebookAppend?: string | null;
+    /** Member-turn clock. Omitted callers keep the process clock. */
+    nowMs?: number;
   }
 ): Promise<void> {
   try {
-    await clearStaleAdaptiveContractColumns(commitmentId);
+    await clearStaleAdaptiveContractColumns(commitmentId, context?.nowMs);
     const commitment = await getV2CommitmentByIdForCoaching(commitmentId);
     if (!commitment) {
       await supabaseServer.from("v2_commitment_coaching_memory").delete().eq("commitment_id", commitmentId);

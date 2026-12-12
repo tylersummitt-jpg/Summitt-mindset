@@ -115,7 +115,7 @@ export type AccomplishmentItemResult =
 
 export type RecordAccomplishmentsResult =
   | { status: "completed"; items: AccomplishmentItemResult[] }
-  | { status: "rejected"; outcome: "invalid_input" | "account_deletion_blocked" }
+  | { status: "rejected"; outcome: "invalid_input" | "account_deletion_blocked" | "sms_consent" | "receipt_missing" }
   | { status: "failed"; error: "database_failure" }
   | { status: "invalid_response"; error: "invalid_database_response" };
 
@@ -313,7 +313,7 @@ function savedItemMatchesRequest(item: SavedAccomplishment, request: Accomplishm
 export async function recordAccomplishments(args: {
   clerkUserId: string;
   items: AccomplishmentInput[];
-  turn?: { messageSid: string; token: string } | null;
+  turn?: { messageSid: string; token: string | null } | null;
 }): Promise<RecordAccomplishmentsResult> {
   if (args.clerkUserId.trim() === "" || !Array.isArray(args.items)) {
     return { status: "rejected", outcome: "invalid_input" };
@@ -322,11 +322,17 @@ export async function recordAccomplishments(args: {
     return { status: "rejected", outcome: "invalid_input" };
   }
 
-  const { data, error } = await supabaseServer.rpc("v2_record_accomplishments", {
+  const smsSid =
+    args.turn?.messageSid?.trim() ||
+    args.items.find((item) => item.sourceType === "sms_inbound" && item.sourceMessageSid)?.sourceMessageSid?.trim() ||
+    "";
+  const { data, error } = await supabaseServer.rpc(
+    smsSid ? "v2_record_accomplishments_sms" : "v2_record_accomplishments",
+    {
     p_clerk_user_id: args.clerkUserId,
     p_items: args.items.map(payloadItem),
-    ...(args.turn?.token
-      ? { p_turn_message_sid: args.turn.messageSid, p_turn_token: args.turn.token }
+    ...(smsSid
+      ? { p_turn_message_sid: smsSid, p_turn_token: args.turn?.token ?? null }
       : {}),
   });
   if (error) {
@@ -342,7 +348,10 @@ export async function recordAccomplishments(args: {
       throw new Error("inbound_turn_lost");
     }
     if (
-      (outcome === "invalid_input" || outcome === "account_deletion_blocked") &&
+      (outcome === "invalid_input" ||
+        outcome === "account_deletion_blocked" ||
+        outcome === "sms_consent" ||
+        outcome === "receipt_missing") &&
       only?.item_index == null
     ) {
       return { status: "rejected", outcome };

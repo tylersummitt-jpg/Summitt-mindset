@@ -91,7 +91,7 @@ describe("inbound Sol main-branch wire", () => {
     expect(src).not.toContain("INBOUND_SOL_ENABLED");
   });
 
-  it("predicate excludes exit, identity, and conversation-brain takeover, not Goal Change phrase lists", () => {
+  it("predicate keeps ordinary coaching when exit or identity phrases match, and still yields to conversation-brain takeover", () => {
     expect(
       isInboundSolMainCoachingBranch({
         normalInboundV3OwnershipEligible: true,
@@ -114,9 +114,18 @@ describe("inbound Sol main-branch wire", () => {
       isInboundSolMainCoachingBranch({
         normalInboundV3OwnershipEligible: true,
         relationshipExitLaneActive: true,
-        identityEditLaneActive: false,
+        identityEditLaneActive: true,
         commitmentChangeHeuristicContext: false,
         conversationBrainControlTurnActive: false,
+      })
+    ).toBe(true);
+    expect(
+      isInboundSolMainCoachingBranch({
+        normalInboundV3OwnershipEligible: true,
+        relationshipExitLaneActive: true,
+        identityEditLaneActive: true,
+        commitmentChangeHeuristicContext: false,
+        conversationBrainControlTurnActive: true,
       })
     ).toBe(false);
     expect(

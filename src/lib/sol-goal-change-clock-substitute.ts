@@ -42,6 +42,7 @@ export function trySubstituteClockFragmentIntoCanonical(
 ): string | null {
   const frag = SOL_GOAL_CHANGE_CLOCK_ONLY_RE.exec(clockFragmentSource(fragment));
   if (!frag) return null;
+  if (!frag[2]) return null;
   const matches = [...canonical.matchAll(new RegExp(CLOCK_IN_TEXT_RE.source, "gi"))];
   if (matches.length !== 1 || matches[0]!.index == null) return null;
   const old = matches[0]!;

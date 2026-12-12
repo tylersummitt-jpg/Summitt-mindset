@@ -9,7 +9,7 @@ describe("twilio inbound START clears comms prefs", () => {
 
   it("runStartFlow calls clearCommsPreferencesOnSmsResume", () => {
     const startIdx = src.indexOf("async function runStartFlow");
-    const block = src.slice(startIdx, startIdx + 800);
+    const block = src.slice(startIdx, src.indexOf("export async function POST", startIdx));
     expect(block).toContain("clearCommsPreferencesOnSmsResume");
   });
 

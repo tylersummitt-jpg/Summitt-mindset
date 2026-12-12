@@ -238,7 +238,7 @@ describe("larger aspirations", () => {
     expect(result.objective_outcome).toBe("applied");
     expect(result.objective_goal_id).toBe("goal-run");
     expect(rpc).toHaveBeenCalledWith(
-      "v2_apply_goal_objective",
+      "v2_apply_sms_goal_objective",
       expect.objectContaining({
         p_commitment_id: "goal-run",
         p_posture: "established",
@@ -307,7 +307,7 @@ describe("larger aspirations", () => {
     expect(result.objective_outcome).toBe("applied");
     expect(result.objective_goal_id).toBe("goal-run");
     expect(rpc).toHaveBeenCalledWith(
-      "v2_apply_goal_objective",
+      "v2_apply_sms_goal_objective",
       expect.objectContaining({
         p_commitment_id: "goal-run",
         p_expected_updated_at: "T2",
@@ -395,7 +395,7 @@ describe("larger aspirations", () => {
     expect(result.applied_operation).toBe("create_active");
     expect(result.objective_goal_id).toBe("goal-new");
     expect(rpc).toHaveBeenCalledWith(
-      "v2_apply_goal_objective",
+      "v2_apply_sms_goal_objective",
       expect.objectContaining({ p_commitment_id: "goal-new", p_objective_text: "Lose 30 pounds" })
     );
   });
@@ -1155,12 +1155,12 @@ describe("one goal operation", () => {
 
   it("tells the interpreter that one pause is not two operations", () => {
     expect(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT).toContain(
-      "Pausing one goal and leaving another as it is, is that one pause"
+      "Pausing one goal and leaving another as it is, is one pause operation"
     );
     expect(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT).toContain(
-      "Two distinct goal operations in one message"
+      "Put every material permanent goal instruction in operations"
     );
-    expect(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT).toContain("Do not choose which one to perform");
+    expect(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT).toContain("Do not invent which goal");
     expect(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT).toContain(
       "I want to read for 10 minutes every day."
     );
@@ -1171,6 +1171,50 @@ describe("one goal operation", () => {
       "I want to finish my certification by June."
     );
     expect(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT).toContain("Do not guess daily");
+    expect(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT).toContain(
+      "Make lifting for 20 minutes my goal."
+    );
+    expect(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT).toContain(
+      "A missing frequency is not a missing essential fact."
+    );
+    expect(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT).toContain(
+      "An expression of interest does not establish an Action Goal."
+    );
+    expect(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT).toContain("I want to exercise.");
+    expect(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT).toContain(
+      "Let's make walking my goal."
+    );
+    expect(SOL_GOAL_CHANGE_SEMANTIC_INTERPRETER_SYSTEM_PROMPT).toContain(
+      "I want to floss my teeth every night."
+    );
+  });
+
+  it("hands a compound clarification to the writer without authorizing it", async () => {
+    const result = await applyAcceptedGoalChange({
+      clerkUserId: "user-1",
+      messageSid: "SMturn",
+      inboundText: "Start another one.",
+      onboardingCompleted: true,
+      decision: {
+        version: ACCEPTED_COACHING_DECISION_VERSION,
+        goal_change: null,
+        goal_request_id: "req-1",
+        brief: null,
+        accomplishment_ids: [],
+        goal_interpretation: {
+          ...emptySolGoalChangeSemanticResult(),
+          goal_change: {
+            ...emptySolGoalChangeSemanticResult().goal_change,
+            needs_clarification: true,
+            member_meaning_summary: "I still need which goal should pause.",
+          },
+        },
+      },
+      turn: TURN,
+    });
+    expect(runGoalOperation).not.toHaveBeenCalled();
+    expect(result.goal_change_apply_authorized).toBe(false);
+    expect(result.goal_change_clarification_summary).toBe("I still need which goal should pause.");
   });
 });
 
@@ -1477,7 +1521,7 @@ describe("historical create replay purpose", () => {
     expect(result.goal_change_apply_authorized).toBe(true);
     expect(result.objective_outcome).toBe("applied");
     expect(rpc).toHaveBeenCalledWith(
-      "v2_apply_goal_objective",
+      "v2_apply_sms_goal_objective",
       expect.objectContaining({
         p_clerk_user_id: "user-1",
         p_commitment_id: "goal-new",
@@ -1497,7 +1541,7 @@ describe("historical create replay purpose", () => {
     expect(result.goal_change_apply_authorized).toBe(true);
     expect(result.objective_outcome).toBe("applied");
     expect(rpc).toHaveBeenCalledWith(
-      "v2_apply_goal_objective",
+      "v2_apply_sms_goal_objective",
       expect.objectContaining({
         p_clerk_user_id: "user-1",
         p_commitment_id: "goal-new",
@@ -1557,7 +1601,7 @@ describe("historical create replay purpose", () => {
     const result = await createWithAim();
     expect(result.objective_outcome).toBe("stale");
     expect(rpc).toHaveBeenCalledWith(
-      "v2_apply_goal_objective",
+      "v2_apply_sms_goal_objective",
       expect.objectContaining({ p_expected_updated_at: "T9" })
     );
   });

@@ -10,6 +10,7 @@ import {
   clearStaleAdaptiveContractColumns,
   normalizeShrinkProposalBindingText,
   persistContractOverlayProposed,
+  reserveSmsOverlayProposal,
   isV2AdaptiveOverlayActive,
   isV2PendingProposalValid,
 } from "@/lib/v2-adaptive-contract";
@@ -56,7 +57,6 @@ import {
 } from "@/lib/v2-proof-moment";
 import type { PendingResolutionNoSendPolicyBranch } from "@/lib/v2-pending-resolution-no-send-truth";
 export type { PendingResolutionNoSendPolicyBranch } from "@/lib/v2-pending-resolution-no-send-truth";
-import { getDateKeyInTimezone } from "@/lib/timezone";
 import { interpretCommitmentMeaningFromUserText } from "@/lib/v2-commitment-meaning-interpreter/commitment-meaning-interpreter";
 import { COMMITMENT_MEANING_INTERPRETER_PROMPT_VERSION } from "@/lib/v2-commitment-meaning-interpreter/types";
 import { finalizePhase1HumanSms } from "@/lib/v2-human-sms-brain/finalize-phase1-human-sms";
@@ -672,6 +672,7 @@ async function applySmsTightenMutation(args: {
   commitment: ActiveV2CommitmentRow;
   proposalBindingText: string;
   inboundMessageSid: string;
+  memberTurnToken?: string | null;
 }): Promise<{ ok: true } | { ok: false; code: string }> {
   await clearStaleAdaptiveContractColumns(args.commitment.id);
   const reloaded = await reloadSameCommitment(args.commitment);
@@ -685,23 +686,16 @@ async function applySmsTightenMutation(args: {
     return { ok: false, code: "proposal_slot_blocked" };
   }
 
-  const dayKey = getDateKeyInTimezone(new Date(), "UTC");
-  const idempotencySuffix = `sms_pending:${args.inboundMessageSid}`;
-
-  const persisted = await persistContractOverlayProposed({
+  const persisted = await reserveSmsOverlayProposal({
     commitmentId: c.id,
     clerkUserId: args.clerkUserId,
-    proposalText: args.proposalBindingText,
-    dayKey,
     messageSid: args.inboundMessageSid,
-    contractKind: "shrink_ask",
-    idempotencySuffix,
-    expectedUpdatedAt: c.updated_at,
-    requireFreshProposalSlot: true,
-    skipEventWrite: false,
+    turnToken: args.memberTurnToken ?? "",
+    expectedUpdatedAt: c.updated_at ?? "",
+    proposalText: args.proposalBindingText,
   });
   if (!persisted.ok) {
-    return { ok: false, code: persisted.error };
+    return { ok: false, code: persisted.result };
   }
 
   const afterRead = await reloadSameCommitment(c);
@@ -715,6 +709,7 @@ async function applySmsTightenMutation(args: {
     contractKind: "shrink_ask",
     expectedProposalExpiresAt: after.adaptive_proposal_expires_at,
     expectedUpdatedAt: after.updated_at,
+    memberTurnToken: args.memberTurnToken ?? null,
   });
   if (!act.ok) {
     return { ok: false, code: act.error ?? "activate_failed" };
@@ -944,7 +939,7 @@ export type SmsPendingResolutionHandleResult =
     } & PendingResolutionPhase1PolicyHints);
 
 export async function tryHandleSmsInboundPendingResolution(args: {
-  job: { message_sid: string; raw_body: string | null };
+  job: { message_sid: string; raw_body: string | null; member_turn_token?: string | null };
   clerkUserId: string;
   commitment: ActiveV2CommitmentRow;
 }): Promise<SmsPendingResolutionHandleResult> {
@@ -1348,6 +1343,7 @@ export async function tryHandleSmsInboundPendingResolution(args: {
       commitment: c,
       proposalBindingText: normalized,
       inboundMessageSid: args.job.message_sid,
+      memberTurnToken: args.job.member_turn_token ?? null,
     });
 
     if (!tight.ok) {

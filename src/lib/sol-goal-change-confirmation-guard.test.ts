@@ -13,6 +13,7 @@ import {
   buildAuthorizedTemporaryRejectedAck,
   recordedOrUnknownExecutionFallback,
   tryBuildAuthorizedGoalChangeWriterFailureFallback,
+  mapGoalPlanExecutionResult,
   SOL_GOAL_CHANGE_CONFIRMATION_UNAUTHORIZED,
   UNAUTHORIZED_GOAL_CHANGE_BINDING_CLARIFICATION,
   type SolGoalChangeConfirmationAuthorization,
@@ -137,6 +138,129 @@ describe("false-applied Goal Change guard", () => {
     expect(r.blocked).toBe(true);
     expect(r.body).toBe("");
     expect(r.reason).toBe("false_applied_goal_change_claim");
+  });
+
+  it("keeps a truthful acknowledgment of a verified committed plan", () => {
+    const receipt = {
+      ...SOL_GOAL_CHANGE_CONFIRMATION_UNAUTHORIZED,
+      goal_change_apply_authorized: false,
+      mutation_result: "applied" as const,
+      execution_observation: "verified" as const,
+      goal_plan: {
+        plan_id: "11111111-1111-4111-8111-111111111111",
+        outcome: "committed" as const,
+        operations: [{ type: "replace_new", op_id: "a1", outcome: "replaced" }],
+      },
+    };
+    const replacement = applyGoalChangeMachineBodySafety({
+      body: "Your new goal is morning meditation.",
+      authorization: receipt,
+    });
+    expect(replacement.blocked).toBe(false);
+    expect(replacement.body).toBe("Your new goal is morning meditation.");
+    expect(receipt.goal_change_apply_authorized).toBe(false);
+    const compound = applyGoalChangeMachineBodySafety({
+      body: "Done. Your goal now includes lifting, stretching, and writing.",
+      authorization: {
+        ...receipt,
+        goal_plan: {
+          ...receipt.goal_plan,
+          operations: [
+            { type: "pause", op_id: "p1" },
+            { type: "create_active", op_id: "c1" },
+          ],
+        },
+      },
+    });
+    expect(compound.blocked).toBe(false);
+    expect(compound.body).toContain("lifting");
+  });
+
+  it("does not acknowledge a rejected, unknown, or replayed plan as a fresh success", () => {
+    const claim = "Your goal is now morning meditation.";
+    for (const authorization of [
+      {
+        ...SOL_GOAL_CHANGE_CONFIRMATION_UNAUTHORIZED,
+        mutation_result: "unchanged" as const,
+        goal_plan: { plan_id: "plan", outcome: "rejected" as const, reason: "capacity" },
+      },
+      {
+        ...SOL_GOAL_CHANGE_CONFIRMATION_UNAUTHORIZED,
+        mutation_result: "unknown" as const,
+        execution_observation: "unknown" as const,
+        goal_plan: { plan_id: "plan", outcome: "unknown" as const },
+      },
+      {
+        ...SOL_GOAL_CHANGE_CONFIRMATION_UNAUTHORIZED,
+        mutation_result: "replayed" as const,
+        execution_observation: "unavailable" as const,
+        goal_plan: {
+          plan_id: "plan",
+          outcome: "replayed" as const,
+          operations: [{ type: "replace_new", op_id: "a1" }],
+        },
+      },
+    ]) {
+      const result = applyGoalChangeMachineBodySafety({ body: claim, authorization });
+      expect(result.blocked).toBe(true);
+      expect(result.body).toBe("");
+    }
+    const ordinary = applyGoalChangeMachineBodySafety({
+      body: "I'm right here in your corner.",
+      authorization: SOL_GOAL_CHANGE_CONFIRMATION_UNAUTHORIZED,
+    });
+    expect(ordinary.blocked).toBe(false);
+    expect(ordinary.body).toBe("I'm right here in your corner.");
+  });
+
+  it("does not treat a committed receipt as the current roster after the wording changed", () => {
+    const result = applyGoalChangeMachineBodySafety({
+      body: "Your goal is now morning meditation.",
+      authorization: {
+        ...SOL_GOAL_CHANGE_CONFIRMATION_UNAUTHORIZED,
+        mutation_result: "recorded",
+        execution_observation: "unavailable",
+        goal_plan: {
+          plan_id: "plan",
+          outcome: "committed",
+          operations: [{ type: "replace_new", op_id: "a1" }],
+        },
+      },
+    });
+    expect(result.blocked).toBe(true);
+    expect(result.body).toBe("");
+  });
+
+  it("keeps a pause acknowledgment and still blocks a deletion claim while deletion is unconfirmed", () => {
+    const pause = applyGoalChangeMachineBodySafety({
+      body: "Done. The walking goal is paused.",
+      authorization: {
+        ...SOL_GOAL_CHANGE_CONFIRMATION_UNAUTHORIZED,
+        mutation_result: "applied",
+        execution_observation: "verified",
+        goal_plan: {
+          plan_id: "pause-plan",
+          outcome: "committed",
+          operations: [{ type: "pause", op_id: "p1" }],
+        },
+      },
+    });
+    expect(pause.blocked).toBe(false);
+    expect(pause.body).toContain("paused");
+    const deletion = applyGoalChangeMachineBodySafety({
+      body: "Done. Your goal is deleted.",
+      authorization: {
+        ...SOL_GOAL_CHANGE_CONFIRMATION_UNAUTHORIZED,
+        goal_change_confirmation_authorized: true,
+        pending_state: "awaiting_confirmation",
+        pending_operation: "delete",
+        mutation_result: "pending",
+        canonical_behavior_statement: "Read for 20 minutes",
+        goal_plan: { plan_id: "delete-plan", outcome: "pending" },
+      },
+    });
+    expect(deletion.blocked).toBe(true);
+    expect(deletion.body).not.toContain("deleted");
   });
 });
 
@@ -624,5 +748,35 @@ describe("Goal Change state files stay outside Morning/Evening first-person line
     expect(src).not.toContain(
       "The message should feel like the next human turn from Coach Pat Summitt: speak naturally in first person as a real coach texting this member."
     );
+  });
+});
+
+describe("committed plan evidence", () => {
+  it("tells the writer a flexible replacement is actively coached", () => {
+    const mapped = mapGoalPlanExecutionResult({
+      ok: true,
+      outcome: "committed",
+      receipt: {
+        evidence: "transaction",
+        operations: [{ type: "replace_new", op_id: "a1", outcome: "replaced" }],
+        canonical: {
+          operations: [{
+            type: "replace_new",
+            op_id: "a1",
+            action: "Sketch when I feel like it",
+            cadence: "non_daily",
+          }],
+        },
+      },
+    }, "11111111-1111-4111-8111-111111111111");
+    expect(mapped.goal_plan?.committed_actions).toEqual([{
+      op_id: "a1",
+      type: "replace_new",
+      action: "Sketch when I feel like it",
+      cadence: "non_daily",
+      coaching: "active",
+    }]);
+    expect(mapped.execution_observation).toBe("verified");
+    expect(mapped.goal_change_apply_authorized).toBe(false);
   });
 });

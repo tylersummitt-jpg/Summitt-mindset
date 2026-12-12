@@ -12,7 +12,7 @@ import {
   type RetentionHit,
   type RetentionProductFacts,
 } from "@/lib/retention-intelligence";
-import { goalCountKind, type GoalCountEvent } from "@/lib/retention-goal-count";
+import { assessCompoundEvent, replacementRoleFromEvidence, type GoalCountEvent } from "@/lib/retention-goal-count";
 import { goalEstablishmentHits, JOURNEY_MEMORY_INDEX_FLOOR_MS } from "@/lib/retention-journey";
 import { supabaseServer } from "@/lib/supabase-server";
 import { isSmsComplianceOnlyInbound } from "@/lib/v2-commitment-sms-thread-memory";
@@ -120,10 +120,10 @@ export async function loadRetentionProductFacts(args: {
         );
   const events = await readMemberRows(
     "v2_commitment_event",
-    "id, clerk_user_id, commitment_id, event_type, occurred_at, replacement_role:payload_json->>role",
+    "id, clerk_user_id, commitment_id, event_type, occurred_at, idempotency_key, request_id:payload_json->>request_id, result_outcome:payload_json->>result_outcome, replacement_role:payload_json->>role, operation:payload_json->>operation",
     args.historicalClerkIds,
     args.deadlineMs,
-    ["user_yes", "user_no", "user_partial", ...Object.keys(GOAL_EVENT_LABELS)]
+    ["user_yes", "user_no", "user_partial", ...Object.keys(GOAL_EVENT_LABELS), "goal_refined", "goal_refinement_unchanged", "goal_operation_unchanged"]
   );
   const preferences = await readPreferenceCounts(args.currentClerkIds, args.deadlineMs);
   const lifetime = await readLifetimeSendCounts(
@@ -320,17 +320,32 @@ function goalCountEvents(rows: Array<Record<string, unknown>>): GoalCountEvent[]
   const transitions: GoalCountEvent[] = [];
   for (const row of rows) {
     const eventType = text(row.event_type);
-    const kind = eventType ? goalCountKind(eventType) : null;
     const clerkUserId = text(row.clerk_user_id);
-    if (!kind || !clerkUserId) continue;
-    const role = text(row.replacement_role);
+    if (!eventType || !clerkUserId) continue;
+    const assessed = assessCompoundEvent({
+      clerkUserId,
+      requestId: text(row.request_id),
+      idempotencyKey: text(row.idempotency_key),
+      role: text(row.replacement_role),
+      eventType,
+      operation: text(row.operation),
+    });
+    if (!assessed.kind) continue;
+    const outcome = text(row.result_outcome);
     transitions.push({
       clerkUserId,
       commitmentId: text(row.commitment_id),
       atMs: Date.parse(text(row.occurred_at) ?? ""),
-      kind,
+      kind: assessed.kind,
       eventId: text(row.id) ?? "",
-      replacementRole: role === "incoming" ? "incoming" : null,
+      replacementRole: replacementRoleFromEvidence({
+        role: text(row.replacement_role),
+        compoundIncoming: assessed.compound ? assessed.compound.incoming : null,
+        malformed: assessed.malformed,
+      }),
+      compound: assessed.compound,
+      malformedCompound: assessed.malformed,
+      countNeutral: assessed.countNeutral || outcome === "unchanged",
     });
   }
   return transitions;

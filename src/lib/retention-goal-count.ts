@@ -29,7 +29,18 @@ export type GoalCountKind =
   | "supersede"
   | "delete"
   | "replace"
-  | "saved";
+  | "saved"
+  | "refine";
+
+/** Machine identity from gp2:{plan}:{ordinal}/{groupSize}:{pair}:{opId}. */
+export type GoalCompoundIdentity = {
+  planId: string;
+  ordinal: number;
+  groupSize: number;
+  pair: 0 | 1;
+  opId: string;
+  incoming: boolean;
+};
 
 export type GoalCountEvent = {
   clerkUserId: string;
@@ -39,6 +50,12 @@ export type GoalCountEvent = {
   eventId: string;
   /** Present only when the replacement event payload says role incoming. */
   replacementRole?: "incoming" | null;
+  /** Set only for a well-formed gp2 request identity. */
+  compound?: GoalCompoundIdentity | null;
+  /** gp2: prefix that is not a well-formed compound identity. */
+  malformedCompound?: boolean;
+  /** Unchanged lifecycle or refinement. It completes a group and does not move the roster. */
+  countNeutral?: boolean;
 };
 
 export type GoalCountMember = {
@@ -116,6 +133,117 @@ export function goalCountKind(eventType: string): GoalCountKind | null {
   }
 }
 
+const COMPOUND_REQUEST =
+  /^gp2:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):([1-9][0-9]?)\/([1-9][0-9]?):([01]):([a-z][a-z0-9_]{0,15})$/i;
+
+/**
+ * Structural parse of a coordinator request id.
+ * A gp2 prefix that does not match is malformed, not a standalone request.
+ * Anything else is not a compound identity.
+ */
+export function parseCompoundGoalRequest(
+  requestId: string | null | undefined
+): GoalCompoundIdentity | "malformed" | null {
+  if (!requestId) return null;
+  if (!requestId.startsWith("gp2:")) return null;
+  const match = COMPOUND_REQUEST.exec(requestId);
+  if (!match) return "malformed";
+  const ordinal = Number(match[2]);
+  const groupSize = Number(match[3]);
+  if (!Number.isInteger(ordinal) || !Number.isInteger(groupSize)) return "malformed";
+  if (ordinal < 1 || groupSize < 1 || groupSize > 32 || ordinal > groupSize) return "malformed";
+  return {
+    planId: match[1].toLowerCase(),
+    ordinal,
+    groupSize,
+    pair: match[4] === "1" ? 1 : 0,
+    opId: match[5],
+    incoming: false,
+  };
+}
+
+/** PostgreSQL char_length counts Unicode characters. JavaScript string.length does not. */
+export function pgCharLength(value: string): number {
+  return Array.from(value).length;
+}
+
+export function canonicalGoalOpKey(clerkUserId: string, requestId: string, incoming: boolean): string {
+  const body = `goal_op:v1:${pgCharLength(clerkUserId)}:${clerkUserId}:${pgCharLength(requestId)}:${requestId}`;
+  return incoming ? `${body}:incoming` : body;
+}
+
+const COMPOUND_OPERATION: Record<string, string[]> = {
+  goal_created_active: ["create_active"],
+  goal_created_saved: ["create_saved"],
+  goal_paused: ["pause"],
+  goal_completed_by_member: ["complete"],
+  goal_reactivated: ["reactivate"],
+  goal_soft_deleted: ["soft_delete"],
+  goal_replaced: ["replace"],
+  goal_refined: ["goal_refine"],
+  goal_refinement_unchanged: ["goal_refine"],
+  goal_operation_unchanged: ["create_active", "create_saved", "pause", "complete", "reactivate", "soft_delete", "replace"],
+};
+
+/**
+ * Compound events must match the canonical length-prefixed key.
+ * A primary replacement has no role. The incoming event has role incoming and the :incoming suffix.
+ * Standalone historical events are left to the caller.
+ */
+export function assessCompoundEvent(args: {
+  clerkUserId: string;
+  requestId: string | null;
+  idempotencyKey: string | null;
+  role: string | null;
+  eventType: string;
+  operation: string | null;
+}): { compound: GoalCompoundIdentity | null; malformed: boolean; countNeutral: boolean; kind: GoalCountKind | null } {
+  const parsed = parseCompoundGoalRequest(args.requestId);
+  const neutral = args.eventType === "goal_operation_unchanged" || args.eventType === "goal_refined" || args.eventType === "goal_refinement_unchanged";
+  const kind =
+    args.eventType === "goal_refined" || args.eventType === "goal_refinement_unchanged" || args.eventType === "goal_operation_unchanged"
+      ? "refine"
+      : goalCountKind(args.eventType);
+  if (parsed == null) return { compound: null, malformed: false, countNeutral: neutral, kind };
+  if (parsed === "malformed" || !kind) return { compound: null, malformed: true, countNeutral: neutral, kind };
+  const suffix = (args.idempotencyKey ?? "").endsWith(":incoming");
+  const incomingRole = args.role === "incoming";
+  if (incomingRole !== suffix || args.role != null && args.role !== "incoming") {
+    return { compound: null, malformed: true, countNeutral: neutral, kind };
+  }
+  if (!args.requestId || !args.idempotencyKey || args.idempotencyKey !== canonicalGoalOpKey(args.clerkUserId, args.requestId, suffix)) {
+    return { compound: null, malformed: true, countNeutral: neutral, kind };
+  }
+  const allowed = COMPOUND_OPERATION[args.eventType];
+  if (!allowed || !args.operation || !allowed.includes(args.operation)) {
+    return { compound: null, malformed: true, countNeutral: neutral, kind };
+  }
+  if ((parsed.pair === 1) !== (args.eventType === "goal_replaced")) {
+    return { compound: null, malformed: true, countNeutral: neutral, kind };
+  }
+  return {
+    compound: { ...parsed, incoming: suffix },
+    malformed: false,
+    countNeutral: neutral,
+    kind,
+  };
+}
+
+/**
+ * Standalone history keeps an explicit incoming role.
+ * A valid compound event uses its canonical suffix.
+ * Malformed compound evidence does not fall back to standalone role interpretation.
+ */
+export function replacementRoleFromEvidence(args: {
+  role: string | null;
+  compoundIncoming: boolean | null;
+  malformed: boolean;
+}): "incoming" | null {
+  if (args.malformed) return null;
+  if (args.compoundIncoming != null) return args.compoundIncoming ? "incoming" : null;
+  return args.role === "incoming" ? "incoming" : null;
+}
+
 export function buildGoalCountTimelines(events: GoalCountEvent[]): Map<string, GoalCountTimeline> {
   const byClerk = new Map<string, GoalCountEvent[]>();
   for (const event of events) {
@@ -172,7 +300,7 @@ export function describeGoalCounts(args: {
 }
 
 const LIMIT =
-  "Simultaneous active-goal counts use recorded activation, pause, resume, completion, abandonment, replacement, deletion, and reactivation events. Time before the first activation is unknown, not zero. Today's active count is not used as history. A created event without an activation is not an active goal. Legacy guided replacement could activate the new goal without a deactivation event for the old one. A replay that would show two active goals before the one-active index was dropped is unknown from that event. The goal-cycle lines still use goal_created_active and goal_created_saved. This count also uses activated, resumed, and goal_replaced. A replacement uses payload role incoming when that key is present. Event order is not a direction. Prescribed frequency is not a historical series in this read, so wins are not divided by scheduled opportunities. Daily and non-daily goals are not separated. Silence is not a miss. The pattern rows include attributed replies, independent inbound, accountability, and active days from hits already loaded. Film Room, Victory Room, programs, and platform activity are not crossed with every goal pattern. The 20,000-row cap is unchanged.";
+  "Simultaneous active-goal counts use recorded activation, pause, resume, completion, abandonment, replacement, deletion, and reactivation events. Time before the first activation is unknown, not zero. Today's active count is not used as history. A created event without an activation is not an active goal. Legacy guided replacement could activate the new goal without a deactivation event for the old one. A replay that would show two active goals before the one-active index was dropped is unknown from that event. The goal-cycle lines still use goal_created_active and goal_created_saved. This count also uses activated, resumed, and goal_replaced. A replacement uses payload role incoming when that key is present. Event order is not a direction. A gp2 compound plan is one roster transition at the latest event time in that complete group. That time is the latest recorded lifecycle event, not the database commit time. An incomplete or inconsistent compound group stops the count from its earliest event and is not a partial roster. Prescribed frequency is not a historical series in this read, so wins are not divided by scheduled opportunities. Daily and non-daily goals are not separated. Silence is not a miss. The pattern rows include attributed replies, independent inbound, accountability, and active days from hits already loaded. Film Room, Victory Room, programs, and platform activity are not crossed with every goal pattern. The 20,000-row cap is unchanged.";
 
 function behaviorLines(
   nowMs: number,
@@ -183,7 +311,7 @@ function behaviorLines(
 ): string[] {
   const boundary = new Date(MULTI_GOAL_INDEX_MIGRATION_MS).toISOString();
   return [
-    `Simultaneous active goals are reconstructed from recorded transitions. This is not today's count. Events that share a timestamp are applied together, so a replacement pair does not pass through zero. A member is known from the first recorded activation until an inconsistent transition. Before that activation the count is unknown, not zero. A first activation within 24 hours after paid start is onboarding. Those hours are unobserved, not zero goals, and the first 7 and 30 paid-day patterns run from that activation through the membership day. An activation during a trial before paid start is already known at paid start. A first activation after 24 hours does not fill the earlier days. Two or more simultaneous goals are not reported before ${boundary}. That instant is the migration version time, not an independently verified production deployment instant.`,
+    `Simultaneous active goals are reconstructed from recorded transitions. This is not today's count. Events that share a timestamp are applied together, so a replacement pair does not pass through zero. A complete gp2 compound plan is also one transition, at the latest event time in the group, not at each operation and not at a commit timestamp. An incomplete compound group stops history from its earliest event. A member is known from the first recorded activation until an inconsistent transition. Before that activation the count is unknown, not zero. A first activation within 24 hours after paid start is onboarding. Those hours are unobserved, not zero goals, and the first 7 and 30 paid-day patterns run from that activation through the membership day. An activation during a trial before paid start is already known at paid start. A first activation after 24 hours does not fill the earlier days. Two or more simultaneous goals are not reported before ${boundary}. That instant is the migration version time, not an independently verified production deployment instant.`,
     coverageLine("Monthly", monthly, timelines),
     coverageLine("Annual", annual, timelines),
     "A partial timeline keeps the known interval and stops at the inconsistent event. Later events for that member are not reconstructed and are not called zero. Today's active goals are not written backward over that gap. One later activation does not rebuild the whole roster. A consistent timeline is reconstructed from the first recorded activation, including a second active goal after the version time. A person who is not in these paid cohorts is not in these rows.",
@@ -757,21 +885,16 @@ function blankBucket() {
 export function replayGoalCount(clerkUserId: string, events: GoalCountEvent[]): GoalCountTimeline {
   const timeline = blankTimeline(clerkUserId);
   const ordered = [...events].sort((left, right) => left.atMs - right.atMs || left.eventId.localeCompare(right.eventId));
-  if (ordered.some((event) => !event.commitmentId || !Number.isFinite(event.atMs))) {
+  if (ordered.some((event) => (event.kind !== "refine" && !event.commitmentId) || !Number.isFinite(event.atMs))) {
     timeline.reason = "A transition had no goal id or no time. The count is unknown, not zero.";
     return timeline;
   }
+  const folded = foldCompoundPlans(ordered);
   const active = new Set<string>();
   const activated = new Set<string>();
   const saved = new Set<string>();
   let started = false;
   let stopped = false;
-  const groups: GoalCountEvent[][] = [];
-  for (const event of ordered) {
-    const last = groups[groups.length - 1];
-    if (last && last[0]?.atMs === event.atMs) last.push(event);
-    else groups.push([event]);
-  }
   const halt = (atMs: number, reason: string) => {
     stopped = true;
     timeline.reason = reason;
@@ -784,101 +907,84 @@ export function replayGoalCount(clerkUserId: string, events: GoalCountEvent[]): 
       timeline.knownUntilMs = atMs;
     }
   };
-  for (const group of groups) {
+  const steps = rosterSteps(folded.standalone, folded.bundles);
+  for (const step of steps) {
     if (stopped) break;
-    const atMs = group[0]?.atMs ?? 0;
-    for (const event of group) {
-      if (event.kind === "saved" && event.commitmentId) saved.add(event.commitmentId);
-    }
-    const rest = group.filter((event) => event.kind !== "saved");
-    if (rest.length === 0) continue;
-    const replaces = rest.filter((event) => event.kind === "replace");
-    const others = rest.filter((event) => event.kind !== "replace");
-    const next = new Set(active);
-    if (replaces.length > 0) {
-      if (others.length > 0 || replaces.length !== 2 || replaces[0]?.commitmentId === replaces[1]?.commitmentId) {
-        halt(atMs, "A replacement was not one same-time pair. The count is unknown from that time, not zero.");
-        break;
-      }
-      const direction = replacementDirection(replaces, next);
-      if (!direction) {
-        halt(atMs, "A replacement pair did not identify one active outgoing goal. Direction is not taken from event order. The count is unknown from that time, not zero.");
-        break;
-      }
-      const { outgoing, incoming } = direction;
-      next.delete(outgoing);
-      next.add(incoming);
-      if (next.size > 1 && atMs < MULTI_GOAL_INDEX_MIGRATION_MS) {
-        halt(atMs, "The replay reached more than one active goal before the one-active index was dropped. That count is unknown, not two.");
-        break;
-      }
-      active.clear();
-      for (const id of next) active.add(id);
-      activated.add(incoming);
-      timeline.replacements += 1;
-      timeline.replacementAtMs.push(atMs);
-      commitSample(timeline, atMs, active.size, started);
-      started = true;
-      continue;
-    }
-    const ups = rest.filter((event) => UP.has(event.kind));
-    const downs = rest.filter((event) => DOWN.has(event.kind));
-    if (ups.length > 0 && downs.length > 0) {
-      halt(atMs, "Activation and deactivation share a timestamp and are not a replacement pair. The count is unknown from that time.");
-      break;
-    }
-    if (ups.length === 0 && downs.length === 0) {
-      halt(atMs, "A transition could not be applied. The count is unknown from that time, not zero.");
-      break;
-    }
-    if (ups.length > 0) {
-      for (const event of ups) {
-        const id = event.commitmentId ?? "";
-        if (event.kind === "reactivate" && !active.has(id) && !activated.has(id)) {
-          halt(atMs, "A resume named a goal with no earlier activation. The count is unknown from that time, not zero.");
+    if (step.kind === "compound") {
+      const before = new Set(active);
+      const scratchActive = new Set(active);
+      const scratchActivated = new Set(activated);
+      const scratchSaved = new Set(saved);
+      const scratchTimeline = blankTimeline(clerkUserId);
+      scratchTimeline.replacements = timeline.replacements;
+      scratchTimeline.completions = timeline.completions;
+      scratchTimeline.abandons = timeline.abandons;
+      scratchTimeline.reactivations = timeline.reactivations;
+      scratchTimeline.replacementAtMs = [...timeline.replacementAtMs];
+      scratchTimeline.completionAtMs = [...timeline.completionAtMs];
+      let nextStarted = started;
+      let failed: { reason: string } | null = null;
+      for (const ordinalEvents of step.ordinals) {
+        const applied = applyRosterGroup({
+          group: ordinalEvents,
+          active: scratchActive,
+          activated: scratchActivated,
+          saved: scratchSaved,
+          timeline: scratchTimeline,
+          atMs: ordinalEvents[0]?.atMs ?? step.atMs,
+          commit: false,
+          started: nextStarted,
+        });
+        if (!applied.ok) {
+          failed = applied;
           break;
         }
+        nextStarted = applied.started;
       }
-      if (stopped) break;
-      let reactivated = 0;
-      for (const event of ups) {
-        const id = event.commitmentId ?? "";
-        if (event.kind === "reactivate" && !next.has(id)) reactivated += 1;
-        next.add(id);
-      }
-      if (next.size > 1 && atMs < MULTI_GOAL_INDEX_MIGRATION_MS) {
-        halt(atMs, "The replay reached more than one active goal before the one-active index was dropped. That count is unknown, not two.");
+      if (failed) {
+        halt(step.minAtMs, failed.reason);
         break;
       }
       active.clear();
-      for (const id of next) {
-        active.add(id);
-        activated.add(id);
+      for (const id of scratchActive) active.add(id);
+      activated.clear();
+      for (const id of scratchActivated) activated.add(id);
+      saved.clear();
+      for (const id of scratchSaved) saved.add(id);
+      timeline.replacements = scratchTimeline.replacements;
+      timeline.completions = scratchTimeline.completions;
+      timeline.abandons = scratchTimeline.abandons;
+      timeline.reactivations = scratchTimeline.reactivations;
+      timeline.replacementAtMs = scratchTimeline.replacementAtMs;
+      timeline.completionAtMs = scratchTimeline.completionAtMs;
+      const changed = before.size !== scratchActive.size || [...before].some((id) => !scratchActive.has(id));
+      if (changed) {
+        commitSample(timeline, step.atMs, scratchActive.size, started);
+        started = true;
       }
-      timeline.reactivations += reactivated;
-      commitSample(timeline, atMs, active.size, started);
-      started = true;
       continue;
     }
-    for (const event of downs) {
-      if (!next.has(event.commitmentId ?? "")) {
-        halt(atMs, "A pause, completion, abandonment, or deletion named a goal that was not recorded as active. The count is unknown from that time, not zero.");
-        break;
-      }
+    const applied = applyRosterGroup({
+      group: step.events,
+      active,
+      activated,
+      saved,
+      timeline,
+      atMs: step.atMs,
+      commit: true,
+      started,
+    });
+    if (!applied.ok) {
+      halt(step.atMs, applied.reason);
+      break;
     }
-    if (stopped) break;
-    for (const event of downs) {
-      next.delete(event.commitmentId ?? "");
-      if (event.kind === "complete") {
-        timeline.completions += 1;
-        timeline.completionAtMs.push(atMs);
-      }
-      if (event.kind === "abandon") timeline.abandons += 1;
-    }
-    active.clear();
-    for (const id of next) active.add(id);
-    commitSample(timeline, atMs, active.size, started);
-    started = true;
+    started = applied.started;
+  }
+  if (!stopped && folded.poisonAtMs != null) {
+    halt(
+      folded.poisonAtMs,
+      "A compound plan is missing or inconsistent. The count is unknown from that event, not a partial roster."
+    );
   }
   timeline.distinctActivated = activated.size;
   timeline.distinctSaved = saved.size;
@@ -887,6 +993,261 @@ export function replayGoalCount(clerkUserId: string, events: GoalCountEvent[]): 
     timeline.reason = "No activation was recorded. That is not zero active goals.";
   }
   return timeline;
+}
+
+function applyRosterGroup(args: {
+  group: GoalCountEvent[];
+  active: Set<string>;
+  activated: Set<string>;
+  saved: Set<string>;
+  timeline: GoalCountTimeline;
+  atMs: number;
+  commit: boolean;
+  started: boolean;
+}): { ok: true; started: boolean } | { ok: false; reason: string } {
+  for (const event of args.group) {
+    if (event.kind === "saved" && event.commitmentId) args.saved.add(event.commitmentId);
+  }
+  const rest = args.group.filter(
+    (event) =>
+      event.kind !== "saved" &&
+      event.kind !== "refine" &&
+      !(event.compound && event.countNeutral)
+  );
+  if (rest.length === 0) return { ok: true, started: args.started };
+  const replaces = rest.filter((event) => event.kind === "replace");
+  const others = rest.filter((event) => event.kind !== "replace");
+  const next = new Set(args.active);
+  if (replaces.length > 0) {
+    if (others.length > 0 || replaces.length !== 2 || replaces[0]?.commitmentId === replaces[1]?.commitmentId) {
+      return { ok: false, reason: "A replacement was not one same-time pair. The count is unknown from that time, not zero." };
+    }
+    const direction = replacementDirection(replaces, next);
+    if (!direction) {
+      return {
+        ok: false,
+        reason:
+          "A replacement pair did not identify one active outgoing goal. Direction is not taken from event order. The count is unknown from that time, not zero.",
+      };
+    }
+    next.delete(direction.outgoing);
+    next.add(direction.incoming);
+    if (next.size > 1 && args.atMs < MULTI_GOAL_INDEX_MIGRATION_MS) {
+      return {
+        ok: false,
+        reason: "The replay reached more than one active goal before the one-active index was dropped. That count is unknown, not two.",
+      };
+    }
+    if (!args.commit && next.size > 3) {
+      return { ok: false, reason: "A compound plan would leave more than three active goals. The count is unknown from that time, not four." };
+    }
+    args.active.clear();
+    for (const id of next) args.active.add(id);
+    args.activated.add(direction.incoming);
+    args.timeline.replacements += 1;
+    args.timeline.replacementAtMs.push(args.atMs);
+    if (args.commit) commitSample(args.timeline, args.atMs, args.active.size, args.started);
+    return { ok: true, started: true };
+  }
+  const ups = rest.filter((event) => UP.has(event.kind));
+  const downs = rest.filter((event) => DOWN.has(event.kind));
+  if (ups.length > 0 && downs.length > 0) {
+    return { ok: false, reason: "Activation and deactivation share a timestamp and are not a replacement pair. The count is unknown from that time." };
+  }
+  if (ups.length === 0 && downs.length === 0) {
+    return { ok: false, reason: "A transition could not be applied. The count is unknown from that time, not zero." };
+  }
+  if (ups.length > 0) {
+    for (const event of ups) {
+      const id = event.commitmentId ?? "";
+      const firstSavedActivation = event.kind === "reactivate" && args.saved.has(id) && !args.activated.has(id);
+      if (event.kind === "reactivate" && !args.active.has(id) && !args.activated.has(id) && !firstSavedActivation) {
+        return { ok: false, reason: "A resume named a goal with no earlier activation. The count is unknown from that time, not zero." };
+      }
+    }
+    let reactivated = 0;
+    for (const event of ups) {
+      const id = event.commitmentId ?? "";
+      const firstSavedActivation = event.kind === "reactivate" && args.saved.has(id) && !args.activated.has(id);
+      if (event.kind === "reactivate" && !next.has(id) && !firstSavedActivation) reactivated += 1;
+      next.add(id);
+    }
+    if (next.size > 1 && args.atMs < MULTI_GOAL_INDEX_MIGRATION_MS) {
+      return {
+        ok: false,
+        reason: "The replay reached more than one active goal before the one-active index was dropped. That count is unknown, not two.",
+      };
+    }
+    if (!args.commit && next.size > 3) {
+      return { ok: false, reason: "A compound plan would leave more than three active goals. The count is unknown from that time, not four." };
+    }
+    args.active.clear();
+    for (const id of next) {
+      args.active.add(id);
+      args.activated.add(id);
+    }
+    args.timeline.reactivations += reactivated;
+    if (args.commit) commitSample(args.timeline, args.atMs, args.active.size, args.started);
+    return { ok: true, started: true };
+  }
+  for (const event of downs) {
+    const id = event.commitmentId ?? "";
+    const knownInactive = !next.has(id) && (args.saved.has(id) || args.activated.has(id));
+    if (!next.has(id) && !knownInactive) {
+      return {
+        ok: false,
+        reason:
+          "A pause, completion, abandonment, or deletion named a goal that was not recorded as active. The count is unknown from that time, not zero.",
+      };
+    }
+  }
+  for (const event of downs) {
+    const id = event.commitmentId ?? "";
+    if (next.has(id)) next.delete(id);
+    if (event.kind === "complete") {
+      args.timeline.completions += 1;
+      args.timeline.completionAtMs.push(args.atMs);
+    }
+    if (event.kind === "abandon") args.timeline.abandons += 1;
+  }
+  const unchanged = next.size === args.active.size && [...args.active].every((id) => next.has(id));
+  args.active.clear();
+  for (const id of next) args.active.add(id);
+  if (unchanged && !args.started) return { ok: true, started: false };
+  if (args.commit) commitSample(args.timeline, args.atMs, args.active.size, args.started);
+  return { ok: true, started: true };
+}
+
+type CompoundBundle = { atMs: number; minAtMs: number; ordinals: GoalCountEvent[][] };
+
+function foldCompoundPlans(events: GoalCountEvent[]): {
+  standalone: GoalCountEvent[];
+  bundles: CompoundBundle[];
+  poisonAtMs: number | null;
+} {
+  let poisonAtMs: number | null = null;
+  const note = (atMs: number) => {
+    if (poisonAtMs == null || atMs < poisonAtMs) poisonAtMs = atMs;
+  };
+  for (const event of events) {
+    if (event.malformedCompound && Number.isFinite(event.atMs)) note(event.atMs);
+  }
+  const byPlan = new Map<string, GoalCountEvent[]>();
+  const standalone: GoalCountEvent[] = [];
+  for (const event of events) {
+    if (event.malformedCompound) continue;
+    if (!event.compound) {
+      standalone.push(event);
+      continue;
+    }
+    const list = byPlan.get(event.compound.planId) ?? [];
+    list.push(event);
+    byPlan.set(event.compound.planId, list);
+  }
+  const bundles: CompoundBundle[] = [];
+  for (const list of byPlan.values()) {
+    const minAt = Math.min(...list.map((event) => event.atMs));
+    if (compoundGroupProblem(list)) {
+      note(minAt);
+      continue;
+    }
+    const maxAt = Math.max(...list.map((event) => event.atMs));
+    if (standalone.some((event) => event.atMs > minAt && event.atMs < maxAt)) {
+      note(minAt);
+      continue;
+    }
+    const ordinals = new Map<number, GoalCountEvent[]>();
+    for (const event of list) {
+      const ordinal = event.compound?.ordinal ?? 0;
+      const group = ordinals.get(ordinal) ?? [];
+      group.push(event);
+      ordinals.set(ordinal, group);
+    }
+    bundles.push({
+      atMs: maxAt,
+      minAtMs: minAt,
+      ordinals: [...ordinals.entries()]
+        .sort((left, right) => left[0] - right[0])
+        .map((entry) => entry[1]),
+    });
+  }
+  if (poisonAtMs == null) return { standalone, bundles, poisonAtMs };
+  return {
+    standalone: standalone.filter((event) => event.atMs < poisonAtMs!),
+    bundles: bundles.filter((bundle) => bundle.atMs < poisonAtMs! && bundle.minAtMs < poisonAtMs!),
+    poisonAtMs,
+  };
+}
+
+function compoundGroupProblem(events: GoalCountEvent[]): boolean {
+  const size = events[0]?.compound?.groupSize;
+  const planId = events[0]?.compound?.planId;
+  if (size == null || !planId) return true;
+  if (events.some((event) => event.compound?.groupSize !== size || event.compound?.planId !== planId)) return true;
+  const byOrdinal = new Map<number, GoalCountEvent[]>();
+  for (const event of events) {
+    const ordinal = event.compound?.ordinal;
+    if (ordinal == null) return true;
+    const group = byOrdinal.get(ordinal) ?? [];
+    group.push(event);
+    byOrdinal.set(ordinal, group);
+  }
+  if (byOrdinal.size !== size) return true;
+  const ordinalByOp = new Map<string, number>();
+  for (const event of events) {
+    const opId = event.compound?.opId;
+    const ordinal = event.compound?.ordinal;
+    if (!opId || ordinal == null) return true;
+    const prior = ordinalByOp.get(opId);
+    if (prior != null && prior !== ordinal) return true;
+    ordinalByOp.set(opId, ordinal);
+  }
+  for (let ordinal = 1; ordinal <= size; ordinal += 1) {
+    const group = byOrdinal.get(ordinal);
+    if (!group) return true;
+    const pair = group[0]?.compound?.pair;
+    const opId = group[0]?.compound?.opId;
+    if (group.some((event) => event.compound?.pair !== pair || event.compound?.opId !== opId)) return true;
+    if (pair === 0 && group.some((event) => event.kind === "replace")) return true;
+    if (pair === 1) {
+      if (group.length !== 2 || group.some((event) => event.kind !== "replace")) return true;
+      const incoming = group.filter((event) => event.replacementRole === "incoming" || event.compound?.incoming);
+      if (incoming.length !== 1) return true;
+      if (!group[0]?.commitmentId || group[0]?.commitmentId === group[1]?.commitmentId) return true;
+    } else if (group.length !== 1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function rosterSteps(
+  standalone: GoalCountEvent[],
+  bundles: CompoundBundle[]
+): Array<
+  | { kind: "events"; atMs: number; events: GoalCountEvent[] }
+  | { kind: "compound"; atMs: number; minAtMs: number; ordinals: GoalCountEvent[][] }
+> {
+  const groups: GoalCountEvent[][] = [];
+  for (const event of standalone) {
+    const last = groups[groups.length - 1];
+    if (last && last[0]?.atMs === event.atMs) last.push(event);
+    else groups.push([event]);
+  }
+  const steps: Array<
+    | { kind: "events"; atMs: number; events: GoalCountEvent[] }
+    | { kind: "compound"; atMs: number; minAtMs: number; ordinals: GoalCountEvent[][] }
+  > = [
+    ...groups.map((events) => ({ kind: "events" as const, atMs: events[0]?.atMs ?? 0, events })),
+    ...bundles.map((bundle) => ({
+      kind: "compound" as const,
+      atMs: bundle.atMs,
+      minAtMs: bundle.minAtMs,
+      ordinals: bundle.ordinals,
+    })),
+  ];
+  steps.sort((left, right) => left.atMs - right.atMs || (left.kind === "compound" ? -1 : 1));
+  return steps;
 }
 
 function commitSample(timeline: GoalCountTimeline, atMs: number, count: number, started: boolean): void {

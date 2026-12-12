@@ -139,6 +139,7 @@ function packet(): InboundRelationshipPacket {
       daypart: "inbound",
       current_local_time: "11:00",
     },
+    local_calendar: null,
     preferred_name: "Tyler",
     current_goal: { text: "Lift 30 minutes" },
     coached_goals: [],

@@ -25,6 +25,7 @@ import {
 import { isUnsafeSmsGoalCandidateText } from "@/lib/sms-inbound-safety";
 import { isVagueOrInvalidCandidateBar } from "@/lib/v2-sms-pending-resolution-complete";
 import {
+  isSolGoalChangeClockOnlyFragment,
   trySubstituteClockFragmentIntoCanonical,
 } from "@/lib/sol-goal-change-clock-substitute";
 import {
@@ -114,6 +115,9 @@ export function normalizeSemanticTemporaryCandidate(args: {
   const semantic = (args.semanticCandidate ?? "").trim().replace(/\s+/g, " ");
   if (!semantic) return { ok: false, reason: "missing" };
   let candidate = semantic;
+  if (isSolGoalChangeClockOnlyFragment(semantic) && !/\d{1,2}:\d{2}/.test(semantic)) {
+    return { ok: false, reason: "vague" };
+  }
   const substituted = trySubstituteClockFragmentIntoCanonical(
     args.canonicalBehaviorStatement.trim(),
     semantic

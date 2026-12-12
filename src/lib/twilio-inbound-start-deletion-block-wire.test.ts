@@ -45,7 +45,7 @@ describe("APP-041B2a START blocked by account deletion (wire)", () => {
       const nextCommand = handler.indexOf("if (is", startCall + 1);
       const block = handler.slice(
         startCall,
-        nextCommand > startCall ? nextCommand : startCall + 500
+        nextCommand > startCall ? nextCommand : startCall + 1200
       );
       expect(block).toContain('startOutcome === "blocked_account_deleting"');
       expect(block).toContain("return fastAckTwiml()");

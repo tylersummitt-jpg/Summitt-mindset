@@ -26,6 +26,7 @@ import {
   type ProactiveGoalOutcome,
 } from "@/lib/morning-tto-relationship-packet";
 import { loadActiveFutureContext, type FutureContextView } from "@/lib/future-context";
+import { memberLocalCalendar } from "@/lib/sol-goal-change-semantic";
 import type { LifetimeMemoryBoundaryState, LifetimeMemoryInterpreterView } from "@/lib/lifetime-memory";
 import {
   omitExcludedInboundSourceRows,
@@ -119,6 +120,8 @@ export type InboundCoachedGoal = {
   overarching_objective?: string | null;
   objective_posture?: string | null;
   cadence_kind?: "daily" | "non_daily";
+  /** Same loaded row as statement. Not sent to the model. */
+  updated_at?: string;
 };
 
 export type InboundSavedGoalRef = {
@@ -130,6 +133,8 @@ export type InboundSavedGoalRef = {
   overarching_objective?: string | null;
   objective_posture?: string | null;
   cadence_kind?: "daily" | "non_daily";
+  /** Same listed row as statement. Not sent to the model. */
+  updated_at?: string;
 };
 
 export type InboundRelationshipPacket = {
@@ -142,6 +147,15 @@ export type InboundRelationshipPacket = {
     /** Member-local HH:MM from the inbound receive clock (job.created_at / receivedAt). */
     current_local_time: string;
   };
+  /** Monday-Sunday facts for this receive date. The model chooses the period. */
+  local_calendar: {
+    local_date: string;
+    local_weekday: string;
+    current_week_monday: string;
+    current_week_sunday: string;
+    upcoming_week_monday: string;
+    upcoming_week_sunday: string;
+  } | null;
   preferred_name: string | null;
   current_goal: {
     text: string;
@@ -165,6 +179,11 @@ export type InboundRelationshipPacket = {
     type: string;
     value: string;
   }>;
+  semantic_allocation?: {
+    kind: "none" | "goal_plan" | "accountability" | "schedule" | "temporary" | "ambiguous";
+    plan_id: string | null;
+    goal_id: string | null;
+  } | null;
   hard_state: {
     pending_goal_change: {
       candidate_text: string;
@@ -359,16 +378,15 @@ export function parseInboundReceivedAtDate(value: unknown): Date | null {
 }
 
 /**
- * Receive clock for inbound Sol: job.created_at first, then inbound-message timestamps, then now.
+ * Receive clock for inbound Sol. The canonical inbound receipt wins over the
+ * coaching job's enqueue time. Job created_at is only the fallback when that
+ * receipt row is missing.
  */
 export async function resolveInboundReceivedAt(args: {
   receivedAt?: Date | string | null;
   messageSid: string;
   fallbackNow?: Date;
 }): Promise<Date> {
-  const fromArg = parseInboundReceivedAtDate(args.receivedAt);
-  if (fromArg) return fromArg;
-
   const sid = args.messageSid.trim();
   if (sid) {
     const { data } = await supabaseServer
@@ -381,6 +399,9 @@ export async function resolveInboundReceivedAt(args: {
       if (Number.isFinite(ms) && ms > 0) return new Date(ms);
     }
   }
+
+  const fromArg = parseInboundReceivedAtDate(args.receivedAt);
+  if (fromArg) return fromArg;
 
   const fallback = args.fallbackNow;
   if (fallback instanceof Date && Number.isFinite(fallback.getTime())) return fallback;
@@ -543,7 +564,7 @@ export async function loadInboundRelationshipPacket(args: {
   commitment: ActiveV2CommitmentRow | null;
   latestInboundText: string;
   latestInboundMessageSid: string;
-  /** Webhook enqueue time (job.created_at). Authoritative product day. */
+  /** Job enqueue time. The canonical inbound receipt replaces it when present. */
   receivedAt?: Date | string | null;
   /** Current coalesced turn SIDs: split-suppressed + newest claimed job. */
   currentTurnMessageSids?: string[];
@@ -596,6 +617,15 @@ export async function loadInboundRelationshipPacket(args: {
     });
     if (!loaded.ok) return { ok: false, error: loaded.error };
     if (!loaded.commitment) continue;
+    const listed = allGoals.goals.find((goal) => goal.id === loaded.commitment?.id);
+    if (
+      !loaded.commitment.updated_at ||
+      (listed &&
+        (listed.updatedAt !== loaded.commitment.updated_at ||
+          listed.behaviorStatement !== loaded.commitment.behavior_statement))
+    ) {
+      return { ok: false, error: "database_failure" };
+    }
     activeRows.push(loaded.commitment);
     questionByGoal.set(
       loaded.commitment.id,
@@ -644,6 +674,8 @@ export async function loadInboundRelationshipPacket(args: {
         ...(threadEvents ? { preloadedCheckSentEvents: threadEvents } : {}),
         timezone: tz,
         now: receivedAt,
+        causalNotAfter: receivedAt,
+        causalMessageSid: latestInboundMessageSid,
         windowHours: MORNING_TTO_THREAD_WINDOW_HOURS,
         preserveUserBodyFormatting: true,
       }),
@@ -760,6 +792,7 @@ export async function loadInboundRelationshipPacket(args: {
       overarching_objective: objective.overarchingObjective,
       objective_posture: objective.objectivePosture,
       cadence_kind: row.cadence_kind === "non_daily" ? "non_daily" : "daily",
+      updated_at: row.updated_at ?? undefined,
     };
   });
   const pendingQuestions = coachedGoals
@@ -811,6 +844,7 @@ export async function loadInboundRelationshipPacket(args: {
       daypart: "inbound",
       current_local_time: formatLocalHourMinute(receivedAt, tz),
     },
+    local_calendar: memberLocalCalendar(local_date, weekdayLongFromLocalDayKey(local_date)),
     preferred_name: trimOrNull(profile?.preferred_name),
     current_goal: { text: coachedGoals.length === 1 ? goalText || "(none)" : "" },
     coached_goals: coachedGoals,
@@ -833,6 +867,7 @@ export async function loadInboundRelationshipPacket(args: {
           overarching_objective: goal.overarchingObjective ?? null,
           objective_posture: goal.objectivePosture ?? null,
           cadence_kind: goal.cadenceKind === "non_daily" ? "non_daily" : "daily",
+          updated_at: goal.updatedAt,
         };
       }),
     },

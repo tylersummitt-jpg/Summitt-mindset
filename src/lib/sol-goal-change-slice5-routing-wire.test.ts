@@ -112,12 +112,12 @@ describe("Slice 5 first-turn Goal Change routing", () => {
   it("7: PI + saved replace still reaches Sol semantic interpretation", () => {
     const openIdx = src.indexOf("await runSolGoalChangePendingOpenForInbound");
     const call = src.slice(openIdx, openIdx + 500);
-    expect(call).toContain("plannedInterruptionKnown: plannedInterruptionActionable");
+    expect(call).toContain("plannedInterruptionKnown: false");
     expect(pendingOpen).toContain("plannedInterruptionKnown");
     expect(pendingOpen).toContain("Planned interruption must not");
   });
 
-  it("8: STOP / identity / relationship-exit retain ownership ahead of Sol pending-open", () => {
+  it("8: safety still runs first; lexical exit and identity cues do not keep Sol from the turn", () => {
     const handleStart = src.indexOf("async function handleV2SmsInboundCoachJob");
     const safetyIdx = src.indexOf("processInboundSmsSafetyShortCircuit", handleStart);
     const normalIdx = src.indexOf("await processV2NormalInboundOutcome", handleStart);
@@ -141,8 +141,10 @@ describe("Slice 5 first-turn Goal Change routing", () => {
     expect(src).toContain("[sol-goal-change-pending-open] skipped_exclusive_lane");
     expect(src).toContain("detectSmsRelationshipExitIntent");
     expect(src).toContain("isIdentityEditLaneActive");
-    expect(turn).toContain("!args.relationshipExitLaneActive");
-    expect(turn).toContain("!args.identityEditLaneActive");
+    expect(turn).toContain("void args.relationshipExitLaneActive");
+    expect(turn).toContain("void args.identityEditLaneActive");
+    expect(turn).toContain("!args.conversationBrainControlTurnActive");
+    expect(turn).not.toContain("!args.relationshipExitLaneActive");
   });
 
   it("Sol-owned awaiting_candidate hallway reuses Wave4 write helper after Sol, not Wave4 English", () => {
@@ -234,7 +236,7 @@ describe("Slice 5 change vs revise / fragment / collision canaries", () => {
     expect(skipBlock).toContain("skipped_exclusive_lane");
     expect(skipBlock).not.toContain("plannedInterruptionActionable");
     const call = src.slice(openIdx, openIdx + 500);
-    expect(call).toContain("plannedInterruptionKnown: plannedInterruptionActionable");
+    expect(call).toContain("plannedInterruptionKnown: false");
 
     const doneGoal = detectSmsRelationshipExitIntent("I'm done with this goal.");
     expect(

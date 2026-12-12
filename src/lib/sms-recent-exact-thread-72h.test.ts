@@ -56,6 +56,7 @@ function chain(rows: unknown[] | unknown | null) {
     eq: () => builder,
     gte: () => builder,
     not: () => builder,
+    or: () => builder,
     order: () => builder,
     limit: () => builder,
     maybeSingle: () => Promise.resolve(Array.isArray(rows) ? { data: rows[0] ?? null, error: null } : result),
@@ -90,6 +91,7 @@ function adaptiveChain(
     eq: () => builder,
     gte: () => builder,
     not: () => builder,
+    or: () => builder,
     order: () => builder,
     limit: () => builder,
     maybeSingle: () => {
@@ -712,7 +714,7 @@ describe("buildRecentExactThread72h", () => {
     expect(result.messages.filter((m) => m.message_sid === "SM_DUP")).toHaveLength(1);
   });
 
-  it("dedupes duplicate user from coach jobs and inbound messages", async () => {
+  it("keeps the same user text when the coach job and the inbound receipt have different MessageSids", async () => {
     setupSupabaseTables({
       jobRows: [
         {
@@ -737,8 +739,8 @@ describe("buildRecentExactThread72h", () => {
       now: NOW,
     });
 
-    expect(result.messages.filter((m) => m.role === "user" && /Duplicate user/i.test(m.body))).toHaveLength(1);
-    expect(result.messages[0]?.source_table).toBe("sms_inbound_coach_jobs");
+    const lines = result.messages.filter((m) => m.role === "user" && /Duplicate user/i.test(m.body));
+    expect(lines.map((m) => m.message_sid).sort()).toEqual(["SM_ARCH", "SM_JOB"]);
   });
 
   it("formats at_local using provided timezone", () => {
@@ -2982,5 +2984,56 @@ describe("Weekly W1 exact-thread continuity (shared 21-day Morning builder)", ()
     const src = readFileSync(join(process.cwd(), "src/lib/sms-recent-exact-thread-72h.ts"), "utf8");
     expect(src).not.toContain("sms_daily_drafts");
     expect(src).not.toContain("sms_daily_draft_generations");
+  });
+
+  it("keeps distinct inbound MessageSids inside five seconds and ties the receipt boundary on MessageSid", async () => {
+    const calls: string[] = [];
+    supabaseFrom.mockImplementation((table: string) => {
+      const builder = {
+        select: () => builder,
+        eq: () => builder,
+        gte: () => builder,
+        not: () => builder,
+        or: (filter: string) => {
+          if (table === "sms_inbound_messages") calls.push(`or:${filter}`);
+          return builder;
+        },
+        order: () => builder,
+        limit: () => {
+          if (table === "sms_inbound_messages") calls.push("limit");
+          return builder;
+        },
+        maybeSingle: () => Promise.resolve({ data: null, error: null }),
+        then: (resolve: (value: { data: unknown; error: null }) => void) => {
+          resolve({
+            data: table === "sms_inbound_messages"
+              ? [
+                  { message_sid: "SMold", raw_body: "Same words", received_at: "2026-12-10T12:00:00.000Z", clerk_user_id: "member" },
+                  { message_sid: "SMold", raw_body: "Same words", received_at: "2026-12-10T12:00:00.000Z", clerk_user_id: "member" },
+                  { message_sid: "SMclose", raw_body: "Same words", received_at: "2026-12-10T12:00:01.000Z", clerk_user_id: "member" },
+                  { message_sid: "SMsame", raw_body: "Same words", received_at: "2026-12-10T12:00:10.000Z", clerk_user_id: "member" },
+                  { message_sid: "SMtie", raw_body: "Same words", received_at: "2026-12-10T12:00:10.000Z", clerk_user_id: "member" },
+                  { message_sid: "SMlater", raw_body: "Same words", received_at: "2026-12-10T13:00:00.000Z", clerk_user_id: "member" },
+                ]
+              : [],
+            error: null,
+          });
+        },
+      };
+      return builder;
+    });
+    const thread = await buildRecentExactThread72h({
+      clerkUserId: "member",
+      timezone: TZ,
+      now: new Date("2026-12-10T12:00:10.000Z"),
+      causalNotAfter: new Date("2026-12-10T12:00:10.000Z"),
+      causalMessageSid: "SMsame",
+    });
+    const orCall = calls.find((call) => call.startsWith("or:"));
+    expect(orCall).toContain("received_at.lt.");
+    expect(orCall).toContain('message_sid.lte."SMsame"');
+    expect(calls.indexOf("limit")).toBeGreaterThan(calls.indexOf(orCall ?? ""));
+    const bodies = thread.messages.filter((message) => message.body === "Same words");
+    expect(bodies.map((message) => message.message_sid).sort()).toEqual(["SMclose", "SMold", "SMsame"]);
   });
 });

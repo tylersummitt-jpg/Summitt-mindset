@@ -54,6 +54,7 @@ vi.mock("@/lib/v2-adaptive-contract", () => ({
   clearStaleAdaptiveContractColumns: vi.fn(),
   normalizeShrinkProposalBindingText: vi.fn((t: string) => t),
   persistContractOverlayProposed: vi.fn(),
+  reserveSmsOverlayProposal: vi.fn(),
   isV2AdaptiveOverlayActive: vi.fn(() => false),
   isV2PendingProposalValid: vi.fn(() => false),
 }));
@@ -318,10 +319,10 @@ describe("Slice 6 leftover tighten still works", () => {
   }
 
   it("awaiting_confirmation + yes applies leftover tighten overlay, not saved-replace RPC", async () => {
-    const { persistContractOverlayProposed, activateAdaptiveOverlayFromProposal } = await import(
+    const { persistContractOverlayProposed, reserveSmsOverlayProposal, activateAdaptiveOverlayFromProposal } = await import(
       "@/lib/v2-adaptive-contract"
     );
-    vi.mocked(persistContractOverlayProposed).mockResolvedValue({ ok: true, updatedAt: null });
+    vi.mocked(reserveSmsOverlayProposal).mockResolvedValue({ ok: true, updatedAt: null, result: "applied" });
     vi.mocked(activateAdaptiveOverlayFromProposal).mockResolvedValue({
       ok: true,
       updatedAt: null,
@@ -331,13 +332,14 @@ describe("Slice 6 leftover tighten still works", () => {
     getActiveCommitmentMock.mockResolvedValue(pending);
 
     const r = await tryHandleSmsInboundPendingResolution({
-      job: { message_sid: "SMtight1", raw_body: "yes" },
+      job: { message_sid: "SMtight1", raw_body: "yes", member_turn_token: "11111111-1111-4111-8111-111111111111" },
       clerkUserId: "user_pr",
       commitment: pending,
     });
     expect(r.handled).toBe(true);
     expect(rpcMock).not.toHaveBeenCalled();
-    expect(persistContractOverlayProposed).toHaveBeenCalled();
+    expect(persistContractOverlayProposed).not.toHaveBeenCalled();
+    expect(reserveSmsOverlayProposal).toHaveBeenCalled();
     expect(activateAdaptiveOverlayFromProposal).toHaveBeenCalled();
     if (r.handled) {
       expect(r.pendingResolutionApplied).toBe(true);

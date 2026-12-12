@@ -2283,6 +2283,47 @@ async function enqueueAcceptedScheduledMemory(clerkUserId: string, messageSid: s
   }
 }
 
+/** Evidence from the generation that produced the accepted body, not the current draft. */
+async function evidenceForAcceptedSend(args: {
+  metadata: Record<string, unknown> | null | undefined;
+  acceptedBody: string;
+  knownGoalIds: string[];
+}): Promise<{
+  writerEvidenceIds: string[] | null;
+  objectiveInquiryGoalId: string | null;
+  bodySource: string | null;
+}> {
+  const generationId = typeof args.metadata?.generation_id === "string" ? args.metadata.generation_id.trim() : "";
+  if (!generationId || !args.acceptedBody.trim()) {
+    return { writerEvidenceIds: null, objectiveInquiryGoalId: null, bodySource: null };
+  }
+  const generation = await supabaseServer
+    .from(SMS_DAILY_DRAFT_GENERATIONS_TABLE)
+    .select("machine_draft_body, generation_metadata")
+    .eq("id", generationId)
+    .maybeSingle();
+  if (generation.error || !generation.data) {
+    return { writerEvidenceIds: null, objectiveInquiryGoalId: null, bodySource: null };
+  }
+  const machineBody = typeof generation.data.machine_draft_body === "string" ? generation.data.machine_draft_body : "";
+  if (machineBody !== args.acceptedBody) {
+    return { writerEvidenceIds: null, objectiveInquiryGoalId: null, bodySource: null };
+  }
+  const metadata =
+    generation.data.generation_metadata && typeof generation.data.generation_metadata === "object"
+      ? (generation.data.generation_metadata as Record<string, unknown>)
+      : null;
+  return {
+    writerEvidenceIds: lifetimeEvidenceIdsFromMetadata(metadata),
+    objectiveInquiryGoalId: objectiveInquiryGoalIdForAcceptedBody({
+      metadata,
+      acceptedBody: args.acceptedBody,
+      knownGoalIds: args.knownGoalIds,
+    }),
+    bodySource: "machine",
+  };
+}
+
 async function recoverUnfinalizedAcceptance(
   ready: ScheduledDailyReady
 ): Promise<ScheduledDailyDeliveryResult | null> {
@@ -2302,6 +2343,11 @@ async function recoverUnfinalizedAcceptance(
   const owner = typeof row?.metadata?.reservation_owner_id === "string" ? row.metadata.reservation_owner_id : "";
   if (existing.error || !row?.id || !sid || !owner) return null;
   const body = typeof row.sms_body === "string" && row.sms_body.trim() ? row.sms_body : ready.body;
+  const acceptedEvidence = await evidenceForAcceptedSend({
+    metadata: row.metadata ?? null,
+    acceptedBody: body,
+    knownGoalIds: ready.coachedGoalIds ?? [],
+  });
   const finalized = await supabaseServer.rpc("tto_finalize_scheduled_daily_acceptance", {
     p_event_id: row.id,
     p_reservation_owner_id: owner,
@@ -2309,10 +2355,10 @@ async function recoverUnfinalizedAcceptance(
     p_body: body,
     p_clerk_user_id: ready.clerkUserId,
     p_lifetime_evidence: acceptedObjectiveInquiryPatch({
-      editedByTyler: ready.editedByTyler === true,
-      bodySource: ready.bodySource ?? null,
-      writerEvidenceIds: ready.lifetimeEvidenceIds ?? null,
-      objectiveInquiryGoalId: ready.objectiveInquiryGoalId ?? null,
+      editedByTyler: false,
+      bodySource: acceptedEvidence.bodySource,
+      writerEvidenceIds: acceptedEvidence.writerEvidenceIds,
+      objectiveInquiryGoalId: acceptedEvidence.objectiveInquiryGoalId,
     }),
   });
   const finalizedRow = (Array.isArray(finalized.data) ? finalized.data[0] : finalized.data) as

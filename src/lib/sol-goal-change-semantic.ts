@@ -34,6 +34,70 @@ export const SOL_GOAL_CHANGE_INTENTS = [
 
 export type SolGoalChangeIntent = (typeof SOL_GOAL_CHANGE_INTENTS)[number];
 
+export const SOL_GOAL_SEMANTIC_DISPOSITIONS = [
+  "conversation",
+  "exploration",
+  "authorized",
+  "missing_information",
+  "proposal",
+  "confirmation",
+  "correction",
+  "withdrawal",
+  "incomplete",
+] as const;
+
+export type SolGoalSemanticDisposition = (typeof SOL_GOAL_SEMANTIC_DISPOSITIONS)[number];
+
+export const SOL_GOAL_SEMANTIC_OPERATION_TYPES = [
+  "create_active",
+  "create_saved",
+  "refine",
+  "pause",
+  "reactivate",
+  "complete",
+  "replace_new",
+  "replace_saved",
+  "delete",
+  "purpose",
+] as const;
+
+export type SolGoalSemanticOperationType = (typeof SOL_GOAL_SEMANTIC_OPERATION_TYPES)[number];
+
+export const SOL_GOAL_SEMANTIC_OPERATION_AUTHORITIES = [
+  "authorized",
+  "proposal",
+  "missing",
+  "explore",
+] as const;
+
+export type SolGoalSemanticOperationAuthority =
+  (typeof SOL_GOAL_SEMANTIC_OPERATION_AUTHORITIES)[number];
+
+/** Compact meaning. The server mints plan identity, versions, and authority. */
+export type SolGoalSemanticOperation = {
+  op_id: string;
+  type: SolGoalSemanticOperationType;
+  authority: SolGoalSemanticOperationAuthority;
+  action: string | null;
+  title: string | null;
+  cadence: "daily" | "non_daily" | null;
+  goal_id: string | null;
+  alias: string | null;
+  target_alias: string | null;
+  incoming_goal_id: string | null;
+  incoming_alias: string | null;
+  purpose_posture: "established" | "none" | "declined" | "deferred" | "achieved" | null;
+  purpose_text: string | null;
+  depends_on: string[];
+  missing: string | null;
+  /**
+   * Operations that must succeed together share a group.
+   * A null group means those operations belong together.
+   * Different groups are independent only when the member's meaning says so.
+   */
+  group: string | null;
+};
+
 /** Structured duration meaning only. Sol never outputs UTC or adaptive_ask_expires_at. */
 export const SOL_GOAL_CHANGE_TEMPORARY_DURATION_KINDS = [
   "unspecified",
@@ -129,8 +193,30 @@ export type SolGoalChangeSemanticInput = {
   recent_exact_thread: SolGoalChangeSemanticThreadMessage[];
   /** Deterministic PI already known to the server for this turn, if any. */
   planned_interruption_known: boolean;
+  /** Stored arrangements. Empty when none were supplied. Not the saved goal. */
+  remembered_plans: Array<{
+    context_id: string;
+    version: number;
+    meaning: string;
+    local_date: string | null;
+    local_date_end: string | null;
+    timing_relation: string;
+    goal_id: string | null;
+  }>;
   timezone: string | null;
   local_daypart: string | null;
+  /**
+   * Member-local Monday–Sunday window. local_week is the current window only.
+   * Null when the caller did not supply a local date and weekday.
+   */
+  local_calendar: {
+    local_date: string;
+    local_weekday: string;
+    current_week_monday: string;
+    current_week_sunday: string;
+    upcoming_week_monday: string;
+    upcoming_week_sunday: string;
+  } | null;
   /** Ids the server actually supplied. Unknown model ids are cleared. */
   known_goal_ids?: string[];
   goal_roster?: Array<{
@@ -142,6 +228,8 @@ export type SolGoalChangeSemanticInput = {
     pending_operation?: string | null;
     objective_posture?: string | null;
     overarching_objective?: string | null;
+    cadence?: "daily" | "non_daily" | null;
+    open_question?: string | null;
   }>;
   saved_goal_roster?: Array<{
     goal_id: string;
@@ -151,8 +239,12 @@ export type SolGoalChangeSemanticInput = {
     pending_operation?: string | null;
     objective_posture?: string | null;
     overarching_objective?: string | null;
+    cadence?: "daily" | "non_daily" | null;
   }>;
+  saved_roster?: { complete: boolean; omitted_count: number } | null;
   goal_capacity?: { cap: number; active_count: number; at_capacity: boolean } | null;
+  /** Server-supplied pending plans. The model may copy a plan_id. It cannot mint one. */
+  pending_goal_plans?: Array<{ plan_id: string; originating_message_sid: string; summary: string }>;
 };
 
 export type SolGoalChangeSemanticGoalChange = {
@@ -196,6 +288,21 @@ export type SolGoalChangeSemanticGoalChange = {
   cadence?: "daily" | "non_daily" | null;
 };
 
+export const SOL_GOAL_ANSWER_TARGET_KINDS = [
+  "none",
+  "goal_plan",
+  "accountability",
+  "schedule",
+  "temporary",
+  "ambiguous",
+] as const;
+
+export type SolGoalAnswerTarget = {
+  kind: (typeof SOL_GOAL_ANSWER_TARGET_KINDS)[number];
+  plan_id: string | null;
+  goal_id: string | null;
+};
+
 export type SolGoalChangeSemanticConcurrentMeaning = {
   planned_interruption: boolean;
   accountability_update: boolean;
@@ -205,6 +312,25 @@ export type SolGoalChangeSemanticResult = {
   version: typeof SOL_GOAL_CHANGE_SEMANTIC_VERSION;
   goal_change: SolGoalChangeSemanticGoalChange;
   concurrent_meaning: SolGoalChangeSemanticConcurrentMeaning;
+  /**
+   * Absent on interpretations stored before multi-operation support.
+   * Present means the model named every material goal instruction.
+   */
+  disposition?: SolGoalSemanticDisposition;
+  operations?: SolGoalSemanticOperation[];
+  /** Copied from a server-supplied pending plan. Never a minted id. */
+  confirms_plan_id?: string | null;
+  supersedes_plan_id?: string | null;
+  /**
+   * all_active is an explicit roster-wide authorization.
+   * named means only the listed goals. Naming every current id is not all_active.
+   */
+  roster_scope?: "named" | "all_active" | null;
+  /**
+   * Which outstanding question this turn answers.
+   * Absent only on interpretations stored before allocation existed.
+   */
+  answer_target?: SolGoalAnswerTarget;
 };
 
 export type SolGoalChangeSemanticParseFailure = {
@@ -512,6 +638,47 @@ export function isExclusiveActiveOverlayRevertMeaning(
   return true;
 }
 
+const WEEKDAY_INDEX_FROM_MONDAY: Record<string, number> = {
+  Monday: 0,
+  Tuesday: 1,
+  Wednesday: 2,
+  Thursday: 3,
+  Friday: 4,
+  Saturday: 5,
+  Sunday: 6,
+};
+
+function shiftCalendarDate(dateKey: string, deltaDays: number): string {
+  const [year, month, day] = dateKey.split("-").map(Number);
+  const shifted = new Date(Date.UTC(year, month - 1, day + deltaDays));
+  const y = shifted.getUTCFullYear();
+  const m = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(shifted.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+/** Current Monday–Sunday week, plus the following Monday–Sunday week. */
+export function memberLocalCalendar(
+  localDate: string | null | undefined,
+  localWeekday: string | null | undefined
+): SolGoalChangeSemanticInput["local_calendar"] {
+  const date = localDate?.trim() ?? "";
+  const weekday = localWeekday?.trim() ?? "";
+  const index = WEEKDAY_INDEX_FROM_MONDAY[weekday];
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || index == null) return null;
+  const monday = shiftCalendarDate(date, -index);
+  const sunday = shiftCalendarDate(monday, 6);
+  const upcomingMonday = shiftCalendarDate(sunday, 1);
+  return {
+    local_date: date,
+    local_weekday: weekday,
+    current_week_monday: monday,
+    current_week_sunday: sunday,
+    upcoming_week_monday: upcomingMonday,
+    upcoming_week_sunday: shiftCalendarDate(upcomingMonday, 6),
+  };
+}
+
 export function buildSolGoalChangeSemanticInput(args: {
   canonicalSavedBehaviorStatement: string;
   effectiveCoachingAsk?: string | null;
@@ -520,10 +687,14 @@ export function buildSolGoalChangeSemanticInput(args: {
   latestInboundText: string;
   recentExactThread?: SolGoalChangeSemanticThreadMessage[] | null;
   plannedInterruptionKnown?: boolean;
+  rememberedPlans?: SolGoalChangeSemanticInput["remembered_plans"];
   timezone?: string | null;
   localDaypart?: string | null;
+  localDate?: string | null;
+  localWeekday?: string | null;
   goalRoster?: SolGoalChangeSemanticInput["goal_roster"];
   savedGoalRoster?: SolGoalChangeSemanticInput["saved_goal_roster"];
+  savedRoster?: SolGoalChangeSemanticInput["saved_roster"];
   goalCapacity?: SolGoalChangeSemanticInput["goal_capacity"];
 }): SolGoalChangeSemanticInput {
   const canonical = args.canonicalSavedBehaviorStatement.trim();
@@ -547,10 +718,13 @@ export function buildSolGoalChangeSemanticInput(args: {
     latest_inbound_text: args.latestInboundText.trim(),
     recent_exact_thread: capThread(args.recentExactThread),
     planned_interruption_known: args.plannedInterruptionKnown === true,
+    remembered_plans: args.rememberedPlans ?? [],
     timezone: args.timezone?.trim() || null,
     local_daypart: args.localDaypart?.trim() || null,
+    local_calendar: memberLocalCalendar(args.localDate, args.localWeekday),
     goal_roster: args.goalRoster,
     saved_goal_roster: args.savedGoalRoster,
+    saved_roster: args.savedRoster ?? null,
     goal_capacity: args.goalCapacity,
     known_goal_ids: [
       ...(args.goalRoster ?? []).map((goal) => goal.goal_id),
@@ -574,7 +748,9 @@ export function buildSolGoalChangeSemanticInputFromPacket(args: {
     | "coached_goals"
     | "saved_goals"
     | "goal_capacity"
-  >;
+  > & {
+    future_context?: InboundRelationshipPacket["future_context"];
+  };
   canonicalBehaviorStatement: string;
   authoritativePending?: SolGoalChangeAuthoritativePending | null;
   authoritativeActiveOverlay?: SolGoalChangeAuthoritativeActiveOverlay | null;
@@ -645,8 +821,19 @@ export function buildSolGoalChangeSemanticInputFromPacket(args: {
     latestInboundText: args.packet.latest_inbound_text,
     recentExactThread: thread,
     plannedInterruptionKnown: args.plannedInterruptionKnown,
+    rememberedPlans: (args.packet.future_context?.items ?? []).map((item) => ({
+      context_id: item.context_id,
+      version: item.version,
+      meaning: item.meaning,
+      local_date: item.local_date,
+      local_date_end: item.local_date_end,
+      timing_relation: item.timing_relation,
+      goal_id: item.goal_id,
+    })),
     timezone: args.packet.message_for.timezone,
     localDaypart: args.packet.message_for.daypart,
+    localDate: args.packet.message_for.local_date,
+    localWeekday: args.packet.message_for.local_weekday,
     goalRoster: args.packet.coached_goals.map((goal) => ({
       goal_id: goal.goal_id,
       statement: goal.statement,
@@ -656,6 +843,8 @@ export function buildSolGoalChangeSemanticInputFromPacket(args: {
       pending_operation: goal.pending_goal_change?.operation ?? null,
       objective_posture: goal.objective_posture ?? null,
       overarching_objective: goal.overarching_objective ?? null,
+      cadence: goal.cadence_kind ?? null,
+      open_question: goal.open_question?.text ?? null,
     })),
     savedGoalRoster: args.packet.saved_goals.goals.map((goal) => ({
       goal_id: goal.goal_id,
@@ -665,7 +854,12 @@ export function buildSolGoalChangeSemanticInputFromPacket(args: {
       pending_operation: goal.pending_operation ?? null,
       objective_posture: goal.objective_posture ?? null,
       overarching_objective: goal.overarching_objective ?? null,
+      cadence: goal.cadence_kind ?? null,
     })),
+    savedRoster: {
+      complete: args.packet.saved_goals.complete,
+      omitted_count: args.packet.saved_goals.omitted_count,
+    },
     goalCapacity: args.packet.goal_capacity,
   });
 }
@@ -798,6 +992,9 @@ function parseRawShape(raw: unknown): SolGoalChangeSemanticResult | null {
 
   const duration = parseTemporaryDurationFields(g);
   if (!duration) return null;
+  const multi = parseMultiOperationFields(o);
+  if (multi === null || !multi.present) return null;
+  const { present: _present, ...compound } = multi;
 
   return normalizeSolGoalChangeTemporaryDuration({
     version: SOL_GOAL_CHANGE_SEMANTIC_VERSION,
@@ -829,7 +1026,148 @@ function parseRawShape(raw: unknown): SolGoalChangeSemanticResult | null {
       planned_interruption: interruption,
       accountability_update: accountability,
     },
+    ...compound,
   });
+}
+
+function parseMultiOperationFields(raw: Record<string, unknown>): {
+  present: boolean;
+  disposition?: SolGoalSemanticDisposition;
+  operations?: SolGoalSemanticOperation[];
+  confirms_plan_id?: string | null;
+  supersedes_plan_id?: string | null;
+  roster_scope?: "named" | "all_active" | null;
+  answer_target?: SolGoalAnswerTarget;
+} | null {
+  const required = ["disposition", "operations", "confirms_plan_id", "supersedes_plan_id", "roster_scope", "answer_target"] as const;
+  const present = required.every((key) => key in raw);
+  const extra: {
+    present: boolean;
+    disposition?: SolGoalSemanticDisposition;
+    operations?: SolGoalSemanticOperation[];
+    confirms_plan_id?: string | null;
+    supersedes_plan_id?: string | null;
+    roster_scope?: "named" | "all_active" | null;
+    answer_target?: SolGoalAnswerTarget;
+  } = { present };
+  if (!present) return extra;
+  if ("disposition" in raw) {
+    if (
+      typeof raw.disposition !== "string" ||
+      !(SOL_GOAL_SEMANTIC_DISPOSITIONS as readonly string[]).includes(raw.disposition)
+    ) {
+      return null;
+    }
+    extra.disposition = raw.disposition as SolGoalSemanticDisposition;
+  }
+  if ("operations" in raw) {
+    if (!Array.isArray(raw.operations) || raw.operations.length > 32) return null;
+    const operations: SolGoalSemanticOperation[] = [];
+    for (const item of raw.operations) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+      const row = item as Record<string, unknown>;
+      if (typeof row.op_id !== "string" || !/^[a-z][a-z0-9_]{0,15}$/.test(row.op_id)) return null;
+      if (
+        typeof row.type !== "string" ||
+        !(SOL_GOAL_SEMANTIC_OPERATION_TYPES as readonly string[]).includes(row.type)
+      ) {
+        return null;
+      }
+      if (
+        typeof row.authority !== "string" ||
+        !(SOL_GOAL_SEMANTIC_OPERATION_AUTHORITIES as readonly string[]).includes(row.authority)
+      ) {
+        return null;
+      }
+      if (!Array.isArray(row.depends_on) || row.depends_on.some((dep) => typeof dep !== "string")) return null;
+      const textOrNull = (value: unknown, max: number): string | null | undefined => {
+        if (value == null) return null;
+        if (typeof value !== "string") return undefined;
+        return trimOrNull(value, max);
+      };
+      const action = textOrNull(row.action, 4000);
+      const title = textOrNull(row.title, 200);
+      const goalId = textOrNull(row.goal_id, 80);
+      const alias = textOrNull(row.alias, 16);
+      const targetAlias = textOrNull(row.target_alias, 16);
+      const incomingGoalId = textOrNull(row.incoming_goal_id, 80);
+      const incomingAlias = textOrNull(row.incoming_alias, 16);
+      const purposeText = textOrNull(row.purpose_text, 500);
+      const missing = textOrNull(row.missing, 200);
+      if (
+        action === undefined ||
+        title === undefined ||
+        goalId === undefined ||
+        alias === undefined ||
+        targetAlias === undefined ||
+        incomingGoalId === undefined ||
+        incomingAlias === undefined ||
+        purposeText === undefined ||
+        missing === undefined
+      ) {
+        return null;
+      }
+      const cadence =
+        row.cadence == null ? null : row.cadence === "daily" || row.cadence === "non_daily" ? row.cadence : undefined;
+      if (cadence === undefined) return null;
+      const posture = row.purpose_posture == null ? null : objectivePostureOrNull(row.purpose_posture);
+      if (posture === undefined || (row.purpose_posture != null && posture == null)) return null;
+      if (!("group" in row)) return null;
+      const group = textOrNull(row.group, 16);
+      if (group === undefined) return null;
+      if (group != null && !/^[a-z][a-z0-9_]{0,15}$/.test(group)) return null;
+      operations.push({
+        op_id: row.op_id,
+        type: row.type as SolGoalSemanticOperationType,
+        authority: row.authority as SolGoalSemanticOperationAuthority,
+        action,
+        title,
+        cadence,
+        goal_id: goalId,
+        alias,
+        target_alias: targetAlias,
+        incoming_goal_id: incomingGoalId,
+        incoming_alias: incomingAlias,
+        purpose_posture: posture,
+        purpose_text: purposeText,
+        depends_on: row.depends_on as string[],
+        missing,
+        group,
+      });
+    }
+    extra.operations = operations;
+  }
+  for (const key of ["confirms_plan_id", "supersedes_plan_id"] as const) {
+    if (!(key in raw)) continue;
+    if (raw[key] != null && typeof raw[key] !== "string") return null;
+    extra[key] = trimOrNull(raw[key], 80);
+  }
+  if ("roster_scope" in raw) {
+    if (raw.roster_scope == null) extra.roster_scope = null;
+    else if (raw.roster_scope === "named" || raw.roster_scope === "all_active") extra.roster_scope = raw.roster_scope;
+    else return null;
+  }
+  if ("answer_target" in raw) {
+    const target = parseAnswerTarget(raw.answer_target);
+    if (!target) return null;
+    extra.answer_target = target;
+  }
+  return extra;
+}
+
+function parseAnswerTarget(value: unknown): SolGoalAnswerTarget | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const row = value as Record<string, unknown>;
+  if (typeof row.kind !== "string" || !(SOL_GOAL_ANSWER_TARGET_KINDS as readonly string[]).includes(row.kind)) {
+    return null;
+  }
+  if (row.plan_id != null && typeof row.plan_id !== "string") return null;
+  if (row.goal_id != null && typeof row.goal_id !== "string") return null;
+  return {
+    kind: row.kind as SolGoalAnswerTarget["kind"],
+    plan_id: typeof row.plan_id === "string" ? row.plan_id.trim() || null : null,
+    goal_id: typeof row.goal_id === "string" ? row.goal_id.trim() || null : null,
+  };
 }
 
 function suppliedGoalPendings(input: SolGoalChangeSemanticInput): Array<{
@@ -910,11 +1248,15 @@ export function applySolGoalChangeSemanticAuthorityLaws(
     version: SOL_GOAL_CHANGE_SEMANTIC_VERSION,
     goal_change: { ...parsed.goal_change },
     concurrent_meaning: {
-      planned_interruption:
-        parsed.concurrent_meaning.planned_interruption ||
-        input.planned_interruption_known === true,
+      planned_interruption: parsed.concurrent_meaning.planned_interruption,
       accountability_update: parsed.concurrent_meaning.accountability_update,
     },
+    disposition: parsed.disposition,
+    operations: parsed.operations?.map((operation) => ({ ...operation })),
+    confirms_plan_id: parsed.confirms_plan_id ?? null,
+    supersedes_plan_id: parsed.supersedes_plan_id ?? null,
+    roster_scope: parsed.roster_scope ?? null,
+    answer_target: parsed.answer_target ?? { kind: "ambiguous", plan_id: null, goal_id: null },
   };
 
   const known = new Set((input.known_goal_ids ?? []).map((id) => id.trim()).filter(Boolean));
@@ -954,7 +1296,7 @@ export function applySolGoalChangeSemanticAuthorityLaws(
       next.goal_change.requires_confirmation = false;
       next.goal_change.needs_clarification = false;
     }
-    return normalizeSolGoalChangeTemporaryDuration(clampGoalObjective(next, input));
+    return sealInterpretedGoalChange(next, input);
   }
 
   if (!confirmable) {
@@ -986,7 +1328,7 @@ export function applySolGoalChangeSemanticAuthorityLaws(
     next.goal_change.candidate_behavior_statement = null;
     next.goal_change.requires_confirmation = false;
     next.goal_change.needs_clarification = true;
-    return normalizeSolGoalChangeTemporaryDuration(clampGoalObjective(next, input));
+    return sealInterpretedGoalChange(next, input);
   }
 
   const onlyPending = supplied.length === 1 ? supplied[0] : null;
@@ -1031,6 +1373,44 @@ export function applySolGoalChangeSemanticAuthorityLaws(
     ).trim();
   }
 
+  return sealInterpretedGoalChange(next, input);
+}
+
+function sealInterpretedGoalChange(
+  next: SolGoalChangeSemanticResult,
+  input: SolGoalChangeSemanticInput
+): SolGoalChangeSemanticResult {
+  const suppliedPlans = new Set((input.pending_goal_plans ?? []).map((plan) => plan.plan_id));
+  if (next.confirms_plan_id && !suppliedPlans.has(next.confirms_plan_id)) next.confirms_plan_id = null;
+  if (next.supersedes_plan_id && !suppliedPlans.has(next.supersedes_plan_id)) next.supersedes_plan_id = null;
+  if (next.roster_scope !== "named" && next.roster_scope !== "all_active") next.roster_scope = null;
+  const target = next.answer_target ?? { kind: "ambiguous" as const, plan_id: null, goal_id: null };
+  if (target.kind === "goal_plan" && (!target.plan_id || !suppliedPlans.has(target.plan_id))) {
+    next.answer_target = { kind: "ambiguous", plan_id: null, goal_id: null };
+  } else {
+    next.answer_target = target;
+  }
+  if (next.answer_target.kind !== "goal_plan") next.confirms_plan_id = null;
+  if (next.answer_target.kind === "goal_plan" && next.confirms_plan_id && next.confirms_plan_id !== next.answer_target.plan_id) {
+    next.confirms_plan_id = null;
+  }
+  if (next.answer_target.kind === "ambiguous") {
+    next.answer_target = { kind: "ambiguous", plan_id: null, goal_id: null };
+    next.supersedes_plan_id = null;
+  }
+  const known = new Set((input.known_goal_ids ?? []).map((id) => id.trim()).filter(Boolean));
+  if (next.operations) {
+    next.operations = next.operations.map((operation) => {
+      const unknownTarget = Boolean(operation.goal_id && !known.has(operation.goal_id));
+      const unknownIncoming = Boolean(operation.incoming_goal_id && !known.has(operation.incoming_goal_id));
+      if (!unknownTarget && !unknownIncoming) return operation;
+      return {
+        ...operation,
+        authority: "missing" as const,
+        missing: operation.missing?.trim() || (unknownIncoming ? "which saved goal" : "which goal"),
+      };
+    });
+  }
   return normalizeSolGoalChangeTemporaryDuration(clampGoalObjective(next, input));
 }
 
@@ -1067,4 +1447,67 @@ export function parseSolGoalChangeSemanticJson(
 
 export function emptySolGoalChangeSemanticResult(): SolGoalChangeSemanticResult {
   return emptyResult();
+}
+
+export function accomplishmentSurvivesAllocation(
+  allocation: SolGoalAnswerTarget | null | undefined,
+  item: { attribution?: string | null }
+): boolean {
+  const kind = allocation?.kind ?? "none";
+  if (item.attribution === "explicit" || item.attribution === "independent") return true;
+  if (kind === "ambiguous" || kind === "goal_plan" || kind === "schedule" || kind === "temporary") return false;
+  return true;
+}
+
+export function allocationAllowsSchedule(allocation: SolGoalAnswerTarget | null | undefined): boolean {
+  const kind = allocation?.kind ?? "none";
+  return kind === "none" || kind === "schedule";
+}
+
+/**
+ * A schedule decision the brief already separated from goal meaning.
+ * This is not an English reading of the member's text.
+ */
+export type ScheduleInstructionEvidence = {
+  inquiry: string;
+  schedule: string;
+  time_authority: string;
+  pause: string;
+  timezone_action: string;
+};
+
+function explicitScheduleInstruction(schedule: ScheduleInstructionEvidence): boolean {
+  if (schedule.inquiry === "read") return false;
+  if (schedule.pause === "until" || schedule.pause === "indefinite" || schedule.pause === "resume") return true;
+  if (schedule.timezone_action === "set") return true;
+  if (schedule.schedule === "none" || schedule.schedule === "clarify") return false;
+  return schedule.time_authority === "stated" || schedule.time_authority === "default";
+}
+
+/**
+ * An explicit schedule instruction survives an ambiguous allocation.
+ * A default clock does not survive while a question is still unresolved.
+ * A brief that records no schedule instruction cannot authorize a change.
+ */
+export function independentScheduleSurvivesAllocation(
+  allocation: SolGoalAnswerTarget | null | undefined,
+  schedule: ScheduleInstructionEvidence | null | undefined,
+  unresolvedQuestion: boolean,
+): boolean {
+  if (allocationAllowsSchedule(allocation)) return true;
+  if (!schedule || !explicitScheduleInstruction(schedule)) return false;
+  const kind = allocation?.kind ?? "none";
+  // A stated clock, an explicit pause or resume, or a timezone change in this
+  // brief is an independent instruction. An ambiguous yes does not become one
+  // unless the brief itself records that instruction. Default is not a stated
+  // clock, so it does not survive an unresolved question.
+  if (kind === "ambiguous" && unresolvedQuestion && schedule.time_authority === "default") {
+    return false;
+  }
+  return true;
+}
+
+export function allocationAllowsTemporary(allocation: SolGoalAnswerTarget | null | undefined): boolean {
+  const kind = allocation?.kind ?? "none";
+  return kind === "none" || kind === "temporary";
 }

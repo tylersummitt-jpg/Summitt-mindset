@@ -182,9 +182,9 @@ export async function findNewerReadyPendingCoachJobMessageSid(args: {
     .eq("clerk_user_id", args.clerkUserId)
     .eq("status", "pending")
     .neq("message_sid", args.messageSid)
-    .gt("created_at", args.createdAt)
+    .lt("created_at", args.createdAt)
     .lte("next_retry_at", args.nowIso)
-    .order("created_at", { ascending: false })
+    .order("created_at", { ascending: true })
     .limit(1)
     .maybeSingle();
 

@@ -33,7 +33,7 @@ describe("Slice 2 Goal Change pending-open production seam", () => {
     expect(src).not.toContain("await applyWave4SmsCommitmentPendingResolution");
 
     const afterOpen = src.slice(openIdx, solIdx);
-    expect(afterOpen).toContain("plannedInterruptionKnown: plannedInterruptionActionable");
+    expect(afterOpen).toContain("plannedInterruptionKnown: false");
     expect(afterOpen).not.toContain("!plannedInterruptionActionable");
   });
 

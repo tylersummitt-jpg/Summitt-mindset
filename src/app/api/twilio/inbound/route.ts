@@ -3,7 +3,7 @@
 import { NextResponse, after } from "next/server";
 import crypto from "crypto";
 import { supabaseServer } from "@/lib/supabase-server";
-import { applyCanonicalSmsStop } from "@/lib/sms-canonical-stop";
+import { applyCanonicalSmsStop, applySmsConsentTransition } from "@/lib/sms-canonical-stop";
 import { syncSmsAudience } from "@/lib/sms-audience-sync";
 import {
   closeOpenSmsOptOutReviewsAfterMemberStart,
@@ -220,8 +220,19 @@ async function ensureCoachJobPresent(args: {
   await enqueueNormalCoachJobWithBurstQuiet(args);
 }
 
-async function runStopFlow(userId: string, from: string) {
-  await applyCanonicalSmsStop({ userId, phoneNumber: from });
+async function runStopFlow(
+  userId: string,
+  from: string,
+  messageSid: string
+): Promise<"applied" | "obsolete"> {
+  const consent = await applyCanonicalSmsStop({
+    userId,
+    phoneNumber: from,
+    messageSid,
+    command: "STOP",
+  });
+  if (consent.outcome === "obsolete") return "obsolete";
+  return "applied";
 }
 
 function inboundSafetyTwimlResponse(body: string, fromPhone: string, messageSid: string) {
@@ -236,8 +247,9 @@ function inboundSafetyTwimlResponse(body: string, fromPhone: string, messageSid:
 
 async function runStartFlow(
   userId: string,
-  from: string
-): Promise<"restarted" | "restarted_preferences_unconfirmed" | "blocked_account_deleting"> {
+  from: string,
+  messageSid: string
+): Promise<"restarted" | "restarted_preferences_unconfirmed" | "blocked_account_deleting" | "obsolete"> {
   // APP-041B2a: do not revive SMS while account deletion is unresolved.
   if (await hasUnresolvedAccountDeletionRequest(userId)) {
     console.warn(
@@ -247,20 +259,50 @@ async function runStartFlow(
     return "blocked_account_deleting";
   }
 
-  await supabaseServer
+  const consent = await applySmsConsentTransition({
+    userId,
+    phoneNumber: from,
+    kind: "start",
+    messageSid,
+    command: "START",
+  });
+  if (consent.outcome === "obsolete") return "obsolete";
+  if (!consent.ok && consent.outcome !== "consent_function_missing") {
+    throw new Error(`canonical_start_not_persisted:${consent.outcome}`);
+  }
+  if (consent.outcome === "consent_function_missing") {
+    const legacy = { sms_enabled: true, stopped_at: null };
+    const { error } = await supabaseServer
+      .from("sms_identities")
+      .update(legacy)
+      .eq("phone_number", from);
+    if (error) throw new Error("canonical_start_not_persisted");
+  }
+
+  const expected = { sms_enabled: true, stopped_at: null };
+  const { data: identity, error: readError } = await supabaseServer
     .from("sms_identities")
-    .update({
-      sms_enabled: true,
-      stopped_at: null,
-    })
-    .eq("phone_number", from);
+    .select("sms_enabled, stopped_at")
+    .eq("phone_number", from)
+    .maybeSingle();
+  if (
+    readError ||
+    !identity ||
+    identity.sms_enabled !== expected.sms_enabled ||
+    identity.stopped_at !== expected.stopped_at
+  ) {
+    throw new Error("canonical_start_not_persisted");
+  }
 
   await updateClerkPublicMetadata(userId, {
     smsEnabled: true,
     smsRestartedAt: new Date().toISOString(),
   });
 
-  const preferenceClear = await clearCommsPreferencesOnSmsResume(userId);
+  const preferenceClear =
+    consent.outcome === "applied"
+      ? await clearCommsPreferencesOnSmsResume(userId)
+      : "cleared";
 
   await syncSmsAudience({
     userId,
@@ -364,7 +406,8 @@ export async function POST(req: Request) {
       const code = (sidInsertError as { code?: string })?.code;
       if (code === "23505") {
         if (isStopCommand(body)) {
-          await runStopFlow(userId, from);
+          const stopOutcome = await runStopFlow(userId, from, messageSid);
+          if (stopOutcome === "obsolete") return twiml(START_TWIML_BODY);
           await closeOpenSmsOptOutReviewsAfterMemberStop(userId);
           return twiml("You have been unsubscribed. Reply START to rejoin.");
         }
@@ -374,7 +417,10 @@ export async function POST(req: Request) {
         }
 
         if (isStartCommand(body)) {
-          const startOutcome = await runStartFlow(userId, from);
+          const startOutcome = await runStartFlow(userId, from, messageSid);
+          if (startOutcome === "obsolete") {
+            return twiml("You have been unsubscribed. Reply START to rejoin.");
+          }
           if (startOutcome === "blocked_account_deleting") {
             return fastAckTwiml();
           }
@@ -438,7 +484,8 @@ export async function POST(req: Request) {
     }
 
     if (isStopCommand(body)) {
-      await runStopFlow(userId, from);
+      const stopOutcome = await runStopFlow(userId, from, messageSid);
+      if (stopOutcome === "obsolete") return twiml(START_TWIML_BODY);
       await closeOpenSmsOptOutReviewsAfterMemberStop(userId);
       return twiml("You have been unsubscribed. Reply START to rejoin.");
     }
@@ -448,7 +495,10 @@ export async function POST(req: Request) {
     }
 
     if (isStartCommand(body)) {
-      const startOutcome = await runStartFlow(userId, from);
+      const startOutcome = await runStartFlow(userId, from, messageSid);
+      if (startOutcome === "obsolete") {
+        return twiml("You have been unsubscribed. Reply START to rejoin.");
+      }
       if (startOutcome === "blocked_account_deleting") {
         return fastAckTwiml();
       }

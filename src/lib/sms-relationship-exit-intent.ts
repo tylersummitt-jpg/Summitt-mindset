@@ -130,6 +130,15 @@ function noneDetection(): SmsRelationshipExitDetection {
   };
 }
 
+/**
+ * The only phrase boundary ordinary Sol still treats as a texting lane.
+ * Billing, frustration, identity, and goal language stay with the model.
+ * A nonliteral opt-out is judged by the brief, not by this check.
+ */
+export function ordinaryInboundTextingBoundary(text: string): boolean {
+  return detectSmsRelationshipExitIntent(text).category === "texting_soft_opt_out";
+}
+
 export function detectSmsRelationshipExitIntent(text: string): SmsRelationshipExitDetection {
   const t = normalizeInbound(text);
   if (!t) return noneDetection();

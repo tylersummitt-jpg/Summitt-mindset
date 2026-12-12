@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   carryTextScheduleResult,
+  keepStoredOverlayReceipt,
   type AcceptedCoachingDecision,
   type TextScheduleExecutionReceipt,
 } from "@/lib/inbound-sol-accepted-decision";
@@ -72,6 +73,49 @@ describe("text schedule receipt propagation", () => {
     expect(next.text_schedule_result).toBeUndefined();
     expect(next.accomplishment_ids).toEqual(["win-1"]);
     expect(next.outbound_reply?.body).toBe("Good work.");
+  });
+
+  it("keeps the stored withdrawal receipt and drops a caller-supplied one", () => {
+    const storedReceipt = {
+      withdraw: {
+        commitment_id: "goal-1",
+        text: "Read four pages.",
+        message_sid: "SMoriginal",
+      },
+    };
+    const next = keepStoredOverlayReceipt(
+      {
+        ...historical,
+        overlay_execution: {
+          withdraw: {
+            commitment_id: "goal-1",
+            text: "Read four pages.",
+            message_sid: "SMforged",
+          },
+        },
+      },
+      { ...historical, overlay_execution: storedReceipt }
+    );
+    expect(next.overlay_execution).toEqual(storedReceipt);
+    expect(next.goal_request_id).toBe("req-historical");
+  });
+
+  it("does not let an ordinary save introduce a withdrawal receipt", () => {
+    const next = keepStoredOverlayReceipt(
+      {
+        ...historical,
+        overlay_execution: {
+          withdraw: {
+            commitment_id: "goal-1",
+            text: "Read four pages.",
+            message_sid: "SMforged",
+          },
+        },
+      },
+      historical
+    );
+    expect(next.overlay_execution).toBeUndefined();
+    expect(next.accomplishment_ids).toEqual(["win-1"]);
   });
 
   it("leaves a historical decision without a receipt unchanged", () => {

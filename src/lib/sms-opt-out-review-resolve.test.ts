@@ -229,7 +229,7 @@ describe("SMS opt-out review resolution", () => {
     });
     fetchV2UserSmsCommsPreferences.mockReset();
     fetchV2UserSmsCommsPreferences.mockResolvedValue({
-      pause_until: "2026-10-06T12:00:00.000Z",
+      pause_until: "2099-01-01T12:00:00.000Z",
       cadence_override: "weekdays",
     });
     buildRecentExactThread72h.mockReset();

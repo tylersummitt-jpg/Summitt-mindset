@@ -19,6 +19,11 @@ describe("sol-goal-change-clock-substitute", () => {
     expect(trySubstituteClockFragmentIntoCanonical(CANONICAL, "10:30.")).toBe(NORMALIZED);
   });
 
+  it("does not invent a minute the fragment did not include", () => {
+    expect(trySubstituteClockFragmentIntoCanonical("Walk at 6:45 pm", "10")).toBeNull();
+    expect(trySubstituteClockFragmentIntoCanonical("Walk at 6:45 pm", "10 pm")).toBeNull();
+  });
+
   it("normalizes leftover hallway inbound 10:30. against canonical", () => {
     expect(
       resolveReplaceHallwayClockCandidate({

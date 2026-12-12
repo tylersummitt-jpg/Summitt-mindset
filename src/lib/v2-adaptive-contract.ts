@@ -164,7 +164,10 @@ export async function fetchLatestActivatedOverlayContractKind(
 /**
  * Clears expired proposal and/or expired overlay columns so stale state does not block new proposals.
  */
-export async function clearStaleAdaptiveContractColumns(commitmentId: string): Promise<void> {
+export async function clearStaleAdaptiveContractColumns(
+  commitmentId: string,
+  nowMs: number = Date.now()
+): Promise<void> {
   const { data: row, error: fetchErr } = await supabaseServer
     .from("v2_commitment")
     .select(
@@ -175,7 +178,7 @@ export async function clearStaleAdaptiveContractColumns(commitmentId: string): P
 
   if (fetchErr || !row) return;
 
-  const now = Date.now();
+  const now = nowMs;
   const overlayExp = parseMs(
     typeof row.adaptive_ask_expires_at === "string" ? row.adaptive_ask_expires_at : null
   );
@@ -221,10 +224,16 @@ export async function persistContractOverlayProposed(args: {
   idempotencySuffix?: string;
   expectedUpdatedAt?: string | null;
   requireFreshProposalSlot?: boolean;
+  /** Direct temporary apply: the write itself requires an active, owned goal. */
+  requireActiveGoal?: boolean;
   skipEventWrite?: boolean;
+  /** Record the authorized proposal without occupying the goal row. */
+  eventOnly?: boolean;
   eventPayloadExtras?: Record<string, unknown>;
+  /** Member-turn clock. Callers that omit it keep the process clock. */
+  now?: Date;
 }): Promise<{ ok: true; updatedAt: string | null } | { ok: false; error: string }> {
-  const now = new Date();
+  const now = args.now ?? new Date();
   const proposalExpires = new Date(now.getTime() + V2_ADAPTIVE_PROPOSAL_TTL_MS).toISOString();
   const proposalText = args.proposalText.trim();
   const idempotencyKey = args.idempotencySuffix
@@ -256,6 +265,9 @@ export async function persistContractOverlayProposed(args: {
         return { ok: false, error: `contract_overlay_proposed_event_failed:${evErr.message}` };
       }
     }
+    if (args.eventOnly === true) {
+      return { ok: true, updatedAt: null };
+    }
   }
 
   let up = supabaseServer
@@ -273,6 +285,9 @@ export async function persistContractOverlayProposed(args: {
   if (args.requireFreshProposalSlot !== false) {
     up = up.is("adaptive_proposal_text", null).is("adaptive_ask_text", null);
   }
+  if (args.requireActiveGoal === true) {
+    up = up.eq("clerk_user_id", args.clerkUserId).eq("status", "active").is("member_deleted_at", null);
+  }
   const { data: upData, error: upErr } = await up.select("updated_at").maybeSingle();
 
   if (upErr) {
@@ -282,6 +297,37 @@ export async function persistContractOverlayProposed(args: {
     return { ok: false, error: "contract_overlay_proposed_state_conflict" };
   }
   return { ok: true, updatedAt: typeof upData.updated_at === "string" ? upData.updated_at : null };
+}
+
+/** SMS proposal reservation. Consent, turn ownership, and the goal lock run in one transaction. */
+export async function reserveSmsOverlayProposal(args: {
+  commitmentId: string;
+  clerkUserId: string;
+  messageSid: string;
+  turnToken: string;
+  expectedUpdatedAt: string;
+  proposalText: string;
+}): Promise<{ ok: true; updatedAt: string | null; result: "applied" | "already_applied" } | { ok: false; result: string }> {
+  const turnToken = args.turnToken.trim();
+  const proposalText = args.proposalText.trim();
+  const expectedUpdatedAt = args.expectedUpdatedAt.trim();
+  if (!turnToken || !proposalText || !expectedUpdatedAt) {
+    return { ok: false, result: "turn_lost" };
+  }
+  const { data, error } = await supabaseServer.rpc("v2_reserve_sms_overlay_proposal", {
+    p_clerk_user_id: args.clerkUserId,
+    p_commitment_id: args.commitmentId,
+    p_message_sid: args.messageSid,
+    p_turn_token: turnToken,
+    p_expected_updated_at: expectedUpdatedAt,
+    p_proposal_text: proposalText,
+  });
+  if (error) return { ok: false, result: "overlay_reserve_failed" };
+  const row = Array.isArray(data) ? data[0] : null;
+  const result = typeof row?.result === "string" ? row.result : "error";
+  const updatedAt = typeof row?.updated_at === "string" ? row.updated_at : row?.updated_at != null ? String(row.updated_at) : null;
+  if (result === "applied" || result === "already_applied") return { ok: true, updatedAt, result };
+  return { ok: false, result };
 }
 
 export async function activateAdaptiveOverlayFromProposal(args: {
@@ -294,23 +340,26 @@ export async function activateAdaptiveOverlayFromProposal(args: {
   expectedUpdatedAt?: string | null;
   /** Slice 7C — explicit frozen expiry. Omitters keep RPC DEFAULT NULL → now()+7 days. */
   overlayExpiresAt?: string | null;
+  /** Member-turn clock passed to the database as p_now. */
+  now?: Date;
+  /** Owned SMS turn. Required. Absent token does not fall through to the historical RPC. */
+  memberTurnToken?: string | null;
 }): Promise<
   | { ok: true; updatedAt: string | null; result: OverlayConsentMutationResult }
   | { ok: false; error: string; result?: OverlayConsentMutationResult }
 > {
-  const nowIso = new Date().toISOString();
   const overlayExpiresAt = args.overlayExpiresAt?.trim() || null;
-  const { data, error } = await supabaseServer.rpc("v2_apply_overlay_consent_mutation", {
+  const turnToken = args.memberTurnToken?.trim() || "";
+  if (!turnToken || !args.expectedUpdatedAt?.trim()) {
+    return { ok: false, error: "contract_overlay_activate_turn_lost", result: "error" };
+  }
+  const { data, error } = await supabaseServer.rpc("v2_accept_sms_overlay_proposal", {
     p_commitment_id: args.commitmentId,
     p_clerk_user_id: args.clerkUserId,
-    p_inbound_message_sid: args.inboundMessageSid,
-    p_decision: "accept",
+    p_message_sid: args.inboundMessageSid,
+    p_turn_token: turnToken,
+    p_expected_updated_at: args.expectedUpdatedAt,
     p_proposal_text: args.proposalText.trim(),
-    p_contract_kind: args.contractKind,
-    p_expected_proposal_expires_at:
-      typeof args.expectedProposalExpiresAt === "string" ? args.expectedProposalExpiresAt : null,
-    p_expected_updated_at: typeof args.expectedUpdatedAt === "string" ? args.expectedUpdatedAt : null,
-    p_now: nowIso,
     ...(overlayExpiresAt ? { p_overlay_expires_at: overlayExpiresAt } : {}),
   });
   if (error) {
@@ -320,10 +369,95 @@ export async function activateAdaptiveOverlayFromProposal(args: {
   const result = typeof row?.result === "string" ? (row.result as OverlayConsentMutationResult) : "error";
   const updatedAt =
     typeof row?.updated_at === "string" ? row.updated_at : row?.updated_at != null ? String(row.updated_at) : null;
-  if (result === "applied") {
+  if (result === "applied" || result === "already_applied") {
     return { ok: true, updatedAt, result };
   }
   return { ok: false, error: `contract_overlay_activate_${result}`, result };
+}
+
+/** One-transaction replacement of a live SMS temporary overlay. */
+export async function replaceSmsTemporaryOverlay(args: {
+  commitmentId: string;
+  clerkUserId: string;
+  messageSid: string;
+  turnToken: string;
+  expectedUpdatedAt: string;
+  candidateText: string;
+  overlayExpiresAt: string;
+  now?: Date;
+}): Promise<{ ok: true; updatedAt: string | null; result: "applied" | "already_applied" } | { ok: false; result: string }> {
+  const { data, error } = await supabaseServer.rpc("v2_replace_sms_temporary_overlay", {
+    p_clerk_user_id: args.clerkUserId,
+    p_commitment_id: args.commitmentId,
+    p_message_sid: args.messageSid,
+    p_turn_token: args.turnToken,
+    p_expected_updated_at: args.expectedUpdatedAt,
+    p_candidate_text: args.candidateText,
+    p_overlay_expires_at: args.overlayExpiresAt,
+    p_now: (args.now ?? new Date()).toISOString(),
+  });
+  if (error) return { ok: false, result: "overlay_replace_failed" };
+  const row = Array.isArray(data) ? data[0] : null;
+  const result = typeof row?.result === "string" ? row.result : "error";
+  const updatedAt = typeof row?.updated_at === "string" ? row.updated_at : row?.updated_at != null ? String(row.updated_at) : null;
+  if (result === "applied" || result === "already_applied") {
+    return { ok: true, updatedAt, result };
+  }
+  return { ok: false, result };
+}
+
+export async function activateSmsTemporaryOverlay(args: {
+  commitmentId: string;
+  clerkUserId: string;
+  messageSid: string;
+  turnToken: string;
+  expectedUpdatedAt: string;
+  candidateText: string;
+  overlayExpiresAt: string;
+  now?: Date;
+}): Promise<{ ok: true; updatedAt: string | null; result: "applied" | "already_applied" } | { ok: false; result: string }> {
+  const { data, error } = await supabaseServer.rpc("v2_activate_sms_temporary_overlay", {
+    p_clerk_user_id: args.clerkUserId,
+    p_commitment_id: args.commitmentId,
+    p_message_sid: args.messageSid,
+    p_turn_token: args.turnToken,
+    p_expected_updated_at: args.expectedUpdatedAt,
+    p_candidate_text: args.candidateText,
+    p_overlay_expires_at: args.overlayExpiresAt,
+    p_now: (args.now ?? new Date()).toISOString(),
+  });
+  if (error) return { ok: false, result: "overlay_activate_failed" };
+  const row = Array.isArray(data) ? data[0] : null;
+  const result = typeof row?.result === "string" ? row.result : "error";
+  const updatedAt = typeof row?.updated_at === "string" ? row.updated_at : row?.updated_at != null ? String(row.updated_at) : null;
+  if (result === "applied" || result === "already_applied") return { ok: true, updatedAt, result };
+  return { ok: false, result };
+}
+
+export async function withdrawSmsTemporaryOverlay(args: {
+  commitmentId: string;
+  clerkUserId: string;
+  messageSid: string;
+  turnToken: string;
+  expectedUpdatedAt: string;
+  expectedAskText: string;
+  now?: Date;
+}): Promise<{ ok: true; updatedAt: string | null; result: "applied" | "already_applied" } | { ok: false; result: string }> {
+  const { data, error } = await supabaseServer.rpc("v2_withdraw_sms_temporary_overlay", {
+    p_clerk_user_id: args.clerkUserId,
+    p_commitment_id: args.commitmentId,
+    p_message_sid: args.messageSid,
+    p_turn_token: args.turnToken,
+    p_expected_updated_at: args.expectedUpdatedAt,
+    p_expected_ask_text: args.expectedAskText,
+    p_now: (args.now ?? new Date()).toISOString(),
+  });
+  if (error) return { ok: false, result: "overlay_withdraw_failed" };
+  const row = Array.isArray(data) ? data[0] : null;
+  const result = typeof row?.result === "string" ? row.result : "error";
+  const updatedAt = typeof row?.updated_at === "string" ? row.updated_at : row?.updated_at != null ? String(row.updated_at) : null;
+  if (result === "applied" || result === "already_applied") return { ok: true, updatedAt, result };
+  return { ok: false, result };
 }
 
 export async function declineAdaptiveProposal(args: {
@@ -334,22 +468,23 @@ export async function declineAdaptiveProposal(args: {
   contractKind: V2AdaptiveContractKind;
   expectedProposalExpiresAt?: string | null;
   expectedUpdatedAt?: string | null;
+  /** Owned SMS turn. Required. Absent token does not fall through to the historical RPC. */
+  memberTurnToken?: string | null;
 }): Promise<
   | { ok: true; updatedAt: string | null; result: OverlayConsentMutationResult }
   | { ok: false; error: string; result?: OverlayConsentMutationResult }
 > {
-  const nowIso = new Date().toISOString();
-  const { data, error } = await supabaseServer.rpc("v2_apply_overlay_consent_mutation", {
+  const turnToken = args.memberTurnToken?.trim() || "";
+  if (!turnToken || !args.expectedUpdatedAt?.trim()) {
+    return { ok: false, error: "contract_overlay_decline_turn_lost", result: "error" };
+  }
+  const { data, error } = await supabaseServer.rpc("v2_decline_sms_overlay_proposal", {
     p_commitment_id: args.commitmentId,
     p_clerk_user_id: args.clerkUserId,
-    p_inbound_message_sid: args.inboundMessageSid,
-    p_decision: "decline",
+    p_message_sid: args.inboundMessageSid,
+    p_turn_token: turnToken,
+    p_expected_updated_at: args.expectedUpdatedAt,
     p_proposal_text: args.proposalText.trim(),
-    p_contract_kind: args.contractKind,
-    p_expected_proposal_expires_at:
-      typeof args.expectedProposalExpiresAt === "string" ? args.expectedProposalExpiresAt : null,
-    p_expected_updated_at: typeof args.expectedUpdatedAt === "string" ? args.expectedUpdatedAt : null,
-    p_now: nowIso,
   });
   if (error) {
     return { ok: false, error: `contract_overlay_decline_rpc_failed:${error.message}` };
@@ -358,7 +493,7 @@ export async function declineAdaptiveProposal(args: {
   const result = typeof row?.result === "string" ? (row.result as OverlayConsentMutationResult) : "error";
   const updatedAt =
     typeof row?.updated_at === "string" ? row.updated_at : row?.updated_at != null ? String(row.updated_at) : null;
-  if (result === "applied") {
+  if (result === "applied" || result === "already_applied") {
     return { ok: true, updatedAt, result };
   }
   return { ok: false, error: `contract_overlay_decline_${result}`, result };

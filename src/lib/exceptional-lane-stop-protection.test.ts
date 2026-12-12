@@ -171,7 +171,7 @@ describe("exceptional lane stop protection", () => {
         relationshipExitSuppressesOrdinaryCoaching: false,
         pendingCompletionSelected: false,
       })
-    ).toBe("identity_edit");
+    ).toBeNull();
 
     const billing = detectSmsRelationshipExitIntent("Cancel my membership and stop texting me.");
     const billingActive = isRelationshipExitLaneActive({
@@ -185,7 +185,7 @@ describe("exceptional lane stop protection", () => {
         relationshipExitSuppressesOrdinaryCoaching: billingActive && billing.category !== "texting_soft_opt_out",
         pendingCompletionSelected: false,
       })
-    ).toBe("relationship_exit");
+    ).toBeNull();
 
     const soft = detectSmsRelationshipExitIntent("Please stop texting me.");
     expect(soft.category).toBe("texting_soft_opt_out");

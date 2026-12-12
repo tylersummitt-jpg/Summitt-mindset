@@ -225,7 +225,13 @@ vi.mock("@/lib/sms-opt-out-review-hold", async (importOriginal) => {
   };
 });
 
-import { inboundSolFreshWinInsertProof, runInboundSolRelationshipTurn } from "@/lib/inbound-sol-relationship-turn";
+import {
+  buildInboundSolAccomplishmentInputs,
+  classifyPersistedInboundAccomplishments,
+  inboundSolFreshWinInsertProof,
+  preservePermanentGoalExecution,
+  runInboundSolRelationshipTurn,
+} from "@/lib/inbound-sol-relationship-turn";
 
 const commitment = {
   id: "c1",
@@ -425,6 +431,8 @@ describe("runInboundSolRelationshipTurn", () => {
   }> = [];
 
   beforeEach(() => {
+    vi.mocked(supabaseServer.rpc).mockReset();
+    vi.mocked(supabaseServer.rpc).mockImplementation(() => ({ data: 1, error: null }) as never);
     loadedPacketLatestInboundText = "Got the whole thing finished before lunch.";
     loadedPacketExactThreadMessages = [];
     loadedPacketHistoricalEvidence = [];
@@ -650,9 +658,17 @@ describe("runInboundSolRelationshipTurn", () => {
       return builder;
     });
     const rpcFn = supabaseServer.rpc as unknown as {
-      mockImplementation: (impl: (fn: string) => Promise<unknown>) => void;
+      mockImplementation: (
+        impl: (fn: string, params?: Record<string, unknown>) => Promise<unknown>
+      ) => void;
     };
-    rpcFn.mockImplementation(async (fn: string) => {
+    const recordTokenlessSave = (fn: string, params?: Record<string, unknown>) => {
+      if (fn !== "v2_save_tokenless_accepted_decision") return false;
+      saved.push({ accepted_coaching_decision: params?.p_decision });
+      return true;
+    };
+    rpcFn.mockImplementation(async (fn: string, params?: Record<string, unknown>) => {
+      if (recordTokenlessSave(fn, params)) return { data: saved.length, error: null };
       if (fn === "v2_persist_member_memory_boundary") return { data: "applied", error: null };
       return { data: false, error: null };
     });
@@ -704,7 +720,8 @@ describe("runInboundSolRelationshipTurn", () => {
     expect(stored.outbound_reply?.boundary_acknowledgement).toBe(true);
 
     saved.length = 0;
-    rpcFn.mockImplementation(async (fn: string) => {
+    rpcFn.mockImplementation(async (fn: string, params?: Record<string, unknown>) => {
+      if (recordTokenlessSave(fn, params)) return { data: saved.length, error: null };
       if (fn === "v2_persist_member_memory_boundary") {
         return { data: null, error: { message: "connection reset" } };
       }
@@ -733,6 +750,72 @@ describe("runInboundSolRelationshipTurn", () => {
       outbound_reply?: { boundary_acknowledgement?: boolean };
     };
     expect(failedStored.outbound_reply?.boundary_acknowledgement).toBeUndefined();
+  });
+
+  it("fills an empty archival body from the grounded action and reports a rejected save as unsaved", () => {
+    const item = {
+      kind: "goal_win" as const,
+      goal_id: "c1",
+      attribution: "independent" as const,
+      existing_win_id: null,
+      outcome: "completed" as const,
+      confidence: "high" as const,
+      evidence: "I finished reading today.",
+      grounded_action: "Read for 20 minutes",
+      question_text: null,
+      question_source_message_sid: null,
+      question_asked_at: null,
+      recognition_mode: "user_identified" as const,
+      display_title: "Read for 20 Minutes",
+      display_body: null,
+      supporting_quote: null,
+      why_meaningful: null,
+      goal_link: "named" as const,
+      occurrence_local_date: null,
+    };
+    const filled = buildInboundSolAccomplishmentInputs({
+      accomplishments: [item],
+      accomplishmentIds: ["acc-1"],
+      answerTarget: null,
+      suppliedGoalCount: 1,
+      messageSid: "SMread",
+      receivedAt: new Date("2026-12-10T19:00:00.000Z"),
+      timezone: "America/New_York",
+    });
+    expect(filled).toEqual([
+      expect.objectContaining({
+        displayTitle: "Read for 20 Minutes",
+        displayBody: "Read for 20 minutes",
+        displayBodyIsArchivalDetail: false,
+        actionFact: "Read for 20 minutes",
+        recognitionMode: "user_identified",
+      }),
+    ]);
+    const untitled = { ...item, display_title: null };
+    const open = buildInboundSolAccomplishmentInputs({
+      accomplishments: [untitled],
+      accomplishmentIds: ["acc-2"],
+      answerTarget: null,
+      suppliedGoalCount: 1,
+      messageSid: "SMread",
+      receivedAt: new Date("2026-12-10T19:00:00.000Z"),
+      timezone: "America/New_York",
+    });
+    expect(open[0]?.displayTitle).toBeNull();
+    expect(open[0]?.displayBody).toBeNull();
+    const rejected = classifyPersistedInboundAccomplishments({
+      inputs: filled,
+      saved: {
+        status: "completed",
+        items: [{ status: "rejected", outcome: "invalid_input", index: 0, current: null }],
+      },
+      accomplishments: [item],
+      accomplishmentIds: ["acc-1"],
+    });
+    expect(rejected.savedAccomplishments).toEqual([]);
+    expect(rejected.unsavedAccomplishments).toEqual([{ kind: "goal_win", goal_id: "c1" }]);
+    expect(rejected.goalWinFreshlyInserted).toBe(false);
+    expect(rejected.persisted).toEqual([]);
   });
 
   it("passes display-only trophy overlays after user_yes without a second persist path", async () => {
@@ -3754,6 +3837,43 @@ describe("runInboundSolRelationshipTurn", () => {
     );
   });
 
+  it("sends a verified compound acknowledgment without singular apply authority", async () => {
+    runInboundSolBriefInterpreter.mockResolvedValue({
+      ok: true,
+      brief: brief(),
+      capture: { retry_occurred: false },
+    });
+    writeInboundSolBody.mockResolvedValue({
+      ok: true,
+      body: "Your new goal is morning meditation.",
+      capture: { retry_occurred: false },
+    });
+    const result = await runInboundSolRelationshipTurn({
+      ...turnArgs("SMplanAck", "Let's drop reading and meditate for ten minutes every morning."),
+      goalChangeConfirmationAuthorization: {
+        goal_change_confirmation_authorized: false,
+        goal_change_apply_authorized: false,
+        candidate_behavior_statement: null,
+        canonical_behavior_statement: "",
+        pending_state: null,
+        previous_behavior_statement: null,
+        previous_commitment_id: null,
+        active_commitment_id: null,
+        pending_cleared: false,
+        mutation_result: "applied",
+        execution_observation: "verified",
+        goal_plan: {
+          plan_id: "11111111-1111-4111-8111-111111111111",
+          outcome: "committed",
+          operations: [{ type: "replace_new", op_id: "a1", outcome: "replaced" }],
+        },
+      },
+    });
+    expect(result.shouldSend).toBe(true);
+    expect(result.body).toBe("Your new goal is morning meditation.");
+    expect(result.noSendReason).toBeNull();
+  });
+
   it("Julie regression: ordinary celebration with no Goal Change auth is sent unchanged", async () => {
     runInboundSolBriefInterpreter.mockResolvedValue({
       ok: true,
@@ -4282,7 +4402,34 @@ describe("runInboundSolRelationshipTurn", () => {
     expect(applySolAnsweredOpenCoachQuestion).not.toHaveBeenCalled();
   });
 
-  it("Sol no on a relationship-boundary turn does not score or celebrate, and the writer gets exit guardrails", async () => {
+  it("a judged all-SMS stop parks review even when the phrase detector does not own the turn", async () => {
+    runInboundSolBriefInterpreter.mockResolvedValue({
+      ok: true,
+      brief: brief({ likely_all_proactive_sms_stop: "yes" }),
+      capture: { retry_occurred: false },
+    });
+    const result = await runInboundSolRelationshipTurn({
+      clerkUserId: "user_1",
+      timezone: "America/Chicago",
+      commitment,
+      latestInboundText: "I'd like you to leave my phone alone from now on.",
+      messageSid: "SMunfamiliar",
+      recentEventsNewestFirst: [],
+      gatedDecision: defaultGatedDecision("user_no", "test"),
+      classifierEventType: "user_no",
+      classifierNormalizedHint: null,
+      exclusiveLaneOwnsTurn: false,
+      relationshipBoundaryTurn: false,
+      pendingConfirmationConflict: false,
+    });
+    expect(result.shouldSend).toBe(false);
+    expect(result.noSendReason).toBe("sms_opt_out_review");
+    expect(writeInboundSolBody).not.toHaveBeenCalled();
+    expect(persistSolCoachRelationshipMemory).not.toHaveBeenCalled();
+    expect(persistInboundWinsWithAccountability).not.toHaveBeenCalled();
+  });
+
+  it("a texting phrase does not suppress coaching when the brief says it is not an opt-out", async () => {
     runInboundSolBriefInterpreter.mockResolvedValue({
       ok: true,
       brief: brief({
@@ -4316,16 +4463,9 @@ describe("runInboundSolRelationshipTurn", () => {
       pendingConfirmationConflict: false,
     });
     expect(result.shouldSend).toBe(true);
-    expect(recordedItems().filter((item) => item.kind !== "proud_moment")).toEqual([]);
-    expect(persistInboundAccountabilityOutcomeEvent).not.toHaveBeenCalled();
-    expect(persistInboundWinsWithAccountability).not.toHaveBeenCalled();
-    expect(persistRecognizedWins).not.toHaveBeenCalled();
-    expect(persistSolInboundUserEvidence).not.toHaveBeenCalled();
-    expect(persistSolCoachRelationshipMemory).not.toHaveBeenCalled();
     expect(writeInboundSolBody).toHaveBeenCalledTimes(1);
     const guardrails = writeInboundSolBody.mock.calls[0]?.[0]?.relationshipExitGuardrails;
-    expect(String(guardrails)).toContain("do NOT congratulate");
-    expect(String(guardrails)).toContain("Do NOT convert non-exact");
+    expect(guardrails == null || guardrails === "").toBe(true);
   });
 
   describe("structured Daily Texts through the relationship turn", () => {
@@ -4853,5 +4993,48 @@ describe("inboundSolFreshWinInsertProof", () => {
         },
       })
     ).toEqual({ goalWinFreshlyInserted: true, lifeWinFreshlyInserted: true });
+  });
+});
+
+describe("preservePermanentGoalExecution", () => {
+  const base = {
+    goal_change_confirmation_authorized: false,
+    goal_change_apply_authorized: false,
+    candidate_behavior_statement: null,
+    canonical_behavior_statement: "",
+    pending_state: null,
+    previous_behavior_statement: null,
+    previous_commitment_id: null,
+    active_commitment_id: null,
+    pending_cleared: false,
+  };
+
+  it("keeps a committed plan when a temporary confirmation is added", () => {
+    const kept = preservePermanentGoalExecution(
+      {
+        ...base,
+        mutation_result: "applied",
+        execution_observation: "verified",
+        persisted_revision: 4,
+        applied_operation: "pause",
+        objective_outcome: "applied",
+        objective_goal_id: "goal-1",
+        objective_text: "Sleep better",
+        goal_plan: { plan_id: "plan-1", outcome: "committed", operations: [] },
+      },
+      {
+        ...base,
+        temporary_adjustment_confirmation_authorized: true,
+        mutation_result: "unchanged",
+        goal_plan: null,
+      }
+    );
+    expect(kept.goal_plan).toEqual({ plan_id: "plan-1", outcome: "committed", operations: [] });
+    expect(kept.mutation_result).toBe("applied");
+    expect(kept.execution_observation).toBe("verified");
+    expect(kept.persisted_revision).toBe(4);
+    expect(kept.objective_outcome).toBe("applied");
+    expect(kept.objective_text).toBe("Sleep better");
+    expect(kept.temporary_adjustment_confirmation_authorized).toBe(true);
   });
 });

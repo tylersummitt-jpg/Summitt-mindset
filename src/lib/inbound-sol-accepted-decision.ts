@@ -41,6 +41,11 @@ export type AcceptedOutboundReply = {
 export type AcceptedCoachingDecision = {
   version: typeof ACCEPTED_COACHING_DECISION_VERSION;
   goal_change: SolGoalChangeSemanticResult | null;
+  /**
+   * Successful interpretation that does not by itself execute.
+   * Present means Call 1 finished. Absent means it has not succeeded.
+   */
+  goal_interpretation?: SolGoalChangeSemanticResult | null;
   goal_request_id: string;
   brief: InboundCoachingBriefV1 | null;
   accomplishment_ids: string[];
@@ -50,6 +55,22 @@ export type AcceptedCoachingDecision = {
   revision?: number;
   /** Present, including null, once this turn has bound the pending it interpreted. */
   pending_binding?: AcceptedPendingBinding | null;
+  /**
+   * Server-persisted compound plan. Absent on ordinary singular decisions.
+   * A receipt is not stored through this field. The database strips caller receipts.
+   */
+  goal_plan_authorization?: Record<string, unknown> | null;
+  goal_plan_pending?: { plan_id: string; created_at: string; expires_at: string } | null;
+  goal_plan_question?: {
+    plan_id: string;
+    body_sha256: string;
+    body?: string;
+    confirmation_text?: string;
+  } | null;
+  goal_plan_confirmed_origin?: { plan_id: string; originating_message_sid: string } | null;
+  goal_plan_predecessors?: Record<string, { status: "superseded" | "withdrawn"; plan_id: string }> | null;
+  /** One immutable exceptional held set from this turn. Not an executor. */
+  goal_plan_held?: Record<string, unknown> | null;
   outbound_reply?: AcceptedOutboundReply | null;
   /** Episodes the brief was allowed to select. Restored on retry unless a boundary or deletion forbids it. */
   lifetime_evidence_snapshot?: LifetimeMemoryInterpreterView | null;
@@ -88,6 +109,31 @@ export type AcceptedCoachingDecision = {
    * Absent when no pause was requested or the receipt already proves it was saved.
    */
   exceptional_pause_disposition?: "failed" | "unconfirmed";
+  /**
+   * Exact temporary instruction this turn accepted. The application writes it
+   * after the existing temporary contract passes, including the expiration the
+   * date-aware code calculated. A plan authorization does not create it.
+   * Raw interpretation does not create it.
+   */
+  temporary_authority?: {
+    operation: "activate" | "replace" | "withdraw" | "accept" | "decline" | "reserve";
+    goal_id: string;
+    candidate: string;
+    expires_at: string | null;
+    /** Goal revision this instruction was accepted against. A newer identical text is not this instruction. */
+    goal_updated_at?: string | null;
+  } | null;
+  /**
+   * Written by the overlay withdrawal function after the goal change commits.
+   * A later save carries the stored object. The application does not invent it.
+   */
+  overlay_execution?: {
+    withdraw?: {
+      commitment_id: string;
+      text: string;
+      message_sid: string;
+    };
+  };
 };
 
 export type TextSchedulePartOutcome =
@@ -124,6 +170,20 @@ export type TextScheduleExecutionReceipt = {
  * A null execution removes any receipt the caller attached, so an ordinary save
  * cannot introduce execution proof the database did not generate.
  */
+/**
+ * Keep a database-authored withdrawal receipt. A caller-supplied overlay_execution
+ * is not execution evidence. When the stored decision has none, the next save
+ * cannot introduce one.
+ */
+export function keepStoredOverlayReceipt<T extends AcceptedCoachingDecision>(
+  next: T,
+  stored: AcceptedCoachingDecision | null | undefined
+): T {
+  const { overlay_execution: _supplied, ...rest } = next;
+  if (!stored?.overlay_execution) return rest as T;
+  return { ...rest, overlay_execution: stored.overlay_execution } as T;
+}
+
 export function carryTextScheduleResult<T extends AcceptedCoachingDecision>(
   decision: T,
   executed: { revision: number; text_schedule_result: TextScheduleExecutionReceipt } | null
@@ -235,9 +295,24 @@ export async function saveAcceptedCoachingDecision(args: {
 }): Promise<{ ok: true; revision: number } | { ok: false; error: "database_failure" | "conflict" }> {
   const sid = args.messageSid.trim();
   if (!sid) return { ok: false, error: "database_failure" };
+  const loaded = await loadAcceptedCoachingDecision(sid);
+  if (!loaded.ok) return { ok: false, error: "database_failure" };
   const revision = (args.expectedRevision ?? 0) + 1;
-  const stored: AcceptedCoachingDecision = { ...args.decision, revision };
+  const stored: AcceptedCoachingDecision = {
+    ...keepStoredOverlayReceipt(args.decision, loaded.decision),
+    revision,
+  };
   const turnToken = args.turnToken?.trim() || "";
+  if (!turnToken) {
+    const saved = await supabaseServer.rpc("v2_save_tokenless_accepted_decision", {
+      p_message_sid: sid,
+      p_decision: stored,
+      p_expected_revision: args.expectedRevision,
+    });
+    if (saved.error) return { ok: false, error: "database_failure" };
+    if (typeof saved.data !== "number") return { ok: false, error: "conflict" };
+    return { ok: true, revision: saved.data };
+  }
   if (turnToken) {
     const saved = await supabaseServer.rpc("v2_save_inbound_accepted_decision", {
       p_message_sid: sid,
@@ -270,4 +345,37 @@ export async function saveAcceptedCoachingDecision(args: {
   if (error) return { ok: false, error: "database_failure" };
   if (!data?.message_sid) return { ok: false, error: "conflict" };
   return { ok: true, revision };
+}
+
+function sameTemporaryAuthority(
+  stored: NonNullable<AcceptedCoachingDecision["temporary_authority"]> | null | undefined,
+  proposed: NonNullable<AcceptedCoachingDecision["temporary_authority"]>
+): boolean {
+  if (!stored) return false;
+  return stored.operation === proposed.operation
+    && stored.goal_id === proposed.goal_id
+    && stored.candidate === proposed.candidate
+    && stored.expires_at === proposed.expires_at
+    && (stored.goal_updated_at ?? null) === (proposed.goal_updated_at ?? null);
+}
+
+export async function persistTemporaryAuthority(args: {
+  messageSid: string;
+  turnToken: string;
+  authority: NonNullable<AcceptedCoachingDecision["temporary_authority"]>;
+}): Promise<{ ok: true } | { ok: false }> {
+  const current = await loadAcceptedCoachingDecision(args.messageSid);
+  if (!current.ok || !current.decision) return { ok: false };
+  const saved = await saveAcceptedCoachingDecision({
+    messageSid: args.messageSid,
+    decision: { ...current.decision, temporary_authority: args.authority },
+    expectedRevision: current.decision.revision ?? 0,
+    turnToken: args.turnToken,
+  });
+  if (!saved.ok) return { ok: false };
+  const reread = await loadAcceptedCoachingDecision(args.messageSid);
+  if (!reread.ok || !reread.decision || reread.decision.revision !== saved.revision) return { ok: false };
+  return sameTemporaryAuthority(reread.decision.temporary_authority, args.authority)
+    ? { ok: true }
+    : { ok: false };
 }
