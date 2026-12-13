@@ -414,7 +414,7 @@ function lifetimeLine(
     }
   }
   const gap = median(gaps);
-  return `Known or partial timelines: ${known}. Distinct activated goals ${activated}. Saved goals ${saved}. A goal can be in both if it was saved and later activated. Reached two simultaneous ${reachedTwo}. Reached three ${reachedThree}. Count changes ${changes}. Atomic replacements with no count change ${replacements}. Median days between count changes ${gap == null ? "no denominator" : gap.toFixed(1)} among ${gaps.length} gaps. Replacements overlap the pattern rows below. They are not a separate retention class.`;
+  return `Known or partial timelines: ${known}. Distinct activated goals ${activated}. Saved goals ${saved}. A goal can be in both if it was saved and later activated. Reached two simultaneous ${reachedTwo}. Reached three ${reachedThree}. Count changes ${changes}. Atomic replacements with no count change ${replacements}. Median days between count changes ${gap == null ? "no denominator" : days(gap)} among ${gaps.length} gaps. Replacements overlap the pattern rows below. They are not a separate retention class.`;
 }
 
 function patternBlock(

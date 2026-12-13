@@ -951,3 +951,69 @@ describe("compound event identity", () => {
     expect(empty.kind).toBe("refine");
   });
 });
+
+describe("median days between goal-count changes", () => {
+  function medianSentence(transitions: GoalCountEvent[]): string {
+    const report = describeGoalCounts({
+      nowMs: NOW,
+      monthly: [member("gap")],
+      annual: [],
+      hits: [],
+      transitions,
+    });
+    const line = report.behavior.find((row) => row.includes("Median days between count changes"));
+    expect(line).toBeDefined();
+    return line ?? "";
+  }
+
+  it("reports a one-day count change as 1.0 days", () => {
+    const line = medianSentence([
+      transition("gap", "goal-a", START, "activate"),
+      transition("gap", "goal-b", START + DAY, "activate"),
+    ]);
+    expect(line).toContain("Median days between count changes 1.0 among 1 gaps.");
+    expect(line).not.toContain("86400000");
+  });
+
+  it("reports a 162686 millisecond count change as 0.0 days", () => {
+    const line = medianSentence([
+      transition("gap", "goal-a", START, "activate"),
+      transition("gap", "goal-a", START + 162_686, "pause"),
+    ]);
+    expect(line).toContain("Median days between count changes 0.0 among 1 gaps.");
+    expect(line).not.toContain("162686");
+    expect(line).not.toContain("162,686");
+  });
+
+  it("keeps no denominator when no count change qualifies", () => {
+    const line = medianSentence([transition("gap", "goal-a", START, "activate")]);
+    expect(line).toContain("Median days between count changes no denominator among 0 gaps.");
+  });
+
+  it("does not turn an atomic replacement into a count-change interval", () => {
+    const line = medianSentence([
+      transition("gap", "goal-a", START, "activate"),
+      transition("gap", "goal-a", START + 162_686, "replace", "out"),
+      transition("gap", "goal-b", START + 162_686, "replace", "in"),
+    ]);
+    expect(line).toContain("Atomic replacements with no count change 1.");
+    expect(line).toContain("Count changes 0.");
+    expect(line).toContain("Median days between count changes no denominator among 0 gaps.");
+  });
+
+  it("excludes a count change at or after known historical coverage ends", () => {
+    const haltAt = START + 2 * DAY;
+    const transitions = [
+      transition("gap", "goal-a", START, "activate"),
+      transition("gap", "goal-a", START + DAY, "pause"),
+      transition("gap", "goal-a", haltAt, "replace", "unpaired"),
+      transition("gap", "goal-b", START + 3 * DAY, "activate", "after-coverage"),
+    ];
+    const timeline = replayGoalCount("gap", transitions);
+    expect(timeline.status).toBe("partial");
+    expect(timeline.knownUntilMs).toBe(haltAt);
+    const line = medianSentence(transitions);
+    expect(line).toContain("Median days between count changes 1.0 among 1 gaps.");
+    expect(line).not.toContain("among 2 gaps");
+  });
+});
