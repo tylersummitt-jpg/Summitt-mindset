@@ -44,7 +44,10 @@ export function AuthRestoreRetentionSection({ view }: { view: AuthRestoreAdminSu
       <p>
         A missing prior-sign-in marker is not a first visit, and it is not an expired or revoked
         session. The arrival is recorded before the form paints and before anyone signs in. An
-        unknown row is not a diagnosis.
+        unknown row is not a diagnosis. When a protected page sends the iPhone app here, the
+        Clerk reason on that request is stored on its own row. That reason is separate from the
+        handshake reason carried from an earlier redirect, and separate from the result of this
+        sign-in page.
       </p>
       {view.status === "unavailable" ? (
         <p>These sign-in facts could not be read. That is not zero.</p>

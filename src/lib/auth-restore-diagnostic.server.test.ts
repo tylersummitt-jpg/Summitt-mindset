@@ -84,6 +84,7 @@ import { parseAuthRestoreNativeReport } from "@/lib/auth-restore-native";
 import {
   noteAuthRestoreAfterSignIn,
   noteAuthRestoreNative,
+  noteAuthRestoreProtectedRejection,
   observeAppSignIn,
 } from "@/lib/auth-restore-diagnostic.server";
 
@@ -372,5 +373,47 @@ describe("auth restore writes", () => {
     await expect(
       noteAuthRestoreNative("11111111-1111-4111-8111-111111111111", report!)
     ).resolves.toBe(false);
+  });
+
+  it("stores a protected-request reason without cookie values or a member id", async () => {
+    const stored = await noteAuthRestoreProtectedRejection({
+      traceId: "11111111-1111-4111-8111-111111111111",
+      clerkReason: "session-token-and-uat-missing",
+      carriedHandshakeReason: "none",
+      routeCategory: "post_sign_in",
+      clientUat: "inactive",
+    });
+    expect(stored).toBe(true);
+    expect(state.setCalls).toBe(0);
+    const row = state.inserts[0];
+    expect(row).toMatchObject({
+      clerk_user_id: null,
+      event_type: "auth_restore_gate",
+      source: "auth_restore",
+      correlation_id: "11111111-1111-4111-8111-111111111111",
+      payload_json: {
+        observation: "protected_request",
+        clerkReason: "session-token-and-uat-missing",
+        carriedHandshakeReason: "none",
+        routeCategory: "post_sign_in",
+        clientUat: "inactive",
+        traceLinked: true,
+      },
+    });
+    expect(JSON.stringify(row)).not.toContain(SECRET);
+    expect(JSON.stringify(row)).not.toContain("__session");
+    state.inserts.length = 0;
+    await noteAuthRestoreProtectedRejection({
+      traceId: null,
+      clerkReason: SECRET,
+      carriedHandshakeReason: "none",
+      routeCategory: "other",
+      clientUat: "missing",
+    });
+    expect(JSON.stringify(state.inserts[0])).not.toContain(SECRET);
+    expect(state.inserts[0]?.payload_json).toMatchObject({
+      clerkReason: "unrecognized",
+      traceLinked: false,
+    });
   });
 });

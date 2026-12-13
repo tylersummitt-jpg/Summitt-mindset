@@ -16,6 +16,13 @@ export const AUTH_RESTORE_SOURCE = "auth_restore" as const;
 export const AUTH_RESTORE_ENTRY_EVENT = "auth_restore_entry" as const;
 export const AUTH_RESTORE_PAINTED_EVENT = "auth_restore_form_painted" as const;
 export const AUTH_RESTORE_COMPLETED_EVENT = "auth_restore_completed" as const;
+/** Clerk's reason on the protected request that middleware sent to sign-in. Not the sign-in page result. */
+export const AUTH_RESTORE_GATE_EVENT = "auth_restore_gate" as const;
+/**
+ * Header Clerk's withDebugHeaders writes from authenticateRequest's reason.
+ * App Router auth() later exposes that same string as debug().authReason.
+ */
+export const AUTH_RESTORE_CLERK_REASON_HEADER = "x-clerk-auth-reason" as const;
 
 export const AUTH_RESTORE_TRACE_COOKIE = "sm_auth_trace" as const;
 export const AUTH_RESTORE_PRIOR_COOKIE = "sm_prior_auth" as const;
@@ -225,6 +232,223 @@ export function readClerkReason(authState: unknown): string | null {
   return typeof reason === "string" ? reason : null;
 }
 
+function debugRecord(authState: unknown): Record<string, unknown> | null {
+  if (!authState || typeof authState !== "object" || !("debug" in authState)) return null;
+  const debug = (authState as { debug?: unknown }).debug;
+  if (typeof debug !== "function") return null;
+  let data: unknown;
+  try {
+    data = debug();
+  } catch {
+    return null;
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  return data as Record<string, unknown>;
+}
+
+function nonemptyReason(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+/**
+ * Clerk's reason from the auth object the installed SDK actually returns.
+ * App Router auth() puts it on debug().authReason (from x-clerk-auth-reason).
+ * Middleware's auth() puts the same authenticateRequest reason on debug().reason.
+ * Anything else on the debug object, including tokens, is ignored.
+ */
+export function readInstalledClerkReason(authState: unknown): string {
+  const data = debugRecord(authState);
+  const authReason = nonemptyReason(data?.authReason);
+  const reason = nonemptyReason(data?.reason);
+  return sanitizeClerkReason(authReason ?? reason);
+}
+
+export const AUTH_RESTORE_ROUTE_CATEGORIES = [
+  "post_sign_in",
+  "membership",
+  "onboarding",
+  "member_home",
+  "account",
+  "film_room",
+  "ask_pat",
+  "programs",
+  "other",
+] as const;
+
+export type AuthRestoreRouteCategory = (typeof AUTH_RESTORE_ROUTE_CATEGORIES)[number];
+
+export type AuthRestoreClientUatClass = "missing" | "inactive" | "active";
+
+const ROUTE_CATEGORY_LABEL: Record<AuthRestoreRouteCategory, string> = {
+  post_sign_in: "the post-sign-in router",
+  membership: "app membership",
+  onboarding: "onboarding",
+  member_home: "a member home page",
+  account: "the account page",
+  film_room: "film room",
+  ask_pat: "ask pat",
+  programs: "a program",
+  other: "another protected page",
+};
+
+/** Allowlisted category only. The pathname is not returned. */
+export function protectedRouteCategory(pathname: string): AuthRestoreRouteCategory {
+  if (pathname === "/post-sign-in") return "post_sign_in";
+  if (pathname === "/app/membership" || pathname.startsWith("/app/membership/")) return "membership";
+  if (pathname === "/onboarding" || pathname.startsWith("/onboarding/")) return "onboarding";
+  if (pathname === "/dashboard" || pathname.startsWith("/dashboard/")) return "member_home";
+  if (pathname === "/user" || pathname.startsWith("/user/")) return "account";
+  if (pathname === "/film-room" || pathname.startsWith("/film-room/")) return "film_room";
+  if (pathname === "/ask-pat" || pathname.startsWith("/ask-pat/")) return "ask_pat";
+  if (pathname === "/programs" || pathname.startsWith("/programs/")) return "programs";
+  return "other";
+}
+
+function isRouteCategory(value: unknown): value is AuthRestoreRouteCategory {
+  return typeof value === "string" && (AUTH_RESTORE_ROUTE_CATEGORIES as readonly string[]).includes(value);
+}
+
+function isClientUatClass(value: unknown): value is AuthRestoreClientUatClass {
+  return value === "missing" || value === "inactive" || value === "active";
+}
+
+/**
+ * Matches Clerk's active-client check: a positive integer is active.
+ * Zero and any other present value are inactive. The value is not returned.
+ */
+export function classifyClientUatValues(values: readonly string[]): AuthRestoreClientUatClass {
+  if (values.length === 0) return "missing";
+  for (const value of values) {
+    const parsed = Number.parseInt(value, 10);
+    if (Number.isFinite(parsed) && parsed > 0) return "active";
+  }
+  return "inactive";
+}
+
+export function clientUatValues(cookies: ReadonlyArray<{ name: string; value: string }>): string[] {
+  const values: string[] = [];
+  for (const cookie of cookies) {
+    if (cookie.name === "__client_uat" || cookie.name.startsWith("__client_uat_")) {
+      if (cookie.value.length > 0) values.push(cookie.value);
+    }
+  }
+  return values;
+}
+
+export type AuthRestoreGateReport = {
+  traceId: string | null;
+  clerkReason: string;
+  routeCategory: AuthRestoreRouteCategory;
+  clientUat: AuthRestoreClientUatClass;
+};
+
+export function preferInstalledReason(fromAuth: string, fromHeader: string): string {
+  if (fromAuth !== "none" && fromAuth !== "unrecognized") return fromAuth;
+  if (fromHeader !== "none" && fromHeader !== "unrecognized") return fromHeader;
+  if (fromAuth !== "none") return fromAuth;
+  return fromHeader;
+}
+
+/** Facts safe to store. Cookie values and the raw path are not copied onto the result. */
+export function buildAuthRestoreGateReport(input: {
+  pathname: string;
+  authState: unknown;
+  clerkReasonHeader: string | null;
+  traceCookie: string | null | undefined;
+  cookies: ReadonlyArray<{ name: string; value: string }>;
+}): AuthRestoreGateReport {
+  return {
+    traceId: validAuthTrace(input.traceCookie),
+    clerkReason: preferInstalledReason(
+      readInstalledClerkReason(input.authState),
+      sanitizeClerkReason(input.clerkReasonHeader)
+    ),
+    routeCategory: protectedRouteCategory(input.pathname),
+    clientUat: classifyClientUatValues(clientUatValues(input.cookies)),
+  };
+}
+
+export type AuthRestoreGateBody = {
+  traceId: string | null;
+  clerkReason: string;
+  carriedHandshakeReason: string;
+  routeCategory: AuthRestoreRouteCategory;
+  clientUat: AuthRestoreClientUatClass;
+};
+
+const GATE_BODY_KEYS = [
+  "carriedHandshakeReason",
+  "clerkReason",
+  "clientUat",
+  "routeCategory",
+  "traceId",
+] as const;
+
+/** Accepts only the five diagnostic fields. Reasons are re-sanitized. Extra keys are rejected. */
+export function parseAuthRestoreGateBody(value: unknown): AuthRestoreGateBody | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  if (keys.length !== GATE_BODY_KEYS.length || keys.some((key, index) => key !== GATE_BODY_KEYS[index])) {
+    return null;
+  }
+  const traceId =
+    record.traceId === null ? null : validAuthTrace(typeof record.traceId === "string" ? record.traceId : null);
+  if (record.traceId !== null && !traceId) return null;
+  if (!isRouteCategory(record.routeCategory) || !isClientUatClass(record.clientUat)) return null;
+  return {
+    traceId,
+    clerkReason: sanitizeClerkReason(typeof record.clerkReason === "string" ? record.clerkReason : null),
+    carriedHandshakeReason: sanitizeHandshakeRequestReason(
+      typeof record.carriedHandshakeReason === "string" ? record.carriedHandshakeReason : null
+    ),
+    routeCategory: record.routeCategory,
+    clientUat: record.clientUat,
+  };
+}
+
+export type AuthRestoreProtectedRequest = {
+  routeCategory: AuthRestoreRouteCategory;
+  clerkReason: string;
+  carriedHandshakeReason: string;
+  clientUat: AuthRestoreClientUatClass;
+};
+
+function clientUatSentence(value: AuthRestoreClientUatClass): string {
+  if (value === "missing") return "No app-domain client timestamp cookie was on that request.";
+  if (value === "inactive") {
+    return "An app-domain client timestamp cookie was present, and it was zero or not a positive integer. The value was not stored.";
+  }
+  return "An app-domain client timestamp cookie was a positive integer. The value was not stored.";
+}
+
+export function protectedRequestEvidence(request: AuthRestoreProtectedRequest): string {
+  const carried =
+    request.carriedHandshakeReason === "none"
+      ? "No handshake reason from an earlier response was still on that request."
+      : request.carriedHandshakeReason === "unrecognized"
+        ? "A handshake reason from an earlier response was present, but it was not a documented Clerk reason. The raw value was discarded."
+        : `The handshake reason carried from an earlier response was ${request.carriedHandshakeReason}.`;
+  const clerk =
+    request.clerkReason === "unrecognized"
+      ? "Clerk's reason on that protected request was not a documented reason. The raw value was discarded."
+      : `Clerk's reason on that protected request was ${request.clerkReason}.`;
+  return `Protected request category: ${ROUTE_CATEGORY_LABEL[request.routeCategory]}. ${clerk} ${carried} ${clientUatSentence(request.clientUat)} This is not the handshake reason's substitute, and it is not the later sign-in page result.`;
+}
+
+export function applyProtectedRequest<T extends AuthRestoreExplanation>(
+  explanation: T,
+  request: AuthRestoreProtectedRequest | null
+): T {
+  if (!request) return explanation;
+  return {
+    ...explanation,
+    evidence: [...explanation.evidence, protectedRequestEvidence(request)],
+    proven: explanation.proven,
+    verdict: explanation.verdict,
+  };
+}
+
 const REFRESH_REASON_PREFIX = "session-token-expired-refresh-";
 
 /** Clerk's RefreshTokenErrorReason values that mean a refresh was attempted and failed. */
@@ -307,6 +531,60 @@ function sameHex(left: string, right: string): boolean {
     diff |= left.charCodeAt(index) ^ right.charCodeAt(index);
   }
   return diff === 0;
+}
+
+/** Separates this MAC from the handshake-reason cookie, which signs a different message with the same server key. */
+export const AUTH_RESTORE_GATE_MAC_PURPOSE = "summitt-auth-restore-gate-v1";
+export const AUTH_RESTORE_GATE_MAC_WINDOW_MS = 60_000;
+export const AUTH_RESTORE_GATE_TS_HEADER = "x-sm-auth-restore-gate-ts";
+export const AUTH_RESTORE_GATE_SIG_HEADER = "x-sm-auth-restore-gate-sig";
+
+const GATE_TIMESTAMP = /^\d{1,16}$/;
+const GATE_SIGNATURE = /^[0-9a-f]{64}$/;
+
+function gateMacMessage(timestamp: string, body: string): string {
+  return `${AUTH_RESTORE_GATE_MAC_PURPOSE}\n${timestamp}\n${body}`;
+}
+
+function usableMacKey(key: string | null): key is string {
+  return typeof key === "string" && key.length >= 16;
+}
+
+/**
+ * Signs the exact body string, the issuance time, and the gate purpose.
+ * Returns null when the server key is missing. The key is not included in the result.
+ */
+export async function signAuthRestoreGateBody(
+  body: string,
+  nowMs: number,
+  key: string | null
+): Promise<{ timestamp: string; signature: string } | null> {
+  if (!usableMacKey(key) || !Number.isFinite(nowMs)) return null;
+  const timestamp = String(Math.trunc(nowMs));
+  if (!GATE_TIMESTAMP.test(timestamp)) return null;
+  return { timestamp, signature: await signPayload(key, gateMacMessage(timestamp, body)) };
+}
+
+/**
+ * Accepts a signature only for these exact body bytes, this purpose, and a fresh timestamp.
+ * Comparison walks every signature character. A missing key returns false.
+ */
+export async function verifyAuthRestoreGateBody(
+  body: string,
+  timestamp: string | null,
+  signature: string | null,
+  nowMs: number,
+  key: string | null
+): Promise<boolean> {
+  if (!usableMacKey(key) || !Number.isFinite(nowMs)) return false;
+  if (!timestamp || !GATE_TIMESTAMP.test(timestamp) || !signature || !GATE_SIGNATURE.test(signature)) return false;
+  const issuedAt = Number(timestamp);
+  if (!Number.isSafeInteger(issuedAt)) return false;
+  if (issuedAt < nowMs - AUTH_RESTORE_GATE_MAC_WINDOW_MS || issuedAt > nowMs + AUTH_RESTORE_GATE_MAC_WINDOW_MS) {
+    return false;
+  }
+  const expected = await signPayload(key, gateMacMessage(timestamp, body));
+  return sameHex(expected, signature);
 }
 
 async function signPayload(key: string, payload: string): Promise<string> {
@@ -1062,6 +1340,19 @@ function storedReason(value: unknown): string {
   return sanitizeClerkReason(typeof value === "string" ? value : null);
 }
 
+function parseStoredProtectedRequest(payload: Record<string, unknown> | null): AuthRestoreProtectedRequest | null {
+  if (!payload || payload.observation !== "protected_request") return null;
+  if (!isRouteCategory(payload.routeCategory) || !isClientUatClass(payload.clientUat)) return null;
+  return {
+    routeCategory: payload.routeCategory,
+    clerkReason: storedReason(payload.clerkReason),
+    carriedHandshakeReason: sanitizeHandshakeRequestReason(
+      typeof payload.carriedHandshakeReason === "string" ? payload.carriedHandshakeReason : null
+    ),
+    clientUat: payload.clientUat,
+  };
+}
+
 export function summarizeAuthRestore(
   rows: AuthRestoreEventRow[],
   options?: { partial?: boolean }
@@ -1090,6 +1381,8 @@ export function summarizeAuthRestore(
       painted: boolean;
       completedUserId: string | null;
       native: AuthRestoreNativeReport | null;
+      protectedRequest: AuthRestoreProtectedRequest | null;
+      protectedAt: string;
     }
   >();
 
@@ -1130,6 +1423,8 @@ export function summarizeAuthRestore(
         painted: false,
         completedUserId: null,
         native: null,
+        protectedRequest: null,
+        protectedAt: "",
       };
       groups.set(trace, group);
     }
@@ -1139,6 +1434,14 @@ export function summarizeAuthRestore(
     }
     if (row.eventType === AUTH_RESTORE_NATIVE_EVENT && !group.native) {
       group.native = parseAuthRestoreNativeReport(row.payload);
+      continue;
+    }
+    if (row.eventType === AUTH_RESTORE_GATE_EVENT) {
+      const rejection = parseStoredProtectedRequest(payload);
+      if (rejection && (!group.protectedRequest || row.occurredAt >= group.protectedAt)) {
+        group.protectedRequest = rejection;
+        group.protectedAt = row.occurredAt;
+      }
       continue;
     }
     if (row.eventType !== AUTH_RESTORE_ENTRY_EVENT || !payload) continue;
@@ -1253,7 +1556,10 @@ export function summarizeAuthRestore(
       };
       return {
         ...incident,
-        explanation: applyNativeReport(explainAuthRestoreIncident(incident), group.native),
+        explanation: applyProtectedRequest(
+          applyNativeReport(explainAuthRestoreIncident(incident), group.native),
+          group.protectedRequest
+        ),
       };
     });
 

@@ -87,6 +87,7 @@ describe("auth restore source boundaries", () => {
     "src/lib/auth-restore-diagnostic.server.ts",
     "src/app/api/auth-restore/form-painted/route.ts",
     "src/app/api/auth-restore/native/route.ts",
+    "src/app/api/auth-restore/gate/route.ts",
     "src/lib/auth-restore-native.ts",
     "src/components/app-sign-in/AuthRestoreFormBeacon.tsx",
     "src/app/admin/auth-restore-section.tsx",
@@ -114,6 +115,17 @@ describe("auth restore source boundaries", () => {
     expect(page).not.toContain("redirect_url");
     expect(middleware).toContain('"/api/auth-restore/form-painted"');
     expect(middleware).toContain('"/api/auth-restore/native"');
+    expect(middleware).toContain('"/api/auth-restore/gate"');
+    expect(middleware).toContain("buildAuthRestoreGateReport");
+    expect(middleware).toContain("AUTH_RESTORE_CLERK_REASON_HEADER");
+    const gate = middleware.slice(middleware.indexOf("if (!authState.userId)"));
+    expect(gate.indexOf("NextResponse.redirect(signInUrl)")).toBeLessThan(
+      gate.indexOf("rememberIosProtectedRejection")
+    );
+    const outer = middleware.slice(middleware.lastIndexOf("export default"));
+    expect(outer.indexOf("scheduleIosProtectedRejection(")).toBeLessThan(
+      outer.indexOf("return applyHandshakeReasonDirective")
+    );
     expect(middleware).toContain("AUTH_RESTORE_GATE_VALUE");
     expect(middleware).toContain("planHandshakeReasonCarry");
     expect(middleware).toContain("applyHandshakeReasonDirective");

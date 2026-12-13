@@ -8,6 +8,7 @@ import { type AuthRestoreNativeReport } from "@/lib/auth-restore-native";
 import {
   AUTH_RESTORE_COMPLETED_EVENT,
   AUTH_RESTORE_ENTRY_EVENT,
+  AUTH_RESTORE_GATE_EVENT,
   AUTH_RESTORE_NATIVE_EVENT,
   AUTH_RESTORE_PAINTED_EVENT,
   AUTH_RESTORE_PRIOR_COOKIE,
@@ -17,6 +18,7 @@ import {
   AUTH_RESTORE_HANDSHAKE_REASON_HEADER,
   AUTH_RESTORE_TRACE_COOKIE,
   AUTH_RESTORE_WINDOW_DAYS,
+  authRestoreBucket,
   authRestoreIdempotencyKey,
   classifyPlatform,
   AUTH_RESTORE_HANDSHAKE_NONCE_PARAM,
@@ -25,10 +27,14 @@ import {
   classifyAuthRestore,
   clerkDocumentHandshakeEligible,
   safeRedirectCount,
+  sanitizeClerkReason,
   sanitizeHandshakeRequestReason,
   summarizeAuthRestore,
   validAuthTrace,
   validDiagnosticClerkId,
+  type AuthRestoreClientUatClass,
+  type AuthRestoreGateBody,
+  type AuthRestoreRouteCategory,
   type AuthRestoreAdminSummary,
   type AuthRestoreClassification,
   type AuthRestoreEventRow,
@@ -320,6 +326,47 @@ export async function noteAuthRestoreFormPainted(traceId: string): Promise<boole
   }
 }
 
+/**
+ * Stores Clerk's reason for one iOS protected-route rejection.
+ * Never throws, never sets a cookie, and never accepts an account id.
+ * A missing trace still stores an unlinked row. The sign-in page result stays a separate event.
+ */
+export async function noteAuthRestoreProtectedRejection(input: AuthRestoreGateBody): Promise<boolean> {
+  try {
+    const nowMs = Date.now();
+    const traceId = input.traceId ?? crypto.randomUUID();
+    const clerkReason = sanitizeClerkReason(input.clerkReason);
+    const carriedHandshakeReason = sanitizeHandshakeRequestReason(input.carriedHandshakeReason);
+    const routeCategory: AuthRestoreRouteCategory = input.routeCategory;
+    const clientUat: AuthRestoreClientUatClass = input.clientUat;
+    const stored = await failOpenWithTimeout(
+      schedule({
+        idempotency_key: `auth_restore:${AUTH_RESTORE_GATE_EVENT}:${traceId}:${clerkReason}:${carriedHandshakeReason}:${routeCategory}:${clientUat}:${authRestoreBucket(nowMs)}`,
+        clerk_user_id: null,
+        event_type: AUTH_RESTORE_GATE_EVENT,
+        source: AUTH_RESTORE_SOURCE,
+        occurred_at: new Date(nowMs).toISOString(),
+        correlation_id: traceId,
+        payload_json: {
+          observation: "protected_request",
+          clerkReason,
+          carriedHandshakeReason,
+          routeCategory,
+          clientUat,
+          traceLinked: input.traceId !== null,
+        },
+      }),
+      false,
+      WRITE_TIMEOUT_MS
+    );
+    if (stored === false) console.warn("[auth-restore] gate not stored", { code: "rejected" });
+    return stored === true;
+  } catch {
+    console.warn("[auth-restore] gate failed", { code: "threw" });
+    return false;
+  }
+}
+
 async function recentEntryExists(traceId: string, nowMs: number): Promise<boolean> {
   const since = new Date(nowMs - 30 * 60 * 1000).toISOString();
   const { data, error } = await supabaseServer
@@ -396,6 +443,7 @@ export async function loadAuthRestoreAdminSummary(
         AUTH_RESTORE_PAINTED_EVENT,
         AUTH_RESTORE_COMPLETED_EVENT,
         AUTH_RESTORE_NATIVE_EVENT,
+        AUTH_RESTORE_GATE_EVENT,
       ])
       .gte("occurred_at", since)
       .order("occurred_at", { ascending: false })

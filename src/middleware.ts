@@ -11,17 +11,28 @@ import {
 import { applyHomepageExperiment } from "@/lib/homepage-experiment";
 import { isLandingExperimentEntryPath } from "@/lib/landing-experiment-shared";
 import { attachMarketingCookies } from "@/lib/marketing-middleware-cookies";
-import { isNativeSummittMindsetApp } from "@/lib/native-app/platform";
+import { detectSummittMindsetPlatform, isNativeSummittMindsetApp } from "@/lib/native-app/platform";
 import { signInPathForClient } from "@/lib/native-app/membership-paths";
 import {
+  AUTH_RESTORE_CLERK_REASON_HEADER,
   AUTH_RESTORE_GATE_PARAM,
   AUTH_RESTORE_GATE_VALUE,
   AUTH_RESTORE_HANDSHAKE_REASON_COOKIE,
+  AUTH_RESTORE_TRACE_COOKIE,
   applyHandshakeReasonDirective,
+  buildAuthRestoreGateReport,
   isAppSignInPath,
   planHandshakeReasonCarry,
+  preferInstalledReason,
+  AUTH_RESTORE_GATE_SIG_HEADER,
+  AUTH_RESTORE_GATE_TS_HEADER,
+  readHandshakeReasonCookie,
+  sanitizeClerkReason,
+  sanitizeHandshakeRequestReason,
+  signAuthRestoreGateBody,
   sealSignInHandshakeReasonHeader,
   writeHandshakeReasonCookie,
+  type AuthRestoreGateReport,
 } from "@/lib/auth-restore-diagnostic";
 
 /**
@@ -147,9 +158,102 @@ const isPublicRoute = createRouteMatcher([
   // App-reported cookie and navigation facts for an existing trace. The handler grants nothing.
   "/api/auth-restore/native",
 
+  // Protected-request Clerk reason. The handler grants nothing and sets no cookie.
+  "/api/auth-restore/gate",
+
   // Exact Supabase health probe. The route owns 200/503. No session, no cookies.
   "/api/health/supabase",
 ]);
+
+const pendingIosGateReports = new WeakMap<object, AuthRestoreGateReport>();
+
+type WaitUntilEvent = { waitUntil?: (promise: Promise<unknown>) => void };
+
+function rememberIosProtectedRejection(
+  response: object,
+  report: AuthRestoreGateReport
+): void {
+  try {
+    pendingIosGateReports.set(response, report);
+  } catch {
+    // A diagnostic miss must not change the redirect.
+  }
+}
+
+function responseHeaders(response: unknown): { get(name: string): string | null } | null {
+  if (!response || typeof response !== "object" || !("headers" in response)) return null;
+  const headers = response.headers;
+  if (!headers || typeof headers !== "object" || !("get" in headers) || typeof headers.get !== "function") {
+    return null;
+  }
+  return headers as { get(name: string): string | null };
+}
+
+function scheduleIosProtectedRejection(
+  request: { url: string; cookies: { get(name: string): { value: string } | undefined } },
+  response: unknown,
+  event: WaitUntilEvent | undefined
+): void {
+  const headers = responseHeaders(response);
+  if (!headers || !response || typeof response !== "object") return;
+  let report: AuthRestoreGateReport | undefined;
+  try {
+    report = pendingIosGateReports.get(response);
+    if (report) pendingIosGateReports.delete(response);
+  } catch {
+    return;
+  }
+  if (!report) return;
+  const snapshot = report;
+  const clerkReason = preferInstalledReason(
+    snapshot.clerkReason,
+    sanitizeClerkReason(headers.get(AUTH_RESTORE_CLERK_REASON_HEADER))
+  );
+  const pending = deliverIosProtectedRejection(request, { ...snapshot, clerkReason }).catch(() => undefined);
+  try {
+    event?.waitUntil?.(pending);
+  } catch {
+    // The redirect is already decided.
+  }
+}
+
+async function deliverIosProtectedRejection(
+  request: { url: string; cookies: { get(name: string): { value: string } | undefined } },
+  report: AuthRestoreGateReport
+): Promise<void> {
+  let carriedHandshakeReason = "none";
+  try {
+    const verified = await readHandshakeReasonCookie(
+      request.cookies.get(AUTH_RESTORE_HANDSHAKE_REASON_COOKIE)?.value,
+      Date.now(),
+      handshakeReasonSigningKey()
+    );
+    carriedHandshakeReason = sanitizeHandshakeRequestReason(verified);
+  } catch {
+    carriedHandshakeReason = "none";
+  }
+  const body = JSON.stringify({
+    traceId: report.traceId,
+    clerkReason: report.clerkReason,
+    carriedHandshakeReason,
+    routeCategory: report.routeCategory,
+    clientUat: report.clientUat,
+  });
+  const signed = await signAuthRestoreGateBody(body, Date.now(), handshakeReasonSigningKey());
+  if (!signed) return;
+  const url = new URL("/api/auth-restore/gate", request.url);
+  await fetch(url, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      [AUTH_RESTORE_GATE_TS_HEADER]: signed.timestamp,
+      [AUTH_RESTORE_GATE_SIG_HEADER]: signed.signature,
+    },
+    body,
+    cache: "no-store",
+    signal: AbortSignal.timeout(1500),
+  });
+}
 
 const handleClerkRequest = clerkMiddleware(async (auth, req) => {
   if (req.nextUrl.pathname === "/api/health/supabase") {
@@ -194,14 +298,30 @@ const handleClerkRequest = clerkMiddleware(async (auth, req) => {
     return attachMarketingCookies(req, res);
   }
 
-  const { userId } = await auth();
+  const authState = await auth();
 
-  if (!userId) {
+  if (!authState.userId) {
     const nativeApp = isNativeSummittMindsetApp(req.headers.get("user-agent"));
     const signInPath = signInPathForClient(nativeApp);
     const signInUrl = new URL(signInPath, req.url);
     if (nativeApp) signInUrl.searchParams.set(AUTH_RESTORE_GATE_PARAM, AUTH_RESTORE_GATE_VALUE);
     const res = NextResponse.redirect(signInUrl);
+    if (detectSummittMindsetPlatform(req.headers.get("user-agent")) === "ios") {
+      try {
+        rememberIosProtectedRejection(
+          res,
+          buildAuthRestoreGateReport({
+            pathname: req.nextUrl.pathname,
+            authState,
+            clerkReasonHeader: null,
+            traceCookie: req.cookies.get(AUTH_RESTORE_TRACE_COOKIE)?.value,
+            cookies: req.cookies.getAll(),
+          })
+        );
+      } catch {
+        // Reading the reason must not change where this request is sent.
+      }
+    }
     if (shouldSetCoachAttributionCookie) {
       res.cookies.set(COACH_ATTRIBUTION_COOKIE_NAME, COACH_ATTRIBUTION_COOKIE_VALUE_COACH, {
         path: "/",
@@ -237,6 +357,7 @@ export default async function middleware(
   event: Parameters<typeof handleClerkRequest>[1]
 ) {
   const response = await handleClerkRequest(request, event);
+  scheduleIosProtectedRejection(request, response, event);
   return applyHandshakeReasonDirective(response, async () => {
     if (!response?.headers || !("cookies" in response)) return;
     const rendersSignIn =
