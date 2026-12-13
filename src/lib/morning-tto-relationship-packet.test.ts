@@ -23,11 +23,18 @@ vi.mock("@/lib/sms-last-any-user-reply", () => ({
 }));
 
 import type { ActiveV2CommitmentRow } from "@/lib/v2-commitment";
+import { assembleMorningBriefInterpreterInputFromPacket } from "@/lib/morning-tto-brief-canonical-load-v1";
+import { buildMorningWriterMessages } from "@/lib/morning-tto-writer";
+import type { MorningCoachingBriefV1 } from "@/lib/morning-tto-coaching-brief-v1";
 import {
+  coachingGoalStartedAt,
+  coachingIndependentAccomplishmentOrFilter,
+  isAutomaticOnboardingAccomplishmentKey,
   loadMorningRelationshipPacket,
   proactiveGoalFactsFingerprint,
   recentIndependentAccomplishments,
 } from "@/lib/morning-tto-relationship-packet";
+import { quotePostgrestFilterValue } from "@/lib/v2-win-public-read";
 
 const TZ = "America/Chicago";
 const NOW = new Date("2026-06-22T15:30:00.000Z");
@@ -1405,6 +1412,148 @@ describe("dayRelationToMessage", () => {
     expect(
       proactiveGoalFactsFingerprint(coached.map((goal) => ({ ...goal, cadence_kind: "non_daily" })))
     ).toContain(";non_daily");
+    expect(coached[0]?.started_at).toBe("2026-01-01T12:00:00.000Z");
+    expect(proactiveGoalFactsFingerprint(coached)).toBe(
+      proactiveGoalFactsFingerprint(
+        coached.map((goal) => ({ ...goal, started_at: "1999-01-01T00:00:00.000Z" }))
+      )
+    );
+    const briefInput = assembleMorningBriefInterpreterInputFromPacket({
+      packet: result.packet,
+      extras: {
+        importantPeople: [],
+        outcomeSpine: {
+          latestOutcome: null,
+          latestOutcomeAt: null,
+          latestOutcomeMessage: null,
+          matchingOutcomeCount: 0,
+          hasVerifiedProofMetadata: false,
+        },
+        threadMemoryHint: null,
+      },
+    });
+    expect(briefInput).not.toHaveProperty("ok");
+    if ("ok" in briefInput) return;
+    expect(JSON.stringify(briefInput.coached_goals)).toContain("2026-01-01T12:00:00.000Z");
+    const writer = String(
+      buildMorningWriterMessages(result.packet, {} as MorningCoachingBriefV1)[1]?.content
+    );
+    expect(writer).toContain('"started_at":"2026-01-01T12:00:00.000Z"');
+  });
+
+  it("keeps genuine independent accomplishments when newer onboarding milestones would fill the limit", async () => {
+    const onboarding = [1, 2, 3, 4].map((index) => ({
+      id: `onboard-${index}`,
+      clerk_user_id: "user_morning",
+      commitment_id: null,
+      status: "active",
+      occurred_at: `2026-06-2${index}T18:00:00.000Z`,
+      occurred_local_date: `2026-06-2${index}`,
+      occurred_time_known: true,
+      action_fact: `Onboarding milestone ${index}`,
+      display_title: `Onboarding milestone ${index}`,
+      win_kind: "proud_moment",
+      source_type: "system_event",
+      idempotency_key: `win_v1:onboarding:user_morning:milestone_${index}`,
+    }));
+    const kept = [
+      {
+        id: "real-proud",
+        clerk_user_id: "user_morning",
+        commitment_id: null,
+        status: "active",
+        occurred_at: "2026-06-10T16:00:00.000Z",
+        occurred_local_date: "2026-06-10",
+        occurred_time_known: true,
+        action_fact: "Helped my sister move",
+        display_title: "Helped my sister move",
+        win_kind: "proud_moment",
+        source_type: "manual",
+        idempotency_key: null,
+      },
+      {
+        id: "other-system",
+        clerk_user_id: "user_morning",
+        commitment_id: null,
+        status: "active",
+        occurred_at: "2026-06-09T16:00:00.000Z",
+        occurred_local_date: "2026-06-09",
+        occurred_time_known: true,
+        action_fact: "Coach recorded a real moment",
+        display_title: "Coach recorded a real moment",
+        win_kind: "proud_moment",
+        source_type: "system_event",
+        idempotency_key: "win_v1:coach_note:user_morning:1",
+      },
+      {
+        id: "underscore-neighbor",
+        clerk_user_id: "user_morning",
+        commitment_id: null,
+        status: "active",
+        occurred_at: "2026-06-08T16:00:00.000Z",
+        occurred_local_date: "2026-06-08",
+        occurred_time_known: true,
+        action_fact: "A similar key stayed",
+        display_title: "A similar key stayed",
+        win_kind: "proud_moment",
+        source_type: "system_event",
+        idempotency_key: "winXv1:onboarding:user_morning:joined",
+      },
+      {
+        id: "prefix-without-colon",
+        clerk_user_id: "user_morning",
+        commitment_id: null,
+        status: "active",
+        occurred_at: "2026-06-07T16:00:00.000Z",
+        occurred_local_date: "2026-06-07",
+        occurred_time_known: true,
+        action_fact: "The prefix without a colon stayed",
+        display_title: "The prefix without a colon stayed",
+        win_kind: "proud_moment",
+        source_type: "manual",
+        idempotency_key: "win_v1:onboarding",
+      },
+    ];
+    setupPacketSupabase({});
+    const base = supabaseFrom.getMockImplementation()!;
+    supabaseFrom.mockImplementation((table: string) => {
+      if (table === "v2_win") return filteringWins([...onboarding, ...kept]);
+      return base(table);
+    });
+    const result = await loadMorningRelationshipPacket({
+      clerkUserId: "user_morning",
+      timezone: TZ,
+      now: NOW,
+      draftForDayKey: "2026-06-22",
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.packet.independent_accomplishments?.map((item) => item.win_id)).toEqual([
+      "real-proud",
+      "other-system",
+      "underscore-neighbor",
+      "prefix-without-colon",
+    ]);
+    expect(
+      result.packet.independent_accomplishments?.some((item) => item.win_id.startsWith("onboard-"))
+    ).toBe(false);
+  });
+
+  it("escapes the onboarding key so underscore is literal", () => {
+    const filter = coachingIndependentAccomplishmentOrFilter();
+    expect(filter).toBe(
+      `idempotency_key.is.null,idempotency_key.not.like.${quotePostgrestFilterValue("win\\_v1:onboarding:*")}`
+    );
+    expect(filter).toContain("win\\\\_v1:onboarding:");
+    expect(isAutomaticOnboardingAccomplishmentKey("win_v1:onboarding:user:joined")).toBe(true);
+    expect(isAutomaticOnboardingAccomplishmentKey(null)).toBe(false);
+    expect(isAutomaticOnboardingAccomplishmentKey("win_v1:onboarding")).toBe(false);
+    expect(isAutomaticOnboardingAccomplishmentKey("winXv1:onboarding:user:joined")).toBe(false);
+    expect(isAutomaticOnboardingAccomplishmentKey("win_v1:onboardingX:user:joined")).toBe(false);
+    expect(coachingGoalStartedAt(null)).toBeNull();
+    expect(coachingGoalStartedAt("")).toBeNull();
+    expect(coachingGoalStartedAt("   ")).toBeNull();
+    expect(coachingGoalStartedAt("2026-01-01T12:00:00.000Z")).toBe("2026-01-01T12:00:00.000Z");
   });
 
   it("does not treat a failed independent accomplishment read as an empty list", async () => {
@@ -1441,7 +1590,17 @@ function filteringWins(rows: Array<Record<string, unknown>>) {
       filters.push((row) => values.includes(row[column]));
       return api;
     },
-    or: () => api,
+    or: (expression: string) => {
+      if (expression === coachingIndependentAccomplishmentOrFilter()) {
+        filters.push(
+          (row) =>
+            !isAutomaticOnboardingAccomplishmentKey(
+              typeof row.idempotency_key === "string" ? row.idempotency_key : null
+            )
+        );
+      }
+      return api;
+    },
     gte: () => api,
     lte: () => api,
     lt: () => api,

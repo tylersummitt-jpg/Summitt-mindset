@@ -21,6 +21,7 @@ import { wholeCalendarDaysBetweenDayKeys } from "@/lib/v2-cadence";
 import { loadCommitmentById, type ActiveV2CommitmentRow } from "@/lib/v2-commitment";
 import { readStoredObjective } from "@/lib/v2-goal-objective";
 import { readActiveGoals, readAllNonDeletedGoals } from "@/lib/v2-goal-operations";
+import { quotePostgrestFilterValue } from "@/lib/v2-win-public-read";
 import {
   appendFutureContextFingerprint,
   loadActiveFutureContext,
@@ -113,6 +114,11 @@ export type ProactiveCoachedGoal = {
   overarching_objective?: string | null;
   objective_posture?: string | null;
   cadence_kind?: "daily" | "non_daily";
+  /**
+   * When coaching of this goal started. Null when the stored start is unknown.
+   * Not membership, subscription, or onboarding time.
+   */
+  started_at: string | null;
 };
 
 export type ProactiveSavedGoals = {
@@ -213,6 +219,8 @@ export function proactiveGoalFactsFingerprint(
 }
 
 function proactiveGoalFingerprintLine(goal: ProactiveCoachedGoal): string {
+  // started_at is coaching context only. It is not part of this fingerprint.
+  // Including it would invalidate in-flight drafts.
   const wins = [...goal.recent_accomplishments]
     .sort((a, b) => a.win_id.localeCompare(b.win_id))
     .map((win) => {
@@ -708,6 +716,25 @@ export async function recentAccomplishmentsForGoal(
   return { ok: true, wins };
 }
 
+/** Automatic onboarding Victory Room rows. Not a member-authored accomplishment. */
+export const AUTOMATIC_ONBOARDING_WIN_KEY_PREFIX = "win_v1:onboarding:";
+
+export function isAutomaticOnboardingAccomplishmentKey(
+  key: string | null | undefined
+): boolean {
+  return typeof key === "string" && key.startsWith(AUTOMATIC_ONBOARDING_WIN_KEY_PREFIX);
+}
+
+/**
+ * Independent coaching accomplishments, applied before limit.
+ * Null keys stay. The underscore is a literal, not a LIKE wildcard.
+ * PostgREST turns * into %. The quoted value keeps the backslash.
+ */
+export function coachingIndependentAccomplishmentOrFilter(): string {
+  const quoted = quotePostgrestFilterValue("win\\_v1:onboarding:*");
+  return `idempotency_key.is.null,idempotency_key.not.like.${quoted}`;
+}
+
 /** Recent active accomplishments that are not attached to a goal. A failed read is not an empty list. */
 export async function recentIndependentAccomplishments(args: {
   clerkUserId: string;
@@ -723,6 +750,7 @@ export async function recentIndependentAccomplishments(args: {
     .eq("clerk_user_id", args.clerkUserId)
     .eq("status", "active")
     .is("commitment_id", null)
+    .or(coachingIndependentAccomplishmentOrFilter())
     .order("occurred_at", { ascending: false })
     .order("id", { ascending: true })
     .limit(PROACTIVE_ACCOMPLISHMENTS_PER_GOAL);
@@ -801,6 +829,10 @@ async function outstandingQuestionForGoal(
   return { ok: true, question: { text, source_message_sid: sid, asked_at: askedAt } };
 }
 
+export function coachingGoalStartedAt(value: string | null | undefined): string | null {
+  return typeof value === "string" && value.trim() ? value : null;
+}
+
 async function proactiveGoalFromCommitment(args: {
   clerkUserId: string;
   commitment: ActiveV2CommitmentRow;
@@ -843,6 +875,7 @@ async function proactiveGoalFromCommitment(args: {
       overarching_objective: objective.overarchingObjective,
       objective_posture: objective.objectivePosture,
       cadence_kind: args.commitment.cadence_kind === "non_daily" ? "non_daily" : "daily",
+      started_at: coachingGoalStartedAt(args.commitment.started_at),
     },
   };
 }

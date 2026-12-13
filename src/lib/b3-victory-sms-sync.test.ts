@@ -27,6 +27,7 @@ function goal(partial: Partial<ProactiveCoachedGoal> & Pick<ProactiveCoachedGoal
     outstanding_question: null,
     recent_accomplishments: [],
     recent_outcomes: [],
+    started_at: null,
     ...partial,
   };
 }

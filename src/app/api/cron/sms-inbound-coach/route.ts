@@ -1917,6 +1917,41 @@ function finalVoiceSkipLastError(
   }
 }
 
+async function holdUnsentContaminatedLifetimeSnapshot(job: {
+  message_sid: string;
+  clerk_user_id: string;
+  member_turn_token?: string | null;
+}): Promise<void> {
+  const token = typeof job.member_turn_token === "string" ? job.member_turn_token.trim() : "";
+  if (!token || !job.clerk_user_id) throw new Error("contaminated_snapshot_hold_not_persisted");
+  const held = await supabaseServer.rpc("v2_hold_inbound_member_turn", {
+    p_message_sid: job.message_sid,
+    p_turn_token: token,
+    p_renew_seconds: 240,
+    p_expected_clerk_user_id: job.clerk_user_id,
+  });
+  if (held.error || held.data !== true) throw new Error("inbound_turn_lost");
+  const updated = await supabaseServer
+    .from("sms_inbound_coach_jobs")
+    .update({
+      status: "needs_manual_review",
+      reply_body: null,
+      last_error:
+        "lifetime_snapshot_out_of_bound: stored lifetime evidence is after the owned receipt. Automatic retry stopped before a new accomplishment, a new reply, or a send. The accepted decision was not cleared.",
+      next_retry_at: farFutureIso(),
+      updated_at: new Date().toISOString(),
+    })
+    .eq("message_sid", job.message_sid)
+    .eq("member_turn_token", token)
+    .in("status", ["processing", "reply_ready"])
+    .is("sent_at", null)
+    .is("outbound_message_sid", null)
+    .select("message_sid");
+  if (updated.error || !Array.isArray(updated.data) || updated.data.length !== 1) {
+    throw new Error("contaminated_snapshot_hold_not_persisted");
+  }
+}
+
 export async function repairOutboundSidWithoutSentAt(): Promise<number> {
   const { data: rows, error } = await supabaseServer
     .from("sms_inbound_coach_jobs")
@@ -5792,6 +5827,10 @@ async function processV2NormalInboundOutcome(
       }
 
       if (!solTurn.shouldSend || !solTurn.body?.trim()) {
+        if (solTurn.noSendReason === "lifetime_snapshot_out_of_bound") {
+          await holdUnsentContaminatedLifetimeSnapshot(job);
+          return;
+        }
         if (solTurn.noSendReason === "manual_pat_answer_needed") {
           await markJobFinal({
             messageSid: job.message_sid,
@@ -11521,6 +11560,10 @@ async function runDirectInboundSol(args: {
     applyGoalChanges: true,
     onboardingCompleted: (await getClerkPublicMetadata(args.userId)).onboardingCompleted === true,
   });
+  if (solTurn.noSendReason === "lifetime_snapshot_out_of_bound") {
+    await holdUnsentContaminatedLifetimeSnapshot(args.job);
+    return;
+  }
   if (solTurn.shouldSend && solTurn.body?.trim()) {
     const now = new Date().toISOString();
     await supabaseServer

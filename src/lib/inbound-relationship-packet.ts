@@ -19,6 +19,8 @@ import { getDateKeyInTimezone, formatLocalHourMinute, resolveUserTimezone } from
 import { accomplishmentCalendarDay } from "@/lib/v2-victory-room-progress";
 import { readStoredObjective } from "@/lib/v2-goal-objective";
 import {
+  coachingGoalStartedAt,
+  coachingIndependentAccomplishmentOrFilter,
   recentAccomplishmentsForGoal,
   recentOutcomesForGoal,
   weekdayLongFromLocalDayKey,
@@ -120,7 +122,12 @@ export type InboundCoachedGoal = {
   overarching_objective?: string | null;
   objective_posture?: string | null;
   cadence_kind?: "daily" | "non_daily";
-  /** Same loaded row as statement. Not sent to the model. */
+  /**
+   * When coaching of this goal started. Null when the stored start is unknown.
+   * Not membership, subscription, or onboarding time. Sent to the coaching models.
+   */
+  started_at: string | null;
+  /** Same loaded row as statement. Not a coaching date. */
   updated_at?: string;
 };
 
@@ -547,6 +554,7 @@ async function loadIndependentInboundAccomplishments(args: {
     .eq("clerk_user_id", args.clerkUserId)
     .eq("status", "active")
     .is("commitment_id", null)
+    .or(coachingIndependentAccomplishmentOrFilter())
     .order("occurred_at", { ascending: false })
     .limit(INBOUND_RECENT_ACCOMPLISHMENT_LIMIT);
   if (error) return { ok: false, error: "recent_accomplishments_unreadable" };
@@ -792,6 +800,7 @@ export async function loadInboundRelationshipPacket(args: {
       overarching_objective: objective.overarchingObjective,
       objective_posture: objective.objectivePosture,
       cadence_kind: row.cadence_kind === "non_daily" ? "non_daily" : "daily",
+      started_at: coachingGoalStartedAt(row.started_at),
       updated_at: row.updated_at ?? undefined,
     };
   });

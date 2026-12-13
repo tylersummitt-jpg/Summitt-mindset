@@ -424,10 +424,13 @@ describe("writer prompt contract (semantic fixtures, not live GPT)", () => {
     );
   });
 
-  it("unauthorized Neither follows the Brief and does not start Goal Change", () => {
+  it("unauthorized Neither follows the Brief and may ask one ordinary commitment question", () => {
     const p = INBOUND_SOL_WRITER_SYSTEM_PROMPT;
     expect(p).toContain("Follow the Brief");
-    expect(p).toContain("Do not start a Goal Change conversation");
+    expect(p).toContain("ask whether the member wants one specific action to become an Action Goal");
+    expect(p).not.toContain("Do not start a Goal Change conversation");
+    expect(p).toContain("Do not claim a goal changed");
+    expect(p).toContain("Do not ask a binding staged confirmation");
     expect(p).toContain(
       "If pending_state is awaiting_candidate and goal_change_confirmation_authorized is not true: ask what the new saved goal should be"
     );
@@ -556,6 +559,7 @@ describe("writer prompt contract (semantic fixtures, not live GPT)", () => {
         recent_wins: [],
         overarching_objective: "Finish a 5K",
         objective_posture: "established",
+        started_at: null,
       },
       {
         goal_id: "goal-guitar",
@@ -564,6 +568,7 @@ describe("writer prompt contract (semantic fixtures, not live GPT)", () => {
         pending_goal_change: null,
         open_question: null,
         recent_wins: [],
+        started_at: null,
       },
     ];
     const user = String(

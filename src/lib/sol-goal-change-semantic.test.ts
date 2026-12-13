@@ -886,6 +886,7 @@ describe("several pending operations", () => {
             },
             open_question: null,
             recent_wins: [],
+            started_at: null,
           },
           {
             goal_id: "speak",
@@ -898,6 +899,7 @@ describe("several pending operations", () => {
             },
             open_question: null,
             recent_wins: [],
+            started_at: null,
           },
         ],
         saved_goals: { complete: true, omitted_count: 0, goals: [] },
@@ -1389,6 +1391,7 @@ describe("packet thread keeps the conversation Call 2 already has", () => {
         objective_posture: null,
         cadence_kind: "daily" as const,
         updated_at: "2026-12-01T00:00:00.000Z",
+        started_at: null,
       },
       {
         goal_id: "inbox",
@@ -1408,6 +1411,7 @@ describe("packet thread keeps the conversation Call 2 already has", () => {
         objective_posture: null,
         cadence_kind: "daily" as const,
         updated_at: "2026-12-01T00:00:00.000Z",
+        started_at: null,
       },
     ],
     saved_goals: { complete: true, omitted_count: 0, goals: [] },
@@ -1418,10 +1422,18 @@ describe("packet thread keeps the conversation Call 2 already has", () => {
 
   it("gives Call 1 the bounded packet thread and leaves other callers at eight messages", () => {
     const built = buildSolGoalChangeSemanticInputFromPacket({
-      packet,
+      packet: {
+        ...packet,
+        coached_goals: packet.coached_goals.map((goal) => ({
+          ...goal,
+          started_at: "2019-03-03T03:03:03.000Z",
+        })),
+      },
       canonicalBehaviorStatement: "",
     });
     const call1 = JSON.stringify(buildSolGoalChangeSemanticInterpreterUserPayload(built));
+    expect(call1).not.toContain("2019-03-03T03:03:03.000Z");
+    expect(JSON.stringify(built.goal_roster)).not.toContain("started_at");
     const previousEight = history.slice(-SOL_GOAL_CHANGE_THREAD_MAX_MESSAGES).map((message) => message.body).join("\n");
 
     expect(call1).toContain(purposes);
@@ -1459,5 +1471,615 @@ describe("packet thread keeps the conversation Call 2 already has", () => {
     });
     expect(shared.recent_exact_thread).toHaveLength(SOL_GOAL_CHANGE_THREAD_MAX_MESSAGES);
     expect(shared.recent_exact_thread.map((message) => message.body).join("\n")).not.toContain(purposes);
+  });
+});
+
+describe("dated pause and single commitment prompts", () => {
+  const semantic = readFileSync(
+    path.join(process.cwd(), "src/lib/sol-goal-change-semantic-interpreter.ts"),
+    "utf8"
+  );
+  const brief = readFileSync(
+    path.join(process.cwd(), "src/lib/inbound-sol-brief-interpreter.ts"),
+    "utf8"
+  );
+  const writer = readFileSync(path.join(process.cwd(), "src/lib/inbound-sol-writer.ts"), "utf8");
+
+  it("refuses an authorized pause that drops a stated end", () => {
+    expect(semantic).toContain("A pause that names an end");
+    expect(semantic).toContain("Do not authorize a pause that drops that stated end");
+    expect(semantic).toContain("There is no scheduled restoration");
+    expect(writer).toContain("Do not say a resume date was saved or scheduled");
+    expect(writer).not.toContain("remember that intention");
+  });
+
+  it("asks about one proposed action without an unnecessary alternative", () => {
+    expect(brief).toContain("ask about that action alone");
+    expect(brief).toContain("Not every conversation needs a commitment question");
+    expect(writer).toContain("without adding an unnecessary second alternative");
+  });
+
+  it("records a volunteered miss as independent", () => {
+    const schema = readFileSync(
+      path.join(process.cwd(), "src/lib/inbound-sol-brief-json-schema.ts"),
+      "utf8"
+    );
+    expect(brief).toContain("A volunteered miss or partial");
+    expect(brief).toContain("A miss is not explicit");
+    expect(schema).toContain("A volunteered miss or partial on a past day is independent");
+    expect(schema).not.toContain("A past day uses attribution explicit");
+  });
+});
+
+describe("validated purpose reaches the existing plan", () => {
+  const walk = {
+    id: "11111111-1111-4111-8111-111111111111",
+    updated_at: "2026-12-12T15:00:00.000Z",
+    status: "active",
+    statement: "Walk after lunch.",
+    title: "Walk",
+    cadence: "daily" as const,
+  };
+  const pages = {
+    id: "22222222-2222-4222-8222-222222222222",
+    updated_at: "2026-12-12T15:00:00.000Z",
+    status: "active",
+    statement: "Read ten pages.",
+    title: "Pages",
+    cadence: "daily" as const,
+  };
+
+  function purposeOp(partial: {
+    op_id?: string;
+    authority?: "authorized" | "missing" | "proposal" | "explore";
+    goalId?: string | null;
+    posture?: "established" | "none" | "declined" | "deferred" | "achieved" | null;
+    text?: string | null;
+    depends_on?: string[];
+    group?: string | null;
+    target_alias?: string | null;
+    type?: "purpose" | "pause" | "create_active" | "refine";
+    action?: string | null;
+    title?: string | null;
+    cadence?: "daily" | "non_daily" | null;
+    alias?: string | null;
+  } = {}) {
+    return {
+      op_id: partial.op_id ?? "a1",
+      type: partial.type ?? "purpose" as const,
+      authority: partial.authority ?? "authorized" as const,
+      action: partial.action ?? null,
+      title: partial.title ?? null,
+      cadence: partial.cadence ?? null,
+      goal_id: partial.goalId === undefined ? walk.id : partial.goalId,
+      alias: partial.alias ?? null,
+      target_alias: partial.target_alias ?? null,
+      incoming_goal_id: null,
+      incoming_alias: null,
+      purpose_posture: partial.posture === undefined ? "established" as const : partial.posture,
+      purpose_text: partial.text === undefined ? "My daughter watches whether I keep a promise." : partial.text,
+      depends_on: partial.depends_on ?? [],
+      missing: null,
+      group: partial.group === undefined ? null : partial.group,
+    };
+  }
+
+  function purposeOnly(partial: {
+    posture?: "established" | "none" | "declined" | "deferred" | "achieved" | null;
+    text?: string | null;
+    goalId?: string | null;
+    clarify?: boolean;
+    disposition?: "conversation" | "authorized";
+    operations?: SolGoalChangeSemanticResult["operations"];
+  }) {
+    const base = emptySolGoalChangeSemanticResult();
+    return {
+      ...base,
+      disposition: partial.disposition ?? "conversation" as const,
+      operations: partial.operations ?? [],
+      goal_change: {
+        ...base.goal_change,
+        intent: "none" as const,
+        needs_clarification: partial.clarify === true,
+        objective_posture: partial.posture ?? null,
+        objective_text: partial.text ?? null,
+        objective_goal_id: partial.goalId ?? null,
+      },
+    };
+  }
+
+  function accept(interpreted: SolGoalChangeSemanticResult, goals = [walk, pages]) {
+    return acceptInterpretedGoalAuthority({
+      planId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      messageSid: "SMpurpose",
+      interpreted,
+      goals,
+      activeGoalIds: goals.map((goal) => goal.id),
+      nowMs: Date.parse("2026-12-12T16:00:00.000Z"),
+      suppliedPlanIds: [],
+    });
+  }
+
+  function purposeOps(authority: ReturnType<typeof accept>) {
+    const canonical = authority.goal_plan_authorization?.canonical;
+    return canonical?.operations.filter((operation) => operation.type === "purpose") ?? [];
+  }
+
+  it("connects one authorized purpose to the existing goal", () => {
+    const authority = accept(purposeOnly({
+      posture: "established",
+      text: "My daughter watches whether I keep a promise.",
+      goalId: walk.id,
+      operations: [purposeOp({ depends_on: [walk.id] })],
+    }));
+    const ops = purposeOps(authority);
+    expect(ops).toHaveLength(1);
+    expect(ops[0]).toMatchObject({
+      type: "purpose",
+      target_goal_id: walk.id,
+      purpose_posture: "established",
+      purpose_text: "My daughter watches whether I keep a promise.",
+      expected_updated_at: walk.updated_at,
+    });
+    expect(authority.goal_change).toBeNull();
+  });
+
+  it("leaves a discussed purpose unexecuted when it was not authorized", () => {
+    const authority = accept(purposeOnly({}));
+    expect(authority.goal_plan_authorization).toBeNull();
+    expect(authority.goal_change).toBeNull();
+  });
+
+  it("does not choose a purpose target while clarification is still required", () => {
+    const authority = accept(purposeOnly({
+      posture: "established",
+      text: "For my daughter.",
+      goalId: walk.id,
+      clarify: true,
+    }));
+    expect(purposeOps(authority)).toHaveLength(0);
+    expect(authority.goal_plan_authorization).toBeNull();
+  });
+
+  it("keeps an authorized purpose beside a separate authorized goal operation", () => {
+    const authority = accept(purposeOnly({
+      posture: "established",
+      text: "She watches whether I keep a promise.",
+      goalId: walk.id,
+      disposition: "authorized",
+      operations: [
+        purposeOp({
+          op_id: "p1",
+          type: "pause",
+          goalId: pages.id,
+          posture: null,
+          text: null,
+          group: "pause",
+        }),
+        purposeOp({
+          op_id: "a1",
+          text: "She watches whether I keep a promise.",
+          depends_on: [walk.id],
+          group: "purpose",
+        }),
+      ],
+    }));
+    const types = authority.goal_plan_authorization?.canonical.operations.map((operation) => operation.type);
+    expect(types).toEqual(["pause", "purpose"]);
+    expect(purposeOps(authority)[0]?.target_goal_id).toBe(walk.id);
+    expect(authority.goal_change).toBeNull();
+  });
+
+  it("does not add a purpose beside another operation from objective fields alone", () => {
+    const authority = accept(purposeOnly({
+      posture: "established",
+      text: "She watches whether I keep a promise.",
+      goalId: walk.id,
+      disposition: "authorized",
+      operations: [
+        purposeOp({
+          op_id: "p1",
+          type: "pause",
+          goalId: pages.id,
+          posture: null,
+          text: null,
+          group: "pause",
+        }),
+      ],
+    }));
+    expect(authority.goal_plan_authorization?.canonical.operations.map((operation) => operation.type)).toEqual(["pause"]);
+  });
+
+  it("does not add a second purpose when the plan already has one", () => {
+    const base = emptySolGoalChangeSemanticResult();
+    const authority = accept({
+      ...base,
+      disposition: "authorized",
+      operations: [{
+        op_id: "a2",
+        type: "purpose",
+        authority: "authorized",
+        action: null,
+        title: null,
+        cadence: null,
+        goal_id: walk.id,
+        alias: null,
+        target_alias: null,
+        incoming_goal_id: null,
+        incoming_alias: null,
+        purpose_posture: "established",
+        purpose_text: "Become ready for the morning",
+        depends_on: [],
+        missing: null,
+        group: null,
+      }],
+      goal_change: {
+        ...base.goal_change,
+        objective_posture: "established",
+        objective_text: "Become ready for the morning",
+        objective_goal_id: walk.id,
+      },
+    });
+    expect(purposeOps(authority)).toHaveLength(1);
+    expect(purposeOps(authority)[0]?.purpose_text).toBe("Become ready for the morning");
+  });
+
+  it("refuses a purpose whose target is not a supplied goal", () => {
+    const authority = accept(purposeOnly({
+      posture: "established",
+      text: "For my daughter.",
+      goalId: "33333333-3333-4333-8333-333333333333",
+    }));
+    expect(purposeOps(authority)).toHaveLength(0);
+  });
+
+  it("uses an authorized declined purpose without inventing purpose text", () => {
+    const authority = accept(purposeOnly({
+      posture: "declined",
+      text: "My daughter",
+      goalId: walk.id,
+      operations: [purposeOp({
+        posture: "declined",
+        text: null,
+        depends_on: [walk.id],
+      })],
+    }));
+    expect(purposeOps(authority)[0]).toMatchObject({
+      purpose_posture: "declined",
+      purpose_text: null,
+      target_goal_id: walk.id,
+      depends_on: [],
+    });
+  });
+
+  it("keeps an authorized purpose when its dependency names the existing goal", () => {
+    const authority = accept(purposeOnly({
+      posture: "established",
+      text: "My son notices when I keep my word.",
+      goalId: walk.id,
+      operations: [{
+        op_id: "a1",
+        type: "purpose",
+        authority: "authorized",
+        action: null,
+        title: null,
+        cadence: null,
+        goal_id: walk.id,
+        alias: null,
+        target_alias: null,
+        incoming_goal_id: null,
+        incoming_alias: null,
+        purpose_posture: "established",
+        purpose_text: "My son notices when I keep my word.",
+        depends_on: [walk.id],
+        missing: null,
+        group: null,
+      }],
+    }));
+    expect(purposeOps(authority)).toHaveLength(1);
+    expect(purposeOps(authority)[0]).toMatchObject({
+      target_goal_id: walk.id,
+      purpose_text: "My son notices when I keep my word.",
+      depends_on: [],
+    });
+  });
+
+  it("builds the same purpose operation on a repeated acceptance", () => {
+    const interpreted = purposeOnly({
+      posture: "established",
+      text: "For my daughter.",
+      goalId: walk.id,
+      operations: [purposeOp({ text: "For my daughter.", depends_on: [walk.id] })],
+    });
+    const first = accept(interpreted);
+    const second = accept(interpreted);
+    expect(first.goal_plan_authorization?.state).toBe("authorized");
+    expect(second.goal_plan_authorization?.canonical.operations).toEqual(
+      first.goal_plan_authorization?.canonical.operations
+    );
+  });
+
+  it("pins the purpose version to the supplied goal and changes it when that version changes", () => {
+    const interpreted = purposeOnly({
+      posture: "established",
+      text: "For my daughter.",
+      goalId: walk.id,
+      operations: [purposeOp({ text: "For my daughter.", depends_on: [walk.id] })],
+    });
+    const current = accept(interpreted);
+    const staleGoal = { ...walk, updated_at: "2026-12-11T15:00:00.000Z" };
+    const stale = acceptInterpretedGoalAuthority({
+      planId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      messageSid: "SMpurpose",
+      interpreted,
+      goals: [staleGoal, pages],
+      activeGoalIds: [staleGoal.id, pages.id],
+      nowMs: Date.parse("2026-12-12T16:00:00.000Z"),
+      suppliedPlanIds: [],
+    });
+    expect(purposeOps(current)[0]?.expected_updated_at).toBe(walk.updated_at);
+    expect(purposeOps(stale)[0]?.expected_updated_at).toBe(staleGoal.updated_at);
+    expect(purposeOps(stale)[0]?.expected_updated_at).not.toBe(purposeOps(current)[0]?.expected_updated_at);
+  });
+
+  it("does not authorize the captured refusal that had only objective fields", () => {
+    const ida = "dc3854e9-d6c5-4d8a-8717-7099e01f3e43";
+    const base = emptySolGoalChangeSemanticResult();
+    const authority = acceptInterpretedGoalAuthority({
+      planId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      messageSid: "SMp3r4decl1",
+      interpreted: {
+        ...base,
+        disposition: "authorized",
+        operations: [],
+        goal_change: {
+          ...base.goal_change,
+          intent: "none",
+          objective_posture: "none",
+          objective_text: null,
+          objective_goal_id: ida,
+          needs_clarification: false,
+          member_meaning_summary: "The member does not want a larger purpose associated with the walk goal.",
+        },
+      },
+      goals: [{ ...walk, id: ida }],
+      activeGoalIds: [ida],
+      nowMs: Date.parse("2026-12-12T21:37:16.000Z"),
+      suppliedPlanIds: [],
+    });
+    expect(authority.goal_plan_authorization).toBeNull();
+    expect(authority.goal_interpretation.operations ?? []).toEqual([]);
+    expect(authority.goal_change).toBeNull();
+  });
+
+  it("keeps the captured authorized purpose after removing only the redundant goal dependency", () => {
+    const june = "7ba1ad0f-51f6-4f54-8093-8e5a17efd4fa";
+    const version = "2026-12-12T21:48:13.580828-05:00";
+    const base = emptySolGoalChangeSemanticResult();
+    const authority = acceptInterpretedGoalAuthority({
+      planId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      messageSid: "SMp3r4aim1",
+      interpreted: {
+        ...base,
+        disposition: "authorized",
+        operations: [{
+          op_id: "a1",
+          type: "purpose",
+          authority: "authorized",
+          action: null,
+          title: null,
+          cadence: null,
+          goal_id: june,
+          alias: null,
+          target_alias: null,
+          incoming_goal_id: null,
+          incoming_alias: null,
+          purpose_posture: "established",
+          purpose_text: "My daughter is counting on me to keep my word.",
+          depends_on: [june],
+          missing: null,
+          group: null,
+        }],
+        goal_change: {
+          ...base.goal_change,
+          intent: "none",
+          goal_id: june,
+          objective_posture: "established",
+          objective_text: "My daughter is counting on me to keep my word.",
+          objective_goal_id: june,
+          needs_clarification: false,
+        },
+      },
+      goals: [{ ...walk, id: june, updated_at: version }],
+      activeGoalIds: [june],
+      nowMs: Date.parse("2026-12-12T21:48:27.000Z"),
+      suppliedPlanIds: [],
+    });
+    expect(purposeOps(authority)).toEqual([
+      expect.objectContaining({
+        op_id: "a1",
+        type: "purpose",
+        target_goal_id: june,
+        purpose_posture: "established",
+        purpose_text: "My daughter is counting on me to keep my word.",
+        depends_on: [],
+        expected_updated_at: version,
+      }),
+    ]);
+  });
+
+  it("leaves an unresolved dependency in place and does not authorize it", () => {
+    const interpreted = purposeOnly({
+      posture: "established",
+      text: "For my daughter.",
+      goalId: walk.id,
+      disposition: "authorized",
+      operations: [purposeOp({ text: "For my daughter.", depends_on: ["prereq"] })],
+    });
+    const authority = accept(interpreted);
+    expect(authority.goal_plan_authorization).toBeNull();
+    expect(authority.clarification).toBe("I need a clearer goal before I change one.");
+    expect(authority.goal_interpretation.operations?.[0]?.depends_on).toEqual(["prereq"]);
+  });
+
+  it("removes only the redundant goal id when another dependency is unresolved", () => {
+    const authority = accept(purposeOnly({
+      posture: "established",
+      text: "For my daughter.",
+      goalId: walk.id,
+      disposition: "authorized",
+      operations: [purposeOp({ text: "For my daughter.", depends_on: [walk.id, "prereq"] })],
+    }));
+    expect(authority.goal_plan_authorization).toBeNull();
+    expect(authority.goal_interpretation.operations?.[0]?.depends_on).toEqual(["prereq"]);
+  });
+
+  it("keeps a real operation dependency and removes only the existing goal id", () => {
+    const authority = accept(purposeOnly({
+      posture: "established",
+      text: "For my daughter.",
+      goalId: walk.id,
+      disposition: "authorized",
+      operations: [
+        purposeOp({
+          op_id: "r1",
+          type: "refine",
+          action: "Walk for twenty minutes after lunch.",
+          title: "Walk",
+          cadence: null,
+          posture: null,
+          text: null,
+          group: "action",
+        }),
+        purposeOp({
+          text: "For my daughter.",
+          depends_on: [walk.id, "r1"],
+          group: "purpose",
+        }),
+      ],
+    }));
+    const purpose = purposeOps(authority)[0];
+    expect(authority.goal_plan_authorization?.state).toBe("authorized");
+    expect(purpose?.depends_on).toEqual(["r1"]);
+    expect(authority.goal_plan_authorization?.canonical.operations.map((operation) => operation.type)).toEqual(["refine", "purpose"]);
+  });
+
+  it("does not let a missing prerequisite release a dependent purpose", () => {
+    const authority = accept(purposeOnly({
+      disposition: "authorized",
+      operations: [
+        purposeOp({
+          op_id: "p1",
+          type: "pause",
+          goalId: pages.id,
+          posture: null,
+          text: null,
+          group: "pause",
+        }),
+        purposeOp({
+          op_id: "held1",
+          type: "pause",
+          authority: "missing",
+          posture: null,
+          text: null,
+          group: "wait",
+        }),
+        purposeOp({
+          text: "For my daughter.",
+          depends_on: ["held1"],
+          group: "purpose",
+        }),
+      ],
+    }));
+    expect(authority.goal_plan_authorization?.canonical.operations.map((operation) => operation.op_id)).toEqual(["p1"]);
+    expect(purposeOps(authority)).toEqual([]);
+  });
+
+  it("does not execute a purpose whose authority is missing", () => {
+    const authority = accept(purposeOnly({
+      posture: "established",
+      text: "For my daughter.",
+      goalId: walk.id,
+      operations: [purposeOp({
+        authority: "missing",
+        text: "For my daughter.",
+        depends_on: [walk.id],
+      })],
+    }));
+    expect(authority.goal_plan_authorization).toBeNull();
+    expect(authority.goal_interpretation.operations?.[0]).toMatchObject({
+      authority: "missing",
+      depends_on: [walk.id],
+    });
+  });
+
+  it("keeps a create-time purpose dependent on its create operation", () => {
+    const authority = accept(purposeOnly({
+      disposition: "authorized",
+      operations: [
+        purposeOp({
+          op_id: "c1",
+          type: "create_active",
+          goalId: null,
+          alias: "new:1",
+          action: "Walk after lunch.",
+          title: "Walk",
+          cadence: "daily",
+          posture: null,
+          text: null,
+        }),
+        purposeOp({
+          op_id: "a2",
+          goalId: null,
+          target_alias: "new:1",
+          text: "Keep my word to my daughter.",
+          depends_on: ["c1"],
+        }),
+      ],
+    }));
+    expect(authority.goal_plan_authorization?.state).toBe("authorized");
+    expect(authority.goal_plan_authorization?.canonical.operations.map((operation) => operation.op_id)).toEqual(["c1", "a2"]);
+    expect(purposeOps(authority)[0]).toMatchObject({
+      target_alias: "new:1",
+      depends_on: ["c1"],
+      purpose_text: "Keep my word to my daughter.",
+    });
+  });
+
+  it("does not authorize an unknown purpose target", () => {
+    const unknown = "33333333-3333-4333-8333-333333333333";
+    const authority = accept(purposeOnly({
+      disposition: "authorized",
+      posture: "established",
+      text: "For my daughter.",
+      goalId: unknown,
+      operations: [purposeOp({
+        goalId: unknown,
+        text: "For my daughter.",
+        depends_on: [unknown],
+      })],
+    }));
+    expect(authority.goal_plan_authorization).toBeNull();
+    expect(authority.goal_interpretation.operations?.[0]?.depends_on).toEqual([unknown]);
+  });
+
+  it("leaves an ambiguous purpose untouched", () => {
+    const authority = accept(purposeOnly({
+      clarify: true,
+      operations: [purposeOp({ depends_on: [walk.id] })],
+    }));
+    expect(authority.goal_plan_authorization).toBeNull();
+    expect(authority.goal_interpretation.operations?.[0]?.depends_on).toEqual([walk.id]);
+  });
+
+  it("tells the interpreter to emit an authorized purpose operation for an aim and a refusal", () => {
+    const semantic = readFileSync(
+      path.join(process.cwd(), "src/lib/sol-goal-change-semantic-interpreter.ts"),
+      "utf8"
+    );
+    expect(semantic).toContain("include one purpose operation with authority authorized");
+    expect(semantic).toContain("The objective fields describe the decision. They do not execute it.");
+    expect(semantic).toContain("The objective fields describe that decision and do not replace the operation.");
+    expect(semantic).toContain("If they do not authorize a purpose change, omit the purpose operation.");
   });
 });

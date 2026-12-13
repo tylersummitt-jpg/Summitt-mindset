@@ -204,6 +204,104 @@ export function lifetimeSpeakerEmbeddingText(
   return sourceKind === "outbound" ? `coach: ${text}` : `member: ${text}`;
 }
 
+/** Absolute instant. Invalid input is not a cutoff and must not become an unbounded search. */
+export function finiteCausalCutoffIso(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const ms = Date.parse(value.trim());
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms).toISOString();
+}
+
+/** Same strict comparison the vector search already uses: occurred_at < cutoff. */
+export function occurredBeforeCausalCutoff(occurredAt: string, cutoffIso: string): boolean {
+  const at = Date.parse(occurredAt);
+  const cutoff = Date.parse(cutoffIso);
+  return Number.isFinite(at) && Number.isFinite(cutoff) && at < cutoff;
+}
+
+/**
+ * Proactive evidence ends at generation, or at an earlier intended instant when
+ * that instant is already in the past. A later delivery time is not the boundary.
+ */
+export function proactiveMemoryCutoffIso(args: {
+  generationNow: Date;
+  intendedUtcInstant?: string | null;
+}): string | null {
+  const nowMs = args.generationNow.getTime();
+  if (!Number.isFinite(nowMs)) return null;
+  const intended = finiteCausalCutoffIso(args.intendedUtcInstant ?? null);
+  const intendedMs = intended ? Date.parse(intended) : Number.NaN;
+  if (Number.isFinite(intendedMs) && intendedMs < nowMs) return intended;
+  return new Date(nowMs).toISOString();
+}
+
+/**
+ * Latest canonical receipt among the owned turn, including a combined burst.
+ * A missing or unreadable receipt is not replaced with enqueue time or now.
+ */
+export async function authoritativeOwnedTurnReceiptIso(args: {
+  clerkUserId: string;
+  messageSids: readonly string[];
+}): Promise<string | null> {
+  const clerk = args.clerkUserId.trim();
+  const sids = [...new Set(args.messageSids.map((sid) => sid.trim()).filter(Boolean))];
+  if (!clerk || sids.length === 0) return null;
+  let max = Number.NEGATIVE_INFINITY;
+  for (const sid of sids) {
+    const row = await supabaseServer
+      .from("sms_inbound_messages")
+      .select("received_at")
+      .eq("clerk_user_id", clerk)
+      .eq("message_sid", sid)
+      .maybeSingle();
+    if (row.error) return null;
+    const receivedAt = typeof row.data?.received_at === "string" ? row.data.received_at : "";
+    const ms = Date.parse(receivedAt);
+    if (!Number.isFinite(ms)) return null;
+    if (ms > max) max = ms;
+  }
+  return new Date(max).toISOString();
+}
+
+/**
+ * Drops evidence at or after the cutoff. Does not rewrite a stored decision.
+ * A missing cutoff projects nothing. The caller decides whether a snapshot
+ * that needed a drop is still safe to show.
+ */
+export function boundLifetimeInterpreter(args: {
+  interpreter: LifetimeMemoryInterpreterView | null;
+  cutoffIso: string | null;
+}): { interpreter: LifetimeMemoryInterpreterView | null; removedOutOfBound: boolean } {
+  const episodes = args.interpreter?.episodes ?? [];
+  if (!args.cutoffIso) {
+    return { interpreter: null, removedOutOfBound: episodes.length > 0 };
+  }
+  let removed = false;
+  const kept: LifetimeMemoryEpisode[] = [];
+  for (const episode of episodes) {
+    if (!occurredBeforeCausalCutoff(episode.occurred_at, args.cutoffIso)) {
+      removed = true;
+      continue;
+    }
+    const turns = episode.turns.filter((turn) => occurredBeforeCausalCutoff(turn.occurred_at, args.cutoffIso!));
+    const later = episode.later_member_statements.filter((item) =>
+      occurredBeforeCausalCutoff(item.occurred_at, args.cutoffIso!)
+    );
+    if (turns.length !== episode.turns.length || later.length !== episode.later_member_statements.length) {
+      removed = true;
+    }
+    if (!turns.some((turn) => turn.source_id === episode.evidence_id)) {
+      removed = true;
+      continue;
+    }
+    kept.push({ ...episode, turns, later_member_statements: later });
+  }
+  return {
+    interpreter: kept.length > 0 ? { episodes: kept } : null,
+    removedOutOfBound: removed,
+  };
+}
+
 function hitEvidence(hit: Pick<Hit, "source_kind" | "source_id">): string {
   return lifetimeEvidenceId(hit.source_kind, hit.source_id);
 }
@@ -506,12 +604,14 @@ async function searchVectors(args: {
   signal?: AbortSignal;
 }): Promise<Hit[]> {
   const sourceKinds = args.sourceKinds ?? "both";
+  const before = finiteCausalCutoffIso(args.before);
+  if (!before) return [];
   const { data, error } = await withSignal(supabaseServer.rpc("v2_search_member_memory_embedding", {
     p_clerk_user_id: args.clerkUserId,
     p_query: vectorLiteral(args.vector),
     p_limit: args.limit,
     p_after: args.after ?? null,
-    p_before: args.before ?? null,
+    p_before: before,
     p_source_kinds: sourceKinds,
   }), args.signal);
   if (error || !Array.isArray(data)) return [];
@@ -522,6 +622,7 @@ async function searchVectors(args: {
     const distance = typeof row.distance === "number" ? row.distance : Number(row.distance);
     const sourceKind = sourceKindFromRow(row.source_kind) ?? (sourceKinds === "outbound" ? "outbound" : "inbound");
     if (!sourceId || !occurredAt || !Number.isFinite(distance)) continue;
+    if (!occurredBeforeCausalCutoff(occurredAt, before)) continue;
     hits.push({
       source_kind: sourceKind,
       source_id: sourceId,
@@ -533,29 +634,33 @@ async function searchVectors(args: {
   return hits;
 }
 
-async function searchText(
-  clerkUserId: string,
-  query: string,
-  after?: string | null,
-  signal?: AbortSignal,
-  sourceKinds: "inbound" | "outbound" | "both" = "both"
-): Promise<Hit[]> {
-  const trimmed = query.trim().slice(0, 200);
-  if (trimmed.length < 3) return [];
+async function searchText(args: {
+  clerkUserId: string;
+  query: string;
+  after?: string | null;
+  before: string | null;
+  signal?: AbortSignal;
+  sourceKinds?: "inbound" | "outbound" | "both";
+}): Promise<Hit[]> {
+  const sourceKinds = args.sourceKinds ?? "both";
+  const before = finiteCausalCutoffIso(args.before);
+  const trimmed = args.query.trim().slice(0, 200);
+  if (!before || trimmed.length < 3) return [];
   const { data, error } = await withSignal(supabaseServer.rpc("v2_member_memory_text_hits", {
-    p_clerk_user_id: clerkUserId,
+    p_clerk_user_id: args.clerkUserId,
     p_query: trimmed,
     p_limit: 4,
-    p_after: after ?? null,
+    p_after: args.after ?? null,
+    p_before: before,
     p_source_kinds: sourceKinds,
-  }), signal);
+  }), args.signal);
   if (error || !Array.isArray(data)) return [];
   const hits: Hit[] = [];
   for (const row of data as Array<Record<string, unknown>>) {
     const sourceId = typeof row.source_id === "string" ? row.source_id : "";
     const occurredAt = typeof row.occurred_at === "string" ? row.occurred_at : "";
     const sourceKind = sourceKindFromRow(row.source_kind) ?? (sourceKinds === "outbound" ? "outbound" : "inbound");
-    if (!sourceId || !occurredAt) continue;
+    if (!sourceId || !occurredAt || !occurredBeforeCausalCutoff(occurredAt, before)) continue;
     hits.push({
       source_kind: sourceKind,
       source_id: sourceId,
@@ -631,14 +736,18 @@ async function loadWindow(args: {
   anchorSourceKind: "inbound" | "outbound";
   anchorSourceId: string;
   occurredAt: string;
+  before: string;
   signal?: AbortSignal;
 }): Promise<LifetimeMemoryTurn[]> {
+  const before = finiteCausalCutoffIso(args.before);
+  if (!before) return [];
   const { data, error } = await withSignal(supabaseServer.rpc("v2_member_memory_window", {
     p_clerk_user_id: args.clerkUserId,
     p_anchor_source_id: args.anchorSourceId,
     p_at: args.occurredAt,
     p_radius: LIFETIME_MEMORY_NEIGHBOR_RADIUS,
     p_anchor_source_kind: args.anchorSourceKind,
+    p_before: before,
   }), args.signal);
   if (error || !Array.isArray(data)) return [];
   const turns: LifetimeMemoryTurn[] = [];
@@ -648,7 +757,7 @@ async function loadWindow(args: {
     const sourceId = typeof row.source_id === "string" ? row.source_id : "";
     const occurredAt = typeof row.occurred_at === "string" ? row.occurred_at : "";
     const kind = row.source_kind === "outbound" ? "outbound" : "inbound";
-    if (!speaker || !body || !sourceId || !occurredAt) continue;
+    if (!speaker || !body || !sourceId || !occurredAt || !occurredBeforeCausalCutoff(occurredAt, before)) continue;
     turns.push({
       speaker,
       occurred_at: occurredAt,
@@ -670,10 +779,13 @@ async function laterStatements(args: {
   vector: number[] | null;
   anchorBody: string;
   after: string;
+  before: string;
   anchorSourceKind: "inbound" | "outbound";
   anchorSourceId: string;
   signal?: AbortSignal;
 }): Promise<LifetimeMemoryEpisode["later_member_statements"]> {
+  const before = finiteCausalCutoffIso(args.before);
+  if (!before) return [];
   const [semantic, lexical] = await Promise.all([
     args.vector
       ? searchVectors({
@@ -681,19 +793,29 @@ async function laterStatements(args: {
           vector: args.vector,
           limit: 4,
           after: args.after,
+          before,
           sourceKinds: "inbound",
           signal: args.signal,
         })
       : Promise.resolve([] as Hit[]),
-    searchText(args.clerkUserId, args.anchorBody, args.after, args.signal, "inbound"),
+    searchText({
+      clerkUserId: args.clerkUserId,
+      query: args.anchorBody,
+      after: args.after,
+      before,
+      signal: args.signal,
+      sourceKinds: "inbound",
+    }),
   ]);
   const ranked = new Map<string, { at: string; rank: number }>();
   semantic.forEach((hit, index) => {
     if (hit.source_kind === args.anchorSourceKind && hit.source_id === args.anchorSourceId) return;
+    if (!occurredBeforeCausalCutoff(hit.occurred_at, before)) return;
     ranked.set(hit.source_id, { at: hit.occurred_at, rank: index });
   });
   lexical.forEach((hit, index) => {
     if (hit.source_kind === args.anchorSourceKind && hit.source_id === args.anchorSourceId) return;
+    if (!occurredBeforeCausalCutoff(hit.occurred_at, before)) return;
     const existing = ranked.get(hit.source_id);
     ranked.set(hit.source_id, { at: hit.occurred_at, rank: Math.min(existing?.rank ?? 9, index) });
   });
@@ -719,10 +841,11 @@ async function laterStatements(args: {
       );
       if (error || !data) return;
       const body = typeof data.raw_body === "string" ? data.raw_body.trim() : "";
-      if (!body) return;
+      const occurredAt = typeof data.received_at === "string" ? data.received_at : "";
+      if (!body || !occurredBeforeCausalCutoff(occurredAt, before)) return;
       statements.push({
         evidence_id: lifetimeEvidenceId("inbound", sourceId),
-        occurred_at: typeof data.received_at === "string" ? data.received_at : ranked.get(sourceId)?.at ?? args.after,
+        occurred_at: occurredAt,
         body,
       });
     })
@@ -923,6 +1046,19 @@ export async function retrieveLifetimeMemory(args: {
         interpreter: null,
       };
     }
+    const cutoff = finiteCausalCutoffIso(args.beforeIso);
+    if (!cutoff) {
+      return {
+        status: "skipped",
+        diagnostics: {
+          ...diagnostics,
+          attempted: false,
+          skipped_reason: "missing_causal_boundary",
+          latency_ms: Date.now() - started,
+        },
+        interpreter: null,
+      };
+    }
     const expired = () => signal.aborted || Date.now() - started > LIFETIME_MEMORY_RETRIEVAL_DEADLINE_MS;
     const [excludedRead, discussed] = await Promise.all([
       excludedSourceIds(clerk),
@@ -959,10 +1095,10 @@ export async function retrieveLifetimeMemory(args: {
           clerkUserId: clerk,
           vector: embedded.vector,
           limit: 6,
-          before: args.beforeIso ?? null,
+          before: cutoff,
           signal,
         }),
-        searchText(clerk, query, null, signal),
+        searchText({ clerkUserId: clerk, query, before: cutoff, signal }),
       ]);
       contextual.push(...vectors, ...texts);
     })();
@@ -971,7 +1107,7 @@ export async function retrieveLifetimeMemory(args: {
       const concepts = await ensureConceptEmbeddings(signal);
       const buckets = await Promise.all(
         [...concepts.values()].map((vector) =>
-          searchVectors({ clerkUserId: clerk, vector, limit: 3, before: args.beforeIso ?? null, signal })
+          searchVectors({ clerkUserId: clerk, vector, limit: 3, before: cutoff, signal })
         )
       );
       const max = Math.max(0, ...buckets.map((bucket) => bucket.length));
@@ -998,6 +1134,7 @@ export async function retrieveLifetimeMemory(args: {
     const take = (pool: Hit[], count: number) => {
       for (const hit of diversify([...picked, ...pool], picked.length + count)) {
         if (picked.some((item) => sameHit(item, hit))) continue;
+        if (!occurredBeforeCausalCutoff(hit.occurred_at, cutoff)) continue;
         if (excluded.has(hitEvidence(hit))) continue;
         picked.push(hit);
         if (picked.filter((item) => pool.includes(item)).length >= count) break;
@@ -1008,6 +1145,7 @@ export async function retrieveLifetimeMemory(args: {
     for (const hit of [...contextual.filter(allowDiscussed), ...variedSpontaneous, ...contextual]) {
       if (picked.length >= 8) break;
       if (picked.some((item) => sameHit(item, hit))) continue;
+      if (!occurredBeforeCausalCutoff(hit.occurred_at, cutoff)) continue;
       if (excluded.has(hitEvidence(hit))) continue;
       if (picked.some((item) => item.embedding && hit.embedding && cosineDistance(item.embedding, hit.embedding) < 0.12)) {
         continue;
@@ -1052,6 +1190,7 @@ export async function retrieveLifetimeMemory(args: {
               anchorSourceKind: hit.source_kind,
               anchorSourceId: hit.source_id,
               occurredAt: hit.occurred_at,
+              before: cutoff,
               signal,
             }),
       }))
@@ -1063,7 +1202,9 @@ export async function retrieveLifetimeMemory(args: {
       const item = {
         ...window,
         turns: window.turns.filter(
-          (turn) => turn.source_id === evidenceId || !excluded.has(turn.source_id)
+          (turn) =>
+            occurredBeforeCausalCutoff(turn.occurred_at, cutoff) &&
+            (turn.source_id === evidenceId || !excluded.has(turn.source_id))
         ),
       };
       const anchor = item.turns.find((turn) => turn.source_id === evidenceId);
@@ -1134,10 +1275,14 @@ export async function retrieveLifetimeMemory(args: {
         vector,
         anchorBody: anchor.body,
         after: item.hit.occurred_at,
+        before: cutoff,
         anchorSourceKind: item.hit.source_kind,
         anchorSourceId: item.hit.source_id,
         signal,
-      })).filter((statement) => !excluded.has(statement.evidence_id));
+      })).filter(
+        (statement) =>
+          occurredBeforeCausalCutoff(statement.occurred_at, cutoff) && !excluded.has(statement.evidence_id)
+      );
       const turnSids = item.turns.flatMap((turn) => {
         const parsed = parseLifetimeEvidenceId(turn.source_id);
         return parsed?.sourceKind === "inbound" ? [parsed.sourceId] : [];

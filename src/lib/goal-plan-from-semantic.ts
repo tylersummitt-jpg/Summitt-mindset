@@ -470,6 +470,34 @@ export type AcceptedGoalAuthority = {
  * The relationship turn and the application-path test both use this.
  * It is the production construction of accepted goal authority.
  */
+/**
+ * Execution authority is a purpose operation the model already marked authorized.
+ * A dependency that names that operation's known existing target is redundant.
+ * Every other dependency stays, so canonical validation can reject it.
+ * Objective fields do not create a purpose operation.
+ * Clarification leaves the interpretation untouched.
+ */
+function withValidatedPurposeOperation(
+  interpreted: SolGoalChangeSemanticResult,
+  goals: GoalPlanSourceGoal[]
+): SolGoalChangeSemanticResult {
+  if (interpreted.goal_change.needs_clarification) return interpreted;
+  const operations = interpreted.operations ?? [];
+  const knownGoals = new Set(goals.map((goal) => goal.id));
+  let changed = false;
+  const normalized = operations.map((operation) => {
+    if (operation.type !== "purpose" || operation.authority !== "authorized") return operation;
+    const goalId = operation.goal_id?.trim() || "";
+    if (!goalId || !knownGoals.has(goalId)) return operation;
+    const dependencies = operation.depends_on ?? [];
+    if (!dependencies.includes(goalId)) return operation;
+    changed = true;
+    return { ...operation, depends_on: dependencies.filter((dependency) => dependency !== goalId) };
+  });
+  if (!changed) return interpreted;
+  return { ...interpreted, operations: normalized };
+}
+
 export function acceptInterpretedGoalAuthority(args: {
   planId: string;
   messageSid: string;
@@ -480,28 +508,29 @@ export function acceptInterpretedGoalAuthority(args: {
   suppliedPlanIds: string[];
   originHeld?: GoalPlanHeld | null;
 }): AcceptedGoalAuthority {
+  const interpreted = withValidatedPurposeOperation(args.interpreted, args.goals);
   const built = buildGoalPlanFromSemantic({
     planId: args.planId,
     originatingMessageSid: args.messageSid,
-    semantic: args.interpreted,
+    semantic: interpreted,
     goals: args.goals,
     activeGoalIds: args.activeGoalIds,
     nowMs: args.nowMs,
     suppliedPlanIds: args.suppliedPlanIds,
   });
-  const permanent = (args.interpreted.operations ?? []).some(
+  const permanent = (interpreted.operations ?? []).some(
     (operation) => operation.type !== "delete" || operation.authority === "authorized"
   );
   const temporary =
-    allocationAllowsTemporary(args.interpreted.answer_target) &&
-    (args.interpreted.goal_change.intent === "temporary_adjustment" ||
-      args.interpreted.goal_change.reverts_active_temporary_overlay === true ||
-      args.interpreted.goal_change.confirms_existing_pending === true ||
-      args.interpreted.goal_change.rejects_existing_pending === true ||
-      args.interpreted.goal_change.modifies_existing_pending_candidate === true);
+    allocationAllowsTemporary(interpreted.answer_target) &&
+    (interpreted.goal_change.intent === "temporary_adjustment" ||
+      interpreted.goal_change.reverts_active_temporary_overlay === true ||
+      interpreted.goal_change.confirms_existing_pending === true ||
+      interpreted.goal_change.rejects_existing_pending === true ||
+      interpreted.goal_change.modifies_existing_pending_candidate === true);
   const base: AcceptedGoalAuthority = {
-    goal_interpretation: args.interpreted,
-    goal_change: temporary && !permanent ? args.interpreted : null,
+    goal_interpretation: interpreted,
+    goal_change: temporary && !permanent ? interpreted : null,
     goal_plan_authorization: null,
     goal_plan_held: null,
     goal_plan_predecessors: null,
@@ -511,12 +540,12 @@ export function acceptInterpretedGoalAuthority(args: {
   };
   const origin = args.originHeld ?? null;
   if (origin && args.interpreted.confirms_plan_id === origin.plan_id) {
-    const extraBuilt = (args.interpreted.operations ?? []).length === 0
+      const extraBuilt = (interpreted.operations ?? []).length === 0
       ? null
       : buildGoalPlanFromSemantic({
           planId: args.planId,
           originatingMessageSid: args.messageSid,
-          semantic: { ...args.interpreted, confirms_plan_id: null, supersedes_plan_id: null },
+          semantic: { ...interpreted, confirms_plan_id: null, supersedes_plan_id: null },
           goals: args.goals,
           activeGoalIds: args.activeGoalIds,
           nowMs: args.nowMs,
@@ -574,16 +603,16 @@ export function acceptInterpretedGoalAuthority(args: {
   if (built.kind === "authorized") {
     return {
       ...base,
-      goal_change: temporary ? args.interpreted : null,
+      goal_change: temporary ? interpreted : null,
       goal_plan_authorization: built.authorization,
       goal_plan_held: built.held,
       goal_plan_predecessors: built.predecessors,
       clarification: built.clarification,
       goal_interpretation: built.clarification
         ? {
-            ...args.interpreted,
+            ...interpreted,
             goal_change: {
-              ...args.interpreted.goal_change,
+              ...interpreted.goal_change,
               needs_clarification: true,
               member_meaning_summary: built.clarification,
             },
@@ -607,11 +636,11 @@ export function acceptInterpretedGoalAuthority(args: {
       goal_change: null,
       clarification: summary || null,
       goal_interpretation: {
-        ...args.interpreted,
+        ...interpreted,
         goal_change: {
-          ...args.interpreted.goal_change,
+          ...interpreted.goal_change,
           needs_clarification: true,
-          member_meaning_summary: summary || args.interpreted.goal_change.member_meaning_summary,
+          member_meaning_summary: summary || interpreted.goal_change.member_meaning_summary,
         },
       },
     };

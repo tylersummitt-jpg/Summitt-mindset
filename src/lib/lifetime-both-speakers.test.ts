@@ -26,6 +26,9 @@ import {
   memberMemoryUpsertDisposition,
   processMemberMemoryIndexQueue,
   reconcileMissingMemberMemoryIndex,
+  authoritativeOwnedTurnReceiptIso,
+  boundLifetimeInterpreter,
+  proactiveMemoryCutoffIso,
   retrieveLifetimeMemory,
   selectLifetimeMemoryForWriter,
   writerLifetimeDelivery,
@@ -133,6 +136,7 @@ describe("both sides of lifetime memory", () => {
       mode: "reactive",
       queryText: "writing hour",
       excludeEvidenceIds: [],
+      beforeIso: "2026-06-02T00:00:00.000Z",
       signal: new AbortController().signal,
     });
     expect(result.status).toBe("supplied");
@@ -149,7 +153,181 @@ describe("both sides of lifetime memory", () => {
       ],
     });
     const search = rpc.mock.calls.find((call) => call[0] === "v2_search_member_memory_embedding");
-    expect(search?.[1]).toMatchObject({ p_source_kinds: "both" });
+    expect(search?.[1]).toMatchObject({
+      p_source_kinds: "both",
+      p_before: "2026-06-02T00:00:00.000Z",
+    });
+    const lexical = rpc.mock.calls.find((call) => call[0] === "v2_member_memory_text_hits");
+    expect(lexical?.[1]).toMatchObject({ p_before: "2026-06-02T00:00:00.000Z" });
+    const windowCall = rpc.mock.calls.find((call) => call[0] === "v2_member_memory_window");
+    expect(windowCall?.[1]).toMatchObject({ p_before: "2026-06-02T00:00:00.000Z" });
+  });
+
+  it("does not search when the owned turn has no causal cutoff", async () => {
+    from.mockImplementation((table: string) => {
+      if (table === "v2_member_memory_boundary") {
+        return chain({
+          data: { epoch: 1, withhold_retrieval: false, subjects: [], last_request_id: null, updated_at: null },
+          error: null,
+        });
+      }
+      return chain({ data: [], error: null });
+    });
+    rpc.mockResolvedValue({ data: false, error: null });
+    const result = await retrieveLifetimeMemory({
+      clerkUserId: "user_1",
+      mode: "reactive",
+      queryText: "writing hour",
+      excludeEvidenceIds: [],
+      signal: new AbortController().signal,
+    });
+    expect(result.status).toBe("skipped");
+    expect(result.diagnostics.skipped_reason).toBe("missing_causal_boundary");
+    expect(rpc.mock.calls.some((call) => call[0] === "v2_search_member_memory_embedding")).toBe(false);
+    expect(rpc.mock.calls.some((call) => call[0] === "v2_member_memory_text_hits")).toBe(false);
+    expect(rpc.mock.calls.some((call) => call[0] === "v2_member_memory_window")).toBe(false);
+  });
+
+  it("keeps an earlier anchor and drops a later correction at the owned-turn cutoff", () => {
+    const bounded = boundLifetimeInterpreter({
+      cutoffIso: "2026-06-15T15:00:00.000Z",
+      interpreter: {
+        episodes: [
+          {
+            evidence_id: "inbound:SM_EARLY",
+            occurred_at: "2026-06-01T15:00:00.000Z",
+            recently_discussed: false,
+            future_context_id: null,
+            future_context_version: null,
+            omitted_earlier_count: 0,
+            omitted_later_count: 0,
+            turns: [
+              {
+                speaker: "member",
+                occurred_at: "2026-06-01T15:00:00.000Z",
+                body: "The harbor practice stayed at dawn.",
+                source_id: "inbound:SM_EARLY",
+              },
+              {
+                speaker: "member",
+                occurred_at: "2026-06-20T15:00:00.000Z",
+                body: "Ignore the harbor practice.",
+                source_id: "inbound:SM_LATER",
+              },
+            ],
+            later_member_statements: [
+              {
+                evidence_id: "inbound:SM_CORRECT",
+                occurred_at: "2026-06-10T15:00:00.000Z",
+                body: "Dawn practice moved to the porch.",
+              },
+              {
+                evidence_id: "inbound:SM_AFTER",
+                occurred_at: "2026-06-16T15:00:00.000Z",
+                body: "The harbor practice was cancelled.",
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(bounded.removedOutOfBound).toBe(true);
+    const visible = JSON.stringify(bounded.interpreter);
+    expect(visible).toContain("The harbor practice stayed at dawn.");
+    expect(visible).toContain("Dawn practice moved to the porch.");
+    expect(visible).not.toContain("Ignore the harbor practice.");
+    expect(visible).not.toContain("The harbor practice was cancelled.");
+    const delivery = writerLifetimeDelivery({
+      requestedIds: ["inbound:SM_EARLY"],
+      interpreter: bounded.interpreter,
+    });
+    const writerJson = JSON.stringify(delivery);
+    expect(writerJson).toContain("The harbor practice stayed at dawn.");
+    expect(writerJson).toContain("Dawn practice moved to the porch.");
+    expect(writerJson).not.toContain("cancelled");
+    expect(writerJson).not.toContain("Ignore the harbor");
+    const futureOnly = boundLifetimeInterpreter({
+      cutoffIso: "2026-06-15T15:00:00.000Z",
+      interpreter: {
+        episodes: [
+          {
+            evidence_id: "inbound:SM_FUTURE",
+            occurred_at: "2026-06-20T15:00:00.000Z",
+            recently_discussed: false,
+            future_context_id: null,
+            future_context_version: null,
+            omitted_earlier_count: 0,
+            omitted_later_count: 0,
+            turns: [
+              {
+                speaker: "member",
+                occurred_at: "2026-06-20T15:00:00.000Z",
+                body: "A future-only anchor.",
+                source_id: "inbound:SM_FUTURE",
+              },
+            ],
+            later_member_statements: [],
+          },
+        ],
+      },
+    });
+    expect(futureOnly.interpreter).toBeNull();
+    expect(futureOnly.removedOutOfBound).toBe(true);
+  });
+
+  it("uses generation time when the intended delivery instant is still ahead", () => {
+    const now = new Date("2026-06-15T02:00:00.000Z");
+    expect(
+      proactiveMemoryCutoffIso({
+        generationNow: now,
+        intendedUtcInstant: "2026-06-15T12:00:00.000Z",
+      })
+    ).toBe("2026-06-15T02:00:00.000Z");
+    expect(
+      proactiveMemoryCutoffIso({
+        generationNow: now,
+        intendedUtcInstant: "2026-06-14T12:00:00.000Z",
+      })
+    ).toBe("2026-06-14T12:00:00.000Z");
+    expect(proactiveMemoryCutoffIso({ generationNow: now, intendedUtcInstant: null })).toBe(
+      "2026-06-15T02:00:00.000Z"
+    );
+  });
+
+  it("uses the latest canonical receipt in a combined burst and withholds memory when one receipt is missing", async () => {
+    from.mockImplementation((table: string) => {
+      if (table !== "sms_inbound_messages") return chain({ data: null, error: null });
+      const api = {
+        select: () => api,
+        eq: (column: string, value: string) => {
+          if (column !== "message_sid") return api;
+          return {
+            maybeSingle: async () => ({
+              data:
+                value === "SM_A"
+                  ? { received_at: "2026-06-15T14:00:00.000Z" }
+                  : value === "SM_B"
+                    ? { received_at: "2026-06-15T14:04:00.000Z" }
+                    : null,
+              error: null,
+            }),
+          };
+        },
+      };
+      return api;
+    });
+    await expect(
+      authoritativeOwnedTurnReceiptIso({
+        clerkUserId: "user_1",
+        messageSids: ["SM_A", "SM_B"],
+      })
+    ).resolves.toBe("2026-06-15T14:04:00.000Z");
+    await expect(
+      authoritativeOwnedTurnReceiptIso({
+        clerkUserId: "user_1",
+        messageSids: ["SM_A", "SM_MISSING"],
+      })
+    ).resolves.toBeNull();
   });
 
   function episode(id: string, body: string): LifetimeMemoryEpisode {

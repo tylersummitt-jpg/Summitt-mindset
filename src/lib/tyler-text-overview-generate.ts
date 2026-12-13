@@ -21,6 +21,7 @@ import {
   type MorningCoachingBriefV1,
 } from "@/lib/morning-tto-coaching-brief-v1";
 import {
+  proactiveMemoryCutoffIso,
   readMemoryBoundaryEpoch,
   retrieveLifetimeMemory,
   writerLifetimeDelivery,
@@ -2257,7 +2258,10 @@ export async function runObservationalMorningBriefInterpreter(args: {
       queryText,
       excludeEvidenceIds,
       threadBodies: args.packet.exact_thread.messages.map((message) => message.body),
-      beforeIso: args.packet.message_for.utc_instant ?? null,
+      beforeIso: proactiveMemoryCutoffIso({
+        generationNow: new Date(),
+        intendedUtcInstant: args.packet.message_for.utc_instant,
+      }),
       localDate: args.packet.message_for.local_date,
     });
     const input = lifetime.interpreter && lifetime.interpreter.episodes.length > 0

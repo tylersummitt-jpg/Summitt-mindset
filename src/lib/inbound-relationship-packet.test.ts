@@ -1,7 +1,13 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import type { ActiveV2CommitmentRow } from "@/lib/v2-commitment";
 import type { RecentExactThread72hMessage } from "@/lib/sms-recent-exact-thread-72h";
-import { exactThreadExcludingCurrentTurnSids } from "@/lib/inbound-relationship-packet";
+import { exactThreadExcludingCurrentTurnSids, loadInboundRelationshipPacket } from "@/lib/inbound-relationship-packet";
+import { buildInboundSolInterpreterMessages } from "@/lib/inbound-sol-brief-interpreter";
+import { toWriterFacingInboundRelationshipPacket } from "@/lib/inbound-sol-writer";
+import {
+  coachingIndependentAccomplishmentOrFilter,
+  isAutomaticOnboardingAccomplishmentKey,
+} from "@/lib/morning-tto-relationship-packet";
 
 vi.mock("server-only", () => ({}));
 
@@ -57,9 +63,6 @@ vi.mock("@/lib/victory-media/inbound-mms-d2c-pending-context", async (importOrig
   };
 });
 
-import { loadInboundRelationshipPacket } from "@/lib/inbound-relationship-packet";
-import { buildInboundSolInterpreterMessages } from "@/lib/inbound-sol-brief-interpreter";
-
 const commitment = {
   id: "c1",
   behavior_statement: "Lift 30 minutes",
@@ -85,7 +88,15 @@ function filteredRows(rows: Array<Record<string, unknown>>) {
       filters.push((row) => values.includes(row[column]));
       return api;
     },
-    or() {
+    or(expression: string) {
+      if (expression === coachingIndependentAccomplishmentOrFilter()) {
+        filters.push(
+          (row) =>
+            !isAutomaticOnboardingAccomplishmentKey(
+              typeof row.idempotency_key === "string" ? row.idempotency_key : null
+            )
+        );
+      }
       return api;
     },
     gte() {
@@ -1767,6 +1778,13 @@ describe("inbound relationship packet", () => {
     expect(loaded.ok).toBe(true);
     if (!loaded.ok) return;
     expect(loaded.packet.current_goal.text).toBe("Walk twenty minutes");
+    expect(loaded.packet.coached_goals[0]?.started_at).toBe("2026-12-01T00:00:00.000Z");
+    expect(String(buildInboundSolInterpreterMessages(loaded.packet)[1]?.content)).toContain(
+      '"started_at":"2026-12-01T00:00:00.000Z"'
+    );
+    expect(JSON.stringify(toWriterFacingInboundRelationshipPacket(loaded.packet))).toContain(
+      '"started_at":"2026-12-01T00:00:00.000Z"'
+    );
     expect(loaded.packet.coached_goals[0]?.recent_wins).toHaveLength(4);
     expect(loaded.packet.coached_goals[0]?.recent_outcomes?.map((outcome) => outcome.event_type)).toEqual([
       "user_yes",
@@ -1833,6 +1851,57 @@ describe("inbound relationship packet", () => {
     );
     const ids = loaded.packet.recent_accomplishments.map((win) => win.win_id);
     expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it("drops automatic onboarding milestones before the independent accomplishment limit", async () => {
+    const only = commitmentRow("goal-only", "Walk twenty minutes", "2026-12-01T00:00:00.000Z");
+    const milestones = Array.from({ length: 12 }, (_, index) => ({
+      ...winRow(
+        `onboard-${index + 1}`,
+        null,
+        `Onboarding ${index + 1}`,
+        `2026-12-06T${String(index).padStart(2, "0")}:30:00.000Z`
+      ),
+      source_type: "system_event",
+      idempotency_key: `win_v1:onboarding:user_1:step_${index + 1}`,
+    }));
+    const genuine = [
+      {
+        ...winRow("sister", null, "Helped my sister move", "2026-11-01T15:00:00.000Z"),
+        idempotency_key: null,
+        source_type: "manual",
+      },
+      {
+        ...winRow("coach-note", null, "A non-onboarding system moment", "2026-11-02T15:00:00.000Z"),
+        idempotency_key: "win_v1:coach_note:user_1:1",
+        source_type: "system_event",
+      },
+      {
+        ...winRow("wild", null, "A wildcard neighbor stayed", "2026-11-03T15:00:00.000Z"),
+        idempotency_key: "winXv1:onboarding:user_1:joined",
+        source_type: "system_event",
+      },
+    ];
+    const original = supabaseFrom.getMockImplementation();
+    supabaseFrom.mockImplementation((table: string) => {
+      if (table === "v2_commitment") return filteredRows([only]);
+      if (table === "v2_win") return filteredRows([...milestones, ...genuine]);
+      if (table === "v2_commitment_event") return filteredRows([]);
+      return original?.(table);
+    });
+    const loaded = await loadInboundRelationshipPacket({
+      clerkUserId: "user_1",
+      timezone: "America/Chicago",
+      commitment: only,
+      latestInboundText: "Checking in.",
+      latestInboundMessageSid: "SMfilter",
+      receivedAt: new Date("2026-12-07T16:00:00.000Z"),
+    });
+    expect(loaded.ok).toBe(true);
+    if (!loaded.ok) return;
+    const independent = loaded.packet.recent_accomplishments.filter((win) => win.goal_id == null);
+    expect(independent.map((win) => win.win_id)).toEqual(["sister", "coach-note", "wild"]);
+    expect(independent.some((win) => win.grounded.startsWith("Onboarding"))).toBe(false);
   });
 });
 

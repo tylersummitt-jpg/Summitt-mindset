@@ -109,6 +109,7 @@ function goalFacts(id: string, statement: string, effective: string): ProactiveC
     outstanding_question: null,
     recent_accomplishments: [],
     recent_outcomes: [],
+    started_at: null,
   };
 }
 

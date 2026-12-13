@@ -29,6 +29,8 @@ import { readLifetimeSourceExclusions, withoutNamedExactSources } from "@/lib/li
 import {
   allowedLifetimeEvidenceIds,
   boundaryForgetsNewCapture,
+  authoritativeOwnedTurnReceiptIso,
+  boundLifetimeInterpreter,
   persistMemoryBoundary,
   readMemoryBoundaryEpoch,
   retrieveLifetimeMemory,
@@ -986,6 +988,18 @@ export async function runInboundSolRelationshipTurn(args: {
     decision = await commitDecision(decision);
   }
   let brief = decision.brief;
+  let lifetimeSnapshotOutOfBound = false;
+  const ownedTurnSids = [
+    ...new Set(
+      [args.messageSid, ...(args.currentTurnMessageSids ?? [])]
+        .map((sid) => sid.trim())
+        .filter(Boolean)
+    ),
+  ];
+  const causalCutoff = await authoritativeOwnedTurnReceiptIso({
+    clerkUserId: args.clerkUserId,
+    messageSids: ownedTurnSids,
+  });
   if (brief && decision.lifetime_evidence_snapshot && !packet.lifetime_memory) {
     const boundaryNow = await readMemoryBoundaryEpoch(args.clerkUserId);
     const blocked = await supabaseServer.rpc("sms_account_deletion_member_blocked", {
@@ -999,21 +1013,49 @@ export async function runInboundSolRelationshipTurn(args: {
         lifetime_boundary: { persistence: boundaryNow.withhold ? "applied" : "failed" },
       };
     } else if (!deletionBlocked && boundaryNow.ok && !boundaryNow.withhold) {
-      packet = { ...packet, lifetime_memory: decision.lifetime_evidence_snapshot };
+      const bounded = boundLifetimeInterpreter({
+        interpreter: decision.lifetime_evidence_snapshot,
+        cutoffIso: causalCutoff,
+      });
+      if (causalCutoff && bounded.removedOutOfBound) {
+        lifetimeSnapshotOutOfBound = true;
+        packet = { ...packet, lifetime_memory: null };
+      } else {
+        packet = { ...packet, lifetime_memory: causalCutoff ? bounded.interpreter : null };
+      }
     }
   }
-  if (!brief) {
-    const excludeEvidenceIds = packet.exact_thread.messages.flatMap((message) => {
-      const id = typeof message.source_id === "string" ? message.source_id.trim() : "";
-      if (!id) return [];
-      return id.includes(":") ? [id] : [`inbound:${id}`, `outbound:${id}`];
+  if (lifetimeSnapshotOutOfBound && args.exclusiveLaneOwnsTurn !== true) {
+    return noSend("lifetime_snapshot_out_of_bound", {
+      packet,
+      brief,
+      forensics: { lifetime_snapshot_out_of_bound: true },
     });
+  }
+  if (
+    brief &&
+    (decision.lifetime_evidence_snapshot?.episodes?.length ?? 0) > 0 &&
+    !causalCutoff &&
+    args.exclusiveLaneOwnsTurn !== true
+  ) {
+    throw new Error("stored_snapshot_receipt_unreadable");
+  }
+  if (!brief) {
+    const excludeEvidenceIds = [
+      ...packet.exact_thread.messages.flatMap((message) => {
+        const id = typeof message.source_id === "string" ? message.source_id.trim() : "";
+        if (!id) return [];
+        return id.includes(":") ? [id] : [`inbound:${id}`, `outbound:${id}`];
+      }),
+      ...ownedTurnSids.flatMap((sid) => [`inbound:${sid}`, `outbound:${sid}`]),
+    ];
     const lifetime = await retrieveLifetimeMemory({
       clerkUserId: args.clerkUserId,
       mode: "reactive",
       queryText: args.latestInboundText.trim().slice(0, 1500),
       excludeEvidenceIds,
       threadBodies: packet.exact_thread.messages.map((message) => message.body),
+      beforeIso: causalCutoff,
       localDate: packet.message_for.local_date,
     });
     baseForensics.lifetime_memory_retrieval = lifetime.diagnostics;
@@ -1624,7 +1666,7 @@ export async function runInboundSolRelationshipTurn(args: {
   }
 
   const storedReply = decision.outbound_reply;
-  if (storedReply?.body.trim()) {
+  if (storedReply?.body.trim() && !lifetimeSnapshotOutOfBound) {
     const replayIds = storedReply.lifetime_evidence_ids ?? [];
     const replayEvidence = selectLifetimeMemoryForWriter({
       interpreter: decision.lifetime_evidence_snapshot ?? packet.lifetime_memory ?? null,
@@ -1860,7 +1902,7 @@ export async function runInboundSolRelationshipTurn(args: {
     packet.lifetime_boundary != null ||
     (requestedLifetimeIds.length > 0 && retainedIds.length === 0);
   const groundedBrief =
-    noneOfRequestedLifetime || omittedLifetimeIds.length > 0
+    noneOfRequestedLifetime || omittedLifetimeIds.length > 0 || lifetimeSnapshotOutOfBound
       ? withholdCoachingMoveWithoutLifetimeEvidence(brief)
       : brief;
   const writerBrief = {

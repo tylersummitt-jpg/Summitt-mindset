@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { recordAccomplishments, recordAccomplishmentsDefault } = vi.hoisted(() => {
@@ -229,9 +231,12 @@ import {
   buildInboundSolAccomplishmentInputs,
   classifyPersistedInboundAccomplishments,
   inboundSolFreshWinInsertProof,
+  isLikelyInboundSolMainBeforeHandoff,
   preservePermanentGoalExecution,
   runInboundSolRelationshipTurn,
 } from "@/lib/inbound-sol-relationship-turn";
+import { isV2SmsConversationBrainControlEnabled } from "@/lib/v2-sms-conversation-brain";
+import { shouldUseSmsConversationBrainControl } from "@/lib/v2-sms-conversation-brain-eligibility";
 
 const commitment = {
   id: "c1",
@@ -615,6 +620,42 @@ describe("runInboundSolRelationshipTurn", () => {
     });
     expect(setBlockerCapturePending).not.toHaveBeenCalled();
     expect(scheduleC1IfWinsDurable).not.toHaveBeenCalled();
+  });
+
+  it("keeps Sol in authority when the production conversation-brain flag is true", () => {
+    const previous = process.env.V2_SMS_CONVERSATION_BRAIN_CONTROL_ENABLED;
+    process.env.V2_SMS_CONVERSATION_BRAIN_CONTROL_ENABLED = "true";
+    try {
+      expect(isV2SmsConversationBrainControlEnabled()).toBe(true);
+      const handoff = isLikelyInboundSolMainBeforeHandoff({
+        relationshipExitLaneActive: false,
+        identityEditLaneActive: false,
+        commitmentChangeIntentLikely: false,
+        conversationBrainControlTurnActive: false,
+      });
+      expect(handoff).toBe(true);
+      const ordinaryGate = shouldUseSmsConversationBrainControl({
+        controlEnabled: true,
+        allowlisted: true,
+        pendingResolutionActive: false,
+        contractOverlayActive: false,
+        optOutOrComplianceTurn: false,
+        commitmentChangeIntentLikely: false,
+      });
+      expect(ordinaryGate && !handoff).toBe(false);
+      const route = readFileSync(
+        join(process.cwd(), "src/app/api/cron/sms-inbound-coach/route.ts"),
+        "utf8"
+      );
+      const gate = route.indexOf("brainControlGate &&");
+      const call = route.indexOf("conversationBrainControlTurnActive: false", gate);
+      expect(gate).toBeGreaterThan(0);
+      expect(call).toBeGreaterThan(gate);
+      expect(route.slice(gate, call)).toContain("!isLikelyInboundSolMainBeforeHandoff");
+    } finally {
+      if (previous === undefined) delete process.env.V2_SMS_CONVERSATION_BRAIN_CONTROL_ENABLED;
+      else process.env.V2_SMS_CONVERSATION_BRAIN_CONTROL_ENABLED = previous;
+    }
   });
 
   it("removes a newly excluded source from the writer packet after the restriction is saved", async () => {
