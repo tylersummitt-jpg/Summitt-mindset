@@ -377,7 +377,7 @@ export default async function middleware(
       return;
     }
     if (plan.sealSignInReason) sealSignInHandshakeReasonHeader(response.headers, plan.reason);
-    writeHandshakeReasonCookie(response.cookies, plan, process.env.NODE_ENV === "production");
+    writeHandshakeReasonCookie(response.headers, plan, process.env.NODE_ENV === "production");
   });
 }
 

@@ -698,39 +698,50 @@ export function sealSignInHandshakeReasonHeader(
   headers.set(`x-middleware-request-${AUTH_RESTORE_HANDSHAKE_REASON_HEADER}`, reason ?? "");
 }
 
+/**
+ * One Set-Cookie line for the diagnostic cookie only.
+ * Returns null when the value could not be serialized safely.
+ */
+export function diagnosticHandshakeCookieLine(
+  value: string,
+  maxAge: number,
+  secure: boolean,
+  expires?: Date
+): string | null {
+  if (value.includes(";") || value.includes(",") || /[\r\n\0]/.test(value)) return null;
+  if (!Number.isInteger(maxAge) || maxAge < 0) return null;
+  const parts = [
+    `${AUTH_RESTORE_HANDSHAKE_REASON_COOKIE}=${value}`,
+    "Path=/",
+    `Max-Age=${maxAge}`,
+    "HttpOnly",
+    "SameSite=Lax",
+  ];
+  if (expires) parts.push(`Expires=${expires.toUTCString()}`);
+  if (secure) parts.push("Secure");
+  return parts.join("; ");
+}
+
+/**
+ * Appends one diagnostic Set-Cookie line.
+ * Does not call cookies.set. That setter rebuilds every Set-Cookie header from
+ * the snapshot taken when the response was constructed, which drops provider
+ * cookies appended afterward and collapses same-name cookies.
+ */
 export function writeHandshakeReasonCookie(
-  cookies: {
-    set: (
-      name: string,
-      value: string,
-      options: {
-        httpOnly: true;
-        sameSite: "lax";
-        secure: boolean;
-        path: "/";
-        maxAge: number;
-        expires?: Date;
-      }
-    ) => void;
-  },
+  headers: { append(name: string, value: string): void },
   plan: HandshakeReasonPlan,
   secure: boolean
 ): void {
   if (plan.cookie === "leave") return;
-  const base = { httpOnly: true as const, sameSite: "lax" as const, secure, path: "/" as const };
-  if (plan.cookie === "clear") {
-    cookies.set(AUTH_RESTORE_HANDSHAKE_REASON_COOKIE, "", {
-      ...base,
-      maxAge: 0,
-      expires: new Date(0),
-    });
-    return;
-  }
-  if (!plan.cookieValue) return;
-  cookies.set(AUTH_RESTORE_HANDSHAKE_REASON_COOKIE, plan.cookieValue, {
-    ...base,
-    maxAge: AUTH_RESTORE_HANDSHAKE_REASON_MAX_AGE,
-  });
+  const line =
+    plan.cookie === "clear"
+      ? diagnosticHandshakeCookieLine("", 0, secure, new Date(0))
+      : plan.cookieValue
+        ? diagnosticHandshakeCookieLine(plan.cookieValue, AUTH_RESTORE_HANDSHAKE_REASON_MAX_AGE, secure)
+        : null;
+  if (!line) return;
+  headers.append("set-cookie", line);
 }
 
 /** Returns the original response even when the diagnostic cookie cannot be written. */
