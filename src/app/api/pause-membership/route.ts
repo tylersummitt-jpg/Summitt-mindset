@@ -1,11 +1,16 @@
 import { NextResponse } from "next/server";
 import Stripe from "stripe";
 import { auth, currentUser } from "@clerk/nextjs/server";
-import { supabaseServer } from "@/lib/supabase-server";
+import { recordPrivateExitFeedback } from "@/lib/customer-voice/exit-feedback.server";
 import {
   ACCOUNT_DELETION_IN_PROGRESS_BODY,
   assertEntitlementMutationAllowedForAccountDeletion,
 } from "@/lib/account-deletion/deletion-guards";
+import {
+  EXIT_SURVEY_VERSION,
+  emptyExitSurvey,
+  parseExitSurveyBody,
+} from "@/lib/exit-survey";
 import {
   isRetryableMembershipSourceOrClerkFailure,
   isSmsReplicaFailureAfterClerkSuccess,
@@ -63,21 +68,30 @@ export async function POST(req: Request) {
     );
   }
 
-  // ======================================================
-  // ✅ 1. LOG PAUSE SAVE MOMENT (Retention Signal)
-  // ======================================================
-  await supabaseServer.from("feedback_events").insert({
-    clerk_user_id: userId,
-    source: "cancel_flow",
+  let survey = emptyExitSurvey();
+  try {
+    const text = await req.text();
+    if (text.trim()) survey = parseExitSurveyBody(JSON.parse(text));
+  } catch {
+    survey = emptyExitSurvey();
+  }
+
+  const feedback = await recordPrivateExitFeedback({
+    clerkUserId: userId,
     moment: "pause_offer_accepted",
-    type: "churn",
-
-    reason_code: "pause_instead",
-    message: null,
-
-    share_permission: false,
-    metadata: { canonical: true },
+    reasonCode: "pause_instead",
+    message: survey.message,
+    metadata: {
+      canonical: true,
+      survey_version: EXIT_SURVEY_VERSION,
+      exit_reason_code: survey.reasonCode,
+      skipped_reason: survey.skippedReason,
+      skipped_comment: survey.skippedComment,
+    },
   });
+  if (!feedback.saved) {
+    console.error("[pause-membership] feedback was not saved", { outcome: feedback.outcome });
+  }
 
   // ======================================================
   // ✅ 2. PAUSE STRIPE SUBSCRIPTION (No billing)

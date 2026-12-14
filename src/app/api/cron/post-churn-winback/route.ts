@@ -95,17 +95,12 @@ export async function GET(req: Request) {
         continue;
       }
 
-      const { error: insErr } = await supabaseServer.from("feedback_events").insert({
-        clerk_user_id,
-        source: "sms",
-        moment: "post_churn_winback_deprecated",
-        type: "churn",
-        rating: null,
-        sentiment: null,
-        reason_code: "post_churn_winback_deprecated_no_sms",
-        message: DEPRECATED_MESSAGE,
-        share_permission: false,
-        metadata: {
+      const recorded = await supabaseServer.rpc("record_legacy_no_send_marker", {
+        p_clerk_user_id: clerk_user_id,
+        p_moment: "post_churn_winback_deprecated",
+        p_reason_code: "post_churn_winback_deprecated_no_sms",
+        p_message: DEPRECATED_MESSAGE,
+        p_metadata: {
           route_deprecated: true,
           legacy_route: true,
           no_send_tag: "post_churn_winback_deprecated_no_sms",
@@ -121,9 +116,15 @@ export async function GET(req: Request) {
           cancel_event_created_at: row.created_at,
         },
       });
-
-      if (insErr) {
-        errors.push({ clerk_user_id, error: insErr.message });
+      const outcome =
+        recorded.data && typeof recorded.data === "object"
+          ? (recorded.data as { outcome?: string }).outcome
+          : null;
+      if (recorded.error || outcome !== "inserted") {
+        errors.push({
+          clerk_user_id,
+          error: recorded.error ? "marker_write_failed" : outcome || "marker_not_saved",
+        });
         continue;
       }
 

@@ -1280,7 +1280,7 @@ function feedbackLines(feedback: FeedbackCountFacts | null): string[] {
     feedback.note,
     `Day 7 completion rows: ${num(feedback.day7Completion)}. Day 7 promoter-seed rows: ${num(feedback.day7PromoterSeed)}. Day 8 detractor rows: ${num(feedback.day8Detractor)}. Day 14 completion rows: ${num(feedback.day14Completion)}. Day 30 story-permission rows: ${num(feedback.day30StoryPermission)}.`,
     `Ask Pat helpful rows: ${num(feedback.askPatHelpful)}. Ask Pat not-helpful rows: ${num(feedback.askPatUnhelpful)}. Ask Pat missing-answer rows: ${num(feedback.askPatMissing)}. The written follow-up is not copied.`,
-    `Friction-type rows: ${num(feedback.frictionRows)}. Ask Pat and some Day 14 and Day 8 rows are also friction rows. They are not additional people. Weekly Feedback is a view of this table, not a separate survey.`,
+    `Friction-type rows: ${num(feedback.frictionRows)}. Ask Pat and some Day 14 and Day 8 rows are also friction rows. They are not additional people. Customer Voice reads this table. It is not a separate survey.`,
     "Exit-interview counts remain in the cancellation section above this block. This list does not attach a feedback row to a subscription.",
   ];
 }

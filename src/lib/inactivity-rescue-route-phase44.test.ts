@@ -43,9 +43,10 @@ describe("inactivity-rescue — Phase 4.4 deprecated / no-send", () => {
 
   it("does not insert feedback with moment inactivity_rescue_sent", () => {
     const src = fs.readFileSync(ROUTE, "utf8");
-    const insertIdx = src.indexOf(".insert({");
-    expect(insertIdx).toBeGreaterThan(0);
-    expect(src.slice(insertIdx)).not.toContain('moment: "inactivity_rescue_sent"');
+    const write = src.indexOf("record_legacy_no_send_marker");
+    expect(write).toBeGreaterThan(0);
+    expect(src.slice(write)).not.toContain("inactivity_rescue_sent");
+    expect(src).not.toContain(".insert(");
   });
 
   it("dedupes deprecation rows with prior select on moment inactivity_rescue_deprecated", () => {

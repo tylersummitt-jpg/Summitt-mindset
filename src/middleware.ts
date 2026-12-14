@@ -75,6 +75,7 @@ const isPublicRoute = createRouteMatcher([
   "/ask-pat-preview",
   "/film-room-preview",
   "/about",
+  "/stories",
   "/become-proud",
   "/for/(.*)",
   // Cold-email PDF pages. Exact paths only. Download handlers serve the catalog files.

@@ -15,8 +15,13 @@ const insertMock = vi.fn(
     error: null,
   })
 );
+const rpcMock = vi.fn(async () => ({
+  data: { outcome: "inserted", saved: true },
+  error: null,
+}));
 vi.mock("@/lib/supabase-server", () => ({
   supabaseServer: {
+    rpc: (...args: unknown[]) => rpcMock(...args),
     from: (table: string) => {
       if (table === "apple_subscriptions") {
         return {
@@ -67,7 +72,7 @@ vi.mock("stripe", () => {
 });
 
 const APPLE_PRODUCT = "com.summittmindset.ios.membership.monthly";
-const FUTURE = "2026-12-01T00:00:00.000Z";
+const FUTURE = "2027-12-01T00:00:00.000Z";
 
 function activeSub() {
   return {
@@ -115,6 +120,7 @@ describe("cancel / pause membership Phase 3 recompute", () => {
     appleEqMock.mockResolvedValue({ data: [], error: null });
     retrieveMock.mockResolvedValue(activeSub());
     insertMock.mockResolvedValue({ error: null });
+    rpcMock.mockResolvedValue({ data: { outcome: "inserted", saved: true }, error: null });
     updateClerkMock.mockResolvedValue(undefined);
     syncSmsMock.mockResolvedValue(undefined);
   });
@@ -187,7 +193,17 @@ describe("cancel / pause membership Phase 3 recompute", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true });
     expect(cancelMock).not.toHaveBeenCalled();
-    expect(insertMock).not.toHaveBeenCalled();
+    expect(rpcMock).toHaveBeenCalledWith(
+      "record_private_exit_feedback",
+      expect.objectContaining({
+        p_moment: "cancel_feedback_recovered",
+        p_metadata: expect.objectContaining({ confirmed_stripe_cancel: false }),
+      })
+    );
+    expect(rpcMock).not.toHaveBeenCalledWith(
+      "record_private_exit_feedback",
+      expect.objectContaining({ p_moment: "cancel_attempt" })
+    );
     expect(updateClerkMock).toHaveBeenCalledWith("user_1", {
       summittSubscribed: false,
       summittPlan: null,
@@ -212,7 +228,7 @@ describe("cancel / pause membership Phase 3 recompute", () => {
     );
     expect(res.status).toBe(200);
     expect(cancelMock).not.toHaveBeenCalled();
-    expect(insertMock).not.toHaveBeenCalled();
+    expect(rpcMock).not.toHaveBeenCalled();
     expect(updateClerkMock).toHaveBeenCalledWith("user_1", {
       summittSubscribed: true,
       summittPlan: "monthly",
@@ -229,7 +245,7 @@ describe("cancel / pause membership Phase 3 recompute", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true });
     expect(cancelMock).not.toHaveBeenCalled();
-    expect(insertMock).not.toHaveBeenCalled();
+    expect(rpcMock).not.toHaveBeenCalled();
   });
 
   it("does not clear access when Apple cannot be read for an already-canceled subscription", async () => {
@@ -242,7 +258,7 @@ describe("cancel / pause membership Phase 3 recompute", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true });
     expect(cancelMock).not.toHaveBeenCalled();
-    expect(insertMock).not.toHaveBeenCalled();
+    expect(rpcMock).not.toHaveBeenCalled();
     expect(updateClerkMock).not.toHaveBeenCalled();
   });
 
@@ -254,7 +270,7 @@ describe("cancel / pause membership Phase 3 recompute", () => {
       new Request("http://localhost/api/cancel-membership", { method: "POST" })
     );
     expect(res.status).toBe(500);
-    expect(insertMock).not.toHaveBeenCalled();
+    expect(rpcMock).not.toHaveBeenCalled();
   });
 
   it("returns success without a second feedback row when cancel throws but Stripe is already canceled", async () => {
@@ -268,7 +284,7 @@ describe("cancel / pause membership Phase 3 recompute", () => {
     );
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true });
-    expect(insertMock).not.toHaveBeenCalled();
+    expect(rpcMock).not.toHaveBeenCalled();
     expect(updateClerkMock).toHaveBeenCalledWith("user_1", {
       summittSubscribed: false,
       summittPlan: null,
@@ -292,12 +308,13 @@ describe("cancel / pause membership Phase 3 recompute", () => {
     );
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true });
-    expect(insertMock).toHaveBeenCalledWith(
+    expect(rpcMock).toHaveBeenCalledWith(
+      "record_private_exit_feedback",
       expect.objectContaining({
-        reason_code: "too_expensive",
-        message: "price",
-        moment: "cancel_attempt",
-        metadata: expect.objectContaining({
+        p_reason_code: "too_expensive",
+        p_message: "price",
+        p_moment: "cancel_attempt",
+        p_metadata: expect.objectContaining({
           survey_version: 2,
           confirmed_stripe_cancel: true,
           skipped_reason: false,
@@ -306,9 +323,41 @@ describe("cancel / pause membership Phase 3 recompute", () => {
     );
   });
 
+  it("stores a recovered answer without a second confirmed cancellation when Stripe is already canceled", async () => {
+    retrieveMock.mockResolvedValue(canceledSub());
+    const { POST } = await import("./route");
+    const res = await POST(
+      new Request("http://localhost/api/cancel-membership", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          reasonCode: "too_expensive",
+          message: "The price",
+          skippedReason: false,
+          skippedComment: false,
+        }),
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(cancelMock).not.toHaveBeenCalled();
+    expect(rpcMock).toHaveBeenCalledWith(
+      "record_private_exit_feedback",
+      expect.objectContaining({
+        p_moment: "cancel_feedback_recovered",
+        p_reason_code: "too_expensive",
+        p_message: "The price",
+        p_metadata: expect.objectContaining({
+          confirmed_stripe_cancel: false,
+          recovered_after_cancel: true,
+          subscription_id: "sub_1",
+        }),
+      })
+    );
+  });
+
   it("returns success when feedback insert fails", async () => {
     cancelMock.mockResolvedValue(canceledSub());
-    insertMock.mockResolvedValue({ error: { code: "42501" } });
+    rpcMock.mockResolvedValue({ data: null, error: { message: "db_down" } });
     const { POST } = await import("./route");
     const res = await POST(
       new Request("http://localhost/api/cancel-membership", { method: "POST" })
@@ -329,6 +378,8 @@ describe("pause-membership Phase 3 recompute", () => {
       publicMetadata: { stripeSubscriptionId: "sub_1" },
     });
     appleEqMock.mockResolvedValue({ data: [], error: null });
+    insertMock.mockResolvedValue({ error: null });
+    rpcMock.mockResolvedValue({ data: { outcome: "inserted", saved: true }, error: null });
     updateClerkMock.mockResolvedValue(undefined);
     syncSmsMock.mockResolvedValue(undefined);
   });
@@ -347,6 +398,37 @@ describe("pause-membership Phase 3 recompute", () => {
     expect(updateClerkMock).toHaveBeenCalledWith("user_1", {
       summittSubscribed: false,
       summittPlan: "paused",
+    });
+    expect(rpcMock).toHaveBeenCalledWith(
+      "record_private_exit_feedback",
+      expect.objectContaining({
+        p_moment: "pause_offer_accepted",
+        p_reason_code: "pause_instead",
+        p_metadata: expect.objectContaining({
+          canonical: true,
+          survey_version: 2,
+        }),
+      })
+    );
+    const pauseArgs = rpcMock.mock.calls.find((call) => call[0] === "record_private_exit_feedback");
+    expect(pauseArgs?.[1]).toEqual(
+      expect.objectContaining({
+        p_metadata: expect.not.objectContaining({ confirmed_stripe_cancel: true }),
+      })
+    );
+  });
+
+  it("still pauses when exit feedback cannot be saved", async () => {
+    rpcMock.mockResolvedValue({ data: { outcome: "account_deletion", saved: false }, error: null });
+    updateSubMock.mockResolvedValue(pausedSub());
+    const { POST } = await import("../pause-membership/route");
+    const res = await POST(
+      new Request("http://localhost/api/pause-membership", { method: "POST" })
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+    expect(updateSubMock).toHaveBeenCalledWith("sub_1", {
+      pause_collection: { behavior: "mark_uncollectible" },
     });
   });
 

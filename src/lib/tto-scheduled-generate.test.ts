@@ -5056,7 +5056,7 @@ describe("stage 8 sunday coaching", () => {
       "utf8"
     );
     const feedback = readFileSync(
-      join(process.cwd(), "src/app/admin/feedback/weekly-feedback-dashboard.tsx"),
+      join(process.cwd(), "src/app/api/admin/weekly-feedback-digest/route.ts"),
       "utf8"
     );
     const interpreter = readFileSync(join(process.cwd(), "src/lib/morning-tto-brief-interpreter-v1.ts"), "utf8");
@@ -5072,7 +5072,7 @@ describe("stage 8 sunday coaching", () => {
     expect(thread).toContain("sms_weekly_send_events");
     expect(migration).toContain("sms_weekly_send_events");
     expect(migration).toContain("'weekly'");
-    expect(feedback).toContain("/api/admin/weekly-feedback-digest");
+    expect(feedback).toContain("retired");
     expect(feedback).not.toContain("weekly-generate");
     expect(interpreter).toContain("A recent member message, an unresolved need, or an urgent circumstance may take precedence.");
     expect(interpreter).toContain("Sunday is not by itself a reason to send.");

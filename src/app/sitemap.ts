@@ -8,6 +8,7 @@ export default async function sitemap() {
     "/daily-practice",
     "/ask-pat-preview",
     "/about",
+    "/stories",
     "/become-proud",
     "/subscribe",
     "/coach-leadership-kit",

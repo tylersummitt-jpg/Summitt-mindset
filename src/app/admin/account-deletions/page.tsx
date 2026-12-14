@@ -4,6 +4,7 @@ import {
   parseAccountDeletionAdminStatusFilter,
 } from "@/lib/account-deletion/admin-observability";
 import { listAccountDeletionRequestsForAdmin } from "@/lib/account-deletion/list-account-deletion-admin";
+import { loadAccountDeletionReasonReport } from "@/lib/account-deletion/account-deletion-reason-report.server";
 
 import AccountDeletionsDashboard from "./account-deletions-dashboard";
 
@@ -40,6 +41,7 @@ export default async function AdminAccountDeletionsPage({
     status,
     limit,
   });
+  const reasons = await loadAccountDeletionReasonReport();
 
   if (!result.ok) {
     throw Object.assign(new Error("ACCOUNT_DELETION_ADMIN_LIST_FAILED"), {
@@ -58,6 +60,38 @@ export default async function AdminAccountDeletionsPage({
           process automatically.
         </p>
       </div>
+
+      <section className="space-y-2 text-sm text-gray-800">
+        <h2 className="text-lg font-semibold text-gray-900">Deletion reasons</h2>
+        <p>
+          Anonymous completed-deletion counts from the existing reason report. This is not a second ledger.
+        </p>
+        {reasons.status === "unavailable" ? (
+          <p>Deletion reason counts could not be read. That is not zero.</p>
+        ) : (
+          <>
+            <p>
+              Completed deletions: {reasons.completedTotal == null ? "Unavailable" : reasons.completedTotal}.
+            </p>
+            {reasons.withheld ? (
+              <p>The reason breakdown is withheld because a small count could identify someone.</p>
+            ) : (
+              <ul className="list-disc pl-5">
+                {reasons.rows.map((row) => (
+                  <li key={row.code}>
+                    {row.label}: {row.count == null ? "Withheld" : row.count}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </>
+        )}
+        <p>
+          <a href="/admin/feedback" className="underline">
+            Customer Voice
+          </a>
+        </p>
+      </section>
 
       <AccountDeletionsDashboard
         rows={result.value.rows}

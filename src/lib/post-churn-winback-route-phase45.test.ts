@@ -41,9 +41,10 @@ describe("post-churn-winback — Phase 4.5 deprecated / no-send", () => {
 
   it("does not insert post_churn_winback_sent moment", () => {
     const src = fs.readFileSync(ROUTE, "utf8");
-    const insertIdx = src.indexOf(".insert({");
-    expect(insertIdx).toBeGreaterThan(0);
-    expect(src.slice(insertIdx)).not.toContain('moment: "post_churn_winback_sent"');
+    const write = src.indexOf("record_legacy_no_send_marker");
+    expect(write).toBeGreaterThan(0);
+    expect(src.slice(write)).not.toContain("post_churn_winback_sent");
+    expect(src).not.toContain(".insert(");
   });
 
   it("dedupes deprecation with select on post_churn_winback_deprecated", () => {

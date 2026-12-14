@@ -553,7 +553,7 @@ function buildLimitations(args: {
     "Technical creation failures never became a session, so they are not inside the session total.",
     "Visitors, Start Free Trial clicks, Checkout Sessions, trial starts, and paying members are different counts. A Checkout Session is not a trial. A Clerk account is not a trial.",
     "A Stripe customer id is not proof that someone paid or started a trial.",
-    "Cancellation reasons written by members are not on this page. Weekly Feedback has their words. Observed cancellations are counts, not reasons.",
+    "Cancellation reasons written by members are not on this page. Customer Voice has their words. Observed cancellations are counts, not reasons.",
     "Historical Stripe webhook completion is unverified. Older event rows are kept so they are not processed again. A row from before the completion marker is not proof the event finished successfully.",
     "Apple revenue is not included. Stripe revenue is the existing Stripe total and is gross of refunds.",
     notes.appleCancelRequestedNote,

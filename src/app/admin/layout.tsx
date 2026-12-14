@@ -40,7 +40,7 @@ export default async function AdminLayout({
               Subscribed customers
             </Link>
             <Link href="/admin/feedback" className="text-gray-700 underline hover:text-gray-900">
-              Weekly feedback
+              Customer Voice
             </Link>
             <Link
               href="/admin/manual-pat-answers"

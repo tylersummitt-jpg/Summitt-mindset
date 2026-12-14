@@ -10,6 +10,7 @@ import {
 import Link from "next/link";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
+import { AccountCustomerVoice } from "@/components/customer-voice/account-customer-voice";
 import DailyTextsSection from "@/components/daily-texts-section";
 import ManageMembershipButton from "@/components/manage-membership-button";
 import ResumeMembershipButton from "@/components/resume-membership-button";
@@ -19,6 +20,7 @@ import {
   VrIconInfo,
   VrIconProof,
   VrIconStar,
+  VrIconTrophy,
 } from "@/components/VictoryRoomIcons";
 import { vrAccentLink, vrBody } from "@/components/victory-room-visual";
 import { SUBSCRIBE_AGAIN_HREF } from "@/lib/subscribe-again-eligibility";
@@ -269,6 +271,14 @@ function AccountTopCard({
                 <TextInstruction sentence="Text START to resume text messages." word="START" />
                 <TextInstruction sentence="Text HELP for info." word="HELP" />
               </div>
+            </AccountCard>
+
+            <AccountCard
+              title="Help us improve"
+              description="Feedback, your story, and what we can share."
+              icon={<VrIconTrophy className="h-6 w-6" />}
+            >
+              <AccountCustomerVoice />
             </AccountCard>
 
             <AccountCard

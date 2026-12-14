@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
 import Stripe from "stripe";
 import { auth, currentUser } from "@clerk/nextjs/server";
-import { supabaseServer } from "@/lib/supabase-server";
 import {
   ACCOUNT_DELETION_IN_PROGRESS_BODY,
   assertEntitlementMutationAllowedForAccountDeletion,
@@ -11,6 +10,7 @@ import {
   parseExitSurveyBody,
   type ParsedExitSurvey,
 } from "@/lib/exit-survey";
+import { recordPrivateExitFeedback } from "@/lib/customer-voice/exit-feedback.server";
 import {
   isRetryableMembershipSourceOrClerkFailure,
   isSmsReplicaFailureAfterClerkSuccess,
@@ -52,6 +52,34 @@ async function projectMembershipAfterCanceledSubscription(
   } catch (err) {
     console.error("[cancel-membership] membership sync threw after canceled subscription", {
       message: err instanceof Error ? err.name : "sync_threw",
+    });
+  }
+}
+
+async function recordRecoveredCancelFeedback(
+  userId: string,
+  subscriptionId: string,
+  survey: ParsedExitSurvey
+): Promise<void> {
+  if (survey.skippedReason && survey.skippedComment) return;
+  const result = await recordPrivateExitFeedback({
+    clerkUserId: userId,
+    moment: "cancel_feedback_recovered",
+    reasonCode: survey.reasonCode,
+    message: survey.message,
+    metadata: {
+      canonical: true,
+      survey_version: EXIT_SURVEY_VERSION,
+      confirmed_stripe_cancel: false,
+      recovered_after_cancel: true,
+      subscription_id: subscriptionId,
+      skipped_reason: survey.skippedReason,
+      skipped_comment: survey.skippedComment,
+    },
+  });
+  if (!result.saved && result.outcome !== "already_recorded") {
+    console.error("[cancel-membership] recovered feedback was not saved", {
+      outcome: result.outcome,
     });
   }
 }
@@ -128,6 +156,7 @@ export async function POST(req: Request) {
 
   if (current.status === "canceled") {
     await projectMembershipAfterCanceledSubscription(userId, current);
+    await recordRecoveredCancelFeedback(userId, subscriptionId, survey);
     return NextResponse.json({ ok: true });
   }
 
@@ -142,6 +171,7 @@ export async function POST(req: Request) {
       const after = await stripe.subscriptions.retrieve(subscriptionId);
       if (after.status === "canceled") {
         await projectMembershipAfterCanceledSubscription(userId, after);
+        await recordRecoveredCancelFeedback(userId, subscriptionId, survey);
         return NextResponse.json({ ok: true });
       }
     } catch (retrieveErr) {
@@ -165,33 +195,23 @@ export async function POST(req: Request) {
 
   await projectMembershipAfterCanceledSubscription(userId, canceledSubscription);
 
-  try {
-    const { error } = await supabaseServer.from("feedback_events").insert({
-      clerk_user_id: userId,
-      source: "cancel_flow",
-      moment: "cancel_attempt",
-      type: "churn",
-      rating: null,
-      sentiment: null,
-      reason_code: survey.reasonCode,
-      message: survey.message,
-      share_permission: false,
-      metadata: {
-        canonical: true,
-        survey_version: EXIT_SURVEY_VERSION,
-        confirmed_stripe_cancel: true,
-        skipped_reason: survey.skippedReason,
-        skipped_comment: survey.skippedComment,
-      },
-    });
-    if (error) {
-      console.error("[cancel-membership] feedback insert failed", {
-        code: error.code,
-      });
-    }
-  } catch (err) {
-    console.error("[cancel-membership] feedback insert threw", {
-      message: err instanceof Error ? err.name : "insert_threw",
+  const feedback = await recordPrivateExitFeedback({
+    clerkUserId: userId,
+    moment: "cancel_attempt",
+    reasonCode: survey.reasonCode,
+    message: survey.message,
+    metadata: {
+      canonical: true,
+      survey_version: EXIT_SURVEY_VERSION,
+      confirmed_stripe_cancel: true,
+      subscription_id: subscriptionId,
+      skipped_reason: survey.skippedReason,
+      skipped_comment: survey.skippedComment,
+    },
+  });
+  if (!feedback.saved) {
+    console.error("[cancel-membership] confirmed feedback was not saved", {
+      outcome: feedback.outcome,
     });
   }
 

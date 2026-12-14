@@ -48,7 +48,16 @@ export default function CancelFlowClient({ mode }: { mode: CancelFlowMode }) {
     setSavingPause(true);
     setError(null);
     try {
-      const res = await fetch("/api/pause-membership", { method: "POST" });
+      const res = await fetch("/api/pause-membership", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          reasonCode: skippedReason ? null : reasonCode,
+          message: skippedComment ? null : blankToNull(comment),
+          skippedReason,
+          skippedComment: skippedComment || blankToNull(comment) == null,
+        }),
+      });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(
@@ -171,12 +180,28 @@ export default function CancelFlowClient({ mode }: { mode: CancelFlowMode }) {
                 {loading ? "Cancelling…" : "Cancel Membership"}
               </button>
             ) : (
-              <a
-                href={APPLE_SUBSCRIPTION_MANAGEMENT_URL}
+              <button
+                type="button"
                 className="inline-flex w-full sm:w-auto justify-center rounded-md bg-black text-white px-5 py-3 text-sm font-semibold"
+                onClick={() => {
+                  const body = JSON.stringify({
+                    reasonCode: skippedReason ? null : reasonCode,
+                    message: skippedComment ? null : blankToNull(comment),
+                    skippedReason,
+                    skippedComment: skippedComment || blankToNull(comment) == null,
+                  });
+                  void fetch("/api/exit-feedback/apple", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    credentials: "same-origin",
+                    keepalive: true,
+                    body,
+                  }).catch(() => undefined);
+                  window.location.assign(APPLE_SUBSCRIPTION_MANAGEMENT_URL);
+                }}
               >
                 Manage Subscription in Apple
-              </a>
+              </button>
             )}
           </div>
         </div>

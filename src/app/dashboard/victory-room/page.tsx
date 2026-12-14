@@ -5,6 +5,7 @@ import { UsableScreenMarker } from "@/components/mobile-measurement-client";
 import { VictoryCalendarSection } from "@/components/VictoryCalendarSection";
 import { VictoryRecentProofSection } from "@/components/VictoryRecentProofSection";
 import { VictoryRoomInfoButton, VICTORY_ROOM_INFO_SLOT_ID } from "@/components/VictoryRoomInfoButton";
+import { CustomerVoiceInvitation } from "@/components/customer-voice/customer-voice-invitation";
 import { VictoryRoomTopCard } from "@/components/VictoryRoomTopCard";
 import {
   vrAccentLink,
@@ -186,6 +187,8 @@ export default async function VictoryRoomPage({ searchParams }: PageProps) {
           <div id={VICTORY_ROOM_INFO_SLOT_ID} />
           <p className="mt-2 text-base text-stone-400">{memberLocalDateLabel(timeZone)}</p>
         </header>
+
+        <CustomerVoiceInvitation />
 
         <VictoryRoomTopCard
           profile={view.profile}

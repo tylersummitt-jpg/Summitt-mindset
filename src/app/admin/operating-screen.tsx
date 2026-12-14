@@ -124,7 +124,7 @@ export function OperatingScreen({
           Customers
         </Link>
         <Link href="/admin/feedback" className="text-gray-800 underline">
-          Weekly Feedback
+          Customer Voice
         </Link>
         <Link href="/admin/tyler-text-overview" className="text-gray-800 underline">
           Tyler Text Overview
@@ -1782,7 +1782,7 @@ function RetentionBody({
             </p>
             <p>
               <Link href="/admin/feedback" className="text-gray-800 underline">
-                Weekly Feedback
+                Customer Voice
               </Link>
             </p>
             <DerivedFactsDetails facts={intel.derivedFacts} sectionId="cancellation" />

@@ -51,34 +51,30 @@ export async function POST(req: Request) {
     );
   }
 
-  const display_name = normalizeText(body.displayName);
-
-  // Tags: allow empty
-  const tags = normalizeTags(body.tags);
-
-  // Quote: optional edit, but always safe-trim to 400 chars
-  const quote = normalizeText(body.quote);
-
-  const update: Record<string, any> = {
-    display_name,
-    tags,
-  };
-
-  // Only update quote if provided (prevents accidental wipe)
-  if (quote !== null) {
-    update.quote = quote.slice(0, 400);
+  if ("quote" in body || "displayName" in body || "anonymousAttribution" in body) {
+    return NextResponse.json(
+      { ok: false, reason: "material_change_requires_new_authorization" },
+      { status: 409 }
+    );
   }
 
-  const { error } = await supabaseServer
+  const tags = normalizeTags(body.tags);
+  const update: Record<string, any> = { tags };
+
+  const { data, error } = await supabaseServer
     .from("testimonials")
     .update(update)
-    .eq("id", id);
+    .eq("id", id)
+    .select("id");
 
   if (error) {
     return NextResponse.json(
       { ok: false, error: error.message },
       { status: 500 }
     );
+  }
+  if (!data?.length) {
+    return NextResponse.json({ ok: false, reason: "not_found" }, { status: 404 });
   }
 
   return NextResponse.json({ ok: true });

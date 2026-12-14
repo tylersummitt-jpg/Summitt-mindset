@@ -137,23 +137,22 @@ export async function GET(req: Request) {
           ? "inactivity_rescue_skipped_fully_on_v2_daily_reactivation"
           : "inactivity_rescue_deprecated_use_daily_reactivation";
 
-        const { error: insErr } = await supabaseServer.from("feedback_events").insert({
-          clerk_user_id,
-          source: "sms",
-          moment: "inactivity_rescue_deprecated",
-          type: "friction",
-          rating: null,
-          sentiment: null,
-          reason_code,
-          message: DEPRECATED_FEEDBACK_MESSAGE,
-          share_permission: false,
-          metadata: {
-            ...metadata,
-          },
+        const recorded = await supabaseServer.rpc("record_legacy_no_send_marker", {
+          p_clerk_user_id: clerk_user_id,
+          p_moment: "inactivity_rescue_deprecated",
+          p_reason_code: reason_code,
+          p_message: DEPRECATED_FEEDBACK_MESSAGE,
+          p_metadata: metadata,
         });
-
-        if (insErr) {
-          errors.push({ clerk_user_id, error: insErr.message });
+        const outcome =
+          recorded.data && typeof recorded.data === "object"
+            ? (recorded.data as { outcome?: string }).outcome
+            : null;
+        if (recorded.error || outcome !== "inserted") {
+          errors.push({
+            clerk_user_id,
+            error: recorded.error ? "marker_write_failed" : outcome || "marker_not_saved",
+          });
           continue;
         }
 

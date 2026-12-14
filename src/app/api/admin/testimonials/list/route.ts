@@ -14,22 +14,30 @@ export async function GET() {
   await requireTylerAdmin();
 
   // ✅ Pending
-  const { data: pending } = await supabaseServer
+  const { data: pending, error: pendingError } = await supabaseServer
     .from("testimonials")
-    .select("*")
+    .select(
+      "id, quote, display_name, anonymous_attribution, created_at, website_permission, marketing_permission, consented_at, consent_version, approved, withdrawn_at"
+    )
     .eq("approved", false)
-    .order("day_number", { ascending: true });
+    .order("created_at", { ascending: false });
 
   // ✅ Approved
-  const { data: approved } = await supabaseServer
+  const { data: approved, error: approvedError } = await supabaseServer
     .from("testimonials")
-    .select("*")
+    .select(
+      "id, quote, display_name, anonymous_attribution, created_at, website_permission, marketing_permission, consented_at, consent_version, approved, withdrawn_at"
+    )
     .eq("approved", true)
     .order("approved_at", { ascending: false });
 
+  if (pendingError || approvedError) {
+    return NextResponse.json({ ok: false, reason: "unavailable" }, { status: 500 });
+  }
+
   return NextResponse.json({
     ok: true,
-    pending: pending || [],
-    approved: approved || [],
+    pending: pending ?? [],
+    approved: approved ?? [],
   });
 }

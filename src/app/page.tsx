@@ -10,6 +10,7 @@ import { isNativeSummittMindsetAppRequest } from "@/lib/native-app/is-native-sum
 import { isSubscribedFromPublicMetadata } from "@/lib/onboarding-subscription-metadata";
 import { HomepageHowItWorksSteps } from "@/components/homepage-how-it-works-steps";
 import { HomepageMemberTestimonials } from "@/components/homepage-member-testimonials";
+import { HomepageAuthorizedStories } from "@/components/public-member-story-cards";
 import { HomepageSmsExample } from "@/components/homepage-sms-example";
 import { HomepageVictoryRoom } from "@/components/homepage-victory-room";
 import { MEMBERSHIP_PUBLIC_OFFER } from "@/lib/membership-public-offer";
@@ -287,6 +288,7 @@ export function HomepageMarketing({
       <HomepageHowItWorksSteps />
       <HomepageVictoryRoom />
       <HomepageMemberTestimonials />
+      <HomepageAuthorizedStories />
 
       <section className="border-b border-gray-100 bg-white px-4 py-12 sm:px-6 sm:py-16">
         <div className="mx-auto grid max-w-5xl min-w-0 break-words grid-cols-1 items-center gap-8 lg:grid-cols-2 lg:gap-12">
