@@ -117,6 +117,9 @@ const isPublicRoute = createRouteMatcher([
   "/sign-up(.*)",
   // Native-app email-code sign-in (DEC-018 / APP-061) — same Clerk instance
   "/app/sign-in(.*)",
+  // iPhone identity probe. Signed-out visitors get a null user id, not a sign-in redirect.
+  "/app/native-resume",
+  "/api/auth/native-session",
 
   // Webhooks must be public
   "/api/webhooks(.*)",

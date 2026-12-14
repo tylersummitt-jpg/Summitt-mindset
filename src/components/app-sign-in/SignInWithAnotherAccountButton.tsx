@@ -2,6 +2,7 @@
 
 import { SignOutButton } from "@clerk/nextjs";
 import { APP_SIGN_IN_PATH } from "@/lib/app-sign-in/app-sign-in-constants";
+import { notifyNativeSignOut } from "@/lib/native-app/native-sign-out-signal";
 
 /**
  * Signs out with the same Clerk SignOutButton the app already uses,
@@ -19,7 +20,7 @@ export default function SignInWithAnotherAccountButton({
 
   return (
     <SignOutButton redirectUrl={APP_SIGN_IN_PATH}>
-      <button type="button" className={className}>
+      <button type="button" className={className} onClickCapture={() => notifyNativeSignOut()}>
         Sign in with another email
       </button>
     </SignOutButton>

@@ -4,6 +4,7 @@
 
 import { SignOutButton } from "@clerk/nextjs";
 import { useEffect } from "react";
+import { notifyNativeSignOut } from "@/lib/native-app/native-sign-out-signal";
 
 /**
  * ======================================================
@@ -28,6 +29,7 @@ export default function SignOutPage() {
    */
 
   useEffect(() => {
+    notifyNativeSignOut();
     const btn = document.getElementById("auto-signout-btn");
     if (btn) btn.click();
   }, []);
