@@ -164,6 +164,28 @@ describe("deleteUserVictoryWin", () => {
     expect(r).toEqual({ ok: false, error: "Victory not found.", code: "not_found" });
   });
 
+  it("reports a conflict when a circle uncheck hid the victory during the request", async () => {
+    updateResult.data = null;
+    selectResult.data = {
+      id: "win-1",
+      clerk_user_id: "user_1",
+      status: "hidden",
+      hidden_reason: "daily_completion_unchecked",
+      updated_at: UPDATED,
+    };
+    const r = await deleteUserVictoryWin({
+      clerkUserId: "user_1",
+      winId: "win-1",
+      expectedUpdatedAt: UPDATED,
+    });
+    expect(r).toEqual({
+      ok: false,
+      error: "This victory has changed. Refresh and try again.",
+      code: "conflict",
+    });
+    expect(lastUpdatePayload.current?.hidden_reason).toBe("user_deleted");
+  });
+
   it("rejects already-hidden Win as not_found", async () => {
     updateResult.data = null;
     selectResult.data = {

@@ -781,16 +781,20 @@ function omitAccomplishmentsAlreadyOnGoals(
 }
 
 export async function recentOutcomesForGoal(
-  goalId: string
+  clerkUserId: string,
+  goalId: string,
+  timeZone: string
 ): Promise<{ ok: true; outcomes: ProactiveGoalOutcome[] } | { ok: false; error: string }> {
-  const { data, error } = await supabaseServer
-    .from("v2_commitment_event")
-    .select("id, event_type, occurred_at")
-    .eq("commitment_id", goalId)
-    .in("event_type", ["user_yes", "user_no", "user_partial"])
-    .order("occurred_at", { ascending: false })
-    .order("id", { ascending: true })
-    .limit(PROACTIVE_OUTCOMES_PER_GOAL);
+  const clerk = clerkUserId.trim();
+  const goal = goalId.trim();
+  const zone = timeZone.trim();
+  if (!clerk || !goal || !zone) return { ok: false, error: "database_failure" };
+  const { data, error } = await supabaseServer.rpc("v2_recent_goal_outcome_events", {
+    p_clerk_user_id: clerk,
+    p_commitment_id: goal,
+    p_time_zone: zone,
+    p_limit: PROACTIVE_OUTCOMES_PER_GOAL,
+  });
   if (error) return { ok: false, error: "database_failure" };
   const outcomes: ProactiveGoalOutcome[] = [];
   for (const row of data ?? []) {
@@ -841,7 +845,7 @@ async function proactiveGoalFromCommitment(args: {
 }): Promise<{ ok: true; goal: ProactiveCoachedGoal } | { ok: false; error: string }> {
   const [wins, outcomes, question] = await Promise.all([
     recentAccomplishmentsForGoal(args.clerkUserId, args.commitment.id, args.timezone),
-    recentOutcomesForGoal(args.commitment.id),
+    recentOutcomesForGoal(args.clerkUserId, args.commitment.id, args.timezone),
     outstandingQuestionForGoal(args.commitment.id),
   ]);
   if (!wins.ok) return wins;

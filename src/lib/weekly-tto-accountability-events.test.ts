@@ -1,9 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const fromMock = vi.hoisted(() => vi.fn());
+const rpcMock = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/supabase-server", () => ({
-  supabaseServer: { from: fromMock },
+  supabaseServer: { from: fromMock, rpc: rpcMock },
 }));
 
 import {
@@ -361,18 +362,31 @@ describe("weekly accountability event tape", () => {
 });
 
 describe("sunday accountability tape", () => {
-  let captured: CapturedQuery | null = null;
+  let rpcArgs: Record<string, unknown> | null = null;
 
   beforeEach(() => {
     vi.clearAllMocks();
-    captured = null;
+    rpcArgs = null;
   });
 
   function install(rows: EventRow[]) {
-    const table = makeEventTable(rows);
-    captured = table.captured;
-    fromMock.mockReturnValue(table.api);
-    return table.captured;
+    rpcMock.mockImplementation(async (name: string, args: Record<string, unknown>) => {
+      if (name !== "v2_goal_week_outcome_events") {
+        return { data: null, error: { message: "unexpected rpc" } };
+      }
+      rpcArgs = args;
+      const from = String(args.p_from);
+      const through = String(args.p_through);
+      const before = String(args.p_before);
+      const selected = rows
+        .filter((row) => row.occurred_at >= from && row.occurred_at <= through && row.occurred_at < before)
+        .sort((left, right) => {
+          if (left.occurred_at !== right.occurred_at) return right.occurred_at.localeCompare(left.occurred_at);
+          return right.id.localeCompare(left.id);
+        })
+        .slice(0, 50);
+      return { data: selected, error: null };
+    });
   }
 
   it("keeps the newest 50 qualifying events and presents them chronologically", async () => {
@@ -393,16 +407,13 @@ describe("sunday accountability tape", () => {
       event_type: "user_yes",
       occurred_at: "2026-07-12T20:00:00.000Z",
     });
-    const q = install([...inWeek, future]);
+    install([...inWeek, future]);
     const tape = await loadSundayAccountabilityTape({
       ...WEEK_NY,
       availableThrough: new Date("2026-07-12T16:00:00.000Z"),
     });
-    expect(q.orders).toEqual([
-      { col: "occurred_at", ascending: false },
-      { col: "id", ascending: false },
-    ]);
-    expect(q.lte?.val).toBe("2026-07-12T16:00:00.000Z");
+    expect(rpcArgs?.p_through).toBe("2026-07-12T16:00:00.000Z");
+    expect(rpcArgs?.p_before).toBe("2026-07-13T04:00:00.000Z");
     expect(tape.status).toBe("loaded");
     if (tape.status !== "loaded") return;
     expect(tape.events).toHaveLength(50);

@@ -22,6 +22,7 @@ export type DeleteUserVictoryWinResult =
 
 const UI_NOT_FOUND = "Victory not found.";
 const UI_CONFLICT = "This Victory changed since you opened it. Refresh and try again.";
+const UI_CHANGED = "This victory has changed. Refresh and try again.";
 const UI_FAILED = "We couldn’t delete this Victory. Please try again.";
 
 /**
@@ -83,7 +84,7 @@ export async function deleteUserVictoryWin(args: {
   // Zero rows: classify missing/foreign/hidden vs stale concurrency.
   const { data: existing, error: readErr } = await supabaseServer
     .from("v2_win")
-    .select("id, clerk_user_id, status, updated_at")
+    .select("id, clerk_user_id, status, hidden_reason, updated_at")
     .eq("id", winId)
     .maybeSingle();
 
@@ -95,12 +96,15 @@ export async function deleteUserVictoryWin(args: {
     return { ok: false, error: UI_FAILED, code: "persist_failed" };
   }
 
-  if (
-    !existing ||
-    typeof existing.id !== "string" ||
-    existing.clerk_user_id !== clerk ||
-    existing.status !== "active"
-  ) {
+  if (!existing || typeof existing.id !== "string" || existing.clerk_user_id !== clerk) {
+    return { ok: false, error: UI_NOT_FOUND, code: "not_found" };
+  }
+
+  if (existing.status === "hidden" && existing.hidden_reason === "daily_completion_unchecked") {
+    return { ok: false, error: UI_CHANGED, code: "conflict" };
+  }
+
+  if (existing.status !== "active") {
     return { ok: false, error: UI_NOT_FOUND, code: "not_found" };
   }
 

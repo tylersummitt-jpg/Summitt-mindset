@@ -7,10 +7,12 @@
 import "server-only";
 
 import { supabaseServer } from "@/lib/supabase-server";
-import { getDateKeyInTimezone, localDayUtcRange, localMonthUtcRange } from "@/lib/timezone";
+import { localDayUtcRange, localMonthUtcRange } from "@/lib/timezone";
+import { parseGoalDaySnapshot, type GoalDaySnapshot } from "@/lib/v2-goal-day-completion";
 import {
   accomplishmentCalendarDay,
   coachedGoalIdsCompletedOnDay,
+  dailyGoalCompletionId,
   explicitAccomplishmentLocalDate,
 } from "@/lib/v2-victory-room-progress";
 import { enrichPublicWinsWithMedia } from "@/lib/victory-media/enrich-public-wins-with-media";
@@ -691,4 +693,45 @@ export async function loadPublicGoalWinsForCommitment(args: {
   }
   const dtos = (data ?? []).filter(isWinRow).map(mapV2WinRowToPublicDto);
   return enrichPublicWinsWithMedia({ clerkUserId, wins: dtos });
+}
+
+/** Shared goal-day snapshots for the current goals. Null when the read fails. */
+export async function loadGoalDaySnapshots(args: {
+  clerkUserId: string;
+  commitmentIds: string[];
+  timeZone: string;
+  dayKey: string;
+}): Promise<Map<string, GoalDaySnapshot> | null> {
+  const clerkUserId = requireClerkUserId(args.clerkUserId);
+  const ids = [...new Set(args.commitmentIds.map((id) => id.trim()).filter(Boolean))];
+  if (ids.length === 0) return new Map();
+  const range = localDayUtcRange(args.dayKey, args.timeZone);
+  if (!range) return null;
+  const { data, error } = await supabaseServer.rpc("v2_goal_day_completion_snapshots", {
+    p_clerk_user_id: clerkUserId,
+    p_items: ids.map((commitmentId) => ({
+      commitment_id: commitmentId,
+      daily_accomplishment_id: dailyGoalCompletionId(commitmentId, args.dayKey),
+    })),
+    p_day_key: args.dayKey,
+    p_day_start: range.startUtcIso,
+    p_day_end: range.endUtcIso,
+  });
+  if (error || !Array.isArray(data)) {
+    console.error("[v2-win-public-read] goal day snapshots failed", { clerk_user_id: clerkUserId });
+    return null;
+  }
+  const snapshots = new Map<string, GoalDaySnapshot>();
+  for (const item of data) {
+    if (!item || typeof item !== "object") return null;
+    const commitmentId =
+      typeof (item as { commitment_id?: unknown }).commitment_id === "string"
+        ? (item as { commitment_id: string }).commitment_id
+        : "";
+    const snapshot = parseGoalDaySnapshot((item as { snapshot?: unknown }).snapshot);
+    if (!commitmentId || !snapshot) return null;
+    snapshots.set(commitmentId, snapshot);
+  }
+  if (ids.some((id) => !snapshots.has(id))) return null;
+  return snapshots;
 }

@@ -6,7 +6,12 @@ const getActiveCommitment = vi.hoisted(() => vi.fn());
 const fetchLastAnyUserReplyAt = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/supabase-server", () => ({
-  supabaseServer: { from: supabaseFrom },
+  supabaseServer: {
+    from: supabaseFrom,
+    rpc: vi.fn(async (name: string) =>
+      name === "v2_recent_goal_outcome_events" ? { data: [], error: null } : { data: null, error: null }
+    ),
+  },
 }));
 
 vi.mock("@/lib/v2-commitment", async (importOriginal) => {

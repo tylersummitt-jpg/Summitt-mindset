@@ -12,6 +12,13 @@ import {
 vi.mock("server-only", () => ({}));
 
 const supabaseFrom = vi.hoisted(() => vi.fn());
+const supabaseRpc = vi.hoisted(() =>
+  vi.fn(async (name: string, _args?: Record<string, unknown>): Promise<{ data: unknown; error: { message: string } | null }> => {
+    if (name === "v2_coached_goal_cap") return { data: 3, error: null };
+    if (name === "v2_recent_goal_outcome_events") return { data: [], error: null };
+    return { data: null, error: { message: "unexpected_rpc" } };
+  })
+);
 const buildRecentExactThread72h = vi.hoisted(() => vi.fn());
 const loadInboundMmsD1PendingContext = vi.hoisted(() =>
   vi.fn(async () => ({
@@ -31,9 +38,7 @@ const loadInboundMmsD2cPendingContext = vi.hoisted(() =>
 vi.mock("@/lib/supabase-server", () => ({
   supabaseServer: {
     from: supabaseFrom,
-    rpc: vi.fn(async (name: string) =>
-      name === "v2_coached_goal_cap" ? { data: 3, error: null } : { data: null, error: { message: "unexpected_rpc" } }
-    ),
+    rpc: supabaseRpc,
   },
 }));
 
@@ -241,6 +246,12 @@ function threadMsg(
 describe("inbound relationship packet", () => {
   beforeEach(() => {
     supabaseFrom.mockReset();
+    supabaseRpc.mockReset();
+    supabaseRpc.mockImplementation(async (name: string) => {
+      if (name === "v2_coached_goal_cap") return { data: 3, error: null };
+      if (name === "v2_recent_goal_outcome_events") return { data: [], error: null };
+      return { data: null, error: { message: "unexpected_rpc" } };
+    });
     loadInboundMmsD1PendingContext.mockReset();
     loadInboundMmsD1PendingContext.mockResolvedValue({
       candidate_count: 0,
@@ -1697,6 +1708,17 @@ describe("inbound relationship packet", () => {
         recent_frustration_corrections: [],
       },
     ];
+    supabaseRpc.mockImplementation(async (name: string, args?: { p_commitment_id?: string }) => {
+      if (name === "v2_coached_goal_cap") return { data: 3, error: null };
+      if (name === "v2_recent_goal_outcome_events" && args?.p_commitment_id === "goal-guitar") {
+        return {
+          data: [{ id: "miss-guitar", event_type: "user_no", occurred_at: "2026-12-06T15:00:00.000Z" }],
+          error: null,
+        };
+      }
+      if (name === "v2_recent_goal_outcome_events") return { data: [], error: null };
+      return { data: null, error: { message: "unexpected_rpc" } };
+    });
     const original = supabaseFrom.getMockImplementation();
     supabaseFrom.mockImplementation((table: string) => {
       if (table === "v2_commitment") return filteredRows([newest, quiet]);
@@ -1758,6 +1780,17 @@ describe("inbound relationship packet", () => {
       ),
       winRow("proud-only", null, "Called my dad", "2026-12-02T15:00:00.000Z"),
     ];
+    supabaseRpc.mockImplementation(async (name: string, args?: { p_commitment_id?: string }) => {
+      if (name === "v2_coached_goal_cap") return { data: 3, error: null };
+      if (name === "v2_recent_goal_outcome_events" && args?.p_commitment_id === "goal-only") {
+        return {
+          data: [{ id: "yes-only", event_type: "user_yes", occurred_at: "2026-12-06T15:00:00.000Z" }],
+          error: null,
+        };
+      }
+      if (name === "v2_recent_goal_outcome_events") return { data: [], error: null };
+      return { data: null, error: { message: "unexpected_rpc" } };
+    });
     const original = supabaseFrom.getMockImplementation();
     supabaseFrom.mockImplementation((table: string) => {
       if (table === "v2_commitment") return filteredRows([only]);

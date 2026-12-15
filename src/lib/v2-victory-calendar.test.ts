@@ -5,14 +5,17 @@ import {
   VICTORY_CALENDAR_PATH,
   VICTORY_CALENDAR_SLOT_COUNT,
   VICTORY_CALENDAR_WEEKDAY_COUNT,
+  buildGoalsDayHref,
   buildVictoryCalendarGrid,
   buildVictoryCalendarHref,
+  formatGoalsDayHeading,
   formatVictoryCalendarDayHeading,
   formatVictoryCalendarLongDate,
   formatVictoryCalendarMonthLabel,
   nextVictoryCalendarMonth,
   parseVictoryCalendarMonthKey,
   previousVictoryCalendarMonth,
+  resolveGoalsDay,
   resolveVictoryCalendarPageState,
   resolveVisibleVictoryCalendarMonth,
   victoryCalendarDayAccessibleName,
@@ -352,5 +355,37 @@ describe("Victory Calendar day labels", () => {
         hasGoalWin: true,
       })
     ).toBe("Today, September 1, 2026, 1 Goal Win");
+  });
+});
+
+describe("My Goals day selection", () => {
+  it("keeps the Your Victories month and day independent of goalsDay", () => {
+    expect(resolveGoalsDay({ requestedDay: "2026-12-12", todayKey: "2026-12-14" })).toBe("2026-12-12");
+    expect(resolveGoalsDay({ requestedDay: "2026-12-15", todayKey: "2026-12-14" })).toBe("2026-12-14");
+    expect(resolveGoalsDay({ requestedDay: "0000-01-01", todayKey: "2026-12-14" })).toBe("2026-12-14");
+    expect(resolveGoalsDay({ requestedDay: "2026-02-30", todayKey: "2026-12-14" })).toBe("2026-12-14");
+    expect(formatGoalsDayHeading("2026-12-14", "2026-12-14")).toBe("Today, Monday, December 14");
+    expect(formatGoalsDayHeading("2026-12-12", "2026-12-14")).toBe("Saturday, December 12");
+    const href = buildGoalsDayHref({
+      monthKey: "2026-09",
+      victoryDay: "2026-09-03",
+      goalsDay: "2026-12-12",
+      todayKey: "2026-12-14",
+    });
+    expect(href).toBe("/dashboard/victory-room?month=2026-09&day=2026-09-03&goalsDay=2026-12-12");
+    expect(
+      buildGoalsDayHref({
+        monthKey: "2026-09",
+        victoryDay: "2026-09-03",
+        goalsDay: "2026-12-14",
+        todayKey: "2026-12-14",
+      })
+    ).toBe("/dashboard/victory-room?month=2026-09&day=2026-09-03");
+    const calendar = resolveVictoryCalendarPageState({
+      requestedMonth: "2026-09",
+      requestedDay: "2026-09-03",
+      todayKey: "2026-12-14",
+    });
+    expect(calendar).toMatchObject({ monthKey: "2026-09", selectedDay: "2026-09-03" });
   });
 });

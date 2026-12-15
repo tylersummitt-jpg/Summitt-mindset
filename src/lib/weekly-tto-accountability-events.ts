@@ -220,18 +220,14 @@ export async function loadSundayAccountabilityTape(args: {
       ? availableThroughIso
       : range.nextWeekStartUtcIso;
 
-  const { data, error } = await supabaseServer
-    .from("v2_commitment_event")
-    .select("id, event_type, occurred_at, source, payload_json")
-    .eq("commitment_id", args.commitmentId)
-    .eq("clerk_user_id", args.clerkUserId)
-    .in("event_type", [...WEEKLY_ACCOUNTABILITY_EVENT_TYPES])
-    .gte("occurred_at", range.weekStartUtcIso)
-    .lte("occurred_at", upper)
-    .lt("occurred_at", range.nextWeekStartUtcIso)
-    .order("occurred_at", { ascending: false })
-    .order("id", { ascending: false })
-    .limit(WEEKLY_ACCOUNTABILITY_IN_WEEK_EVENT_CAP);
+  const { data, error } = await supabaseServer.rpc("v2_goal_week_outcome_events", {
+    p_clerk_user_id: args.clerkUserId,
+    p_commitment_id: args.commitmentId,
+    p_time_zone: args.timezone,
+    p_from: range.weekStartUtcIso,
+    p_through: upper,
+    p_before: range.nextWeekStartUtcIso,
+  });
 
   if (error) {
     console.warn("[weekly-tto-accountability-events] sunday tape load failed", {

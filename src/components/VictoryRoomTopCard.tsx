@@ -26,6 +26,13 @@ type VictoryRoomTopCardProps = {
   goalsUnavailable?: boolean;
   progressKnown: boolean;
   completedCount: number;
+  progressHeading?: string;
+  goalsDayLabel?: string;
+  selectedDayKey?: string;
+  todayKey?: string;
+  returnToTodayHref?: string;
+  calendarMonth?: string | null;
+  calendarDay?: string | null;
   futureGoals: VictoryRoomFutureGoal[] | null;
   futureTotal: number | null;
   futureHasMore: boolean;
@@ -71,6 +78,13 @@ export function VictoryRoomTopCard({
   goalsUnavailable = false,
   progressKnown,
   completedCount,
+  progressHeading,
+  goalsDayLabel,
+  selectedDayKey,
+  todayKey,
+  returnToTodayHref,
+  calendarMonth,
+  calendarDay,
   futureGoals,
   futureTotal,
   futureHasMore,
@@ -106,12 +120,19 @@ export function VictoryRoomTopCard({
       </details>
 
       <VictoryRoomActiveGoals
-        key={`${completedCount}:${goals.map((goal) => `${goal.id}:${goal.completedToday ? 1 : 0}:${goal.goalWinCount ?? "x"}`).join("|")}`}
+        key={selectedDayKey ?? "today"}
         goals={goals}
         showAddGoal={showAddGoal}
         goalsUnavailable={goalsUnavailable}
         progressKnown={progressKnown}
         completedCount={completedCount}
+        progressHeading={progressHeading}
+        goalsDayLabel={goalsDayLabel}
+        selectedDayKey={selectedDayKey}
+        todayKey={todayKey}
+        returnToTodayHref={returnToTodayHref}
+        calendarMonth={calendarMonth}
+        calendarDay={calendarDay}
       />
 
       <details className="group overflow-hidden rounded-2xl border border-white/10 bg-[#162131]">

@@ -22,13 +22,18 @@ import {
   memberExperiencePlatform,
   recordMemberExperienceEvent,
 } from "@/lib/member-experience-event";
-import { resolveVictoryCalendarPageState } from "@/lib/v2-victory-calendar";
+import {
+  buildGoalsDayHref,
+  formatGoalsDayHeading,
+  resolveGoalsDay,
+  resolveVictoryCalendarPageState,
+} from "@/lib/v2-victory-calendar";
 import { loadVictoryEvolutionNudge } from "@/lib/v2-victory-evolution-nudge";
 import { loadVictoryRoomView } from "@/lib/v2-victory-room-view";
-import { dailyGoalCompletionId } from "@/lib/v2-victory-room-progress";
+import { presentActiveGoalCards, type GoalDaySnapshot } from "@/lib/v2-goal-day-completion";
 import {
   countActiveGoalWinsForCommitments,
-  loadGoalWinCommitmentIdsOnLocalDay,
+  loadGoalDaySnapshots,
   loadPublicVictoryWinsForUser,
   loadPublicVictoryWinsForUserLocalDay,
   loadVictoryWinMonthMarkersForUser,
@@ -55,6 +60,7 @@ export const dynamic = "force-dynamic";
 type VictoryRoomSearchParams = {
   month?: string;
   day?: string;
+  goalsDay?: string;
 };
 
 type PageProps = {
@@ -76,6 +82,7 @@ export default async function VictoryRoomPage({ searchParams }: PageProps) {
   const timeZone = resolveUserTimezone(md?.timezone);
   const params = await resolveVictoryRoomSearchParams(searchParams);
   const todayKey = getDateKeyInTimezone(new Date(), timeZone);
+  const selectedGoalDay = resolveGoalsDay({ requestedDay: params.goalsDay, todayKey }) ?? todayKey;
   const currentMonthKey = todayKey.slice(0, 7);
   const calendarState = resolveVictoryCalendarPageState({
     requestedMonth: params.month,
@@ -102,32 +109,32 @@ export default async function VictoryRoomPage({ searchParams }: PageProps) {
   const futureGoals = futureResult.ok ? futureResult.goals : [];
   const cap =
     capResult.ok && Number.isInteger(capResult.cap) && capResult.cap > 0 ? capResult.cap : null;
-  const [winCounts, completedToday] = await Promise.all([
+  const [winCounts, daySnapshots] = await Promise.all([
     countActiveGoalWinsForCommitments({
       clerkUserId: user.id,
-      commitmentIds: [...activeGoals, ...futureGoals].map((goal) => goal.id),
+      commitmentIds: futureGoals.map((goal) => goal.id),
     }),
     activeResult.ok
-      ? loadGoalWinCommitmentIdsOnLocalDay({
+      ? loadGoalDaySnapshots({
           clerkUserId: user.id,
           commitmentIds: activeGoals.map((goal) => goal.id),
           timeZone,
-          dayKey: todayKey,
+          dayKey: selectedGoalDay,
         })
-      : Promise.resolve(new Set<string>()),
+      : Promise.resolve(new Map<string, GoalDaySnapshot>()),
   ]);
-  const progressKnown = activeResult.ok && completedToday != null;
-  const goalCards = activeGoals.map((goal) => ({
-    id: goal.id,
-    behaviorStatement: goal.behaviorStatement,
-    overarchingObjective: goal.overarchingObjective ?? null,
-    objectivePosture: goal.objectivePosture ?? null,
-    goalWinCount: winCounts.get(goal.id) ?? null,
-    cadenceKind: goal.cadenceKind,
-    completedToday: goal.cadenceKind !== "non_daily" && (completedToday?.has(goal.id) ?? false),
-    completionId: dailyGoalCompletionId(goal.id, todayKey),
-    renderedLocalDay: todayKey,
-  }));
+  const progressKnown = activeResult.ok && daySnapshots != null;
+  const goalCards = presentActiveGoalCards({
+    roster: activeGoals.map((goal) => ({
+      id: goal.id,
+      behaviorStatement: goal.behaviorStatement,
+      overarchingObjective: goal.overarchingObjective ?? null,
+      objectivePosture: goal.objectivePosture ?? null,
+      cadenceKind: goal.cadenceKind,
+    })),
+    snapshots: daySnapshots,
+    dayKey: selectedGoalDay,
+  });
   const futureCards = futureGoals.map((goal) => ({
     id: goal.id,
     behaviorStatement: goal.behaviorStatement,
@@ -198,6 +205,22 @@ export default async function VictoryRoomPage({ searchParams }: PageProps) {
           goalsUnavailable={!activeResult.ok}
           progressKnown={progressKnown}
           completedCount={goalCards.filter((goal) => goal.completedToday).length}
+          progressHeading={
+            selectedGoalDay === todayKey
+              ? "Today's Progress"
+              : `Progress for ${formatGoalsDayHeading(selectedGoalDay, todayKey) ?? "the selected day"}`
+          }
+          goalsDayLabel={formatGoalsDayHeading(selectedGoalDay, todayKey) ?? "Today"}
+          selectedDayKey={selectedGoalDay}
+          todayKey={todayKey}
+          returnToTodayHref={buildGoalsDayHref({
+            monthKey: calendarState.monthKey,
+            victoryDay: calendarState.selectedDay,
+            goalsDay: null,
+            todayKey,
+          })}
+          calendarMonth={calendarState.monthKey}
+          calendarDay={calendarState.selectedDay}
           futureGoals={futureResult.ok ? futureCards : null}
           futureTotal={futureResult.ok ? futureResult.totalCount : null}
           futureHasMore={futureResult.ok ? futureResult.hasMore : false}

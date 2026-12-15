@@ -757,7 +757,7 @@ export async function loadInboundRelationshipPacket(args: {
   for (const row of activeRows) {
     const [wins, outcomes] = await Promise.all([
       recentAccomplishmentsForGoal(args.clerkUserId, row.id, tz),
-      recentOutcomesForGoal(row.id),
+      recentOutcomesForGoal(args.clerkUserId, row.id, tz),
     ]);
     if (!wins.ok) return { ok: false, error: wins.error };
     if (!outcomes.ok) return { ok: false, error: outcomes.error };

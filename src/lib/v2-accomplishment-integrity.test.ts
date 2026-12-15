@@ -21,6 +21,7 @@ import { recordAccomplishments } from "@/lib/v2-accomplishment-persist";
 const ROOT = process.cwd();
 const MIGRATION = join(ROOT, "supabase/migrations/20261206120000_v2_accomplishment_integrity.sql");
 const CADENCE_MIGRATION = join(ROOT, "supabase/migrations/20261207180000_v2_goal_cadence.sql");
+const DAY_COMPLETION_MIGRATION = join(ROOT, "supabase/migrations/20261214160000_v2_goal_day_completion.sql");
 const RECORD_SQL = join(ROOT, "supabase/migrations/20261203120000_v2_hold_expected_member.sql");
 const EDIT_SQL = join(ROOT, "supabase/migrations/20260809120000_v2_win_user_edit.sql");
 const LOCK_SQL = join(ROOT, "supabase/migrations/20261128120000_v2_coached_goal_foundation.sql");
@@ -502,6 +503,47 @@ describe.skipIf(!databaseUrl)("A2 isolated PostgreSQL accomplishment integrity",
       ) RETURNS void LANGUAGE sql AS 'SELECT NULL::void';
     `);
     await pool.query(readFileSync(CADENCE_MIGRATION, "utf8"));
+    const writerAfterCadence = await pool.query(
+      `SELECT md5(pg_get_functiondef('public.v2_record_accomplishments(text,jsonb,text,uuid)'::regprocedure)) AS record_md5`
+    );
+    expect(writerAfterCadence.rows[0]?.record_md5).toBe("7659cadee2abf1009ff63a8559adbdb8");
+    await pool.query(`
+      ALTER TABLE public.v2_commitment
+        ADD COLUMN IF NOT EXISTS behavior_statement text NOT NULL DEFAULT 'Read daily',
+        ADD COLUMN IF NOT EXISTS title text NOT NULL DEFAULT 'Goal Win',
+        ADD COLUMN IF NOT EXISTS overarching_objective text,
+        ADD COLUMN IF NOT EXISTS objective_posture text,
+        ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now(),
+        ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+      CREATE OR REPLACE FUNCTION public.set_v2_win_updated_at()
+      RETURNS trigger
+      LANGUAGE plpgsql
+      AS $$
+      BEGIN
+        NEW.updated_at = now();
+        RETURN NEW;
+      END;
+      $$;
+      DROP TRIGGER IF EXISTS trg_v2_win_updated_at ON public.v2_win;
+      CREATE TRIGGER trg_v2_win_updated_at
+        BEFORE UPDATE ON public.v2_win
+        FOR EACH ROW
+        EXECUTE PROCEDURE public.set_v2_win_updated_at();
+    `);
+    await pool.query(readFileSync(DAY_COMPLETION_MIGRATION, "utf8"));
+    const writerAfterDay = await pool.query(
+      `SELECT md5(pg_get_functiondef('public.v2_record_accomplishments(text,jsonb,text,uuid)'::regprocedure)) AS record_md5`
+    );
+    expect(writerAfterDay.rows[0]?.record_md5).toBe("7659cadee2abf1009ff63a8559adbdb8");
+    await pool.query(`
+      GRANT SELECT, INSERT, UPDATE, DELETE ON
+        public.v2_win,
+        public.v2_commitment,
+        public.v2_commitment_event,
+        public.v2_win_revision,
+        public.account_deletion_requests
+      TO service_role;
+    `);
   }, 120000);
 
   afterAll(async () => {
@@ -1917,5 +1959,2008 @@ describe.skipIf(!databaseUrl)("A2 isolated PostgreSQL accomplishment integrity",
     expect(stillClosed.rows[0]?.open_question_pending).toBe(false);
     expect(stillClosed.rows[0]?.open_question_source_message_sid).toBe("SMq");
     expect(stillClosed.rows[0]?.open_question_text).toBe(body);
+  });
+
+  const DAY_ZONE = "America/New_York";
+  const DAY_TODAY = "2026-12-14";
+
+  function dayWindow(dayKey: string, zone = DAY_ZONE) {
+    const range = localDayUtcRange(dayKey, zone);
+    if (!range) throw new Error(`unresolvable day ${dayKey}`);
+    const noon = new Date(new Date(range.startUtcIso).getTime() + 12 * 60 * 60 * 1000).toISOString();
+    return { start: range.startUtcIso, end: range.endUtcIso, noon };
+  }
+
+  async function daySnapshot(
+    clerk: string,
+    commitmentId: string,
+    dayKey: string,
+    zone = DAY_ZONE
+  ): Promise<Record<string, unknown>> {
+    const window = dayWindow(dayKey, zone);
+    const result = await pool.query(
+      `SELECT public.v2_goal_day_completion_snapshot(
+         $1, $2, $3::date, $4::timestamptz, $5::timestamptz, $6
+       ) AS snap`,
+      [clerk, commitmentId, dayKey, window.start, window.end, dailyGoalCompletionId(commitmentId, dayKey)]
+    );
+    const snap = result.rows[0]?.snap;
+    if (!snap || typeof snap !== "object") throw new Error("missing day snapshot");
+    return snap as Record<string, unknown>;
+  }
+
+  async function setDay(args: {
+    clerk: string;
+    commitmentId: string;
+    dayKey: string;
+    todayKey?: string;
+    mode?: "today" | "selected";
+    desired: "checked" | "unchecked";
+    fingerprint?: string;
+    winId?: string | null;
+    expectedUpdatedAt?: string | null;
+    actionId?: string | null;
+    zone?: string;
+    client?: PgClient;
+  }): Promise<Record<string, unknown>> {
+    const zone = args.zone ?? DAY_ZONE;
+    const window = dayWindow(args.dayKey, zone);
+    const todayKey = args.todayKey ?? DAY_TODAY;
+    const fingerprint =
+      args.fingerprint ?? String((await daySnapshot(args.clerk, args.commitmentId, args.dayKey, zone)).fingerprint);
+    const client = args.client ?? pool;
+    const result = await client.query(
+      `SELECT public.v2_set_goal_day_completion(
+         $1, $2, $3::date, $4::date, $5, $6,
+         $7::timestamptz, $8::timestamptz, $9::timestamptz,
+         $10, $11, $12, $13::timestamptz, $14
+       ) AS body`,
+      [
+        args.clerk,
+        args.commitmentId,
+        args.dayKey,
+        todayKey,
+        args.mode ?? (args.dayKey === todayKey ? "today" : "selected"),
+        args.desired,
+        window.start,
+        window.end,
+        window.noon,
+        dailyGoalCompletionId(args.commitmentId, args.dayKey),
+        fingerprint,
+        args.winId ?? null,
+        args.expectedUpdatedAt ?? null,
+        args.actionId ?? (args.desired === "checked" && !args.winId ? randomUUID() : null),
+      ]
+    );
+    const body = result.rows[0]?.body;
+    if (!body || typeof body !== "object") throw new Error("missing completion body");
+    return body as Record<string, unknown>;
+  }
+
+  async function winRows(clerk: string): Promise<number> {
+    const result = await pool.query(`SELECT count(*)::int AS n FROM public.v2_win WHERE clerk_user_id = $1`, [clerk]);
+    return Number(result.rows[0]?.n);
+  }
+
+  async function eventRows(clerk: string): Promise<number> {
+    const result = await pool.query(
+      `SELECT count(*)::int AS n FROM public.v2_commitment_event WHERE clerk_user_id = $1`,
+      [clerk]
+    );
+    return Number(result.rows[0]?.n);
+  }
+
+  function activeChoice(body: Record<string, unknown>, index = 0): { id: string; updated_at: string } {
+    const active = body.active;
+    if (!Array.isArray(active) || !active[index]) throw new Error("missing active win");
+    return active[index] as { id: string; updated_at: string };
+  }
+
+  it("checks, unchecks, and rechecks one accomplishment and one linked event across 100 cycles", async () => {
+    const clerk = "user_circle_cycles";
+    const commitmentId = await goal(clerk);
+    const first = await setDay({ clerk, commitmentId, dayKey: DAY_TODAY, desired: "checked" });
+    expect(first.result).toBe("checked");
+    const winId = String(first.win_id);
+    for (let cycle = 0; cycle < 100; cycle += 1) {
+      const shown = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+      const choice = activeChoice(shown);
+      const hidden = await setDay({
+        clerk,
+        commitmentId,
+        dayKey: DAY_TODAY,
+        desired: "unchecked",
+        fingerprint: String(shown.fingerprint),
+        winId: choice.id,
+        expectedUpdatedAt: choice.updated_at,
+      });
+      expect(hidden.result).toBe("unchecked");
+      expect(hidden.checked).toBe(false);
+      const restore = hidden.restore as { id: string; updated_at: string };
+      const again = await setDay({
+        clerk,
+        commitmentId,
+        dayKey: DAY_TODAY,
+        desired: "checked",
+        fingerprint: String(hidden.fingerprint),
+        winId: restore.id,
+        expectedUpdatedAt: restore.updated_at,
+      });
+      expect(again.result).toBe("checked");
+      expect(again.reason).toBe("restored");
+      expect(again.win_id).toBe(winId);
+    }
+    expect(await winRows(clerk)).toBe(1);
+    expect(await eventRows(clerk)).toBe(1);
+    const stored = await pool.query(
+      `SELECT status, hidden_reason, idempotency_key, source_event_id IS NOT NULL AS linked
+       FROM public.v2_win WHERE id = $1`,
+      [winId]
+    );
+    expect(stored.rows[0]).toMatchObject({ status: "active", hidden_reason: null, linked: true });
+  }, 120000);
+
+  it("hides and restores a sole SMS win without a second accomplishment", async () => {
+    const clerk = "user_circle_sms";
+    const commitmentId = await goal(clerk);
+    const window = dayWindow(DAY_TODAY);
+    const messageId = randomUUID();
+    await pool.query(`INSERT INTO public.sms_inbound_messages (id, clerk_user_id, message_sid) VALUES ($1, $2, 'SMsmswin')`, [
+      messageId,
+      clerk,
+    ]);
+    const saved = await record(clerk, [
+      winItem({
+        commitment_id: commitmentId,
+        source_type: "sms_inbound",
+        source_message_sid: "SMsmswin",
+        source_message_id: messageId,
+        occurred_at: window.noon,
+        occurrence_local_date: DAY_TODAY,
+        occurred_time_known: false,
+      }),
+    ]);
+    expect(saved[0]?.outcome).toBe("recorded");
+    const shown = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    expect(shown.checked).toBe(true);
+    const choice = activeChoice(shown);
+    const hidden = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "unchecked",
+      fingerprint: String(shown.fingerprint),
+      winId: choice.id,
+      expectedUpdatedAt: choice.updated_at,
+    });
+    expect(hidden.result).toBe("unchecked");
+    const reread = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    expect(reread.checked).toBe(false);
+    const restore = reread.restore as { id: string; updated_at: string };
+    expect(restore.id).toBe(String(saved[0]?.result_win_id));
+    const again = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(reread.fingerprint),
+      winId: restore.id,
+      expectedUpdatedAt: restore.updated_at,
+    });
+    expect(again.reason).toBe("restored");
+    expect(await winRows(clerk)).toBe(1);
+    expect(await eventRows(clerk)).toBe(1);
+  });
+
+  it("never restores an intentionally deleted or superseded win, and a fresh check can replace it", async () => {
+    const clerk = "user_circle_deleted";
+    const commitmentId = await goal(clerk);
+    const created = await setDay({ clerk, commitmentId, dayKey: DAY_TODAY, desired: "checked" });
+    const winId = String(created.win_id);
+    const stamp = await updatedAt(winId);
+    await pool.query(
+      `UPDATE public.v2_win
+       SET status = 'hidden', hidden_at = now(), hidden_reason = 'user_deleted'
+       WHERE id = $1 AND updated_at = $2`,
+      [winId, stamp]
+    );
+    const afterDelete = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    expect(afterDelete.checked).toBe(false);
+    expect(afterDelete.restore).toBeNull();
+    const refused = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(afterDelete.fingerprint),
+      winId,
+      expectedUpdatedAt: await updatedAt(winId),
+    });
+    expect(refused.result).toBe("conflict");
+    const stillDeleted = await pool.query(`SELECT status, hidden_reason FROM public.v2_win WHERE id = $1`, [winId]);
+    expect(stillDeleted.rows[0]).toMatchObject({ status: "hidden", hidden_reason: "user_deleted" });
+
+    const replacement = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(afterDelete.fingerprint),
+    });
+    expect(replacement.result).toBe("checked");
+    expect(replacement.win_id).not.toBe(winId);
+    const replacementId = String(replacement.win_id);
+    const shown = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    const choice = activeChoice(shown);
+    const hidden = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "unchecked",
+      fingerprint: String(shown.fingerprint),
+      winId: choice.id,
+      expectedUpdatedAt: choice.updated_at,
+    });
+    const restored = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(hidden.fingerprint),
+      winId: (hidden.restore as { id: string }).id,
+      expectedUpdatedAt: (hidden.restore as { updated_at: string }).updated_at,
+    });
+    expect(restored.win_id).toBe(replacementId);
+    expect(await winRows(clerk)).toBe(2);
+
+    const supersededClerk = "user_circle_superseded";
+    const supersededGoal = await goal(supersededClerk);
+    const superseded = await setDay({
+      clerk: supersededClerk,
+      commitmentId: supersededGoal,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+    });
+    await pool.query(
+      `UPDATE public.v2_win
+       SET status = 'hidden', hidden_reason = 'superseded_by_accountability_user_yes_win', hidden_at = now()
+       WHERE id = $1`,
+      [superseded.win_id]
+    );
+    const supersededSnap = await daySnapshot(supersededClerk, supersededGoal, DAY_TODAY);
+    const blocked = await setDay({
+      clerk: supersededClerk,
+      commitmentId: supersededGoal,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(supersededSnap.fingerprint),
+      winId: String(superseded.win_id),
+      expectedUpdatedAt: await updatedAt(String(superseded.win_id)),
+    });
+    expect(blocked.result).toBe("conflict");
+    const still = await pool.query(`SELECT hidden_reason FROM public.v2_win WHERE id = $1`, [superseded.win_id]);
+    expect(still.rows[0]?.hidden_reason).toBe("superseded_by_accountability_user_yes_win");
+  });
+
+  it("keeps repeated deletion and replacement safe, including a later uncheck of the replacement", async () => {
+    const clerk = "user_circle_replace_cycles";
+    const commitmentId = await goal(clerk);
+    let previous = "";
+    for (let cycle = 0; cycle < 5; cycle += 1) {
+      const snap = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+      const created = await setDay({
+        clerk,
+        commitmentId,
+        dayKey: DAY_TODAY,
+        desired: "checked",
+        fingerprint: String(snap.fingerprint),
+      });
+      expect(created.result).toBe("checked");
+      expect(created.win_id).not.toBe(previous);
+      previous = String(created.win_id);
+      await pool.query(
+        `UPDATE public.v2_win SET status = 'hidden', hidden_reason = 'user_deleted', hidden_at = now() WHERE id = $1`,
+        [previous]
+      );
+    }
+    const snap = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    const created = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(snap.fingerprint),
+    });
+    const choice = activeChoice(await daySnapshot(clerk, commitmentId, DAY_TODAY));
+    const hidden = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "unchecked",
+      fingerprint: String((await daySnapshot(clerk, commitmentId, DAY_TODAY)).fingerprint),
+      winId: choice.id,
+      expectedUpdatedAt: choice.updated_at,
+    });
+    expect(hidden.win_id).toBe(created.win_id);
+    expect(await pool.query(`SELECT count(*)::int AS n FROM public.v2_win WHERE clerk_user_id = $1 AND status = 'active'`, [clerk])).toMatchObject({
+      rows: [{ n: 0 }],
+    });
+  });
+
+  it("does not let a moved daily-id win satisfy its old date, and an older empty request stays stale after a replacement leaves", async () => {
+    const clerk = "user_circle_moved";
+    const commitmentId = await goal(clerk);
+    const empty = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    const created = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(empty.fingerprint),
+    });
+    const winId = String(created.win_id);
+    const edited = await pool.query(
+      `SELECT result FROM public.v2_apply_user_win_edit_mutation(
+         $1, $2, $3, 'Goal Win', 'Read daily', $4, $5, NULL, 'Read daily', now(), '2026-12-10'::date
+       )`,
+      [winId, clerk, await updatedAt(winId), dayWindow("2026-12-10").noon, commitmentId]
+    );
+    expect(edited.rows[0]?.result).toBe("applied");
+    const oldDay = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    expect(oldDay.checked).toBe(false);
+    const stale = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(empty.fingerprint),
+    });
+    expect(stale).toMatchObject({ result: "conflict", reason: "stale" });
+    expect(await winRows(clerk)).toBe(1);
+
+    const fresh = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(oldDay.fingerprint),
+    });
+    expect(fresh.result).toBe("checked");
+    expect(fresh.win_id).not.toBe(winId);
+    const replacementId = String(fresh.win_id);
+    await pool.query(
+      `SELECT result FROM public.v2_apply_user_win_edit_mutation(
+         $1, $2, $3, 'Goal Win', 'Read daily', $4, $5, NULL, 'Read daily', now(), '2026-12-09'::date
+       )`,
+      [replacementId, clerk, await updatedAt(replacementId), dayWindow("2026-12-09").noon, commitmentId]
+    );
+    const afterLeave = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(empty.fingerprint),
+    });
+    expect(afterLeave).toMatchObject({ result: "conflict", reason: "stale" });
+    const still = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    expect(still.checked).toBe(false);
+  });
+
+  it("rejects a restore after the win was reassociated to another goal", async () => {
+    const clerk = "user_circle_reassociate";
+    const original = await goal(clerk);
+    const other = await goal(clerk, "paused");
+    const created = await setDay({ clerk, commitmentId: original, dayKey: DAY_TODAY, desired: "checked" });
+    const winId = String(created.win_id);
+    await pool.query(`UPDATE public.v2_commitment SET status = 'active', cadence_kind = 'daily' WHERE id = $1`, [other]);
+    const moved = await pool.query(
+      `SELECT result FROM public.v2_apply_user_win_edit_mutation(
+         $1, $2, $3, 'Goal Win', 'Read daily', $4, $5, NULL, 'Read daily', now(), $6::date
+       )`,
+      [winId, clerk, await updatedAt(winId), dayWindow(DAY_TODAY).noon, other, DAY_TODAY]
+    );
+    expect(moved.rows[0]?.result).toBe("applied");
+    const snap = await daySnapshot(clerk, original, DAY_TODAY);
+    const refused = await setDay({
+      clerk,
+      commitmentId: original,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(snap.fingerprint),
+      winId,
+      expectedUpdatedAt: await updatedAt(winId),
+    });
+    expect(refused.result).toBe("conflict");
+    const row = await pool.query(`SELECT commitment_id::text, status FROM public.v2_win WHERE id = $1`, [winId]);
+    expect(row.rows[0]).toMatchObject({ commitment_id: other, status: "active" });
+  });
+
+  it("corrects one of several same-day wins and leaves the circle checked", async () => {
+    const clerk = "user_circle_many";
+    const commitmentId = await goal(clerk);
+    const window = dayWindow(DAY_TODAY);
+    const first = await record(clerk, [
+      winItem({
+        commitment_id: commitmentId,
+        occurred_at: window.noon,
+        occurrence_local_date: DAY_TODAY,
+        occurred_time_known: false,
+        action_fact: "Morning walk",
+        display_title: "Morning walk",
+        display_body: "Morning walk",
+      }),
+    ]);
+    const second = await record(clerk, [
+      winItem({
+        commitment_id: commitmentId,
+        occurred_at: window.noon,
+        occurrence_local_date: DAY_TODAY,
+        occurred_time_known: false,
+        action_fact: "Evening walk",
+        display_title: "Evening walk",
+        display_body: "Evening walk",
+      }),
+    ]);
+    expect(first[0]?.outcome).toBe("recorded");
+    expect(second[0]?.outcome).toBe("recorded");
+    const shown = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    expect(shown.checked).toBe(true);
+    expect(shown.qualifying_count).toBe(2);
+    const choice = activeChoice(shown, 0);
+    const hidden = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "unchecked",
+      fingerprint: String(shown.fingerprint),
+      winId: choice.id,
+      expectedUpdatedAt: choice.updated_at,
+    });
+    expect(hidden.checked).toBe(true);
+    expect(hidden.qualifying_count).toBe(1);
+    const remaining = await pool.query(
+      `SELECT id::text, status FROM public.v2_win WHERE clerk_user_id = $1 ORDER BY id`,
+      [clerk]
+    );
+    expect(remaining.rows).toEqual(
+      expect.arrayContaining([
+        { id: choice.id, status: "hidden" },
+        {
+          id: String(first[0]?.result_win_id) === choice.id ? String(second[0]?.result_win_id) : String(first[0]?.result_win_id),
+          status: "active",
+        },
+      ])
+    );
+  });
+
+  it("does not guess among several circle-hidden wins, and a delayed check cannot restore one", async () => {
+    const clerk = "user_circle_ambiguous";
+    const commitmentId = await goal(clerk);
+    const window = dayWindow(DAY_TODAY);
+    const saved = await record(clerk, [
+      winItem({
+        commitment_id: commitmentId,
+        occurred_at: window.noon,
+        occurrence_local_date: DAY_TODAY,
+        occurred_time_known: false,
+      }),
+      winItem({
+        commitment_id: commitmentId,
+        occurred_at: window.noon,
+        occurrence_local_date: DAY_TODAY,
+        occurred_time_known: false,
+      }),
+    ]);
+    expect(saved.map((row) => row.outcome)).toEqual(["recorded", "recorded"]);
+    for (const row of saved) {
+      await pool.query(
+        `UPDATE public.v2_win
+         SET status = 'hidden', hidden_reason = 'daily_completion_unchecked', hidden_at = now()
+         WHERE id = $1`,
+        [row.result_win_id]
+      );
+    }
+    const shown = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    expect(shown.restore).toBeNull();
+    const guessed = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(shown.fingerprint),
+      winId: String(saved[0]?.result_win_id),
+      expectedUpdatedAt: await updatedAt(String(saved[0]?.result_win_id)),
+    });
+    expect(guessed).toMatchObject({ result: "conflict", reason: "ambiguous" });
+    const delayed = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(shown.fingerprint),
+    });
+    expect(delayed.result).toBe("checked");
+    const hiddenCount = await pool.query(
+      `SELECT count(*)::int AS n FROM public.v2_win
+       WHERE clerk_user_id = $1 AND hidden_reason = 'daily_completion_unchecked'`,
+      [clerk]
+    );
+    expect(hiddenCount.rows[0]?.n).toBe(2);
+    expect(await winRows(clerk)).toBe(3);
+  });
+
+  it("rejects a delayed uncheck, a delayed empty check, and a check after a newer replacement", async () => {
+    const clerk = "user_circle_delayed";
+    const commitmentId = await goal(clerk);
+    const empty = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    const created = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(empty.fingerprint),
+    });
+    const winId = String(created.win_id);
+    const originalStamp = await updatedAt(winId);
+    const hidden = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "unchecked",
+      winId,
+      expectedUpdatedAt: originalStamp,
+    });
+    const restore = hidden.restore as { id: string; updated_at: string };
+    await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(hidden.fingerprint),
+      winId: restore.id,
+      expectedUpdatedAt: restore.updated_at,
+    });
+    const lateUncheck = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "unchecked",
+      fingerprint: String(hidden.fingerprint),
+      winId,
+      expectedUpdatedAt: originalStamp,
+    });
+    expect(lateUncheck).toMatchObject({ result: "conflict", reason: "stale" });
+    const stillActive = await pool.query(`SELECT status FROM public.v2_win WHERE id = $1`, [winId]);
+    expect(stillActive.rows[0]?.status).toBe("active");
+
+    const lateCheck = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(empty.fingerprint),
+    });
+    expect(lateCheck).toMatchObject({ result: "conflict", reason: "stale" });
+    expect(await winRows(clerk)).toBe(1);
+
+    const current = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    await pool.query(
+      `UPDATE public.v2_win SET status = 'hidden', hidden_reason = 'user_deleted', hidden_at = now() WHERE id = $1`,
+      [winId]
+    );
+    const deletedSnap = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    const replacement = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(deletedSnap.fingerprint),
+    });
+    expect(replacement.result).toBe("checked");
+    const lateFresh = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(current.fingerprint),
+      actionId: randomUUID(),
+    });
+    expect(lateFresh).toMatchObject({ result: "conflict", reason: "stale" });
+    expect(await winRows(clerk)).toBe(2);
+  });
+
+  it("rejects a stale check after the goal wording changes and does not record the new wording", async () => {
+    const clerk = "user_circle_refine";
+    const commitmentId = await goal(clerk);
+    const seen = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    await pool.query(
+      `UPDATE public.v2_commitment
+       SET behavior_statement = 'Read the Bible for 20 minutes', title = 'Bible reading'
+       WHERE id = $1`,
+      [commitmentId]
+    );
+    const stale = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(seen.fingerprint),
+    });
+    expect(stale).toMatchObject({ result: "conflict", reason: "stale" });
+    expect(await winRows(clerk)).toBe(0);
+    const current = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    expect(current.fingerprint).not.toBe(seen.fingerprint);
+    const saved = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(current.fingerprint),
+    });
+    expect(saved.result).toBe("checked");
+    const wording = await pool.query(`SELECT action_fact FROM public.v2_win WHERE id = $1`, [saved.win_id]);
+    expect(wording.rows[0]?.action_fact).toBe("Read the Bible for 20 minutes");
+  });
+
+  it("protects pause, deletion, and cadence changes that commit while a circle request waits", async () => {
+    async function holdThenChange(statusSql: string, reason: string) {
+      const clerk = `user_circle_wait_${reason}`;
+      const commitmentId = await goal(clerk);
+      const seen = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+      const holder = await pool.connect();
+      const waiter = await pool.connect();
+      try {
+        await holder.query("BEGIN");
+        await holder.query(`SELECT public.v2_lock_member_goal_mutation($1)`, [clerk]);
+        let settled = false;
+        const pending = setDay({
+          clerk,
+          commitmentId,
+          dayKey: DAY_TODAY,
+          desired: "checked",
+          fingerprint: String(seen.fingerprint),
+          client: waiter,
+        }).then((body) => {
+          settled = true;
+          return body;
+        });
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        expect(settled).toBe(false);
+        await holder.query(statusSql, [commitmentId]);
+        await holder.query("COMMIT");
+        const body = await pending;
+        expect(body).toMatchObject({ result: "rejected", reason: "ineligible" });
+        expect(await winRows(clerk)).toBe(0);
+      } finally {
+        await holder.query("ROLLBACK").catch(() => undefined);
+        holder.release?.();
+        waiter.release?.();
+      }
+    }
+
+    await holdThenChange(`UPDATE public.v2_commitment SET status = 'paused' WHERE id = $1`, "paused");
+    await holdThenChange(
+      `UPDATE public.v2_commitment SET member_deleted_at = now(), status = 'ended' WHERE id = $1`,
+      "deleted"
+    );
+    await holdThenChange(
+      `UPDATE public.v2_commitment SET cadence_kind = 'non_daily' WHERE id = $1`,
+      "cadence"
+    );
+  }, 30000);
+
+  it("lets a canonical writer insert win the lock, so the waiting circle request does not add another", async () => {
+    const clerk = "user_circle_sms_race";
+    const commitmentId = await goal(clerk);
+    const seen = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    const window = dayWindow(DAY_TODAY);
+    const holder = await pool.connect();
+    const waiter = await pool.connect();
+    try {
+      await holder.query("BEGIN");
+      await holder.query(`SELECT public.v2_lock_member_goal_mutation($1)`, [clerk]);
+      let settled = false;
+      const pending = setDay({
+        clerk,
+        commitmentId,
+        dayKey: DAY_TODAY,
+        desired: "checked",
+        fingerprint: String(seen.fingerprint),
+        client: waiter,
+      }).then((body) => {
+        settled = true;
+        return body;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      expect(settled).toBe(false);
+      const messageId = randomUUID();
+      await holder.query(
+        `INSERT INTO public.sms_inbound_messages (id, clerk_user_id, message_sid) VALUES ($1, $2, 'SMrace')`,
+        [messageId, clerk]
+      );
+      const inserted = await record(
+        clerk,
+        [
+          winItem({
+            commitment_id: commitmentId,
+            source_type: "sms_inbound",
+            source_message_sid: "SMrace",
+            source_message_id: messageId,
+            occurred_at: window.noon,
+            occurrence_local_date: DAY_TODAY,
+            occurred_time_known: false,
+          }),
+        ],
+        holder
+      );
+      expect(inserted[0]?.outcome).toBe("recorded");
+      await holder.query("COMMIT");
+      const body = await pending;
+      expect(body).toMatchObject({ result: "conflict", reason: "stale" });
+      expect(await winRows(clerk)).toBe(1);
+    } finally {
+      await holder.query("ROLLBACK").catch(() => undefined);
+      holder.release?.();
+      waiter.release?.();
+    }
+  });
+
+  it("does not let a concurrent Delete Victory hide or restore the wrong row", async () => {
+    const clerk = "user_circle_delete_race";
+    const commitmentId = await goal(clerk);
+    const created = await setDay({ clerk, commitmentId, dayKey: DAY_TODAY, desired: "checked" });
+    const winId = String(created.win_id);
+    const stamp = await updatedAt(winId);
+    const holder = await pool.connect();
+    const deleter = await pool.connect();
+    try {
+      await holder.query("BEGIN");
+      await holder.query(`SELECT id FROM public.v2_win WHERE id = $1 FOR UPDATE`, [winId]);
+      const pending = deleter.query(
+        `UPDATE public.v2_win
+         SET status = 'hidden', hidden_reason = 'user_deleted', hidden_at = now()
+         WHERE id = $1 AND status = 'active' AND updated_at = $2
+         RETURNING id`,
+        [winId, stamp]
+      );
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const hidden = await setDay({
+        clerk,
+        commitmentId,
+        dayKey: DAY_TODAY,
+        desired: "unchecked",
+        winId,
+        expectedUpdatedAt: stamp,
+        client: holder,
+      });
+      expect(hidden.result).toBe("unchecked");
+      await holder.query("COMMIT");
+      const deleted = await pending;
+      expect(deleted.rows).toHaveLength(0);
+      const stored = await pool.query(`SELECT status, hidden_reason FROM public.v2_win WHERE id = $1`, [winId]);
+      expect(stored.rows[0]).toMatchObject({ status: "hidden", hidden_reason: "daily_completion_unchecked" });
+    } finally {
+      await holder.query("ROLLBACK").catch(() => undefined);
+      holder.release?.();
+      deleter.release?.();
+    }
+  });
+
+  it("retries a lost response without inserting a second win or reporting a false success", async () => {
+    const clerk = "user_circle_lost";
+    const commitmentId = await goal(clerk);
+    const seen = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    const actionId = randomUUID();
+    const saved = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(seen.fingerprint),
+      actionId,
+    });
+    expect(saved.result).toBe("checked");
+    const retry = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(seen.fingerprint),
+      actionId,
+    });
+    expect(retry).toMatchObject({ result: "conflict", reason: "stale" });
+    const current = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    const again = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(current.fingerprint),
+      actionId,
+    });
+    expect(again.result).toBe("already_checked");
+    expect(await winRows(clerk)).toBe(1);
+  });
+
+  it("rejects another member and a member whose account is being deleted", async () => {
+    const clerk = "user_circle_owner";
+    const commitmentId = await goal(clerk);
+    const seen = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    const other = await setDay({
+      clerk: "user_circle_other",
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(seen.fingerprint),
+    });
+    expect(other).toMatchObject({ result: "rejected", reason: "not_found" });
+    await pool.query(`INSERT INTO public.account_deletion_requests (clerk_user_id) VALUES ($1)`, [clerk]);
+    const blocked = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(seen.fingerprint),
+    });
+    expect(blocked).toMatchObject({ result: "rejected", reason: "account_deletion_blocked" });
+    expect(await winRows(clerk)).toBe(0);
+  });
+
+  it("keeps the new functions service-role only and leaves hidden replay unchanged", async () => {
+    const signature =
+      "public.v2_set_goal_day_completion(text,uuid,date,date,text,text,timestamptz,timestamptz,timestamptz,text,text,uuid,timestamptz,text)";
+    const outcomeSignature = "public.v2_recent_goal_outcome_events(text,uuid,text,integer)";
+    const qualifySignature =
+      "public.v2_win_qualifies_for_goal_day(date,timestamptz,date,timestamptz,timestamptz)";
+    const keptSignature = "public.v2_goal_outcome_event_kept(uuid,text,text,uuid,text,date,timestamptz)";
+    const weekSignature =
+      "public.v2_goal_week_outcome_events(text,uuid,text,timestamptz,timestamptz,timestamptz)";
+    const privileges = await pool.query(
+      `SELECT
+         has_function_privilege('anon', $1, 'EXECUTE') AS anon_set,
+         has_function_privilege('authenticated', $1, 'EXECUTE') AS auth_set,
+         has_function_privilege('service_role', $1, 'EXECUTE') AS service_set,
+         has_function_privilege('anon', $2, 'EXECUTE') AS anon_read,
+         has_function_privilege('service_role', $2, 'EXECUTE') AS service_read,
+         has_function_privilege('anon', $3, 'EXECUTE') AS anon_qualify,
+         has_function_privilege('service_role', $3, 'EXECUTE') AS service_qualify,
+         has_function_privilege('anon', $4, 'EXECUTE') AS anon_kept,
+         has_function_privilege('service_role', $4, 'EXECUTE') AS service_kept,
+         has_function_privilege('anon', $5, 'EXECUTE') AS anon_week,
+         has_function_privilege('service_role', $5, 'EXECUTE') AS service_week`,
+      [signature, outcomeSignature, qualifySignature, keptSignature, weekSignature]
+    );
+    expect(privileges.rows[0]).toMatchObject({
+      anon_set: false,
+      auth_set: false,
+      service_set: true,
+      anon_read: false,
+      service_read: true,
+      anon_qualify: false,
+      service_qualify: true,
+      anon_kept: false,
+      service_kept: true,
+      anon_week: false,
+      service_week: true,
+    });
+    const eight = await pool.query(
+      `SELECT p.proname,
+              p.prosecdef,
+              p.proconfig::text AS config,
+              has_function_privilege('anon', p.oid, 'EXECUTE') AS anon,
+              has_function_privilege('authenticated', p.oid, 'EXECUTE') AS authenticated,
+              has_function_privilege('service_role', p.oid, 'EXECUTE') AS service_role
+       FROM pg_proc AS p
+       JOIN pg_namespace AS n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'public'
+         AND p.proname IN (
+           'v2_timestamptz_stamp',
+           'v2_win_qualifies_for_goal_day',
+           'v2_goal_day_completion_snapshot',
+           'v2_goal_day_completion_snapshots',
+           'v2_set_goal_day_completion',
+           'v2_goal_outcome_event_kept',
+           'v2_recent_goal_outcome_events',
+           'v2_goal_week_outcome_events'
+         )
+       ORDER BY p.proname`
+    );
+    expect(eight.rows).toHaveLength(8);
+    for (const row of eight.rows) {
+      expect(row.prosecdef).toBe(false);
+      expect(String(row.config)).toContain("search_path=public");
+      expect(row.anon).toBe(false);
+      expect(row.authenticated).toBe(false);
+      expect(row.service_role).toBe(true);
+    }
+    const anon = await pool.connect();
+    try {
+      await anon.query("BEGIN");
+      await anon.query("SET LOCAL ROLE anon");
+      await expect(
+        anon.query(`SELECT public.v2_set_goal_day_completion(
+          'user', '11111111-1111-4111-8111-111111111111'::uuid, '2026-12-14'::date, '2026-12-14'::date,
+          'today', 'checked', now(), now() + interval '24 hours', now() + interval '12 hours',
+          'abc', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', NULL, NULL, '11111111-1111-4111-8111-111111111111'
+        )`)
+      ).rejects.toMatchObject({ code: "42501" });
+      await anon.query("ROLLBACK");
+    } finally {
+      anon.release?.();
+    }
+
+    const clerk = "user_circle_replay";
+    const commitmentId = await goal(clerk);
+    const created = await setDay({ clerk, commitmentId, dayKey: DAY_TODAY, desired: "checked" });
+    const winId = String(created.win_id);
+    await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "unchecked",
+      winId,
+      expectedUpdatedAt: await updatedAt(winId),
+    });
+    const daily = dailyGoalCompletionId(commitmentId, DAY_TODAY);
+    const replay = await record(clerk, [
+      winItem({
+        accomplishment_id: daily,
+        commitment_id: commitmentId,
+        occurred_at: dayWindow(DAY_TODAY).noon,
+        occurrence_local_date: DAY_TODAY,
+        occurred_time_known: false,
+        goal_day_completion: true,
+        day_range_start: dayWindow(DAY_TODAY).start,
+        day_range_end: dayWindow(DAY_TODAY).end,
+      }),
+    ]);
+    expect(replay[0]?.outcome).toBe("replayed");
+    expect(replay[0]?.result_status).toBe("hidden");
+    expect(await winRows(clerk)).toBe(1);
+  });
+
+  it("records a selected past day, including before goal creation, and rejects future or stale today", async () => {
+    const clerk = "user_circle_history";
+    const commitmentId = await goal(clerk);
+    await pool.query(`UPDATE public.v2_commitment SET created_at = '2026-12-14T16:00:00.000Z' WHERE id = $1`, [
+      commitmentId,
+    ]);
+    const past = "2026-12-12";
+    const saved = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: past,
+      mode: "selected",
+      desired: "checked",
+    });
+    expect(saved.result).toBe("checked");
+    const event = await pool.query(
+      `SELECT occurred_at, event_type FROM public.v2_commitment_event WHERE clerk_user_id = $1`,
+      [clerk]
+    );
+    expect(event.rows[0]?.event_type).toBe("user_yes");
+    expect(new Date(String(event.rows[0]?.occurred_at)).toISOString()).toBe(new Date(dayWindow(past).noon).toISOString());
+    const hidden = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: past,
+      mode: "selected",
+      desired: "unchecked",
+      winId: String(saved.win_id),
+      expectedUpdatedAt: await updatedAt(String(saved.win_id)),
+    });
+    const restored = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: past,
+      mode: "selected",
+      desired: "checked",
+      fingerprint: String(hidden.fingerprint),
+      winId: (hidden.restore as { id: string }).id,
+      expectedUpdatedAt: (hidden.restore as { updated_at: string }).updated_at,
+    });
+    expect(restored.reason).toBe("restored");
+
+    const future = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: "2026-12-15",
+      todayKey: DAY_TODAY,
+      mode: "selected",
+      desired: "checked",
+      fingerprint: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    });
+    expect(future).toMatchObject({ result: "rejected", reason: "future" });
+    const staleToday = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: past,
+      todayKey: DAY_TODAY,
+      mode: "today",
+      desired: "checked",
+      fingerprint: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    });
+    expect(staleToday).toMatchObject({ result: "rejected", reason: "stale_today" });
+    const shortDay = await pool.query(
+      `SELECT public.v2_set_goal_day_completion(
+         $1, $2, '2026-12-12'::date, '2026-12-14'::date, 'selected', 'checked',
+         '2026-12-12T05:00:00.000Z'::timestamptz, '2026-12-13T01:00:00.000Z'::timestamptz,
+         '2026-12-12T17:00:00.000Z'::timestamptz,
+         'abc', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', NULL, NULL, $3
+       ) AS body`,
+      [clerk, commitmentId, randomUUID()]
+    );
+    expect(shortDay.rows[0]?.body).toMatchObject({ result: "rejected", reason: "invalid_day" });
+
+    await pool.query(`UPDATE public.v2_commitment SET status = 'paused' WHERE id = $1`, [commitmentId]);
+    const paused = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: "2026-12-11",
+      mode: "selected",
+      desired: "checked",
+      fingerprint: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    });
+    expect(paused).toMatchObject({ result: "rejected", reason: "ineligible" });
+    await pool.query(`UPDATE public.v2_commitment SET status = 'active' WHERE id = $1`, [commitmentId]);
+    const duringPause = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: "2026-12-11",
+      mode: "selected",
+      desired: "checked",
+    });
+    expect(duringPause.result).toBe("checked");
+
+    const spring = localDayUtcRange("2026-03-08", DAY_ZONE);
+    const fall = localDayUtcRange("2026-11-01", DAY_ZONE);
+    expect(new Date(spring!.endUtcIso).getTime() - new Date(spring!.startUtcIso).getTime()).toBe(23 * 60 * 60 * 1000);
+    expect(new Date(fall!.endUtcIso).getTime() - new Date(fall!.startUtcIso).getTime()).toBe(25 * 60 * 60 * 1000);
+    expect((await setDay({ clerk, commitmentId, dayKey: "2026-03-08", mode: "selected", desired: "checked" })).result).toBe(
+      "checked"
+    );
+    expect((await setDay({ clerk, commitmentId, dayKey: "2026-11-01", mode: "selected", desired: "checked" })).result).toBe(
+      "checked"
+    );
+  });
+
+  it("drops hidden and pre-goal outcome links before the limit and keeps the others", async () => {
+    const clerk = "user_circle_outcomes";
+    const commitmentId = await goal(clerk);
+    await pool.query(`UPDATE public.v2_commitment SET created_at = '2026-12-14T15:00:00.000Z' WHERE id = $1`, [
+      commitmentId,
+    ]);
+    const other = await goal(clerk, "paused");
+    const created = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: "2026-12-12",
+      mode: "selected",
+      desired: "checked",
+    });
+    const outcomes = async () => {
+      const result = await pool.query(
+        `SELECT id::text, event_type FROM public.v2_recent_goal_outcome_events($1, $2, $3, 5)`,
+        [clerk, commitmentId, DAY_ZONE]
+      );
+      return result.rows;
+    };
+    expect(await outcomes()).toEqual([]);
+    expect(await winRows(clerk)).toBe(1);
+    const sameDay = await setDay({ clerk, commitmentId, dayKey: DAY_TODAY, desired: "checked" });
+    expect((await outcomes()).map((row) => row.event_type)).toEqual(["user_yes"]);
+    await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "unchecked",
+      winId: String(sameDay.win_id),
+      expectedUpdatedAt: await updatedAt(String(sameDay.win_id)),
+    });
+    expect(await outcomes()).toEqual([]);
+    const snap = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    const restore = snap.restore as { id: string; updated_at: string };
+    await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      fingerprint: String(snap.fingerprint),
+      winId: restore.id,
+      expectedUpdatedAt: restore.updated_at,
+    });
+    expect((await outcomes()).map((row) => row.event_type)).toEqual(["user_yes"]);
+    expect(await eventRows(clerk)).toBe(2);
+
+    const legacyId = randomUUID();
+    await pool.query(
+      `INSERT INTO public.v2_commitment_event (id, commitment_id, clerk_user_id, event_type, occurred_at)
+       VALUES ($1, $2, $3, 'user_no', '2026-12-13T17:00:00.000Z')`,
+      [legacyId, commitmentId, clerk]
+    );
+    const linked = await pool.query(`SELECT source_event_id::text AS id FROM public.v2_win WHERE id = $1`, [
+      sameDay.win_id,
+    ]);
+    const withLegacy = await outcomes();
+    expect(withLegacy.map((row) => row.id)).toContain(legacyId);
+    expect(withLegacy.map((row) => row.id)).toContain(String(linked.rows[0]?.id));
+
+    const bothEvent = randomUUID();
+    await pool.query(
+      `INSERT INTO public.v2_commitment_event (id, commitment_id, clerk_user_id, event_type, occurred_at)
+       VALUES ($1, $2, $3, 'user_yes', '2026-12-14T19:00:00.000Z')`,
+      [bothEvent, commitmentId, clerk]
+    );
+    await pool.query(
+      `INSERT INTO public.v2_win (
+         clerk_user_id, commitment_id, win_kind, status, hidden_reason, source_event_id,
+         occurred_at, occurred_local_date, occurred_time_known, idempotency_key
+       ) VALUES
+       ($1, $2, 'goal_win', 'hidden', 'daily_completion_unchecked', $3, '2026-12-14T19:00:00.000Z', '2026-12-14', false, $4),
+       ($1, $2, 'goal_win', 'active', NULL, $3, '2026-12-14T19:00:00.000Z', '2026-12-14', false, $5)`,
+      [clerk, commitmentId, bothEvent, `both-hidden-${bothEvent}`, `both-active-${bothEvent}`]
+    );
+    const mixed = await outcomes();
+    expect(mixed.some((row) => row.id === bothEvent)).toBe(true);
+
+    const movedEvent = randomUUID();
+    await pool.query(
+      `INSERT INTO public.v2_commitment_event (id, commitment_id, clerk_user_id, event_type, occurred_at)
+       VALUES ($1, $2, $3, 'user_yes', '2026-12-14T20:00:00.000Z')`,
+      [movedEvent, commitmentId, clerk]
+    );
+    await pool.query(
+      `INSERT INTO public.v2_win (
+         clerk_user_id, commitment_id, win_kind, status, source_event_id, occurred_at,
+         occurred_local_date, occurred_time_known, idempotency_key
+       ) VALUES ($1, $2, 'goal_win', 'active', $3, '2026-12-14T20:00:00.000Z', '2026-12-14', false, $4)`,
+      [clerk, other, movedEvent, `moved-${movedEvent}`]
+    );
+    const reassigned = await outcomes();
+    expect(reassigned.some((row) => row.id === movedEvent)).toBe(false);
+
+    const olderGoal = await goal(clerk, "paused");
+    await pool.query(
+      `UPDATE public.v2_commitment SET status = 'active', cadence_kind = 'daily', created_at = '2020-01-01T00:00:00.000Z' WHERE id = $1`,
+      [olderGoal]
+    );
+    for (let index = 0; index < 20; index += 1) {
+      const eventId = randomUUID();
+      await pool.query(
+        `INSERT INTO public.v2_commitment_event (id, commitment_id, clerk_user_id, event_type, occurred_at)
+         VALUES ($1, $2, $3, 'user_yes', $4)`,
+        [eventId, olderGoal, clerk, new Date(Date.UTC(2024, 0, 1, 0, index)).toISOString()]
+      );
+      await pool.query(
+        `INSERT INTO public.v2_win (
+           clerk_user_id, commitment_id, win_kind, status, hidden_reason, source_event_id,
+           occurred_at, occurred_local_date, occurred_time_known, idempotency_key
+         ) VALUES ($1, $2, 'goal_win', 'hidden', 'user_deleted', $3, $4, '2024-01-01', false, $5)`,
+        [clerk, olderGoal, eventId, new Date(Date.UTC(2024, 0, 1, 0, index)).toISOString(), `hidden-${eventId}`]
+      );
+    }
+    const expectedIds: string[] = [];
+    for (let index = 0; index < 5; index += 1) {
+      const eventId = randomUUID();
+      expectedIds.push(eventId);
+      await pool.query(
+        `INSERT INTO public.v2_commitment_event (id, commitment_id, clerk_user_id, event_type, occurred_at)
+         VALUES ($1, $2, $3, 'user_yes', $4)`,
+        [eventId, olderGoal, clerk, new Date(Date.UTC(2023, 0, 1, 0, index)).toISOString()]
+      );
+      await pool.query(
+        `INSERT INTO public.v2_win (
+           clerk_user_id, commitment_id, win_kind, status, source_event_id, occurred_at,
+           occurred_local_date, occurred_time_known, idempotency_key
+         ) VALUES ($1, $2, 'goal_win', 'active', $3, $4, '2023-01-01', false, $5)`,
+        [clerk, olderGoal, eventId, new Date(Date.UTC(2023, 0, 1, 0, index)).toISOString(), `active-${eventId}`]
+      );
+    }
+    const limited = await pool.query(
+      `SELECT id::text FROM public.v2_recent_goal_outcome_events($1, $2, $3, 5)`,
+      [clerk, olderGoal, DAY_ZONE]
+    );
+    expect(limited.rows.map((row) => row.id).sort()).toEqual([...expectedIds].sort());
+
+    await pool.query(`
+      INSERT INTO public.v2_commitment_event (id, commitment_id, clerk_user_id, event_type, occurred_at)
+      SELECT gen_random_uuid(), '${olderGoal}', '${clerk}', 'user_yes', now() - (g || ' minutes')::interval
+      FROM generate_series(1, 4000) AS g
+    `);
+    await pool.query(`
+      INSERT INTO public.v2_win (
+        clerk_user_id, commitment_id, win_kind, status, source_event_id, occurred_at,
+        occurred_local_date, occurred_time_known, idempotency_key
+      )
+      SELECT '${clerk}', '${olderGoal}', 'goal_win', 'active', e.id, e.occurred_at, '2024-06-01', false, 'bulk-' || e.id::text
+      FROM public.v2_commitment_event AS e
+      WHERE e.commitment_id = '${olderGoal}'
+        AND NOT EXISTS (SELECT 1 FROM public.v2_win AS w WHERE w.source_event_id = e.id)
+    `);
+    await pool.query(`
+      INSERT INTO public.v2_win (
+        clerk_user_id, commitment_id, win_kind, status, source_event_id, occurred_at,
+        occurred_local_date, occurred_time_known, idempotency_key
+      )
+      SELECT 'user_other_' || (g % 50)::text, '${olderGoal}', 'goal_win', 'active', gen_random_uuid(),
+             now() - (g || ' minutes')::interval, '2024-06-01', false, 'noise-' || g::text
+      FROM generate_series(1, 20000) AS g
+    `);
+    await pool.query(`ANALYZE public.v2_win, public.v2_commitment_event, public.v2_win_revision`);
+    const probe = await pool.query(
+      `EXPLAIN (FORMAT TEXT)
+       SELECT 1
+       FROM public.v2_win AS w
+       WHERE w.source_event_id = $1
+         AND w.clerk_user_id = $2
+         AND w.status = 'active'
+         AND w.commitment_id = $3
+         AND w.win_kind = 'goal_win'`,
+      [expectedIds[0], clerk, olderGoal]
+    );
+    const probeText = probe.rows.map((row) => String(row["QUERY PLAN"] ?? Object.values(row)[0])).join("\n");
+    expect(probeText).toContain("idx_v2_win_source_event_lookup");
+    const plan = await pool.query(
+      `EXPLAIN (FORMAT TEXT)
+       SELECT e.id
+       FROM public.v2_commitment_event AS e
+       WHERE e.commitment_id = $1
+         AND e.clerk_user_id = $2
+         AND e.event_type IN ('user_yes', 'user_no', 'user_partial')
+         AND (
+           NOT EXISTS (
+             SELECT 1 FROM public.v2_win AS w
+             WHERE w.source_event_id = e.id AND w.clerk_user_id = $2
+           )
+           OR EXISTS (
+             SELECT 1 FROM public.v2_win AS w
+             WHERE w.source_event_id = e.id
+               AND w.clerk_user_id = $2
+               AND w.status = 'active'
+               AND w.commitment_id = $1
+               AND w.win_kind = 'goal_win'
+           )
+         )
+       ORDER BY e.occurred_at DESC, e.id ASC
+       LIMIT 5`,
+      [olderGoal, clerk]
+    );
+    const planText = plan.rows.map((row) => String(row["QUERY PLAN"] ?? Object.values(row)[0])).join("\n");
+    expect(planText).toContain("idx_v2_commitment_event_commitment_occurred");
+    const forced = await pool.connect();
+    try {
+      await forced.query("BEGIN");
+      await forced.query("SET LOCAL enable_seqscan = off");
+      await forced.query("SET LOCAL enable_bitmapscan = off");
+      const forcedPlan = await forced.query(
+        `EXPLAIN (FORMAT TEXT)
+         SELECT e.id
+         FROM public.v2_commitment_event AS e
+         WHERE e.commitment_id = $1
+           AND e.clerk_user_id = $2
+           AND e.event_type IN ('user_yes', 'user_no', 'user_partial')
+           AND (
+             NOT EXISTS (
+               SELECT 1 FROM public.v2_win AS w
+               WHERE w.source_event_id = e.id AND w.clerk_user_id = $2
+             )
+             OR EXISTS (
+               SELECT 1 FROM public.v2_win AS w
+               WHERE w.source_event_id = e.id
+                 AND w.clerk_user_id = $2
+                 AND w.status = 'active'
+                 AND w.commitment_id = $1
+                 AND w.win_kind = 'goal_win'
+             )
+           )
+         ORDER BY e.occurred_at DESC, e.id ASC
+         LIMIT 5`,
+        [olderGoal, clerk]
+      );
+      const forcedText = forcedPlan.rows
+        .map((row) => String(row["QUERY PLAN"] ?? Object.values(row)[0]))
+        .join("\n");
+      expect(forcedText).toContain("idx_v2_win_source_event_lookup");
+      await forced.query("ROLLBACK");
+    } finally {
+      forced.release?.();
+    }
+    expect(created.win_id).toBeTruthy();
+  }, 120000);
+
+  async function insertFallbackWin(args: {
+    clerk: string;
+    commitmentId: string | null;
+    occurredAt: string;
+    localDate: string | null;
+    status?: string;
+    hiddenReason?: string | null;
+  }): Promise<string> {
+    const id = randomUUID();
+    await pool.query(
+      `INSERT INTO public.v2_win (
+         id, clerk_user_id, commitment_id, win_kind, status, hidden_reason,
+         occurred_at, occurred_local_date, occurred_time_known, idempotency_key,
+         display_title, display_body, action_fact
+       ) VALUES (
+         $1, $2, $3, 'goal_win', $4, $5, $6, $7::date, false, $8, 'Walked', 'Walked the block', 'Walked the block'
+       )`,
+      [
+        id,
+        args.clerk,
+        args.commitmentId,
+        args.status ?? "active",
+        args.hiddenReason ?? null,
+        args.occurredAt,
+        args.localDate,
+        `fallback-${id}`,
+      ]
+    );
+    return id;
+  }
+
+  it("rejects an unrelated null-local-date win and still unchecks an explicit win on the requested day", async () => {
+    const clerk = "user_null_day_uncheck";
+    const commitmentId = await goal(clerk);
+    const created = await setDay({ clerk, commitmentId, dayKey: DAY_TODAY, desired: "checked" });
+    const todayWin = String(created.win_id);
+    const outsideAt = dayWindow("2026-12-12").noon;
+    const outsideId = await insertFallbackWin({
+      clerk,
+      commitmentId,
+      occurredAt: outsideAt,
+      localDate: null,
+    });
+    const outsideStamp = await updatedAt(outsideId);
+    const before = await pool.query(
+      `SELECT id::text, status, hidden_reason, updated_at FROM public.v2_win WHERE clerk_user_id = $1 ORDER BY id`,
+      [clerk]
+    );
+    const eventsBefore = await eventRows(clerk);
+    const rejected = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "unchecked",
+      winId: outsideId,
+      expectedUpdatedAt: outsideStamp,
+    });
+    expect(rejected).toMatchObject({ result: "conflict", reason: "not_on_day" });
+    const after = await pool.query(
+      `SELECT id::text, status, hidden_reason, updated_at FROM public.v2_win WHERE clerk_user_id = $1 ORDER BY id`,
+      [clerk]
+    );
+    expect(after.rows).toEqual(before.rows);
+    expect(await eventRows(clerk)).toBe(eventsBefore);
+
+    const explicit = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: "2026-12-12",
+      desired: "unchecked",
+      winId: todayWin,
+      expectedUpdatedAt: await updatedAt(todayWin),
+    });
+    expect(explicit).toMatchObject({ result: "conflict", reason: "not_on_day" });
+    const still = await pool.query(`SELECT status FROM public.v2_win WHERE id = $1`, [todayWin]);
+    expect(still.rows[0]?.status).toBe("active");
+  });
+
+  it("restores only the hidden win that itself belongs to the requested day", async () => {
+    const clerk = "user_null_day_restore";
+    const commitmentId = await goal(clerk);
+    const insideAt = dayWindow(DAY_TODAY).noon;
+    const insideId = await insertFallbackWin({
+      clerk,
+      commitmentId,
+      occurredAt: insideAt,
+      localDate: null,
+    });
+    const hidden = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "unchecked",
+      winId: insideId,
+      expectedUpdatedAt: await updatedAt(insideId),
+    });
+    expect(hidden.result).toBe("unchecked");
+    const outsideId = await insertFallbackWin({
+      clerk,
+      commitmentId,
+      occurredAt: dayWindow("2026-12-12").noon,
+      localDate: null,
+      status: "hidden",
+      hiddenReason: "daily_completion_unchecked",
+    });
+    const eventsBefore = await eventRows(clerk);
+    const rejected = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      winId: outsideId,
+      expectedUpdatedAt: await updatedAt(outsideId),
+    });
+    expect(rejected.result).toBe("conflict");
+    const outside = await pool.query(`SELECT status, hidden_reason FROM public.v2_win WHERE id = $1`, [outsideId]);
+    const kept = await pool.query(`SELECT status, hidden_reason FROM public.v2_win WHERE id = $1`, [insideId]);
+    expect(outside.rows[0]).toMatchObject({ status: "hidden", hidden_reason: "daily_completion_unchecked" });
+    expect(kept.rows[0]).toMatchObject({ status: "hidden", hidden_reason: "daily_completion_unchecked" });
+    expect(await eventRows(clerk)).toBe(eventsBefore);
+
+    const restored = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "checked",
+      winId: insideId,
+      expectedUpdatedAt: await updatedAt(insideId),
+    });
+    expect(restored).toMatchObject({ result: "checked", reason: "restored" });
+    const back = await pool.query(`SELECT status, hidden_reason FROM public.v2_win WHERE id = $1`, [insideId]);
+    expect(back.rows[0]).toMatchObject({ status: "active", hidden_reason: null });
+  });
+
+  it("keeps departed timestamp-fallback and null goal association in the day fingerprint", async () => {
+    const clerk = "user_departed_null";
+    const commitmentId = await goal(clerk);
+    const empty = String((await daySnapshot(clerk, commitmentId, DAY_TODAY)).fingerprint);
+    const insideAt = dayWindow(DAY_TODAY).noon;
+    const movedId = await insertFallbackWin({
+      clerk,
+      commitmentId,
+      occurredAt: insideAt,
+      localDate: null,
+    });
+    const whilePresent = String((await daySnapshot(clerk, commitmentId, DAY_TODAY)).fingerprint);
+    expect(whilePresent).not.toBe(empty);
+    const edited = await pool.query(
+      `SELECT result FROM public.v2_apply_user_win_edit_mutation(
+         $1, $2, $3, 'Walked', 'Walked the block', $4, $5, NULL, 'Walked the block', now(), $6::date
+       )`,
+      [movedId, clerk, await updatedAt(movedId), dayWindow("2026-12-12").noon, commitmentId, "2026-12-12"]
+    );
+    expect(edited.rows[0]?.result).toBe("applied");
+    const afterMove = String((await daySnapshot(clerk, commitmentId, DAY_TODAY)).fingerprint);
+    expect(afterMove).not.toBe(empty);
+    expect(afterMove).not.toBe(whilePresent);
+    expect((await daySnapshot(clerk, commitmentId, DAY_TODAY)).checked).toBe(false);
+
+    const clearedId = await insertFallbackWin({
+      clerk,
+      commitmentId,
+      occurredAt: insideAt,
+      localDate: DAY_TODAY,
+    });
+    const beforeClear = String((await daySnapshot(clerk, commitmentId, DAY_TODAY)).fingerprint);
+    const cleared = await pool.query(
+      `SELECT result FROM public.v2_apply_user_win_edit_mutation(
+         $1, $2, $3, 'Walked', 'Walked the block', $4, NULL, NULL, 'Walked the block', now(), $5::date
+       )`,
+      [clearedId, clerk, await updatedAt(clearedId), insideAt, DAY_TODAY]
+    );
+    expect(cleared.rows[0]?.result).toBe("applied");
+    const afterClear = String((await daySnapshot(clerk, commitmentId, DAY_TODAY)).fingerprint);
+    expect(afterClear).not.toBe(empty);
+    expect(afterClear).not.toBe(beforeClear);
+
+    const outsideCurrent = await insertFallbackWin({
+      clerk,
+      commitmentId,
+      occurredAt: dayWindow("2026-12-12").noon,
+      localDate: null,
+    });
+    await pool.query(
+      `INSERT INTO public.v2_win_revision (
+         win_id, clerk_user_id, previous_display_title, previous_display_body,
+         previous_occurred_at, previous_commitment_id, previous_action_fact,
+         previous_occurred_local_date, previous_occurred_time_known, editor_source
+       ) VALUES ($1, $2, 'Walked', 'Walked the block', $3, $4, 'Walked the block', NULL, false, 'user')`,
+      [outsideCurrent, clerk, insideAt, commitmentId]
+    );
+    const withDepartedNull = String((await daySnapshot(clerk, commitmentId, DAY_TODAY)).fingerprint);
+    expect(withDepartedNull).not.toBe(afterClear);
+  });
+
+  it("keeps negative and partial outcomes and uses the authoritative occurrence date", async () => {
+    const clerk = "user_outcome_semantics";
+    const commitmentId = await goal(clerk);
+    await pool.query(`UPDATE public.v2_commitment SET created_at = '2026-12-10T15:00:00.000Z' WHERE id = $1`, [
+      commitmentId,
+    ]);
+    async function listed(): Promise<string[]> {
+      const result = await pool.query(
+        `SELECT id::text FROM public.v2_recent_goal_outcome_events($1, $2, $3, 5) ORDER BY occurred_at DESC, id ASC`,
+        [clerk, commitmentId, DAY_ZONE]
+      );
+      return result.rows.map((row) => String(row.id));
+    }
+    async function eventWithWin(args: {
+      type: string;
+      occurredAt: string;
+      localDate: string | null;
+      status: string;
+      hiddenReason?: string | null;
+      commitment?: string | null;
+      skipWin?: boolean;
+    }): Promise<string> {
+      const eventId = randomUUID();
+      await pool.query(
+        `INSERT INTO public.v2_commitment_event (id, commitment_id, clerk_user_id, event_type, occurred_at)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [eventId, commitmentId, clerk, args.type, args.occurredAt]
+      );
+      if (!args.skipWin) {
+        await pool.query(
+          `INSERT INTO public.v2_win (
+             clerk_user_id, commitment_id, win_kind, status, hidden_reason, source_event_id,
+             occurred_at, occurred_local_date, occurred_time_known, idempotency_key
+           ) VALUES ($1, $2, 'goal_win', $3, $4, $5, $6, $7::date, false, $8)`,
+          [
+            clerk,
+            args.commitment === undefined ? commitmentId : args.commitment,
+            args.status,
+            args.hiddenReason ?? null,
+            eventId,
+            args.occurredAt,
+            args.localDate,
+            `outcome-${eventId}`,
+          ]
+        );
+      }
+      return eventId;
+    }
+
+    const hiddenYes = await eventWithWin({
+      type: "user_yes",
+      occurredAt: "2026-12-14T18:00:00.000Z",
+      localDate: "2026-12-14",
+      status: "hidden",
+      hiddenReason: "daily_completion_unchecked",
+    });
+    const negative = await eventWithWin({
+      type: "user_no",
+      occurredAt: "2026-12-14T17:00:00.000Z",
+      localDate: "2026-12-14",
+      status: "hidden",
+      hiddenReason: "user_deleted",
+    });
+    const partial = await eventWithWin({
+      type: "user_partial",
+      occurredAt: "2026-12-14T16:00:00.000Z",
+      localDate: "2026-12-14",
+      status: "hidden",
+      hiddenReason: "daily_completion_unchecked",
+    });
+    const legacy = await eventWithWin({
+      type: "user_yes",
+      occurredAt: "2026-12-14T15:00:00.000Z",
+      localDate: null,
+      status: "active",
+      skipWin: true,
+    });
+    const restored = await eventWithWin({
+      type: "user_yes",
+      occurredAt: "2026-12-14T14:00:00.000Z",
+      localDate: "2026-12-14",
+      status: "active",
+    });
+    await pool.query(
+      `INSERT INTO public.v2_win (
+         clerk_user_id, commitment_id, win_kind, status, hidden_reason, source_event_id,
+         occurred_at, occurred_local_date, occurred_time_known, idempotency_key
+       ) VALUES ($1, $2, 'goal_win', 'hidden', 'daily_completion_unchecked', $3, $4, '2026-12-14', false, $5)`,
+      [clerk, commitmentId, restored, "2026-12-14T14:00:00.000Z", `shared-hidden-${restored}`]
+    );
+    await eventWithWin({
+      type: "user_yes",
+      occurredAt: "2026-12-14T14:00:00.000Z",
+      localDate: "2026-12-14",
+      status: "hidden",
+      hiddenReason: "daily_completion_unchecked",
+    });
+    const preExplicit = await eventWithWin({
+      type: "user_yes",
+      occurredAt: "2026-12-14T19:00:00.000Z",
+      localDate: "2026-12-01",
+      status: "active",
+    });
+    const preFallback = await eventWithWin({
+      type: "user_yes",
+      occurredAt: "2026-12-01T17:00:00.000Z",
+      localDate: null,
+      status: "active",
+    });
+    const otherGoal = await goal(clerk);
+    const reassigned = await eventWithWin({
+      type: "user_yes",
+      occurredAt: "2026-12-14T19:30:00.000Z",
+      localDate: "2026-12-14",
+      status: "active",
+      commitment: otherGoal,
+    });
+    const dateEdited = await eventWithWin({
+      type: "user_yes",
+      occurredAt: "2026-12-14T13:00:00.000Z",
+      localDate: "2026-12-09",
+      status: "active",
+    });
+    const eventStamp = await pool.query(`SELECT occurred_at FROM public.v2_commitment_event WHERE id = $1`, [
+      dateEdited,
+    ]);
+
+    const ids = await listed();
+    expect(ids).not.toContain(hiddenYes);
+    expect(ids).toContain(negative);
+    expect(ids).toContain(partial);
+    expect(ids).toContain(legacy);
+    expect(ids).toContain(restored);
+    expect(ids).not.toContain(preExplicit);
+    expect(ids).not.toContain(preFallback);
+    expect(ids).not.toContain(reassigned);
+    expect(ids).not.toContain(dateEdited);
+    expect(eventStamp.rows[0]?.occurred_at).toBeTruthy();
+
+    await pool.query(`UPDATE public.v2_win SET status = 'active', hidden_reason = NULL WHERE source_event_id = $1`, [
+      hiddenYes,
+    ]);
+    expect(await listed()).toContain(hiddenYes);
+
+    const older = await goal(clerk);
+    await pool.query(`UPDATE public.v2_commitment SET created_at = '2020-01-01T00:00:00.000Z' WHERE id = $1`, [older]);
+    for (let index = 0; index < 8; index += 1) {
+      const eventId = randomUUID();
+      await pool.query(
+        `INSERT INTO public.v2_commitment_event (id, commitment_id, clerk_user_id, event_type, occurred_at)
+         VALUES ($1, $2, $3, 'user_yes', $4)`,
+        [eventId, older, clerk, new Date(Date.UTC(2026, 11, 14, 20, index)).toISOString()]
+      );
+      await pool.query(
+        `INSERT INTO public.v2_win (
+           clerk_user_id, commitment_id, win_kind, status, hidden_reason, source_event_id,
+           occurred_at, occurred_local_date, occurred_time_known, idempotency_key
+         ) VALUES ($1, $2, 'goal_win', 'hidden', 'user_deleted', $3, $4, '2026-12-14', false, $5)`,
+        [clerk, older, eventId, new Date(Date.UTC(2026, 11, 14, 20, index)).toISOString(), `newer-hidden-${eventId}`]
+      );
+    }
+    const expected: string[] = [];
+    for (let index = 0; index < 5; index += 1) {
+      const eventId = randomUUID();
+      expected.push(eventId);
+      await pool.query(
+        `INSERT INTO public.v2_commitment_event (id, commitment_id, clerk_user_id, event_type, occurred_at)
+         VALUES ($1, $2, $3, 'user_yes', $4)`,
+        [eventId, older, clerk, new Date(Date.UTC(2026, 11, 1, 15, index)).toISOString()]
+      );
+      await pool.query(
+        `INSERT INTO public.v2_win (
+           clerk_user_id, commitment_id, win_kind, status, source_event_id, occurred_at,
+           occurred_local_date, occurred_time_known, idempotency_key
+         ) VALUES ($1, $2, 'goal_win', 'active', $3, $4, '2026-12-01', false, $5)`,
+        [clerk, older, eventId, new Date(Date.UTC(2026, 11, 1, 15, index)).toISOString(), `kept-${eventId}`]
+      );
+    }
+    const limited = await pool.query(
+      `SELECT id::text FROM public.v2_recent_goal_outcome_events($1, $2, $3, 5)`,
+      [clerk, older, DAY_ZONE]
+    );
+    expect(limited.rows.map((row) => row.id).sort()).toEqual([...expected].sort());
+
+    const week = await pool.query(
+      `SELECT id::text, event_type FROM public.v2_goal_week_outcome_events(
+         $1, $2, $3, $4::timestamptz, $5::timestamptz, $6::timestamptz
+       )`,
+      [clerk, commitmentId, DAY_ZONE, "2026-12-14T05:00:00.000Z", "2026-12-15T04:59:59.000Z", "2026-12-15T05:00:00.000Z"]
+    );
+    const weekIds = week.rows.map((row) => String(row.id));
+    expect(weekIds).toContain(negative);
+    expect(weekIds).toContain(partial);
+    expect(weekIds).not.toContain(preExplicit);
+  });
+
+  it("returns the goal wording that the fingerprint hashed, including after a refinement", async () => {
+    const clerk = "user_snapshot_wording";
+    const commitmentId = await goal(clerk);
+    await pool.query(
+      `UPDATE public.v2_commitment
+       SET behavior_statement = 'Read my Daily Affirmations every morning',
+           title = 'Affirmations',
+           overarching_objective = 'A calmer start',
+           objective_posture = 'established',
+           cadence_kind = 'daily',
+           status = 'active'
+       WHERE id = $1`,
+      [commitmentId]
+    );
+    const first = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    const shown = first.goal as { behavior_statement?: string; eligible?: boolean; cadence_kind?: string };
+    expect(shown.behavior_statement).toBe("Read my Daily Affirmations every morning");
+    expect(shown.eligible).toBe(true);
+    expect(shown.cadence_kind).toBe("daily");
+    await pool.query(
+      `UPDATE public.v2_commitment
+       SET behavior_statement = 'Read the Bible for 20 minutes every morning',
+           overarching_objective = 'A steadier faith'
+       WHERE id = $1`,
+      [commitmentId]
+    );
+    const second = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    const refined = second.goal as { behavior_statement?: string; overarching_objective?: string };
+    expect(refined.behavior_statement).toBe("Read the Bible for 20 minutes every morning");
+    expect(refined.overarching_objective).toBe("A steadier faith");
+    expect(second.fingerprint).not.toBe(first.fingerprint);
+    await pool.query(`UPDATE public.v2_commitment SET cadence_kind = 'non_daily' WHERE id = $1`, [commitmentId]);
+    const weekly = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    expect((weekly.goal as { eligible?: boolean; cadence_kind?: string }).eligible).toBe(false);
+    expect((weekly.goal as { cadence_kind?: string }).cadence_kind).toBe("non_daily");
+    await pool.query(
+      `UPDATE public.v2_commitment SET cadence_kind = 'daily', status = 'paused' WHERE id = $1`,
+      [commitmentId]
+    );
+    const paused = await daySnapshot(clerk, commitmentId, DAY_TODAY);
+    expect((paused.goal as { eligible?: boolean; status?: string }).eligible).toBe(false);
+    expect((paused.goal as { status?: string }).status).toBe("paused");
+  });
+
+  it("does not treat a pre-goal positive event as coaching after the win date moves forward", async () => {
+    const clerk = "user_event_before_goal";
+    const commitmentId = await goal(clerk);
+    await pool.query(`UPDATE public.v2_commitment SET created_at = '2026-12-10T20:00:00.000Z' WHERE id = $1`, [
+      commitmentId,
+    ]);
+    async function linked(args: {
+      eventAt: string;
+      winAt: string;
+      localDate: string | null;
+      status?: string;
+      hiddenReason?: string | null;
+      type?: string;
+      skipWin?: boolean;
+    }): Promise<string> {
+      const eventId = randomUUID();
+      await pool.query(
+        `INSERT INTO public.v2_commitment_event (id, commitment_id, clerk_user_id, event_type, occurred_at)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [eventId, commitmentId, clerk, args.type ?? "user_yes", args.eventAt]
+      );
+      if (!args.skipWin) {
+        await pool.query(
+          `INSERT INTO public.v2_win (
+             clerk_user_id, commitment_id, win_kind, status, hidden_reason, source_event_id,
+             occurred_at, occurred_local_date, occurred_time_known, idempotency_key
+           ) VALUES ($1, $2, 'goal_win', $3, $4, $5, $6, $7::date, false, $8)`,
+          [
+            clerk,
+            commitmentId,
+            args.status ?? "active",
+            args.hiddenReason ?? null,
+            eventId,
+            args.winAt,
+            args.localDate,
+            `event-date-${eventId}`,
+          ]
+        );
+      }
+      return eventId;
+    }
+    const bothBefore = await linked({
+      eventAt: "2026-12-01T17:00:00.000Z",
+      winAt: "2026-12-01T17:00:00.000Z",
+      localDate: "2026-12-01",
+    });
+    const eventBeforeWinAfter = await linked({
+      eventAt: "2026-12-01T17:00:00.000Z",
+      winAt: "2026-12-14T17:00:00.000Z",
+      localDate: "2026-12-14",
+    });
+    const eventAfterWinBefore = await linked({
+      eventAt: "2026-12-14T17:00:00.000Z",
+      winAt: "2026-12-01T17:00:00.000Z",
+      localDate: "2026-12-01",
+    });
+    const bothAfter = await linked({
+      eventAt: "2026-12-14T17:00:00.000Z",
+      winAt: "2026-12-14T17:00:00.000Z",
+      localDate: "2026-12-14",
+    });
+    const creationDay = await linked({
+      eventAt: "2026-12-10T17:00:00.000Z",
+      winAt: "2026-12-10T17:00:00.000Z",
+      localDate: "2026-12-10",
+    });
+    const hidden = await linked({
+      eventAt: "2026-12-14T18:00:00.000Z",
+      winAt: "2026-12-14T18:00:00.000Z",
+      localDate: "2026-12-14",
+      status: "hidden",
+      hiddenReason: "daily_completion_unchecked",
+    });
+    const negative = await linked({
+      eventAt: "2026-12-01T17:00:00.000Z",
+      winAt: "2026-12-01T17:00:00.000Z",
+      localDate: "2026-12-01",
+      type: "user_no",
+      status: "hidden",
+      hiddenReason: "user_deleted",
+    });
+    const partial = await linked({
+      eventAt: "2026-12-01T18:00:00.000Z",
+      winAt: "2026-12-01T18:00:00.000Z",
+      localDate: "2026-12-01",
+      type: "user_partial",
+    });
+    const legacy = await linked({
+      eventAt: "2026-12-01T19:00:00.000Z",
+      winAt: "2026-12-01T19:00:00.000Z",
+      localDate: null,
+      type: "user_yes",
+      skipWin: true,
+    });
+    const recent = await pool.query(
+      `SELECT id::text FROM public.v2_recent_goal_outcome_events($1, $2, $3, 5)`,
+      [clerk, commitmentId, DAY_ZONE]
+    );
+    const recentIds = recent.rows.map((row) => String(row.id));
+    expect(recentIds).not.toContain(bothBefore);
+    expect(recentIds).not.toContain(eventBeforeWinAfter);
+    expect(recentIds).not.toContain(eventAfterWinBefore);
+    expect(recentIds).toContain(bothAfter);
+    expect(recentIds).toContain(creationDay);
+    expect(recentIds).not.toContain(hidden);
+    expect(recentIds).toContain(negative);
+    expect(recentIds).toContain(partial);
+    expect(recentIds).toContain(legacy);
+    expect(recentIds).toHaveLength(5);
+    const stillThere = await pool.query(
+      `SELECT status FROM public.v2_win WHERE source_event_id = $1 AND clerk_user_id = $2`,
+      [eventBeforeWinAfter, clerk]
+    );
+    expect(stillThere.rows[0]?.status).toBe("active");
+    await pool.query(
+      `INSERT INTO public.v2_win (
+         clerk_user_id, commitment_id, win_kind, status, source_event_id,
+         occurred_at, occurred_local_date, occurred_time_known, idempotency_key
+       ) VALUES ($1, $2, 'goal_win', 'active', $3, $4, '2026-12-14', false, $5)`,
+      [clerk, commitmentId, eventAfterWinBefore, "2026-12-14T17:00:00.000Z", `valid-link-${eventAfterWinBefore}`]
+    );
+    const keptAfterSecondLink = await pool.query(
+      `SELECT public.v2_goal_outcome_event_kept($1, 'user_yes', $2, $3, $4, '2026-12-10'::date, $5::timestamptz) AS kept`,
+      [eventAfterWinBefore, clerk, commitmentId, DAY_ZONE, "2026-12-14T17:00:00.000Z"]
+    );
+    expect(keptAfterSecondLink.rows[0]?.kept).toBe(true);
+    await pool.query(`UPDATE public.v2_win SET status = 'active', hidden_reason = NULL WHERE source_event_id = $1`, [
+      hidden,
+    ]);
+    const restored = await pool.query(
+      `SELECT public.v2_goal_outcome_event_kept($1, 'user_yes', $2, $3, $4, '2026-12-10'::date, $5::timestamptz) AS kept`,
+      [hidden, clerk, commitmentId, DAY_ZONE, "2026-12-14T18:00:00.000Z"]
+    );
+    expect(restored.rows[0]?.kept).toBe(true);
+    const week = await pool.query(
+      `SELECT id::text FROM public.v2_goal_week_outcome_events(
+         $1, $2, $3, $4::timestamptz, $5::timestamptz, $6::timestamptz
+       )`,
+      [clerk, commitmentId, DAY_ZONE, "2026-12-01T05:00:00.000Z", "2026-12-15T04:59:59.000Z", "2026-12-15T05:00:00.000Z"]
+    );
+    const weekIds = week.rows.map((row) => String(row.id));
+    expect(weekIds).not.toContain(bothBefore);
+    expect(weekIds).not.toContain(eventBeforeWinAfter);
+    expect(weekIds).toContain(bothAfter);
+    expect(weekIds).toContain(creationDay);
+    expect(weekIds).toContain(negative);
+    expect(weekIds).toContain(partial);
+    expect(weekIds).toContain(legacy);
+    expect(week.rows.length).toBeLessThanOrEqual(50);
+  });
+
+  it("reports a delete conflict after a circle uncheck and does not restore an intentional deletion", async () => {
+    const clerk = "user_delete_circle_order";
+    const commitmentId = await goal(clerk);
+    const created = await setDay({ clerk, commitmentId, dayKey: DAY_TODAY, desired: "checked" });
+    const winId = String(created.win_id);
+    const stamp = await updatedAt(winId);
+    const holder = await pool.connect();
+    const deleter = await pool.connect();
+    try {
+      await holder.query("BEGIN");
+      await holder.query(`SELECT id FROM public.v2_win WHERE id = $1 FOR UPDATE`, [winId]);
+      const pending = deleter.query(
+        `UPDATE public.v2_win
+         SET status = 'hidden', hidden_reason = 'user_deleted', hidden_at = now()
+         WHERE id = $1 AND clerk_user_id = $2 AND status = 'active' AND updated_at = $3
+         RETURNING id`,
+        [winId, clerk, stamp]
+      );
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      const hidden = await setDay({
+        clerk,
+        commitmentId,
+        dayKey: DAY_TODAY,
+        desired: "unchecked",
+        winId,
+        expectedUpdatedAt: stamp,
+        client: holder,
+      });
+      expect(hidden.result).toBe("unchecked");
+      await holder.query("COMMIT");
+      const deleted = await pending;
+      expect(deleted.rows).toHaveLength(0);
+      const stored = await pool.query(`SELECT status, hidden_reason FROM public.v2_win WHERE id = $1`, [winId]);
+      expect(stored.rows[0]).toMatchObject({ status: "hidden", hidden_reason: "daily_completion_unchecked" });
+    } finally {
+      await holder.query("ROLLBACK").catch(() => undefined);
+      holder.release?.();
+      deleter.release?.();
+    }
+
+    const other = await goal(clerk);
+    const second = await setDay({ clerk, commitmentId: other, dayKey: DAY_TODAY, desired: "checked" });
+    const secondId = String(second.win_id);
+    const secondStamp = await updatedAt(secondId);
+    const owner = await pool.connect();
+    const circle = await pool.connect();
+    try {
+      await owner.query("BEGIN");
+      await owner.query(`SELECT id FROM public.v2_win WHERE id = $1 FOR UPDATE`, [secondId]);
+      const pendingCircle = setDay({
+        clerk,
+        commitmentId: other,
+        dayKey: DAY_TODAY,
+        desired: "unchecked",
+        winId: secondId,
+        expectedUpdatedAt: secondStamp,
+        client: circle,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      await owner.query(
+        `UPDATE public.v2_win
+         SET status = 'hidden', hidden_reason = 'user_deleted', hidden_at = now()
+         WHERE id = $1 AND status = 'active'`,
+        [secondId]
+      );
+      await owner.query("COMMIT");
+      const circleResult = await pendingCircle;
+      expect(circleResult.result).toBe("conflict");
+      const stored = await pool.query(`SELECT status, hidden_reason FROM public.v2_win WHERE id = $1`, [secondId]);
+      expect(stored.rows[0]).toMatchObject({ status: "hidden", hidden_reason: "user_deleted" });
+      const restore = await setDay({
+        clerk,
+        commitmentId: other,
+        dayKey: DAY_TODAY,
+        desired: "checked",
+        winId: secondId,
+        expectedUpdatedAt: await updatedAt(secondId),
+      });
+      expect(restore.result).not.toBe("restored");
+      const after = await pool.query(`SELECT status, hidden_reason FROM public.v2_win WHERE id = $1`, [secondId]);
+      expect(after.rows[0]).toMatchObject({ status: "hidden", hidden_reason: "user_deleted" });
+    } finally {
+      await owner.query("ROLLBACK").catch(() => undefined);
+      owner.release?.();
+      circle.release?.();
+    }
+
+    const missing = await setDay({
+      clerk,
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "unchecked",
+      winId: randomUUID(),
+      expectedUpdatedAt: stamp,
+    });
+    expect(missing).toMatchObject({ result: "rejected", reason: "not_found" });
+    const foreign = await setDay({
+      clerk: "user_someone_else",
+      commitmentId,
+      dayKey: DAY_TODAY,
+      desired: "unchecked",
+      winId,
+      expectedUpdatedAt: stamp,
+      fingerprint: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    });
+    expect(foreign.result).not.toBe("unchecked");
+    const unchanged = await pool.query(`SELECT status, hidden_reason FROM public.v2_win WHERE id = $1`, [winId]);
+    expect(unchanged.rows[0]).toMatchObject({ status: "hidden", hidden_reason: "daily_completion_unchecked" });
   });
 });

@@ -221,6 +221,25 @@ describe("DELETE /api/v2/wins/[winId]", () => {
 
     deleteMock.mockResolvedValue({
       ok: false,
+      error: "This victory has changed. Refresh and try again.",
+      code: "conflict",
+    });
+    const changed = await DELETE(
+      new Request("http://localhost/api/v2/wins/win-1", {
+        method: "DELETE",
+        body: JSON.stringify({ expected_updated_at: "stale" }),
+      }),
+      { params: Promise.resolve({ winId: "win-1" }) }
+    );
+    expect(changed.status).toBe(409);
+    expect(await changed.json()).toEqual({
+      ok: false,
+      error: "This victory has changed. Refresh and try again.",
+      code: "conflict",
+    });
+
+    deleteMock.mockResolvedValue({
+      ok: false,
       error: "Victory not found.",
       code: "not_found",
     });

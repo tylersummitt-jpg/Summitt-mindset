@@ -212,6 +212,51 @@ export function formatVictoryCalendarDayHeading(dateKey: unknown): string | null
   }).format(dt);
 }
 
+/** Selected My Goals day. Missing, malformed, and future values stay on today. */
+export function resolveGoalsDay(args: { requestedDay: unknown; todayKey: string }): string | null {
+  if (!isValidOccurredOnDateKey(args.todayKey)) return null;
+  if (typeof args.requestedDay !== "string") return args.todayKey;
+  const day = args.requestedDay.trim();
+  if (!isValidOccurredOnDateKey(day) || day > args.todayKey) return args.todayKey;
+  return day;
+}
+
+export function formatGoalsDayHeading(dayKey: string, todayKey: string): string | null {
+  const dt = calendarUtcDate(dayKey);
+  if (!dt || !isValidOccurredOnDateKey(todayKey)) return null;
+  const date = new Intl.DateTimeFormat("en-US", {
+    weekday: "long",
+    month: "long",
+    day: "numeric",
+    timeZone: "UTC",
+  }).format(dt);
+  return dayKey === todayKey ? `Today, ${date}` : date;
+}
+
+/** My Goals date link. Preserves the Your Victories month and day. */
+export function buildGoalsDayHref(args: {
+  monthKey?: string | null;
+  victoryDay?: string | null;
+  goalsDay?: string | null;
+  todayKey: string;
+}): string {
+  const params = new URLSearchParams();
+  const month = typeof args.monthKey === "string" ? parseVictoryCalendarMonthKey(args.monthKey) : null;
+  const victoryDay =
+    typeof args.victoryDay === "string" && isValidOccurredOnDateKey(args.victoryDay)
+      ? args.victoryDay
+      : null;
+  if (month) params.set("month", month);
+  if (victoryDay) params.set("day", victoryDay);
+  const goalsDay =
+    typeof args.goalsDay === "string" && isValidOccurredOnDateKey(args.goalsDay) ? args.goalsDay : null;
+  if (goalsDay && goalsDay !== args.todayKey && goalsDay < args.todayKey) {
+    params.set("goalsDay", goalsDay);
+  }
+  const query = params.toString();
+  return query ? `${VICTORY_CALENDAR_PATH}?${query}` : VICTORY_CALENDAR_PATH;
+}
+
 export function victoryCalendarDayAccessibleName(args: {
   dateKey: string;
   winCount: number;
