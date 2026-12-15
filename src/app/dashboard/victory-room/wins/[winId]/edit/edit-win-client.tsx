@@ -25,6 +25,23 @@ import {
 } from "@/lib/victory-media/client-upload-mime";
 import { VICTORY_MEDIA_MAX_UPLOAD_BYTES } from "@/lib/victory-media/constants";
 
+export type EditVictoryAssociationMode = "season" | "goal" | "independent";
+
+/**
+ * Include season_id only when the member changed a supported Season control.
+ * A goal-linked Victory never sends an association field.
+ */
+export function editVictoryAssociationField(args: {
+  mode: EditVictoryAssociationMode;
+  initialSeasonId: string;
+  seasonChoice: string;
+}): { season_id: string | null } | null {
+  if (args.mode === "goal") return null;
+  if (args.seasonChoice === args.initialSeasonId) return null;
+  const trimmed = args.seasonChoice.trim();
+  return { season_id: trimmed ? trimmed : null };
+}
+
 type Props = {
   winId: string;
   /** YYYY-MM-DD max selectable (today in user TZ). */
@@ -36,6 +53,9 @@ type Props = {
   expectedUpdatedAt: string;
   seasonOptions: ManualWinSeasonOption[];
   cancelHref: string;
+  associationMode: EditVictoryAssociationMode;
+  /** Action Goal wording when the linked goal is still readable. Never invented. */
+  goalLabel?: string | null;
   orphanCommitmentNotice: boolean;
   /** Optional signed card media from server enrichment. */
   media?: PublicWinMediaDto | null;
@@ -334,12 +354,17 @@ export default function EditWinClient(props: Props) {
     setSaveBusy(true);
     setError(null);
     try {
+      const association = editVictoryAssociationField({
+        mode: props.associationMode,
+        initialSeasonId: props.initialSeasonId,
+        seasonChoice,
+      });
       const body: Record<string, unknown> = {
         title,
         details: details.trim() ? details : null,
         occurred_on: occurredOn,
-        season_id: seasonChoice.trim() ? seasonChoice.trim() : null,
         expected_updated_at: expectedUpdatedAt,
+        ...(association ? { season_id: association.season_id } : {}),
       };
 
       const res = await fetch(`/api/v2/wins/${encodeURIComponent(props.winId)}`, {
@@ -441,7 +466,7 @@ export default function EditWinClient(props: Props) {
 
       <h1 className={vrSectionTitle}>Edit Victory</h1>
 
-      {props.orphanCommitmentNotice ? (
+      {props.associationMode !== "goal" && props.orphanCommitmentNotice ? (
         <p className={`${vrBodyMuted} mt-4 text-sm`}>
           This Victory’s Season link isn’t on your list. Choosing Not tied to a season will detach it; pick a
           Season to reattach.
@@ -666,25 +691,33 @@ export default function EditWinClient(props: Props) {
           />
         </div>
 
-        <div>
-          <label htmlFor="edit-win-season" className={vrLabel}>
-            Season <span className="font-normal text-stone-500">(optional)</span>
-          </label>
-          <select
-            id="edit-win-season"
-            name="season_id"
-            value={seasonChoice}
-            onChange={(e) => setSeasonChoice(e.target.value)}
-            className={inputClass}
-          >
-            <option value="">Not tied to a season</option>
-            {seasonSelectOptions.map((opt) => (
-              <option key={opt.seasonId} value={opt.seasonId}>
-                {opt.pickerLabel.replace(/\n/g, " · ")}
-              </option>
-            ))}
-          </select>
-        </div>
+        {props.associationMode === "goal" ? (
+          <p className={`${vrBodyMuted} text-sm`}>
+            {props.goalLabel
+              ? `Linked to your goal: ${props.goalLabel}`
+              : "This Victory stays linked to its goal."}
+          </p>
+        ) : (
+          <div>
+            <label htmlFor="edit-win-season" className={vrLabel}>
+              Season <span className="font-normal text-stone-500">(optional)</span>
+            </label>
+            <select
+              id="edit-win-season"
+              name="season_id"
+              value={seasonChoice}
+              onChange={(e) => setSeasonChoice(e.target.value)}
+              className={inputClass}
+            >
+              <option value="">Not tied to a season</option>
+              {seasonSelectOptions.map((opt) => (
+                <option key={opt.seasonId} value={opt.seasonId}>
+                  {opt.pickerLabel.replace(/\n/g, " · ")}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
 
         {error ? (
           <p className="text-sm text-red-300" role="alert">

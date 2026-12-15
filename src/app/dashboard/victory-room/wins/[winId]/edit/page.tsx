@@ -6,6 +6,7 @@ import {
   editWinOriginHref,
   parseEditWinOrigin,
 } from "@/lib/v2-win-edit-origin";
+import { readGoalForMember } from "@/lib/v2-goal-operations";
 import {
   authoritativeOccurredOn,
   detailsFieldFromWin,
@@ -59,6 +60,13 @@ export default async function VictoryRoomEditWinPage({ params, searchParams }: P
 
   const today = getDateKeyInTimezone(new Date(), timeZone);
   const occurredOn = authoritativeOccurredOn(win, timeZone);
+  const associationMode = win.matchedSeasonId ? "season" : win.commitmentId ? "goal" : "independent";
+  let goalLabel: string | null = null;
+  if (associationMode === "goal" && win.commitmentId) {
+    const goal = await readGoalForMember(user.id, win.commitmentId);
+    const statement = goal.ok && goal.goal ? goal.goal.behaviorStatement.trim() : "";
+    goalLabel = statement || null;
+  }
 
   // Fail-soft: enricher returns the stub unchanged when media/signing fails.
   const stub: PublicWinDto = {
@@ -91,7 +99,9 @@ export default async function VictoryRoomEditWinPage({ params, searchParams }: P
           expectedUpdatedAt={win.updatedAt}
           seasonOptions={seasonOptions}
           cancelHref={cancelHref}
-          orphanCommitmentNotice={win.orphanCommitment}
+          associationMode={associationMode}
+          goalLabel={goalLabel}
+          orphanCommitmentNotice={associationMode === "goal" ? false : win.orphanCommitment}
           media={media}
         />
       </main>

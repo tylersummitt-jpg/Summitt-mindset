@@ -18,7 +18,9 @@ vi.mock("next/navigation", () => ({
 
 import { VictoryWinCard } from "@/components/VictoryWinCard";
 import { VictoryWinCardActions } from "@/components/VictoryWinCardActions";
-import EditWinClient from "@/app/dashboard/victory-room/wins/[winId]/edit/edit-win-client";
+import EditWinClient, {
+  editVictoryAssociationField,
+} from "@/app/dashboard/victory-room/wins/[winId]/edit/edit-win-client";
 
 describe("Edit Win UI", () => {
   it("VictoryWinCard shows Edit+Delete only when showEditingControls is on", () => {
@@ -131,6 +133,7 @@ describe("Edit Win UI", () => {
           },
         ],
         cancelHref: "/dashboard/victory-room",
+        associationMode: "season",
         orphanCommitmentNotice: false,
         media: null,
       })
@@ -167,6 +170,7 @@ describe("Edit Win UI", () => {
         expectedUpdatedAt: "2026-08-09T12:00:00.000Z",
         seasonOptions: [],
         cancelHref: "/dashboard/victory-room?month=2026-08&day=2026-08-18",
+        associationMode: "independent",
         orphanCommitmentNotice: false,
         media: null,
       })
@@ -180,6 +184,8 @@ describe("Edit Win UI", () => {
       "utf8"
     );
     expect(pageSrc).toContain("loadOwnedActiveWinForEdit");
+    expect(pageSrc).toContain("readGoalForMember");
+    expect(pageSrc).toContain("associationMode");
     expect(pageSrc).toContain("enrichPublicWinsWithMedia");
     expect(pageSrc).toContain("parseEditWinOrigin");
     expect(pageSrc).toContain("editWinOriginHref");
@@ -199,6 +205,97 @@ describe("Edit Win UI", () => {
     expect(clientSrc).toContain("Remove photo");
     expect(clientSrc).toContain("Replace photo");
     expect(clientSrc).toContain("/api/victory-media/win/");
+  });
+
+  it("a goal-linked Victory has no Season selector or orphan warning", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(EditWinClient, {
+        winId: "w1",
+        maxOccurredOn: "2026-08-09",
+        initialOccurredOn: "2026-08-08",
+        initialTitle: "Affirmations",
+        initialDetails: "",
+        initialSeasonId: "",
+        expectedUpdatedAt: "2026-08-09T12:00:00.000Z",
+        seasonOptions: [],
+        cancelHref: "/dashboard/victory-room",
+        associationMode: "goal",
+        goalLabel: "Say my affirmations",
+        orphanCommitmentNotice: true,
+      })
+    );
+    expect(html).toContain("Linked to your goal: Say my affirmations");
+    expect(html).toContain("Cancel");
+    expect(html).not.toContain("Season link isn’t on your list");
+    expect(html).not.toContain("Not tied to a season");
+    expect(html).not.toContain('name="season_id"');
+  });
+
+  it("a goal without a readable title stays linked without inventing one", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(EditWinClient, {
+        winId: "w1",
+        maxOccurredOn: "2026-08-09",
+        initialOccurredOn: "2026-08-08",
+        initialTitle: "Affirmations",
+        initialDetails: "",
+        initialSeasonId: "",
+        expectedUpdatedAt: "2026-08-09T12:00:00.000Z",
+        seasonOptions: [],
+        cancelHref: "/dashboard/victory-room",
+        associationMode: "goal",
+        goalLabel: null,
+        orphanCommitmentNotice: true,
+      })
+    );
+    expect(html).toContain("This Victory stays linked to its goal.");
+    expect(html).not.toContain("Season link isn’t on your list");
+    expect(html).not.toContain('name="season_id"');
+  });
+
+  it("sends a Season field only after the member changes a supported Season control", () => {
+    expect(
+      editVictoryAssociationField({
+        mode: "goal",
+        initialSeasonId: "",
+        seasonChoice: "",
+      })
+    ).toBeNull();
+    expect(
+      editVictoryAssociationField({
+        mode: "season",
+        initialSeasonId: "s2",
+        seasonChoice: "s2",
+      })
+    ).toBeNull();
+    expect(
+      editVictoryAssociationField({
+        mode: "season",
+        initialSeasonId: "s2",
+        seasonChoice: "",
+      })
+    ).toEqual({ season_id: null });
+    expect(
+      editVictoryAssociationField({
+        mode: "season",
+        initialSeasonId: "s2",
+        seasonChoice: "s3",
+      })
+    ).toEqual({ season_id: "s3" });
+    expect(
+      editVictoryAssociationField({
+        mode: "independent",
+        initialSeasonId: "",
+        seasonChoice: "",
+      })
+    ).toBeNull();
+    expect(
+      editVictoryAssociationField({
+        mode: "independent",
+        initialSeasonId: "",
+        seasonChoice: "s2",
+      })
+    ).toEqual({ season_id: "s2" });
   });
 
   it("confirm UI copy is available from actions component", () => {

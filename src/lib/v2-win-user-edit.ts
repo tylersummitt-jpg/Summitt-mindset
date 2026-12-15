@@ -50,9 +50,12 @@ export type OwnedWinForEdit = {
   userEditedAt: string | null;
   occurredLocalDate: string | null;
   occurredTimeKnown: boolean;
-  /** Season id when commitment maps to an owned Season; null for Overall or orphan commitment. */
+  /** Season id when this commitment is an owned Season. Null when it is not. */
   matchedSeasonId: string | null;
-  /** True when commitment_id is set but no owned Season matches (preserve until user picks). */
+  /**
+   * True when commitment_id is set and no owned Season uses it.
+   * That is a goal or other non-Season link. It is not authority to detach.
+   */
   orphanCommitment: boolean;
 };
 
@@ -225,6 +228,26 @@ function valuesEqualTrimmed(a: string | null | undefined, b: string | null | und
   return (a ?? "").trim() === (b ?? "").trim();
 }
 
+type VictoryAssociationRequest =
+  | { kind: "omitted" }
+  | { kind: "clear" }
+  | { kind: "season"; seasonId: string };
+
+/**
+ * undefined means the caller did not ask to change the association.
+ * null means an explicit Season removal. A blank or non-string value is not a removal.
+ */
+function parseVictoryAssociationRequest(
+  seasonId: unknown
+): VictoryAssociationRequest | "invalid" {
+  if (seasonId === undefined) return { kind: "omitted" };
+  if (seasonId === null) return { kind: "clear" };
+  if (typeof seasonId !== "string") return "invalid";
+  const trimmed = seasonId.trim();
+  if (!trimmed) return "invalid";
+  return { kind: "season", seasonId: trimmed };
+}
+
 /**
  * Apply a user Edit Win. No-op when presentation/membership unchanged.
  */
@@ -234,7 +257,8 @@ export async function applyUserVictoryWinEdit(args: {
   title: unknown;
   details?: unknown;
   occurredOn: unknown;
-  seasonId: unknown;
+  /** undefined: no association change. null: explicit Season removal. */
+  seasonId?: unknown;
   expectedUpdatedAt: unknown;
   timeZone: unknown;
 }): Promise<ApplyUserWinEditResult> {
@@ -312,25 +336,9 @@ export async function applyUserVictoryWinEdit(args: {
     }
   }
 
-  let seasonIdRaw = "";
-  if (typeof args.seasonId === "string") {
-    seasonIdRaw = args.seasonId.trim();
-  } else if (args.seasonId == null) {
-    seasonIdRaw = "";
-  } else {
+  const association = parseVictoryAssociationRequest(args.seasonId);
+  if (association === "invalid") {
     return { ok: false, error: "That Season isn’t available.", code: "season_not_found" };
-  }
-
-  let nextCommitmentId: string | null = null;
-  if (seasonIdRaw) {
-    const owned = await loadOwnedSeasonForManualWin({
-      clerkUserId: clerk,
-      seasonId: seasonIdRaw,
-    });
-    if (!owned) {
-      return { ok: false, error: "That Season isn’t available.", code: "season_not_found" };
-    }
-    nextCommitmentId = owned.commitment_id.trim();
   }
 
   if (!occurredAtIsoFromLocalDateKey(occurredOn, args.timeZone)) {
@@ -351,11 +359,30 @@ export async function applyUserVictoryWinEdit(args: {
     };
   }
 
-  // Orphan commitment + Overall selection: preserve until user picks a real Season
-  // (Overall in UI for orphan does not silently clear on no-op path; on save with null
-  // season we only clear when not orphan OR when user explicitly chose Overall after load).
-  // Locked product: picker Overall means Overall. Orphan shown as Overall → save clears.
-  // Reported in audit: intentional.
+  const seasonLinked = current.matchedSeasonId != null;
+  const preservedNonSeasonLink = current.commitmentId != null && !seasonLinked;
+  let nextCommitmentId: string | null;
+  if (association.kind === "omitted") {
+    nextCommitmentId = current.commitmentId;
+  } else if (association.kind === "clear") {
+    // Explicit null removes a Season. It does not detach a goal or other non-Season link.
+    nextCommitmentId = preservedNonSeasonLink ? current.commitmentId : null;
+  } else if (preservedNonSeasonLink) {
+    return {
+      ok: false,
+      error: "This Victory stays linked to its goal.",
+      code: "validation",
+    };
+  } else {
+    const owned = await loadOwnedSeasonForManualWin({
+      clerkUserId: clerk,
+      seasonId: association.seasonId,
+    });
+    if (!owned) {
+      return { ok: false, error: "That Season isn’t available.", code: "season_not_found" };
+    }
+    nextCommitmentId = owned.commitment_id.trim();
+  }
 
   const nextTitle = mapped.display_title;
   const nextBody = mapped.display_body;

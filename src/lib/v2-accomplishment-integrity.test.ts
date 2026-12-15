@@ -1822,6 +1822,91 @@ describe.skipIf(!databaseUrl)("A2 isolated PostgreSQL accomplishment integrity",
     expect(Number(revisions.rows[0]?.n)).toBe(0);
   });
 
+  it("keeps a non-season commitment through an ordinary title edit", async () => {
+    const cases = [
+      { clerk: "user_keep_active", status: "active", deleted: false },
+      { clerk: "user_keep_paused", status: "paused", deleted: false },
+      { clerk: "user_keep_completed", status: "completed", deleted: false },
+      { clerk: "user_keep_deleted", status: "active", deleted: true },
+    ];
+    for (const item of cases) {
+      const commitmentId = await goal(item.clerk, item.status);
+      const saved = await record(item.clerk, [
+        winItem({ attribution: "independent", commitment_id: commitmentId, source_type: "manual" }),
+      ]);
+      expect(saved[0]?.outcome).toBe("recorded");
+      if (item.deleted) {
+        await pool.query(
+          `UPDATE public.v2_commitment
+           SET status = 'paused', member_deleted_at = now()
+           WHERE id = $1`,
+          [commitmentId]
+        );
+      }
+      const winId = String(saved[0]?.result_win_id);
+      const sourceEventId = randomUUID();
+      await pool.query(`UPDATE public.v2_win SET source_event_id = $2 WHERE id = $1`, [
+        winId,
+        sourceEventId,
+      ]);
+      const before = await pool.query(
+        `SELECT id::text, commitment_id::text, source_event_id::text, status
+         FROM public.v2_win WHERE id = $1`,
+        [winId]
+      );
+      const goalBefore = await pool.query(
+        `SELECT status, member_deleted_at IS NOT NULL AS deleted FROM public.v2_commitment WHERE id = $1`,
+        [commitmentId]
+      );
+      const eventsBefore = await pool.query(
+        `SELECT count(*)::int AS n FROM public.v2_commitment_event WHERE commitment_id = $1`,
+        [commitmentId]
+      );
+      const edited = await pool.query(
+        `SELECT result, revision_id::text FROM public.v2_apply_user_win_edit_mutation(
+           $1, $2, $3, 'Updated title', 'Updated body', $4, $5, NULL, 'Updated title', now(), NULL
+         )`,
+        [winId, item.clerk, await updatedAt(winId), "2026-12-06T17:00:00.000Z", commitmentId]
+      );
+      expect(edited.rows[0]?.result).toBe("applied");
+      const after = await pool.query(
+        `SELECT id::text, commitment_id::text, source_event_id::text, status, display_title
+         FROM public.v2_win WHERE id = $1`,
+        [winId]
+      );
+      expect(after.rows[0]).toMatchObject({
+        id: before.rows[0]?.id,
+        commitment_id: commitmentId,
+        source_event_id: sourceEventId,
+        status: "active",
+        display_title: "Updated title",
+      });
+      const revision = await pool.query(
+        `SELECT previous_commitment_id::text AS commitment_id
+         FROM public.v2_win_revision WHERE id = $1`,
+        [edited.rows[0]?.revision_id]
+      );
+      expect(revision.rows[0]?.commitment_id).toBe(commitmentId);
+      const goalAfter = await pool.query(
+        `SELECT status, member_deleted_at IS NOT NULL AS deleted FROM public.v2_commitment WHERE id = $1`,
+        [commitmentId]
+      );
+      expect(goalAfter.rows[0]).toEqual(goalBefore.rows[0]);
+      const eventsAfter = await pool.query(
+        `SELECT count(*)::int AS n FROM public.v2_commitment_event WHERE commitment_id = $1`,
+        [commitmentId]
+      );
+      expect(eventsAfter.rows[0]?.n).toBe(eventsBefore.rows[0]?.n);
+      const linked = await pool.query(
+        `SELECT count(*)::int AS n FROM public.v2_win
+         WHERE clerk_user_id = $1 AND commitment_id = $2 AND status = 'active' AND win_kind = 'goal_win'`,
+        [item.clerk, commitmentId]
+      );
+      expect(linked.rows[0]?.n).toBe(1);
+      expect(await winCount(item.clerk)).toBe(1);
+    }
+  });
+
   it("waits for the member lock and leaves both one-active indexes in place", async () => {
     const clerk = "user_locked";
     const commitmentId = await goal(clerk);

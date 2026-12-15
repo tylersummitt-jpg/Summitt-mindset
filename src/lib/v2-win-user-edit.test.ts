@@ -673,6 +673,140 @@ describe("applyUserVictoryWinEdit", () => {
     expect(args.p_commitment_id).toBe("c1");
   });
 
+  const GOAL = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+
+  function goalLinkedWin() {
+    return baseWin({
+      commitment_id: GOAL,
+      relationship_type: "goal",
+      source_event_id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+    });
+  }
+
+  async function saveGoalLinked(over: {
+    title?: string;
+    details?: string | null;
+    occurredOn?: string;
+    seasonId?: unknown;
+  }) {
+    mockWinLoad(goalLinkedWin());
+    rpcMock.mockResolvedValue({
+      data: [{ result: "applied", updated_at: "2026-08-09T13:00:00.000Z", revision_id: "rev-goal" }],
+      error: null,
+    });
+    return applyUserVictoryWinEdit({
+      clerkUserId: "user_1",
+      winId: "win-1",
+      title: over.title ?? "Done",
+      details: over.details === undefined ? null : over.details,
+      occurredOn: over.occurredOn ?? "2026-08-08",
+      seasonId: "seasonId" in over ? over.seasonId : undefined,
+      expectedUpdatedAt: UPDATED,
+      timeZone: "UTC",
+    });
+  }
+
+  it("keeps a non-Season commitment on title, description, date, and combined edits", async () => {
+    const title = await saveGoalLinked({ title: "A" });
+    expect(title.ok).toBe(true);
+    expect(rpcMock.mock.calls[0][1]).toMatchObject({ p_commitment_id: GOAL });
+
+    const description = await saveGoalLinked({ details: "Felt strong" });
+    expect(description.ok).toBe(true);
+    expect(rpcMock.mock.calls.at(-1)?.[1]).toMatchObject({
+      p_commitment_id: GOAL,
+      p_display_body: "Felt strong",
+    });
+
+    const date = await saveGoalLinked({ occurredOn: "2026-08-07" });
+    expect(date.ok).toBe(true);
+    expect(rpcMock.mock.calls.at(-1)?.[1]).toMatchObject({
+      p_commitment_id: GOAL,
+      p_occurred_local_date: "2026-08-07",
+    });
+
+    const combined = await saveGoalLinked({
+      title: "A",
+      details: "Felt strong",
+      occurredOn: "2026-08-07",
+    });
+    expect(combined.ok).toBe(true);
+    expect(rpcMock.mock.calls.at(-1)?.[1]).toMatchObject({ p_commitment_id: GOAL });
+    expect(fromMock.mock.calls.map((call) => call[0])).not.toContain("v2_commitment");
+  });
+
+  it("does not revise or detach a non-Season link when the form is unchanged", async () => {
+    const result = await saveGoalLinked({});
+    expect(result).toMatchObject({ ok: true, status: "noop", revision_id: null });
+    expect(rpcMock).not.toHaveBeenCalled();
+  });
+
+  it("preserves a non-Season link when an older client sends explicit null", async () => {
+    const changed = await saveGoalLinked({ title: "A", seasonId: null });
+    expect(changed.ok).toBe(true);
+    expect(rpcMock.mock.calls.at(-1)?.[1]).toMatchObject({ p_commitment_id: GOAL });
+
+    rpcMock.mockClear();
+    const unchanged = await saveGoalLinked({ seasonId: null });
+    expect(unchanged).toMatchObject({ ok: true, status: "noop" });
+    expect(rpcMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects a Season reassignment of a non-Season Victory", async () => {
+    mockWinLoad(goalLinkedWin());
+    const result = await applyUserVictoryWinEdit({
+      clerkUserId: "user_1",
+      winId: "win-1",
+      title: "A",
+      occurredOn: "2026-08-08",
+      seasonId: "s2",
+      expectedUpdatedAt: UPDATED,
+      timeZone: "UTC",
+    });
+    expect(result).toMatchObject({
+      ok: false,
+      code: "validation",
+      error: "This Victory stays linked to its goal.",
+    });
+    expect(rpcMock).not.toHaveBeenCalled();
+  });
+
+  it("still removes a real Season when the member clears it and keeps it when the field is omitted", async () => {
+    mockWinLoad(baseWin({ commitment_id: "c1", relationship_type: "season" }));
+    mockSeasonOwned({
+      id: "s1",
+      clerk_user_id: "user_1",
+      commitment_id: "c1",
+      status: "active",
+    });
+    rpcMock.mockResolvedValue({
+      data: [{ result: "applied", updated_at: "2026-08-09T13:00:00.000Z", revision_id: "rev-season" }],
+      error: null,
+    });
+    const kept = await applyUserVictoryWinEdit({
+      clerkUserId: "user_1",
+      winId: "win-1",
+      title: "A",
+      occurredOn: "2026-08-08",
+      expectedUpdatedAt: UPDATED,
+      timeZone: "UTC",
+    });
+    expect(kept.ok).toBe(true);
+    expect(rpcMock.mock.calls[0][1]).toMatchObject({ p_commitment_id: "c1" });
+
+    const removed = await applyUserVictoryWinEdit({
+      clerkUserId: "user_1",
+      winId: "win-1",
+      title: "A",
+      occurredOn: "2026-08-08",
+      seasonId: null,
+      expectedUpdatedAt: UPDATED,
+      timeZone: "UTC",
+    });
+    expect(removed.ok).toBe(true);
+    expect(rpcMock.mock.calls.at(-1)?.[1]).toMatchObject({ p_commitment_id: null });
+  });
+
   it("rejects foreign Season", async () => {
     mockWinLoad(baseWin());
     fromMock.mockImplementation((table: string) => {

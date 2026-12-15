@@ -45,6 +45,23 @@ const FORBIDDEN_WIN_MUTATION_KEYS = [
   "winKind",
 ] as const;
 
+/**
+ * Omitted means no association change. Null is an explicit Season removal.
+ * A blank string or a non-string value is not a removal.
+ */
+function readSeasonAssociation(body: Record<string, unknown>): string | null | undefined | "invalid" {
+  const hasSnake = Object.prototype.hasOwnProperty.call(body, "season_id");
+  const hasCamel = Object.prototype.hasOwnProperty.call(body, "seasonId");
+  if (!hasSnake && !hasCamel) return undefined;
+  if (hasSnake && hasCamel && body.season_id !== body.seasonId) return "invalid";
+  const raw = hasSnake ? body.season_id : body.seasonId;
+  if (raw === null) return null;
+  if (typeof raw !== "string") return "invalid";
+  const trimmed = raw.trim();
+  if (!trimmed) return "invalid";
+  return trimmed;
+}
+
 function rejectForbiddenBodyKeys(body: Record<string, unknown>): NextResponse | null {
   for (const key of FORBIDDEN_WIN_MUTATION_KEYS) {
     if (Object.prototype.hasOwnProperty.call(body, key) && body[key] != null) {
@@ -75,16 +92,10 @@ export async function PATCH(req: Request, ctx: RouteParams) {
     const forbidden = rejectForbiddenBodyKeys(body);
     if (forbidden) return forbidden;
 
-    const seasonId =
-      body.season_id === null || body.seasonId === null
-        ? null
-        : typeof body.season_id === "string"
-          ? body.season_id
-          : typeof body.seasonId === "string"
-            ? body.seasonId
-            : body.season_id === undefined && body.seasonId === undefined
-              ? null
-              : body.season_id ?? body.seasonId;
+    const seasonId = readSeasonAssociation(body);
+    if (seasonId === "invalid") {
+      return NextResponse.json({ ok: false, error: "Invalid request." }, { status: 400 });
+    }
 
     const result = await applyUserVictoryWinEdit({
       clerkUserId: userId,

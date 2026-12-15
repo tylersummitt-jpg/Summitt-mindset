@@ -132,9 +132,69 @@ describe("PATCH /api/v2/wins/[winId]", () => {
         clerkUserId: "user_1",
         winId: "win-1",
         title: "Done",
+        seasonId: null,
         expectedUpdatedAt: "t1",
       })
     );
+  });
+
+  it("omits the association when season_id is absent and rejects a blank value", async () => {
+    applyMock.mockResolvedValue({
+      ok: true,
+      status: "noop",
+      win_id: "win-1",
+      updated_at: "t1",
+      revision_id: null,
+      user_edited_at: null,
+    });
+    const { PATCH } = await import("@/app/api/v2/wins/[winId]/route");
+    const omitted = await PATCH(
+      new Request("http://localhost/api/v2/wins/win-1", {
+        method: "PATCH",
+        body: JSON.stringify({
+          title: "Done",
+          occurred_on: "2026-08-08",
+          expected_updated_at: "t1",
+        }),
+      }),
+      { params: { winId: "win-1" } }
+    );
+    expect(omitted.status).toBe(200);
+    expect(applyMock).toHaveBeenCalledWith(
+      expect.objectContaining({ seasonId: undefined })
+    );
+
+    applyMock.mockClear();
+    const blank = await PATCH(
+      new Request("http://localhost/api/v2/wins/win-1", {
+        method: "PATCH",
+        body: JSON.stringify({
+          title: "Done",
+          occurred_on: "2026-08-08",
+          expected_updated_at: "t1",
+          season_id: "  ",
+        }),
+      }),
+      { params: { winId: "win-1" } }
+    );
+    expect(blank.status).toBe(400);
+    expect(applyMock).not.toHaveBeenCalled();
+
+    const mixed = await PATCH(
+      new Request("http://localhost/api/v2/wins/win-1", {
+        method: "PATCH",
+        body: JSON.stringify({
+          title: "Done",
+          occurred_on: "2026-08-08",
+          expected_updated_at: "t1",
+          season_id: null,
+          seasonId: "s2",
+        }),
+      }),
+      { params: { winId: "win-1" } }
+    );
+    expect(mixed.status).toBe(400);
+    expect(applyMock).not.toHaveBeenCalled();
   });
 
   it("401 without auth", async () => {
