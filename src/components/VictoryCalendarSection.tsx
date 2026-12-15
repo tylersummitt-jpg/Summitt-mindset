@@ -2,7 +2,7 @@ import Link from "next/link";
 import { VictoryCalendarGrid } from "@/components/VictoryCalendarGrid";
 import { VictoryWinCard } from "@/components/VictoryWinCard";
 import { vrAccentLink, vrBodyMuted } from "@/components/victory-room-visual";
-import { formatVictoryCalendarDayHeading } from "@/lib/v2-victory-calendar";
+import { formatGoalsDayHeading } from "@/lib/v2-victory-calendar";
 import { formatVictoryRoomDate } from "@/lib/v2-victory-room-view";
 import { buildCalendarAddWinHref } from "@/lib/v2-win-edit-origin";
 import { victoryCardDateInstant, type PublicWinDto, type VictoryWinMonthDayMarker } from "@/lib/v2-win-public-read";
@@ -26,7 +26,7 @@ export function VictoryCalendarSection({
   selectedWins,
   timeZone,
 }: VictoryCalendarSectionProps) {
-  const heading = selectedDay ? formatVictoryCalendarDayHeading(selectedDay) : null;
+  const heading = selectedDay ? formatGoalsDayHeading(selectedDay, todayKey) : null;
   const winCount = selectedWins.length;
   const winCountLabel =
     winCount === 0

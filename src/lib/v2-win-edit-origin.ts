@@ -66,7 +66,13 @@ export function buildEditWinHref(winId: string, origin: EditWinOrigin): string {
 }
 
 export function buildCalendarAddWinHref(month: string, day: string): string {
-  const origin = parseEditWinOrigin(`calendar:${month}:${day}`);
+  if (!isValidOccurredOnDateKey(day)) {
+    return "/dashboard/victory-room/add-win";
+  }
+  const dayMonth = day.slice(0, 7);
+  const requestedMonth = parseVictoryCalendarMonthKey(month);
+  const originMonth = requestedMonth === dayMonth ? requestedMonth : dayMonth;
+  const origin = parseEditWinOrigin(`calendar:${originMonth}:${day}`);
   if (origin.kind !== "calendar") {
     return "/dashboard/victory-room/add-win";
   }

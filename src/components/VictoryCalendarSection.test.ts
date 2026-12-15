@@ -66,7 +66,7 @@ describe("VictoryCalendarSection import guards", () => {
     expect(SECTION_SRC).toContain("showEditingControls={false}");
     expect(SECTION_SRC).not.toContain("buildEditWinHref");
     expect(SECTION_SRC).not.toContain("VictoryProudMomentsEditChrome");
-    expect(SECTION_SRC).toContain("import type { PublicWinDto, VictoryWinMonthDayMarker }");
+    expect(SECTION_SRC).toContain("type PublicWinDto, type VictoryWinMonthDayMarker");
   });
 });
 
@@ -105,6 +105,26 @@ describe("VictoryCalendarSection selected-day detail", () => {
     expect(html).toContain(
       "/dashboard/victory-room/add-win?occurredOn=2026-09-15&amp;from=calendar%3A2026-09%3A2026-09-15"
     );
+    expect(html).toContain("Today, Tuesday, September 15");
+  });
+
+  it("names a selected day that is outside the browsed month and links Add to that day", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(VictoryCalendarSection, {
+        ...base,
+        monthKey: "2026-10",
+        currentMonthKey: "2026-12",
+        todayKey: "2026-12-15",
+        selectedDay: "2026-12-14",
+        selectedWins: [],
+      })
+    );
+    expect(html).toContain("OCTOBER 2026");
+    expect(html).toContain("Monday, December 14");
+    expect(html).toContain(
+      "/dashboard/victory-room/add-win?occurredOn=2026-12-14&amp;from=calendar%3A2026-12%3A2026-12-14"
+    );
+    expect(html).not.toContain("calendar%3A2026-10%3A2026-12-14");
   });
 
   it("renders existing VictoryWinCard for one and multiple Wins, including photo DTO", () => {

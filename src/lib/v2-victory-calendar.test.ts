@@ -5,7 +5,6 @@ import {
   VICTORY_CALENDAR_PATH,
   VICTORY_CALENDAR_SLOT_COUNT,
   VICTORY_CALENDAR_WEEKDAY_COUNT,
-  buildGoalsDayHref,
   buildVictoryCalendarGrid,
   buildVictoryCalendarHref,
   formatGoalsDayHeading,
@@ -208,20 +207,30 @@ describe("buildVictoryCalendarGrid", () => {
   });
 });
 
+function resolvedFromHref(href: string, todayKey: string) {
+  const url = new URL(href, "https://summitt.test");
+  return resolveVictoryCalendarPageState({
+    requestedMonth: url.searchParams.get("month"),
+    requestedDay: url.searchParams.get("day"),
+    requestedGoalsDay: url.searchParams.get("goalsDay"),
+    todayKey,
+  });
+}
+
 describe("resolveVictoryCalendarPageState", () => {
   const todayKey = "2026-09-01";
 
-  it("defaults to current month with no selected day", () => {
+  it("selects today for both sections when no date parameters are present", () => {
     expect(
       resolveVictoryCalendarPageState({
         requestedMonth: undefined,
         requestedDay: undefined,
         todayKey,
       })
-    ).toEqual({ monthKey: "2026-09", selectedDay: null });
+    ).toEqual({ monthKey: "2026-09", selectedDay: "2026-09-01" });
   });
 
-  it("keeps a historical month and accepts a past day in that month", () => {
+  it("keeps a historical month and the selected day in that month", () => {
     expect(
       resolveVictoryCalendarPageState({
         requestedMonth: "2026-08",
@@ -231,53 +240,203 @@ describe("resolveVictoryCalendarPageState", () => {
     ).toEqual({ monthKey: "2026-08", selectedDay: "2026-08-12" });
   });
 
-  it("clamps future and malformed months to current and ignores invalid selected days", () => {
+  it("keeps a selected day that is outside the browsed month", () => {
     expect(
       resolveVictoryCalendarPageState({
-        requestedMonth: "2099-01",
-        requestedDay: "2099-01-15",
+        requestedMonth: "2026-08",
+        requestedDay: "2026-09-01",
         todayKey,
       })
-    ).toEqual({ monthKey: "2026-09", selectedDay: null });
-    expect(
-      resolveVictoryCalendarPageState({
-        requestedMonth: "2026-13",
-        requestedDay: "not-a-day",
-        todayKey,
-      })
-    ).toEqual({ monthKey: "2026-09", selectedDay: null });
+    ).toEqual({ monthKey: "2026-08", selectedDay: "2026-09-01" });
     expect(
       resolveVictoryCalendarPageState({
         requestedMonth: "2026-09",
         requestedDay: "2026-08-12",
         todayKey,
       })
-    ).toEqual({ monthKey: "2026-09", selectedDay: null });
+    ).toEqual({ monthKey: "2026-09", selectedDay: "2026-08-12" });
+  });
+
+  it("derives the browsed month from a historical day when month is missing", () => {
     expect(
       resolveVictoryCalendarPageState({
-        requestedMonth: "2026-09",
-        requestedDay: "2026-09-15",
+        requestedMonth: undefined,
+        requestedDay: "2026-08-20",
         todayKey,
       })
-    ).toEqual({ monthKey: "2026-09", selectedDay: null });
+    ).toEqual({ monthKey: "2026-08", selectedDay: "2026-08-20" });
+  });
+
+  it("uses a legacy goalsDay bookmark and lets a valid day win a conflict", () => {
+    expect(
+      resolveVictoryCalendarPageState({
+        requestedMonth: undefined,
+        requestedDay: undefined,
+        requestedGoalsDay: "2026-08-20",
+        todayKey,
+      })
+    ).toEqual({ monthKey: "2026-08", selectedDay: "2026-08-20" });
+    expect(
+      resolveVictoryCalendarPageState({
+        requestedMonth: "2026-08",
+        requestedDay: "2026-08-12",
+        requestedGoalsDay: "2026-08-01",
+        todayKey,
+      })
+    ).toEqual({ monthKey: "2026-08", selectedDay: "2026-08-12" });
+  });
+
+  it("uses the legacy fallback when day is invalid or future, then today", () => {
+    expect(
+      resolveVictoryCalendarPageState({
+        requestedMonth: "2026-07",
+        requestedDay: "not-a-day",
+        requestedGoalsDay: "2026-08-02",
+        todayKey,
+      })
+    ).toEqual({ monthKey: "2026-07", selectedDay: "2026-08-02" });
+    expect(
+      resolveVictoryCalendarPageState({
+        requestedMonth: undefined,
+        requestedDay: "2099-01-15",
+        requestedGoalsDay: "2026-08-12",
+        todayKey,
+      })
+    ).toEqual({ monthKey: "2026-08", selectedDay: "2026-08-12" });
+    expect(
+      resolveVictoryCalendarPageState({
+        requestedMonth: "2099-01",
+        requestedDay: "2099-01-15",
+        requestedGoalsDay: "2099-01-01",
+        todayKey,
+      })
+    ).toEqual({ monthKey: "2026-09", selectedDay: todayKey });
+    expect(
+      resolveVictoryCalendarPageState({
+        requestedMonth: "2026-13",
+        requestedDay: "2026-02-30",
+        todayKey,
+      })
+    ).toEqual({ monthKey: "2026-09", selectedDay: todayKey });
+  });
+
+  it("crosses a year boundary without moving the selected day", () => {
+    expect(
+      resolveVictoryCalendarPageState({
+        requestedMonth: "2025-12",
+        requestedDay: "2026-01-15",
+        todayKey: "2026-01-15",
+      })
+    ).toEqual({ monthKey: "2025-12", selectedDay: "2026-01-15" });
+    expect(
+      resolveVictoryCalendarPageState({
+        requestedMonth: undefined,
+        requestedDay: "2025-12-31",
+        todayKey: "2026-01-15",
+      })
+    ).toEqual({ monthKey: "2025-12", selectedDay: "2025-12-31" });
   });
 });
 
 describe("buildVictoryCalendarHref", () => {
-  it("omits query on current month with no day; writes month+day; month change drops day", () => {
-    expect(
-      buildVictoryCalendarHref({ monthKey: "2026-09", currentMonthKey: "2026-09" })
-    ).toBe(VICTORY_CALENDAR_PATH);
-    expect(
-      buildVictoryCalendarHref({
-        monthKey: "2026-09",
-        currentMonthKey: "2026-09",
-        dayKey: "2026-09-14",
-      })
-    ).toBe("/dashboard/victory-room?month=2026-09&day=2026-09-14");
-    expect(
-      buildVictoryCalendarHref({ monthKey: "2026-08", currentMonthKey: "2026-09" })
-    ).toBe("/dashboard/victory-room?month=2026-08");
+  const todayKey = "2026-12-15";
+
+  it("uses the bare path for today in the current month and never writes goalsDay", () => {
+    const href = buildVictoryCalendarHref({
+      monthKey: "2026-12",
+      currentMonthKey: "2026-12",
+      todayKey,
+      dayKey: todayKey,
+    });
+    expect(href).toBe(VICTORY_CALENDAR_PATH);
+    expect(href).not.toContain("goalsDay");
+    expect(resolvedFromHref(href, todayKey)).toEqual({
+      monthKey: "2026-12",
+      selectedDay: todayKey,
+    });
+  });
+
+  it("selecting a historical day synchronizes both sections, including a different month", () => {
+    const sameMonth = buildVictoryCalendarHref({
+      monthKey: "2026-12",
+      currentMonthKey: "2026-12",
+      todayKey,
+      dayKey: "2026-12-14",
+    });
+    expect(sameMonth).toBe("/dashboard/victory-room?month=2026-12&day=2026-12-14");
+    expect(resolvedFromHref(sameMonth, todayKey)).toEqual({
+      monthKey: "2026-12",
+      selectedDay: "2026-12-14",
+    });
+
+    const otherMonth = buildVictoryCalendarHref({
+      monthKey: "2026-10",
+      currentMonthKey: "2026-12",
+      todayKey,
+      dayKey: "2026-10-01",
+    });
+    expect(resolvedFromHref(otherMonth, todayKey)).toEqual({
+      monthKey: "2026-10",
+      selectedDay: "2026-10-01",
+    });
+  });
+
+  it("browsing a month preserves the selected day, including today", () => {
+    const historical = buildVictoryCalendarHref({
+      monthKey: "2026-10",
+      currentMonthKey: "2026-12",
+      todayKey,
+      dayKey: "2026-12-14",
+    });
+    expect(historical).toBe("/dashboard/victory-room?month=2026-10&day=2026-12-14");
+    expect(resolvedFromHref(historical, todayKey)).toEqual({
+      monthKey: "2026-10",
+      selectedDay: "2026-12-14",
+    });
+
+    const todayElsewhere = buildVictoryCalendarHref({
+      monthKey: "2026-10",
+      currentMonthKey: "2026-12",
+      todayKey,
+      dayKey: todayKey,
+    });
+    expect(todayElsewhere).toBe(`/dashboard/victory-room?month=2026-10&day=${todayKey}`);
+    expect(resolvedFromHref(todayElsewhere, todayKey)).toEqual({
+      monthKey: "2026-10",
+      selectedDay: todayKey,
+    });
+  });
+
+  it("returns to today from Back to This Month without dropping a historical day", () => {
+    const back = buildVictoryCalendarHref({
+      monthKey: "2026-12",
+      currentMonthKey: "2026-12",
+      todayKey,
+      dayKey: "2026-10-01",
+    });
+    expect(resolvedFromHref(back, todayKey)).toEqual({
+      monthKey: "2026-12",
+      selectedDay: "2026-10-01",
+    });
+    const cleared = buildVictoryCalendarHref({
+      monthKey: "2026-12",
+      currentMonthKey: "2026-12",
+      todayKey,
+      dayKey: todayKey,
+    });
+    expect(cleared).toBe(VICTORY_CALENDAR_PATH);
+    expect(resolvedFromHref(cleared, todayKey)?.selectedDay).toBe(todayKey);
+  });
+
+  it("rejects a future day and a future month instead of navigating there", () => {
+    const href = buildVictoryCalendarHref({
+      monthKey: "2027-01",
+      currentMonthKey: "2026-12",
+      todayKey,
+      dayKey: "2027-01-04",
+    });
+    expect(href).toBe(VICTORY_CALENDAR_PATH);
+    expect(resolvedFromHref(href, todayKey)?.selectedDay).toBe(todayKey);
   });
 });
 
@@ -359,33 +518,24 @@ describe("Victory Calendar day labels", () => {
 });
 
 describe("My Goals day selection", () => {
-  it("keeps the Your Victories month and day independent of goalsDay", () => {
+  it("formats the shared selected day and does not keep a second date authority", () => {
     expect(resolveGoalsDay({ requestedDay: "2026-12-12", todayKey: "2026-12-14" })).toBe("2026-12-12");
     expect(resolveGoalsDay({ requestedDay: "2026-12-15", todayKey: "2026-12-14" })).toBe("2026-12-14");
     expect(resolveGoalsDay({ requestedDay: "0000-01-01", todayKey: "2026-12-14" })).toBe("2026-12-14");
     expect(resolveGoalsDay({ requestedDay: "2026-02-30", todayKey: "2026-12-14" })).toBe("2026-12-14");
     expect(formatGoalsDayHeading("2026-12-14", "2026-12-14")).toBe("Today, Monday, December 14");
     expect(formatGoalsDayHeading("2026-12-12", "2026-12-14")).toBe("Saturday, December 12");
-    const href = buildGoalsDayHref({
+    const href = buildVictoryCalendarHref({
       monthKey: "2026-09",
-      victoryDay: "2026-09-03",
-      goalsDay: "2026-12-12",
+      currentMonthKey: "2026-12",
       todayKey: "2026-12-14",
+      dayKey: "2026-12-12",
     });
-    expect(href).toBe("/dashboard/victory-room?month=2026-09&day=2026-09-03&goalsDay=2026-12-12");
-    expect(
-      buildGoalsDayHref({
-        monthKey: "2026-09",
-        victoryDay: "2026-09-03",
-        goalsDay: "2026-12-14",
-        todayKey: "2026-12-14",
-      })
-    ).toBe("/dashboard/victory-room?month=2026-09&day=2026-09-03");
-    const calendar = resolveVictoryCalendarPageState({
-      requestedMonth: "2026-09",
-      requestedDay: "2026-09-03",
-      todayKey: "2026-12-14",
+    expect(href).toBe("/dashboard/victory-room?month=2026-09&day=2026-12-12");
+    expect(href).not.toContain("goalsDay");
+    expect(resolvedFromHref(href, "2026-12-14")).toEqual({
+      monthKey: "2026-09",
+      selectedDay: "2026-12-12",
     });
-    expect(calendar).toMatchObject({ monthKey: "2026-09", selectedDay: "2026-09-03" });
   });
 });

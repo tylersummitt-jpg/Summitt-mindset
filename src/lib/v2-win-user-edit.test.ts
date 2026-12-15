@@ -228,7 +228,23 @@ describe("v2-win-edit-origin", () => {
     expect(editWinOriginHref(parseEditWinOrigin("https://evil.example/x"))).toBe(
       "/dashboard/victory-room"
     );
-    expect(buildCalendarAddWinHref("2026-08", "2026-07-31")).toBe("/dashboard/victory-room/add-win");
+    expect(buildCalendarAddWinHref("2026-08", "2026-08-32")).toBe("/dashboard/victory-room/add-win");
+    expect(buildCalendarAddWinHref("2026-08", "not-a-day")).toBe("/dashboard/victory-room/add-win");
+  });
+
+  it("uses the selected day's own month when the browsed month does not contain that day", () => {
+    expect(parseEditWinOrigin("calendar:2026-10:2026-12-14")).toEqual({ kind: "victory-room" });
+    const href = buildCalendarAddWinHref("2026-10", "2026-12-14");
+    expect(href).toBe(
+      "/dashboard/victory-room/add-win?occurredOn=2026-12-14&from=calendar%3A2026-12%3A2026-12-14"
+    );
+    const from = new URL(href, "https://summitt.test").searchParams.get("from");
+    expect(editWinOriginHref(parseEditWinOrigin(from))).toBe(
+      "/dashboard/victory-room?month=2026-12&day=2026-12-14"
+    );
+    expect(buildCalendarAddWinHref("2026-08", "2026-07-31")).toBe(
+      "/dashboard/victory-room/add-win?occurredOn=2026-07-31&from=calendar%3A2026-07%3A2026-07-31"
+    );
   });
 });
 

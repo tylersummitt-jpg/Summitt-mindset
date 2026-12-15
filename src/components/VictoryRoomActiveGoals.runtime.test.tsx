@@ -5,6 +5,17 @@ import { refreshVictorySurfaces } from "@/app/dashboard/victory-room/refresh-act
 import { VictoryRoomActiveGoals, type VictoryRoomGoalRow } from "@/components/VictoryRoomActiveGoals";
 import { presentActiveGoalCards, type GoalDaySnapshot } from "@/lib/v2-goal-day-completion";
 import { VictoryRoomTopCard } from "@/components/VictoryRoomTopCard";
+import { resolveVictoryCalendarPageState } from "@/lib/v2-victory-calendar";
+
+const replaceMock = vi.hoisted(() => vi.fn());
+
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({
+    replace: replaceMock,
+    refresh: vi.fn(),
+    push: vi.fn(),
+  }),
+}));
 
 vi.mock("@/app/dashboard/victory-room/refresh-action", () => ({
   refreshVictorySurfaces: vi.fn(async () => undefined),
@@ -52,27 +63,50 @@ function success(over: Record<string, unknown> = {}) {
   );
 }
 
+function resolvedNavigation(href: string, todayKey: string) {
+  const url = new URL(href, "https://summitt.test");
+  return resolveVictoryCalendarPageState({
+    requestedMonth: url.searchParams.get("month"),
+    requestedDay: url.searchParams.get("day"),
+    requestedGoalsDay: url.searchParams.get("goalsDay"),
+    todayKey,
+  });
+}
+
 afterEach(() => {
   cleanup();
+  replaceMock.mockClear();
   vi.unstubAllGlobals();
 });
 
 describe("Victory Room reversible circles", () => {
-  it("shows today by default and keeps a past day off the victory calendar link", async () => {
+  it("shows today by default and synchronizes a past day through the shared calendar", async () => {
     const user = userEvent.setup();
+    const markers = {
+      "2026-12-12": { count: 1, hasGoalWin: true, hasProudMoment: false },
+      "2026-12-11": { count: 1, hasGoalWin: false, hasProudMoment: true },
+      "2026-12-10": { count: 2, hasGoalWin: true, hasProudMoment: true },
+    };
+    const shared = {
+      showAddGoal: false,
+      goalsUnavailable: false,
+      progressKnown: true,
+      todayKey: "2026-12-14",
+      returnToTodayHref: "/dashboard/victory-room",
+      calendarMonth: "2026-12",
+      calendarMarkers: markers,
+      futureGoals: [],
+      futureTotal: 0,
+      futureHasMore: false,
+      profile: { preferred_name: "Tyler", identity_anchor_text: "Steady" },
+    } as const;
     const { rerender } = render(
-      <VictoryRoomActiveGoals
+      <VictoryRoomTopCard
+        {...shared}
         goals={[goal({ completedToday: false, activeWins: [], goalWinCount: 4 })]}
-        showAddGoal={false}
-        goalsUnavailable={false}
-        progressKnown
         completedCount={0}
         goalsDayLabel="Today, Monday, December 14"
         selectedDayKey="2026-12-14"
-        todayKey="2026-12-14"
-        returnToTodayHref="/dashboard/victory-room?month=2026-09&day=2026-09-03"
-        calendarMonth="2026-09"
-        calendarDay="2026-09-03"
       />
     );
     expect(screen.getByRole("heading", { name: "Today's Progress" })).toBeTruthy();
@@ -84,34 +118,110 @@ describe("Victory Room reversible circles", () => {
     await user.click(screen.getByRole("button", { name: /Choose a day/ }));
     const future = screen.getByText("15");
     expect(future.closest("a")).toBeNull();
-    const past = screen.getByRole("link", { name: "12" });
-    expect(past.getAttribute("href")).toContain("goalsDay=2026-12-12");
-    expect(past.getAttribute("href")).toContain("month=2026-09");
-    expect(past.getAttribute("href")).toContain("day=2026-09-03");
+    expect(future.closest("button")).toBeNull();
+    const past = screen.getByRole("button", { name: "December 12, 2026, 1 Goal Win" });
+    expect(past.querySelectorAll("circle").length).toBeGreaterThan(0);
+    expect(screen.getByRole("button", { name: "December 11, 2026, 1 Proud Moment" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "December 10, 2026, 2 Victories" }).textContent).toMatch(/2/);
+    await user.click(screen.getByRole("button", { name: "Previous month in My Goals" }));
+    const browsed = String(replaceMock.mock.calls[0]?.[0]);
+    expect(browsed).toBe("/dashboard/victory-room?month=2026-11&day=2026-12-14");
+    expect(resolvedNavigation(browsed, "2026-12-14")).toEqual({
+      monthKey: "2026-11",
+      selectedDay: "2026-12-14",
+    });
+    expect(screen.getByRole("group", { name: "My Goals, December 2026" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Close the calendar/ }).textContent).toContain(
+      "Today, Monday, December 14"
+    );
+
+    await user.click(past);
+    const href = String(replaceMock.mock.calls[1]?.[0]);
+    expect(href).toBe("/dashboard/victory-room?month=2026-12&day=2026-12-12");
+    expect(href).not.toContain("goalsDay");
+    expect(resolvedNavigation(href, "2026-12-14")).toEqual({
+      monthKey: "2026-12",
+      selectedDay: "2026-12-12",
+    });
+    expect(screen.queryByRole("group", { name: "My Goals, December 2026" })).toBeNull();
+    expect(screen.getByRole("button", { name: /Choose a day/ }).textContent).toContain(
+      "Today, Monday, December 14"
+    );
 
     rerender(
-      <VictoryRoomActiveGoals
+      <VictoryRoomTopCard
+        {...shared}
         goals={[goal({ renderedLocalDay: "2026-12-12", completedToday: true })]}
-        showAddGoal={false}
-        goalsUnavailable={false}
-        progressKnown
         completedCount={1}
         progressHeading="Progress for Saturday, December 12"
         goalsDayLabel="Saturday, December 12"
         selectedDayKey="2026-12-12"
-        todayKey="2026-12-14"
-        returnToTodayHref="/dashboard/victory-room?month=2026-09&day=2026-09-03"
-        calendarMonth="2026-09"
-        calendarDay="2026-09-03"
       />
     );
     expect(screen.getByRole("heading", { name: "Progress for Saturday, December 12" })).toBeTruthy();
     expect(screen.getByText("Completed")).toBeTruthy();
     expect(screen.queryByText("Completed Today")).toBeNull();
     expect(screen.getByRole("link", { name: "Return to Today" }).getAttribute("href")).toBe(
-      "/dashboard/victory-room?month=2026-09&day=2026-09-03"
+      "/dashboard/victory-room"
     );
     expect(screen.getByText("4 Goal Wins")).toBeTruthy();
+    expect(screen.queryByRole("group", { name: "My Goals, December 2026" })).toBeNull();
+  });
+
+  it("closes the compact calendar when the already selected day or today is chosen", async () => {
+    const user = userEvent.setup();
+    const card = {
+      showAddGoal: false,
+      goalsUnavailable: false,
+      progressKnown: true,
+      todayKey: "2026-12-14",
+      returnToTodayHref: "/dashboard/victory-room",
+      calendarMonth: "2026-12",
+      futureGoals: [],
+      futureTotal: 0,
+      futureHasMore: false,
+      profile: { preferred_name: "Tyler", identity_anchor_text: "Steady" },
+    } as const;
+    const { rerender } = render(
+      <VictoryRoomTopCard
+        {...card}
+        goals={[goal({ completedToday: false, activeWins: [], goalWinCount: 4 })]}
+        completedCount={0}
+        goalsDayLabel="Today, Monday, December 14"
+        selectedDayKey="2026-12-14"
+      />
+    );
+    await user.click(screen.getByRole("button", { name: /Choose a day/ }));
+    await user.click(screen.getByRole("button", { name: "Today, December 14, 2026, no Victories" }));
+    expect(replaceMock).toHaveBeenCalledWith("/dashboard/victory-room", { scroll: false });
+    expect(screen.queryByRole("group", { name: "My Goals, December 2026" })).toBeNull();
+
+    replaceMock.mockClear();
+    rerender(
+      <VictoryRoomTopCard
+        {...card}
+        goals={[goal({ renderedLocalDay: "2026-12-12", completedToday: true })]}
+        completedCount={1}
+        goalsDayLabel="Saturday, December 12"
+        selectedDayKey="2026-12-12"
+      />
+    );
+    await user.click(screen.getByRole("button", { name: /Choose a day/ }));
+    await user.click(screen.getByRole("button", { name: "December 12, 2026, no Victories" }));
+    expect(replaceMock).toHaveBeenCalledWith("/dashboard/victory-room?month=2026-12&day=2026-12-12", {
+      scroll: false,
+    });
+    expect(screen.queryByRole("group", { name: "My Goals, December 2026" })).toBeNull();
+
+    replaceMock.mockClear();
+    await user.click(screen.getByRole("button", { name: /Choose a day/ }));
+    await user.click(screen.getByRole("button", { name: "Today, December 14, 2026, no Victories" }));
+    expect(replaceMock).toHaveBeenCalledWith("/dashboard/victory-room", { scroll: false });
+    expect(resolvedNavigation("/dashboard/victory-room", "2026-12-14")).toEqual({
+      monthKey: "2026-12",
+      selectedDay: "2026-12-14",
+    });
+    expect(screen.queryByRole("group", { name: "My Goals, December 2026" })).toBeNull();
   });
 
   it("unchecks with one tap, restores the same win, and asks which win when several qualify", async () => {

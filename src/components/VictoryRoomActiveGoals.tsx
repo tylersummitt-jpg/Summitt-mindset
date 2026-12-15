@@ -5,23 +5,8 @@ import { useEffect, useRef, useState } from "react";
 import { refreshVictorySurfaces } from "@/app/dashboard/victory-room/refresh-action";
 import { GoalObjectiveLine } from "@/components/VictoryGoalCardActions";
 import { goalWinCountLabel } from "@/components/victory-goal-copy";
-import { VrIconArrow, VrIconCalendar, VrIconChevron, VrIconTrophy } from "@/components/VictoryRoomIcons";
-import {
-  vrCalendarCellFuture,
-  vrCalendarCellInteractive,
-  vrCalendarCellSelected,
-  vrCalendarCellToday,
-  vrCalendarNavBtn,
-  vrCalendarWeekday,
-} from "@/components/victory-room-visual";
-import {
-  VICTORY_CALENDAR_WEEKDAY_LABELS,
-  buildGoalsDayHref,
-  buildVictoryCalendarGrid,
-  formatVictoryCalendarMonthLabel,
-  nextVictoryCalendarMonth,
-  previousVictoryCalendarMonth,
-} from "@/lib/v2-victory-calendar";
+import { VictoryCalendarGrid } from "@/components/VictoryCalendarGrid";
+import { VrIconCalendar, VrIconChevron, VrIconTrophy } from "@/components/VictoryRoomIcons";
 
 export type VictoryRoomGoalWinChoice = {
   id: string;
@@ -59,7 +44,7 @@ type VictoryRoomActiveGoalsProps = {
   todayKey?: string;
   returnToTodayHref?: string;
   calendarMonth?: string | null;
-  calendarDay?: string | null;
+  calendarMarkers?: Record<string, { count: number; hasGoalWin: boolean; hasProudMoment: boolean }>;
 };
 
 type DayCompletionBody = {
@@ -157,35 +142,17 @@ function GoalsDayControl({
   todayKey,
   returnToTodayHref,
   calendarMonth,
-  calendarDay,
+  calendarMarkers,
 }: {
   label: string;
   selectedDayKey?: string;
   todayKey?: string;
   returnToTodayHref?: string;
   calendarMonth?: string | null;
-  calendarDay?: string | null;
+  calendarMarkers?: Record<string, { count: number; hasGoalWin: boolean; hasProudMoment: boolean }>;
 }) {
   const [open, setOpen] = useState(false);
-  const [monthKey, setMonthKey] = useState(
-    selectedDayKey?.slice(0, 7) || todayKey?.slice(0, 7) || ""
-  );
   const viewingToday = !selectedDayKey || !todayKey || selectedDayKey === todayKey;
-  const slots = monthKey ? buildVictoryCalendarGrid(monthKey) : null;
-  const monthLabel = formatVictoryCalendarMonthLabel(monthKey);
-  const currentMonth = todayKey?.slice(0, 7) ?? "";
-  const prevMonth = previousVictoryCalendarMonth(monthKey);
-  const nextMonth = nextVictoryCalendarMonth(monthKey);
-  const atCurrentMonth = !currentMonth || monthKey >= currentMonth;
-
-  function dayHref(dayKey: string): string {
-    return buildGoalsDayHref({
-      monthKey: calendarMonth,
-      victoryDay: calendarDay,
-      goalsDay: dayKey,
-      todayKey: todayKey ?? dayKey,
-    });
-  }
 
   return (
     <div className="mb-3">
@@ -210,67 +177,17 @@ function GoalsDayControl({
           </Link>
         ) : null}
       </div>
-      {open && slots && monthLabel && todayKey ? (
+      {open && calendarMonth && todayKey ? (
         <div className="mt-2 rounded-2xl border border-white/10 bg-[#121a27] p-3">
-          <div className="flex items-center justify-between gap-3">
-            <button
-              type="button"
-              className={vrCalendarNavBtn}
-              aria-label="Previous month"
-              disabled={!prevMonth}
-              onClick={() => {
-                if (prevMonth) setMonthKey(prevMonth);
-              }}
-            >
-              <VrIconArrow className="h-5 w-5 rotate-180" />
-            </button>
-            <p className="min-w-0 flex-1 text-center text-sm font-semibold tracking-wide text-stone-100">
-              {monthLabel}
-            </p>
-            <button
-              type="button"
-              className={vrCalendarNavBtn}
-              aria-label="Next month"
-              disabled={atCurrentMonth || !nextMonth}
-              onClick={() => {
-                if (!atCurrentMonth && nextMonth) setMonthKey(nextMonth);
-              }}
-            >
-              <VrIconArrow className="h-5 w-5" />
-            </button>
-          </div>
-          <div className="mt-3 grid grid-cols-7 gap-1 text-center">
-            {VICTORY_CALENDAR_WEEKDAY_LABELS.map((weekday, index) => (
-              <div key={`${weekday}-${index}`} className={vrCalendarWeekday}>
-                {weekday}
-              </div>
-            ))}
-            {slots.map((slot, index) => {
-              if (slot.kind === "blank") {
-                return <div key={`blank-${index}`} className="h-11" />;
-              }
-              const future = slot.dateKey > todayKey;
-              const selected = slot.dateKey === selectedDayKey;
-              const today = slot.dateKey === todayKey;
-              if (future) {
-                return (
-                  <div key={slot.dateKey} className={vrCalendarCellFuture}>
-                    {slot.dayOfMonth}
-                  </div>
-                );
-              }
-              return (
-                <Link
-                  key={slot.dateKey}
-                  href={dayHref(slot.dateKey)}
-                  aria-current={selected ? "date" : undefined}
-                  className={`${vrCalendarCellInteractive} ${selected ? vrCalendarCellSelected : ""} ${today ? vrCalendarCellToday : ""}`}
-                >
-                  {slot.dayOfMonth}
-                </Link>
-              );
-            })}
-          </div>
+          <VictoryCalendarGrid
+            compact
+            monthKey={calendarMonth}
+            currentMonthKey={todayKey.slice(0, 7)}
+            todayKey={todayKey}
+            selectedDay={selectedDayKey ?? null}
+            markers={calendarMarkers ?? {}}
+            onDaySelect={() => setOpen(false)}
+          />
         </div>
       ) : null}
     </div>
@@ -289,7 +206,7 @@ export function VictoryRoomActiveGoals({
   todayKey,
   returnToTodayHref,
   calendarMonth,
-  calendarDay,
+  calendarMarkers,
 }: VictoryRoomActiveGoalsProps) {
   const [rows, setRows] = useState(goals);
   const [doneCount, setDoneCount] = useState(completedCount);
@@ -588,7 +505,7 @@ export function VictoryRoomActiveGoals({
           todayKey={todayKey}
           returnToTodayHref={returnToTodayHref}
           calendarMonth={calendarMonth}
-          calendarDay={calendarDay}
+          calendarMarkers={calendarMarkers}
         />
         {goalsUnavailable ? (
           <p className="rounded-2xl border border-white/10 bg-[#162131] px-4 py-4 text-base text-stone-300">

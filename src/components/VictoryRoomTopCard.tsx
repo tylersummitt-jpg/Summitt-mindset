@@ -32,7 +32,7 @@ type VictoryRoomTopCardProps = {
   todayKey?: string;
   returnToTodayHref?: string;
   calendarMonth?: string | null;
-  calendarDay?: string | null;
+  calendarMarkers?: Record<string, { count: number; hasGoalWin: boolean; hasProudMoment: boolean }>;
   futureGoals: VictoryRoomFutureGoal[] | null;
   futureTotal: number | null;
   futureHasMore: boolean;
@@ -84,7 +84,7 @@ export function VictoryRoomTopCard({
   todayKey,
   returnToTodayHref,
   calendarMonth,
-  calendarDay,
+  calendarMarkers,
   futureGoals,
   futureTotal,
   futureHasMore,
@@ -132,7 +132,7 @@ export function VictoryRoomTopCard({
         todayKey={todayKey}
         returnToTodayHref={returnToTodayHref}
         calendarMonth={calendarMonth}
-        calendarDay={calendarDay}
+        calendarMarkers={calendarMarkers}
       />
 
       <details className="group overflow-hidden rounded-2xl border border-white/10 bg-[#162131]">

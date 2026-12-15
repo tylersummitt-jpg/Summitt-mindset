@@ -68,7 +68,12 @@ describe("Victory Room Victory Calendar wiring", () => {
     );
     expect(pageSrc).not.toContain("Not quite ready");
     expect(pageSrc).toContain("calendarState.selectedDay");
-    expect(pageSrc).toContain("Promise.resolve([] as PublicWinDto[])");
+    expect(pageSrc).toContain("requestedGoalsDay: params.goalsDay");
+    expect(pageSrc).toContain("dayKey: calendarState.selectedDay");
+    expect(pageSrc).toContain("calendarMarkers={calendarMarkers}");
+    expect(pageSrc).toContain("markers={calendarMarkers}");
+    expect((pageSrc.match(/loadVictoryWinMonthMarkersForUser\(/g) ?? []).length).toBe(1);
+    expect(pageSrc).not.toContain("goalsDay=");
     const calendarSrc = fs.readFileSync(
       path.join(process.cwd(), "src/components/VictoryCalendarSection.tsx"),
       "utf8"

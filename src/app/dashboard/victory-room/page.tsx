@@ -23,9 +23,8 @@ import {
   recordMemberExperienceEvent,
 } from "@/lib/member-experience-event";
 import {
-  buildGoalsDayHref,
+  VICTORY_CALENDAR_PATH,
   formatGoalsDayHeading,
-  resolveGoalsDay,
   resolveVictoryCalendarPageState,
 } from "@/lib/v2-victory-calendar";
 import { loadVictoryEvolutionNudge } from "@/lib/v2-victory-evolution-nudge";
@@ -37,8 +36,6 @@ import {
   loadPublicVictoryWinsForUser,
   loadPublicVictoryWinsForUserLocalDay,
   loadVictoryWinMonthMarkersForUser,
-  type PublicWinDto,
-  type VictoryWinMonthDayMarker,
 } from "@/lib/v2-win-public-read";
 
 function memberLocalDateLabel(timeZone: string): string {
@@ -82,13 +79,14 @@ export default async function VictoryRoomPage({ searchParams }: PageProps) {
   const timeZone = resolveUserTimezone(md?.timezone);
   const params = await resolveVictoryRoomSearchParams(searchParams);
   const todayKey = getDateKeyInTimezone(new Date(), timeZone);
-  const selectedGoalDay = resolveGoalsDay({ requestedDay: params.goalsDay, todayKey }) ?? todayKey;
   const currentMonthKey = todayKey.slice(0, 7);
   const calendarState = resolveVictoryCalendarPageState({
     requestedMonth: params.month,
     requestedDay: params.day,
+    requestedGoalsDay: params.goalsDay,
     todayKey,
-  }) ?? { monthKey: currentMonthKey, selectedDay: null };
+  }) ?? { monthKey: currentMonthKey, selectedDay: todayKey };
+  const selectedGoalDay = calendarState.selectedDay;
 
   const [view, publicWins, activeResult, capResult, futureResult] = await Promise.all([
     loadVictoryRoomView(user.id, { timeZone }),
@@ -148,22 +146,19 @@ export default async function VictoryRoomPage({ searchParams }: PageProps) {
   const evolutionNudge =
     activeGoals.length > 0 ? await loadVictoryEvolutionNudge({ clerkUserId: user.id }) : null;
 
-  const [markers, dayWins] = await Promise.all([
+  const [markers, selectedWins] = await Promise.all([
     loadVictoryWinMonthMarkersForUser({
       clerkUserId: user.id,
       timeZone,
       monthKey: calendarState.monthKey,
     }),
-    calendarState.selectedDay
-      ? loadPublicVictoryWinsForUserLocalDay({
-          clerkUserId: user.id,
-          timeZone,
-          dayKey: calendarState.selectedDay,
-        })
-      : Promise.resolve([] as PublicWinDto[]),
+    loadPublicVictoryWinsForUserLocalDay({
+      clerkUserId: user.id,
+      timeZone,
+      dayKey: calendarState.selectedDay,
+    }),
   ]);
-  const calendarMarkers: Record<string, VictoryWinMonthDayMarker> = markers.markers;
-  const selectedWins = dayWins;
+  const calendarMarkers = markers.markers;
 
   if (isSubscribedFromPublicMetadata(md)) {
     try {
@@ -213,14 +208,9 @@ export default async function VictoryRoomPage({ searchParams }: PageProps) {
           goalsDayLabel={formatGoalsDayHeading(selectedGoalDay, todayKey) ?? "Today"}
           selectedDayKey={selectedGoalDay}
           todayKey={todayKey}
-          returnToTodayHref={buildGoalsDayHref({
-            monthKey: calendarState.monthKey,
-            victoryDay: calendarState.selectedDay,
-            goalsDay: null,
-            todayKey,
-          })}
+          returnToTodayHref={VICTORY_CALENDAR_PATH}
           calendarMonth={calendarState.monthKey}
-          calendarDay={calendarState.selectedDay}
+          calendarMarkers={calendarMarkers}
           futureGoals={futureResult.ok ? futureCards : null}
           futureTotal={futureResult.ok ? futureResult.totalCount : null}
           futureHasMore={futureResult.ok ? futureResult.hasMore : false}

@@ -128,57 +128,71 @@ export function buildVictoryCalendarGrid(monthKey: unknown): VictoryCalendarSlot
 
 export type VictoryCalendarPageState = {
   monthKey: string;
-  selectedDay: string | null;
+  selectedDay: string;
 };
 
+/** A real calendar day on or before the member-local today. Invalid and future values are rejected. */
+function acceptedCalendarDay(raw: unknown, todayKey: string): string | null {
+  if (typeof raw !== "string") return null;
+  const day = raw.trim();
+  if (!isValidOccurredOnDateKey(day) || day > todayKey) return null;
+  return day;
+}
+
 /**
- * Visible month + optional selected day from URL params and member-local today.
- * Malformed/future month → current. Invalid/future/out-of-month day → no selection.
+ * One selected accomplishment day and one browsed month.
+ * Day wins over a legacy goalsDay. A missing, invalid, or future day falls through to that
+ * legacy value, then to member-local today. A selected day stays selected when it is outside
+ * the browsed month. A missing month follows the selected day. An invalid or future month
+ * falls back to the current month.
  */
 export function resolveVictoryCalendarPageState(args: {
   requestedMonth: unknown;
   requestedDay: unknown;
   todayKey: string;
+  requestedGoalsDay?: unknown;
 }): VictoryCalendarPageState | null {
   if (!isValidOccurredOnDateKey(args.todayKey)) return null;
   const currentMonthKey = args.todayKey.slice(0, 7);
-  const monthKey = resolveVisibleVictoryCalendarMonth({
-    requestedMonth: args.requestedMonth,
-    currentMonthKey,
-  });
-  if (!monthKey) return null;
+  const selectedDay =
+    acceptedCalendarDay(args.requestedDay, args.todayKey) ??
+    acceptedCalendarDay(args.requestedGoalsDay, args.todayKey) ??
+    args.todayKey;
 
-  const dayRaw =
-    typeof args.requestedDay === "string" ? args.requestedDay.trim() : "";
-  if (!isValidOccurredOnDateKey(dayRaw)) {
-    return { monthKey, selectedDay: null };
+  const monthSupplied = typeof args.requestedMonth === "string" && args.requestedMonth.trim() !== "";
+  let monthKey: string;
+  if (!monthSupplied) {
+    monthKey = selectedDay.slice(0, 7);
+  } else {
+    monthKey =
+      resolveVisibleVictoryCalendarMonth({
+        requestedMonth: args.requestedMonth,
+        currentMonthKey,
+      }) ?? currentMonthKey;
   }
-  if (dayRaw.slice(0, 7) !== monthKey) {
-    return { monthKey, selectedDay: null };
-  }
-  if (dayRaw > args.todayKey) {
-    return { monthKey, selectedDay: null };
-  }
-  return { monthKey, selectedDay: dayRaw };
+  if (monthKey > currentMonthKey) monthKey = currentMonthKey;
+  return { monthKey, selectedDay };
 }
 
+/**
+ * Calendar navigation. `month` is the browsed month and `day` is the selected accomplishment
+ * day, including when that day is outside the month. Today on the current month is the bare path.
+ * Legacy goalsDay is never written.
+ */
 export function buildVictoryCalendarHref(args: {
   monthKey: string;
   currentMonthKey: string;
+  todayKey: string;
   dayKey?: string | null;
 }): string {
-  const month = parseVictoryCalendarMonthKey(args.monthKey);
-  const current = parseVictoryCalendarMonthKey(args.currentMonthKey);
-  if (!month || !current) return VICTORY_CALENDAR_PATH;
-  const dayCandidate =
-    typeof args.dayKey === "string" ? args.dayKey.trim() : "";
-  const day =
-    isValidOccurredOnDateKey(dayCandidate) && dayCandidate.slice(0, 7) === month
-      ? dayCandidate
-      : null;
-  if (month === current && !day) return VICTORY_CALENDAR_PATH;
-  if (day) return `${VICTORY_CALENDAR_PATH}?month=${month}&day=${day}`;
-  return `${VICTORY_CALENDAR_PATH}?month=${month}`;
+  if (!isValidOccurredOnDateKey(args.todayKey)) return VICTORY_CALENDAR_PATH;
+  const current = parseVictoryCalendarMonthKey(args.currentMonthKey) ?? args.todayKey.slice(0, 7);
+  let month = parseVictoryCalendarMonthKey(args.monthKey);
+  if (!month || month > current) month = current;
+  const requested = acceptedCalendarDay(args.dayKey, args.todayKey);
+  const day = requested ?? args.todayKey;
+  if (month === current && day === args.todayKey) return VICTORY_CALENDAR_PATH;
+  return `${VICTORY_CALENDAR_PATH}?month=${encodeURIComponent(month)}&day=${encodeURIComponent(day)}`;
 }
 
 function calendarUtcDate(dateKey: string): Date | null {
@@ -212,7 +226,10 @@ export function formatVictoryCalendarDayHeading(dateKey: unknown): string | null
   }).format(dt);
 }
 
-/** Selected My Goals day. Missing, malformed, and future values stay on today. */
+/**
+ * Single date parameter. Missing, malformed, and future values stay on today.
+ * The Victory Room page does not use this alone; it resolves day, then legacy goalsDay, then today.
+ */
 export function resolveGoalsDay(args: { requestedDay: unknown; todayKey: string }): string | null {
   if (!isValidOccurredOnDateKey(args.todayKey)) return null;
   if (typeof args.requestedDay !== "string") return args.todayKey;
@@ -231,30 +248,6 @@ export function formatGoalsDayHeading(dayKey: string, todayKey: string): string 
     timeZone: "UTC",
   }).format(dt);
   return dayKey === todayKey ? `Today, ${date}` : date;
-}
-
-/** My Goals date link. Preserves the Your Victories month and day. */
-export function buildGoalsDayHref(args: {
-  monthKey?: string | null;
-  victoryDay?: string | null;
-  goalsDay?: string | null;
-  todayKey: string;
-}): string {
-  const params = new URLSearchParams();
-  const month = typeof args.monthKey === "string" ? parseVictoryCalendarMonthKey(args.monthKey) : null;
-  const victoryDay =
-    typeof args.victoryDay === "string" && isValidOccurredOnDateKey(args.victoryDay)
-      ? args.victoryDay
-      : null;
-  if (month) params.set("month", month);
-  if (victoryDay) params.set("day", victoryDay);
-  const goalsDay =
-    typeof args.goalsDay === "string" && isValidOccurredOnDateKey(args.goalsDay) ? args.goalsDay : null;
-  if (goalsDay && goalsDay !== args.todayKey && goalsDay < args.todayKey) {
-    params.set("goalsDay", goalsDay);
-  }
-  const query = params.toString();
-  return query ? `${VICTORY_CALENDAR_PATH}?${query}` : VICTORY_CALENDAR_PATH;
 }
 
 export function victoryCalendarDayAccessibleName(args: {

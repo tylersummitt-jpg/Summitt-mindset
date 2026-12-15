@@ -13,7 +13,6 @@ import {
   vrCalendarWeekday,
 } from "@/components/victory-room-visual";
 import {
-  VICTORY_CALENDAR_PATH,
   VICTORY_CALENDAR_WEEKDAY_LABELS,
   buildVictoryCalendarGrid,
   buildVictoryCalendarHref,
@@ -35,6 +34,8 @@ type VictoryCalendarGridProps = {
   todayKey: string;
   selectedDay: string | null;
   markers: Record<string, VictoryCalendarDayMarker>;
+  compact?: boolean;
+  onDaySelect?: () => void;
 };
 
 export function VictoryCalendarGrid({
@@ -43,6 +44,8 @@ export function VictoryCalendarGrid({
   todayKey,
   selectedDay,
   markers,
+  compact = false,
+  onDaySelect,
 }: VictoryCalendarGridProps) {
   const router = useRouter();
   const slots = buildVictoryCalendarGrid(monthKey);
@@ -52,6 +55,15 @@ export function VictoryCalendarGrid({
   const atCurrentMonth = monthKey >= currentMonthKey;
   const showBackToThisMonth = monthKey !== currentMonthKey;
 
+  function hrefFor(nextMonthKey: string, dayKey: string | null) {
+    return buildVictoryCalendarHref({
+      monthKey: nextMonthKey,
+      currentMonthKey,
+      todayKey,
+      dayKey,
+    });
+  }
+
   function go(href: string) {
     router.replace(href, { scroll: false });
   }
@@ -59,31 +71,37 @@ export function VictoryCalendarGrid({
   if (!slots || !monthLabel) return null;
 
   return (
-    <div className="mt-8">
+    <div className={compact ? undefined : "mt-8"}>
       <div className="flex items-center justify-between gap-3">
         <button
           type="button"
           className={vrCalendarNavBtn}
-          aria-label="Previous month"
+          aria-label={compact ? "Previous month in My Goals" : "Previous month"}
           disabled={!prevMonth}
           onClick={() => {
             if (!prevMonth) return;
-            go(buildVictoryCalendarHref({ monthKey: prevMonth, currentMonthKey }));
+            go(hrefFor(prevMonth, selectedDay));
           }}
         >
           <VrIconArrow className="h-5 w-5 rotate-180" />
         </button>
-        <p className="min-w-0 flex-1 text-center font-sans text-lg font-semibold tracking-[0.14em] text-stone-50 sm:text-xl">
+        <p
+          className={
+            compact
+              ? "min-w-0 flex-1 text-center text-sm font-semibold tracking-wide text-stone-100"
+              : "min-w-0 flex-1 text-center font-sans text-lg font-semibold tracking-[0.14em] text-stone-50 sm:text-xl"
+          }
+        >
           {monthLabel.toUpperCase()}
         </p>
         <button
           type="button"
           className={vrCalendarNavBtn}
-          aria-label="Next month"
+          aria-label={compact ? "Next month in My Goals" : "Next month"}
           disabled={atCurrentMonth || !nextMonth}
           onClick={() => {
             if (atCurrentMonth || !nextMonth) return;
-            go(buildVictoryCalendarHref({ monthKey: nextMonth, currentMonthKey }));
+            go(hrefFor(nextMonth, selectedDay));
           }}
         >
           <VrIconArrow className="h-5 w-5" />
@@ -95,7 +113,8 @@ export function VictoryCalendarGrid({
           <button
             type="button"
             className={`${vrAccentLink} text-sm`}
-            onClick={() => go(VICTORY_CALENDAR_PATH)}
+            aria-label={compact ? "Back to This Month in My Goals" : "Back to This Month"}
+            onClick={() => go(hrefFor(currentMonthKey, selectedDay))}
           >
             Back to This Month
           </button>
@@ -103,9 +122,9 @@ export function VictoryCalendarGrid({
       ) : null}
 
       <div
-        className="mt-6 grid grid-cols-7 gap-x-0.5 gap-y-1"
+        className={compact ? "mt-3 grid grid-cols-7 gap-1" : "mt-6 grid grid-cols-7 gap-x-0.5 gap-y-1"}
         role="group"
-        aria-label={monthLabel}
+        aria-label={compact ? `My Goals, ${monthLabel}` : monthLabel}
       >
         {VICTORY_CALENDAR_WEEKDAY_LABELS.map((label, i) => (
           <div key={`wd-${i}`} className={vrCalendarWeekday} aria-hidden>
@@ -134,7 +153,7 @@ export function VictoryCalendarGrid({
 
           if (isFuture) {
             return (
-              <div key={slot.dateKey} className={vrCalendarCellFuture}>
+              <div key={slot.dateKey} className={`${vrCalendarCellFuture} min-w-0 max-w-full`}>
                 {slot.dayOfMonth}
               </div>
             );
@@ -148,22 +167,17 @@ export function VictoryCalendarGrid({
             <button
               key={slot.dateKey}
               type="button"
-              className={`${vrCalendarCellInteractive} ${winChrome} ${todayChrome} ${selectedChrome}`.trim()}
+              className={`${vrCalendarCellInteractive} min-w-0 max-w-full ${winChrome} ${todayChrome} ${selectedChrome}`.trim()}
               aria-label={name ?? undefined}
               aria-pressed={isSelected}
-              onClick={() =>
-                go(
-                  buildVictoryCalendarHref({
-                    monthKey,
-                    currentMonthKey,
-                    dayKey: slot.dateKey,
-                  })
-                )
-              }
+              onClick={() => {
+                onDaySelect?.();
+                go(hrefFor(monthKey, slot.dateKey));
+              }}
             >
               <span>{slot.dayOfMonth}</span>
               {winCount > 0 && (hasGoalWin || hasProudMoment || winCount > 1) ? (
-                <span className="flex items-center gap-0.5 text-[11px] leading-none text-[#FF892E]" aria-hidden>
+                <span className="flex max-w-full items-center gap-0.5 text-[11px] leading-none text-[#FF892E]" aria-hidden>
                   {hasGoalWin ? (
                     <VrIconGoal className="h-3 w-3" />
                   ) : hasProudMoment ? (

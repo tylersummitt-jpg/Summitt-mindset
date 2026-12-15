@@ -17,6 +17,7 @@ vi.mock("next/navigation", () => ({
 }));
 
 import { VictoryCalendarGrid } from "@/components/VictoryCalendarGrid";
+import { resolveVictoryCalendarPageState } from "@/lib/v2-victory-calendar";
 
 const GRID_SRC = readFileSync(join(process.cwd(), "src/components/VictoryCalendarGrid.tsx"), "utf8");
 
@@ -47,6 +48,16 @@ const gridBase = {
   todayKey: "2026-09-15",
   selectedDay: null as string | null,
 };
+
+function resolvedNavigation(href: string, todayKey: string) {
+  const url = new URL(href, "https://summitt.test");
+  return resolveVictoryCalendarPageState({
+    requestedMonth: url.searchParams.get("month"),
+    requestedDay: url.searchParams.get("day"),
+    requestedGoalsDay: url.searchParams.get("goalsDay"),
+    todayKey,
+  });
+}
 
 describe("VictoryCalendarGrid import / timezone guards", () => {
   it("does not import public-read, Sol, D2, or use browser Date for today/future", () => {
@@ -207,13 +218,15 @@ describe("VictoryCalendarGrid", () => {
       })
     );
     fireEvent.click(screen.getByRole("button", { name: "September 14, 2026, no Victories" }));
-    expect(replaceMock).toHaveBeenCalledWith(
-      "/dashboard/victory-room?month=2026-09&day=2026-09-14",
-      { scroll: false }
-    );
+    const href = "/dashboard/victory-room?month=2026-09&day=2026-09-14";
+    expect(replaceMock).toHaveBeenCalledWith(href, { scroll: false });
+    expect(resolvedNavigation(href, "2026-09-15")).toEqual({
+      monthKey: "2026-09",
+      selectedDay: "2026-09-14",
+    });
   });
 
-  it("previous month navigation drops the selected day", () => {
+  it("previous month keeps the selected day, including today from the default month", () => {
     render(
       React.createElement(VictoryCalendarGrid, {
         monthKey: "2026-09",
@@ -224,12 +237,16 @@ describe("VictoryCalendarGrid", () => {
       })
     );
     fireEvent.click(screen.getByRole("button", { name: "Previous month" }));
-    expect(replaceMock).toHaveBeenCalledWith("/dashboard/victory-room?month=2026-08", {
-      scroll: false,
+    const href = "/dashboard/victory-room?month=2026-08&day=2026-09-14";
+    expect(replaceMock).toHaveBeenCalledWith(href, { scroll: false });
+    expect(resolvedNavigation(href, "2026-09-15")).toEqual({
+      monthKey: "2026-08",
+      selectedDay: "2026-09-14",
     });
+    expect(screen.queryByRole("button", { name: /August 14/ })).toBeNull();
   });
 
-  it("next month from historical uses scroll:false and no day", () => {
+  it("next month and Back to This Month keep a historical selected day", () => {
     render(
       React.createElement(VictoryCalendarGrid, {
         monthKey: "2026-08",
@@ -240,6 +257,71 @@ describe("VictoryCalendarGrid", () => {
       })
     );
     fireEvent.click(screen.getByRole("button", { name: "Next month" }));
-    expect(replaceMock).toHaveBeenCalledWith("/dashboard/victory-room", { scroll: false });
+    const nextHref = "/dashboard/victory-room?month=2026-09&day=2026-08-12";
+    expect(replaceMock).toHaveBeenCalledWith(nextHref, { scroll: false });
+    expect(resolvedNavigation(nextHref, "2026-09-01")).toEqual({
+      monthKey: "2026-09",
+      selectedDay: "2026-08-12",
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Back to This Month" }));
+    const backHref = "/dashboard/victory-room?month=2026-09&day=2026-08-12";
+    expect(replaceMock).toHaveBeenLastCalledWith(backHref, { scroll: false });
+    expect(backHref).not.toContain("goalsDay");
+  });
+
+  it("shows the same Goal Win, Proud Moment, mixed, and absent markers in the compact calendar", () => {
+    const markers = dayMarkers({
+      "2026-09-10": { count: 1, hasGoalWin: true },
+      "2026-09-11": { count: 1, hasProudMoment: true },
+      "2026-09-12": { count: 2, hasGoalWin: true, hasProudMoment: true },
+    });
+    const { unmount } = render(
+      React.createElement(VictoryCalendarGrid, { ...gridBase, markers })
+    );
+    const names = ["September 10, 2026, 1 Goal Win", "September 11, 2026, 1 Proud Moment", "September 12, 2026, 2 Victories"]
+      .map((name) => screen.getByRole("button", { name }).getAttribute("aria-label"));
+    unmount();
+    render(React.createElement(VictoryCalendarGrid, { ...gridBase, compact: true, markers }));
+    for (const name of names) {
+      expect(screen.getByRole("button", { name: name ?? "" })).toBeTruthy();
+    }
+    const mixed = screen.getByRole("button", { name: "September 12, 2026, 2 Victories" });
+    expect(mixed.querySelectorAll("circle").length).toBe(3);
+    expect(mixed.textContent).toMatch(/2/);
+    expect(screen.getByRole("button", { name: "September 13, 2026, no Victories" }).querySelector("svg")).toBeNull();
+    expect(screen.getByRole("button", { name: "September 10, 2026, 1 Goal Win" }).className).toContain("min-h-11");
+  });
+
+  it("drops a goal indicator when that day's marker is removed and restores it without a second source", () => {
+    const props = {
+      ...gridBase,
+      selectedDay: "2026-09-10",
+      markers: dayMarkers({
+        "2026-09-10": { count: 2, hasGoalWin: true },
+        "2026-09-11": { count: 1, hasGoalWin: true, hasProudMoment: true },
+      }),
+    };
+    const { rerender } = render(React.createElement(VictoryCalendarGrid, props));
+    expect(screen.getByRole("button", { name: "September 10, 2026, 2 Victories" }).querySelectorAll("circle").length).toBe(3);
+    rerender(
+      React.createElement(VictoryCalendarGrid, {
+        ...props,
+        markers: dayMarkers({
+          "2026-09-11": { count: 1, hasProudMoment: true },
+        }),
+      })
+    );
+    expect(screen.getByRole("button", { name: "September 10, 2026, no Victories" }).querySelector("svg")).toBeNull();
+    expect(screen.getByRole("button", { name: "September 11, 2026, 1 Proud Moment" }).querySelector("path")).toBeTruthy();
+    rerender(
+      React.createElement(VictoryCalendarGrid, {
+        ...props,
+        markers: dayMarkers({
+          "2026-09-10": { count: 1, hasGoalWin: true },
+          "2026-09-11": { count: 1, hasProudMoment: true },
+        }),
+      })
+    );
+    expect(screen.getByRole("button", { name: "September 10, 2026, 1 Goal Win" }).querySelectorAll("circle").length).toBe(3);
   });
 });
