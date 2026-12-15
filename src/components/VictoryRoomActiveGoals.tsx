@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { refreshVictorySurfaces } from "@/app/dashboard/victory-room/refresh-action";
 import { GoalObjectiveLine } from "@/components/VictoryGoalCardActions";
 import { goalWinCountLabel } from "@/components/victory-goal-copy";
-import { VrIconArrow, VrIconTrophy } from "@/components/VictoryRoomIcons";
+import { VrIconArrow, VrIconCalendar, VrIconChevron, VrIconTrophy } from "@/components/VictoryRoomIcons";
 import {
   vrCalendarCellFuture,
   vrCalendarCellInteractive,
@@ -192,12 +192,14 @@ function GoalsDayControl({
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <button
           type="button"
-          className="inline-flex min-h-11 items-center text-base font-semibold text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF892E] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0C121D]"
+          className="inline-flex min-h-12 w-fit max-w-full min-w-0 items-center gap-2 rounded-xl border border-[#FF892E] px-3.5 py-2 text-left text-base font-semibold text-white hover:bg-[#FF892E]/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF892E] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0C121D]"
           aria-expanded={open}
           aria-label={open ? `Close the calendar. ${label}` : `Choose a day. ${label}`}
           onClick={() => setOpen((current) => !current)}
         >
-          {label}
+          <VrIconCalendar className="h-5 w-5 shrink-0 text-[#FF892E]" />
+          <span className="min-w-0">{label}</span>
+          <VrIconChevron className="h-5 w-5 shrink-0 text-[#FF892E]" />
         </button>
         {!viewingToday && returnToTodayHref ? (
           <Link

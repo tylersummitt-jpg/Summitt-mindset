@@ -76,7 +76,10 @@ describe("Victory Room reversible circles", () => {
       />
     );
     expect(screen.getByRole("heading", { name: "Today's Progress" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: /Choose a day/ }).textContent).toContain("Today, Monday, December 14");
+    const dayButton = screen.getByRole("button", { name: /Choose a day/ });
+    expect(dayButton.textContent).toContain("Today, Monday, December 14");
+    expect(dayButton.className).toContain("border-[#FF892E]");
+    expect(dayButton.querySelectorAll("svg")).toHaveLength(2);
     expect(screen.queryByRole("link", { name: "Return to Today" })).toBeNull();
     await user.click(screen.getByRole("button", { name: /Choose a day/ }));
     const future = screen.getByText("15");
