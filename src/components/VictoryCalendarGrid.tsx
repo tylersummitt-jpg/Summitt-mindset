@@ -76,7 +76,7 @@ export function VictoryCalendarGrid({
         <button
           type="button"
           className={vrCalendarNavBtn}
-          aria-label={compact ? "Previous month in My Goals" : "Previous month"}
+          aria-label="Previous month"
           disabled={!prevMonth}
           onClick={() => {
             if (!prevMonth) return;
@@ -97,7 +97,7 @@ export function VictoryCalendarGrid({
         <button
           type="button"
           className={vrCalendarNavBtn}
-          aria-label={compact ? "Next month in My Goals" : "Next month"}
+          aria-label="Next month"
           disabled={atCurrentMonth || !nextMonth}
           onClick={() => {
             if (atCurrentMonth || !nextMonth) return;
@@ -113,7 +113,7 @@ export function VictoryCalendarGrid({
           <button
             type="button"
             className={`${vrAccentLink} text-sm`}
-            aria-label={compact ? "Back to This Month in My Goals" : "Back to This Month"}
+            aria-label="Back to This Month"
             onClick={() => go(hrefFor(currentMonthKey, selectedDay))}
           >
             Back to This Month
@@ -124,7 +124,7 @@ export function VictoryCalendarGrid({
       <div
         className={compact ? "mt-3 grid grid-cols-7 gap-1" : "mt-6 grid grid-cols-7 gap-x-0.5 gap-y-1"}
         role="group"
-        aria-label={compact ? `My Goals, ${monthLabel}` : monthLabel}
+        aria-label={monthLabel}
       >
         {VICTORY_CALENDAR_WEEKDAY_LABELS.map((label, i) => (
           <div key={`wd-${i}`} className={vrCalendarWeekday} aria-hidden>

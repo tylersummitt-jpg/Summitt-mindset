@@ -5,11 +5,12 @@ import { getDateKeyInTimezone, localDayUtcRange } from "@/lib/timezone";
 
 vi.mock("server-only", () => ({}));
 
-const { authMock, currentUserMock, entitlementMock, rpcMock } = vi.hoisted(() => ({
+const { authMock, currentUserMock, entitlementMock, rpcMock, fromMock } = vi.hoisted(() => ({
   authMock: vi.fn(),
   currentUserMock: vi.fn(),
   entitlementMock: vi.fn(),
   rpcMock: vi.fn(),
+  fromMock: vi.fn(),
 }));
 
 vi.mock("@clerk/nextjs/server", () => ({
@@ -20,11 +21,11 @@ vi.mock("@/lib/member-entitlement-gate", () => ({
   readSessionMembershipEntitlement: entitlementMock,
 }));
 vi.mock("@/lib/supabase-server", () => ({
-  supabaseServer: { rpc: rpcMock },
+  supabaseServer: { rpc: rpcMock, from: fromMock },
 }));
 
 import { presentActiveGoalCards, type GoalDaySnapshot } from "@/lib/v2-goal-day-completion";
-import { POST } from "./route";
+import { GET, POST } from "./route";
 
 const GOAL = "11111111-1111-4111-8111-111111111111";
 const ACTION = "22222222-2222-4222-8222-222222222222";
@@ -45,6 +46,7 @@ describe("goal day completion route", () => {
     currentUserMock.mockReset();
     entitlementMock.mockReset();
     rpcMock.mockReset();
+    fromMock.mockReset();
     authMock.mockResolvedValue({ userId: "user_member" });
     currentUserMock.mockResolvedValue({ publicMetadata: { timezone: "America/Chicago" } });
     entitlementMock.mockResolvedValue({ status: "entitled" });
@@ -170,14 +172,14 @@ describe("goal day completion route", () => {
 const BIBLE = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const STAMP = "2026-12-14T17:00:00.000000Z";
 
-function snapshot(over: { fingerprint?: string; goal?: Partial<GoalDaySnapshot["goal"]> } = {}): GoalDaySnapshot {
+function snapshot(over: { fingerprint?: string; activeGoalWinCount?: number; goal?: Partial<GoalDaySnapshot["goal"]> } = {}): GoalDaySnapshot {
   return {
     fingerprint: over.fingerprint ?? BIBLE,
     checked: false,
     qualifyingCount: 0,
     active: [],
     restore: null,
-    activeGoalWinCount: 2,
+    activeGoalWinCount: over.activeGoalWinCount ?? 2,
     goal: {
       id: GOAL,
       behaviorStatement: "Read the Bible for 20 minutes every morning",
@@ -292,6 +294,28 @@ describe("displayed goal and fingerprint", () => {
     expect(weekly[0]?.behaviorStatement).toBe("Write on Sundays");
     expect(weekly[0]?.fingerprint).toBe("");
     expect(weekly[0]?.completionEligible).toBe(false);
+
+    const eligibleWeekly = presentActiveGoalCards({
+      roster: [{ ...roster[0]!, cadenceKind: "non_daily", behaviorStatement: "Write on Sundays" }],
+      snapshots: new Map([
+        [
+          GOAL,
+          snapshot({
+            fingerprint: FINGERPRINT,
+            activeGoalWinCount: 8,
+            goal: {
+              behaviorStatement: "Write on Sundays",
+              cadenceKind: "non_daily",
+              eligible: true,
+            },
+          }),
+        ],
+      ]),
+      dayKey: "2026-12-14",
+    });
+    expect(eligibleWeekly[0]?.fingerprint).toBe(FINGERPRINT);
+    expect(eligibleWeekly[0]?.completionEligible).toBe(true);
+    expect(eligibleWeekly[0]?.goalWinCount).toBe(8);
   });
 
   it("does not manufacture a fingerprint when the snapshot is missing or belongs to another goal", () => {
@@ -307,5 +331,217 @@ describe("displayed goal and fingerprint", () => {
     });
     expect(other[0]?.fingerprint).toBe("");
     expect(other[0]?.behaviorStatement).toBe(roster[0]?.behaviorStatement);
+  });
+});
+
+function pausedRow(index: number, cadence: "daily" | "non_daily" = "daily") {
+  const id = `44444444-4444-4444-8444-${String(index).padStart(12, "0")}`;
+  return {
+    id,
+    clerk_user_id: "user_member",
+    status: "paused",
+    title: `Paused ${index}`,
+    behavior_statement: `Paused action ${index}`,
+    cadence_kind: cadence,
+    created_at: `2026-12-01T00:00:${String(index).padStart(2, "0")}.000000Z`,
+    updated_at: "2026-12-14T17:00:00.000000Z",
+    started_at: "2026-12-01T00:00:00.000000Z",
+    ended_at: null,
+    member_deleted_at: null,
+    objective_posture: "established",
+    overarching_objective: `Purpose ${index}`,
+  };
+}
+
+function snapshotPayload(id: string, cadence: string) {
+  return {
+    commitment_id: id,
+    snapshot: {
+      fingerprint: FINGERPRINT,
+      checked: false,
+      qualifying_count: 0,
+      active_goal_win_count: 3,
+      active: [],
+      restore: null,
+      goal: {
+        id,
+        behavior_statement: "Paused action",
+        title: "Paused",
+        overarching_objective: "A purpose",
+        objective_posture: "established",
+        cadence_kind: cadence,
+        status: "paused",
+        updated_at: "2026-12-14T17:00:00.000000Z",
+        eligible: true,
+      },
+    },
+  };
+}
+
+describe("other goals read", () => {
+  beforeEach(() => {
+    authMock.mockReset();
+    currentUserMock.mockReset();
+    entitlementMock.mockReset();
+    rpcMock.mockReset();
+    fromMock.mockReset();
+    authMock.mockResolvedValue({ userId: "user_member" });
+    currentUserMock.mockResolvedValue({ publicMetadata: { timezone: "America/Chicago" } });
+    entitlementMock.mockResolvedValue({ status: "entitled" });
+  });
+
+  function get(query: string) {
+    return GET(new Request(`http://localhost/api/v2/goals/day-completion${query}`));
+  }
+
+  it("rejects an unsigned, unentitled, invalid, future, or caller-identified read before querying goals", async () => {
+    authMock.mockResolvedValue({ userId: null });
+    const unsigned = await get("?dayKey=2026-12-14");
+    expect(unsigned.status).toBe(401);
+    expect(unsigned.headers.get("cache-control")).toBe("private, no-store");
+
+    authMock.mockResolvedValue({ userId: "user_member" });
+    entitlementMock.mockResolvedValue({ status: "unentitled" });
+    expect((await get("?dayKey=2026-12-14")).status).toBe(403);
+
+    entitlementMock.mockResolvedValue({ status: "lookup_failed" });
+    expect((await get("?dayKey=2026-12-14")).status).toBe(503);
+
+    entitlementMock.mockResolvedValue({ status: "entitled" });
+    expect((await get("?dayKey=2026-13-40")).status).toBe(400);
+    expect((await get("?dayKey=2999-01-01")).status).toBe(400);
+    expect((await get("?dayKey=2026-12-14&createdAt=bad,value&id=11111111-1111-4111-8111-111111111111")).status).toBe(400);
+    expect((await get("?dayKey=2026-12-14&clerkUserId=user_attacker")).status).toBe(400);
+    expect(fromMock).not.toHaveBeenCalled();
+    expect(rpcMock).not.toHaveBeenCalled();
+  });
+
+  it("returns one paused page and one snapshot batch without a per-goal win count", async () => {
+    const rows = Array.from({ length: 11 }, (_, index) => pausedRow(index, index % 2 === 0 ? "daily" : "non_daily"));
+    const calls: Array<{ name: string; args: unknown[] }> = [];
+    const query: Record<string, unknown> = {};
+    const chain = (...args: unknown[]) => {
+      calls.push({ name: "chain", args });
+      return query;
+    };
+    for (const method of ["select", "eq", "is", "in", "order", "or"]) {
+      query[method] = vi.fn((...args: unknown[]) => {
+        calls.push({ name: method, args });
+        return query;
+      });
+    }
+    query.limit = vi.fn(async (size: number) => {
+      calls.push({ name: "limit", args: [size] });
+      return { data: rows, error: null, count: 25 };
+    });
+    fromMock.mockImplementation((table: string) => {
+      calls.push({ name: "from", args: [table] });
+      return query;
+    });
+    rpcMock.mockImplementation(async (name: string, args: { p_items?: unknown[]; p_clerk_user_id?: string }) => {
+      calls.push({ name: "rpc", args: [name, args] });
+      const items = args.p_items ?? [];
+      return {
+        data: items.map((item) => {
+          const id = (item as { commitment_id: string }).commitment_id;
+          return snapshotPayload(id, rows.find((row) => row.id === id)?.cadence_kind ?? "daily");
+        }),
+        error: null,
+      };
+    });
+
+    const response = await get("?dayKey=2020-01-02");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    const body = (await response.json()) as {
+      goals: Array<{ id: string; cadenceKind: string; completionEligible: boolean; goalWinCount: number }>;
+      hasMore: boolean;
+      nextCursor: { id: string };
+    };
+    expect(body.goals).toHaveLength(10);
+    expect(body.hasMore).toBe(true);
+    expect(body.nextCursor.id).toBe(rows[9]?.id);
+    expect(body.goals.every((goal) => goal.completionEligible && goal.goalWinCount === 3)).toBe(true);
+    expect(body.goals.some((goal) => goal.cadenceKind === "non_daily")).toBe(true);
+    expect(fromMock).toHaveBeenCalledTimes(1);
+    expect(fromMock).toHaveBeenCalledWith("v2_commitment");
+    expect(calls.filter((call) => call.name === "eq").some((call) => call.args[0] === "status" && call.args[1] === "paused")).toBe(true);
+    expect(calls.filter((call) => call.name === "eq").some((call) => call.args[0] === "clerk_user_id" && call.args[1] === "user_member")).toBe(true);
+    expect(calls.find((call) => call.name === "limit")?.args[0]).toBe(11);
+    expect(rpcMock).toHaveBeenCalledTimes(1);
+    const batch = rpcMock.mock.calls[0]?.[1] as { p_items: unknown[]; p_clerk_user_id: string };
+    expect(batch.p_items).toHaveLength(10);
+    expect(batch.p_clerk_user_id).toBe("user_member");
+    expect(calls.some((call) => call.name === "from" && call.args[0] === "v2_win")).toBe(false);
+  });
+
+  function stubOnePausedGoal() {
+    const row = pausedRow(0);
+    const calls: Array<{ name: string; args: unknown[] }> = [];
+    const query: Record<string, ReturnType<typeof vi.fn>> = {};
+    for (const method of ["select", "eq", "is", "in", "order", "or"]) {
+      query[method] = vi.fn((...args: unknown[]) => {
+        calls.push({ name: method, args });
+        return query;
+      });
+    }
+    query.limit = vi.fn(async (size: number) => {
+      calls.push({ name: "limit", args: [size] });
+      return { data: [row], error: null, count: 1 };
+    });
+    fromMock.mockImplementation((table: string) => {
+      calls.push({ name: "from", args: [table] });
+      return query;
+    });
+    rpcMock.mockImplementation(async (name: string, args: { p_items?: unknown[]; p_day_start?: string; p_day_end?: string }) => {
+      calls.push({ name: "rpc", args: [name, args] });
+      return { data: [snapshotPayload(row.id, "daily")], error: null };
+    });
+    return { calls, row };
+  }
+
+  it("rejects a malformed cursor timestamp before it reaches the database and keeps a full-precision cursor", async () => {
+    const malformed = await get("?dayKey=2020-01-02&createdAt=2026-12-01T99:00:00.000000Z&id=11111111-1111-4111-8111-111111111111");
+    expect(malformed.status).toBe(400);
+    expect(fromMock).not.toHaveBeenCalled();
+    const body = (await malformed.json()) as { error?: string };
+    expect(body.error ?? "").not.toMatch(/postgres|syntax|relation|violates/i);
+
+    const createdAt = "2026-12-01T00:00:00.123456+00:00";
+    const { calls } = stubOnePausedGoal();
+    const accepted = await get(`?dayKey=2020-01-02&createdAt=${encodeURIComponent(createdAt)}&id=11111111-1111-4111-8111-111111111111`);
+    expect(accepted.status).toBe(200);
+    const filter = calls.find((call) => call.name === "or")?.args[0];
+    expect(filter).toContain(createdAt);
+    expect(String(filter)).not.toContain(new Date(createdAt).toISOString());
+  });
+
+  it("accepts the member's local today and rejects a day that is still tomorrow for that member", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-16T05:30:00.000Z"));
+      currentUserMock.mockResolvedValue({ publicMetadata: { timezone: "America/Los_Angeles", name: "Member" } });
+      stubOnePausedGoal();
+      const losAngelesToday = await get("?dayKey=2026-12-15");
+      expect(losAngelesToday.status).toBe(200);
+      expect(losAngelesToday.headers.get("cache-control")).toBe("private, no-store");
+      const batch = rpcMock.mock.calls.at(-1)?.[1] as { p_day_start: string; p_day_end: string };
+      expect(batch.p_day_start).toBe(localDayUtcRange("2026-12-15", "America/Los_Angeles")?.startUtcIso);
+      expect(batch.p_day_start).not.toBe(localDayUtcRange("2026-12-15", "America/New_York")?.startUtcIso);
+      fromMock.mockClear();
+      expect((await get("?dayKey=2026-12-16")).status).toBe(400);
+      expect(fromMock).not.toHaveBeenCalled();
+
+      vi.setSystemTime(new Date("2026-12-16T15:30:00.000Z"));
+      currentUserMock.mockResolvedValue({ publicMetadata: { timezone: "Asia/Tokyo" } });
+      stubOnePausedGoal();
+      const tokyoToday = await get("?dayKey=2026-12-17");
+      expect(tokyoToday.status).toBe(200);
+      const tokyoBatch = rpcMock.mock.calls.at(-1)?.[1] as { p_day_start: string };
+      expect(tokyoBatch.p_day_start).toBe(localDayUtcRange("2026-12-17", "Asia/Tokyo")?.startUtcIso);
+      expect((await get("?dayKey=2026-12-18")).status).toBe(400);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

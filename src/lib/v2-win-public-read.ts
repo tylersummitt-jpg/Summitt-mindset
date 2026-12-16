@@ -8,7 +8,13 @@ import "server-only";
 
 import { supabaseServer } from "@/lib/supabase-server";
 import { localDayUtcRange, localMonthUtcRange } from "@/lib/timezone";
-import { parseGoalDaySnapshot, type GoalDaySnapshot } from "@/lib/v2-goal-day-completion";
+import {
+  parseGoalDaySnapshot,
+  presentActiveGoalCards,
+  type GoalDaySnapshot,
+  type PresentedActiveGoal,
+} from "@/lib/v2-goal-day-completion";
+import { readSavedAndHistoricalGoals, type SavedGoalCursor } from "@/lib/v2-goal-operations";
 import {
   accomplishmentCalendarDay,
   coachedGoalIdsCompletedOnDay,
@@ -734,4 +740,65 @@ export async function loadGoalDaySnapshots(args: {
   }
   if (ids.some((id) => !snapshots.has(id))) return null;
   return snapshots;
+}
+
+/** Matches the snapshot batch maximum. Do not raise this without chunking. */
+export const OTHER_GOALS_PAGE_SIZE = 10;
+
+export type OtherGoalCompletionPage =
+  | {
+      ok: true;
+      goals: PresentedActiveGoal[];
+      hasMore: boolean;
+      nextCursor: SavedGoalCursor | null;
+    }
+  | { ok: false; error: "invalid_input" | "database_failure" };
+
+/**
+ * One page of paused, non-deleted goals and their selected-day snapshots.
+ * Lifetime counts come from the snapshot. This does not count wins per goal.
+ */
+export async function readOtherGoalCompletionPage(args: {
+  clerkUserId: string;
+  dayKey: string;
+  timeZone: string;
+  cursor?: SavedGoalCursor | null;
+}): Promise<OtherGoalCompletionPage> {
+  const page = await readSavedAndHistoricalGoals({
+    clerkUserId: args.clerkUserId,
+    pageSize: OTHER_GOALS_PAGE_SIZE,
+    cursor: args.cursor ?? null,
+    savedForLaterOnly: true,
+  });
+  if (!page.ok) {
+    return {
+      ok: false,
+      error: page.error === "database_failure" ? "database_failure" : "invalid_input",
+    };
+  }
+  const snapshots = await loadGoalDaySnapshots({
+    clerkUserId: args.clerkUserId,
+    commitmentIds: page.goals.map((goal) => goal.id),
+    timeZone: args.timeZone,
+    dayKey: args.dayKey,
+  });
+  if (page.goals.length > 0 && snapshots == null) {
+    return { ok: false, error: "database_failure" };
+  }
+  return {
+    ok: true,
+    goals: presentActiveGoalCards({
+      roster: page.goals.map((goal) => ({
+        id: goal.id,
+        behaviorStatement: goal.behaviorStatement,
+        overarchingObjective: goal.overarchingObjective ?? null,
+        objectivePosture: goal.objectivePosture ?? null,
+        cadenceKind: goal.cadenceKind,
+      })),
+      snapshots: snapshots ?? new Map(),
+      dayKey: args.dayKey,
+    }),
+    hasMore: page.hasMore,
+    nextCursor: page.nextCursor,
+  };
 }

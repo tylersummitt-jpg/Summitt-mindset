@@ -9,7 +9,7 @@ vi.mock("@/lib/supabase-server", () => ({
 }));
 
 vi.mock("next/navigation", () => ({
-  useRouter: () => ({ refresh: () => undefined }),
+  useRouter: () => ({ refresh: () => undefined, replace: () => undefined }),
 }));
 
 import { VictoryRoomTopCard } from "@/components/VictoryRoomTopCard";
@@ -27,27 +27,18 @@ const baseGoal = {
   objectivePosture: "established" as const,
   goalWinCount: 2,
   completedToday: true,
-  completionId: "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+  cadenceKind: "daily",
+  completionEligible: true,
+  renderedLocalDay: "2026-12-14",
+  fingerprint: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  activeWins: [],
+  restore: null,
 };
 
 const baseProps = {
   profile: { preferred_name: null, identity_anchor_text: "I keep my word." },
   goals: [baseGoal],
   progressKnown: true,
-  completedCount: 1,
-  futureGoals: [
-    {
-      id: "22222222-2222-4222-8222-222222222222",
-      behaviorStatement: "Cook dinner at home.",
-      overarchingObjective: null,
-      objectivePosture: null,
-      goalWinCount: 0,
-      status: "paused",
-      endedAt: null,
-    },
-  ],
-  futureTotal: 1,
-  futureHasMore: false,
 };
 
 const LONG_IDENTITY =
@@ -64,24 +55,25 @@ describe("VictoryRoomTopCard", () => {
     expect(TOP_CARD_SRC).not.toContain("Health");
   });
 
-  it("renders the new room sections without category labels", () => {
+  it("renders Main Goals and a collapsed Other Goals section", () => {
     const html = renderToStaticMarkup(React.createElement(VictoryRoomTopCard, baseProps));
     expect(html).toContain("Who I");
     expect(html).toContain("My Personal Identity");
     expect(html).toContain("I keep my word.");
     expect(html).toContain("Today");
-    expect(html).toContain("1 of 1");
-    expect(html).toContain("You won the day!");
-    expect(html).toContain("My Goals");
+    expect(html).toContain("My Main Goals");
+    expect(html).toContain("My Other Goals");
     expect(html).toContain("Run my first marathon");
     expect(html).toContain("Ten minutes of planning before email.");
     expect(html).toContain("2 Goal Wins");
     expect(html).toContain("Completed Today");
     expect(html).toContain("Manage My Goals");
-    expect(html).toContain("Saved &amp; Paused Goals");
-    expect(html).toContain("1 goal saved for later");
-    expect(html).toContain("Saved for Later");
-    expect(html).toContain("Cook dinner at home.");
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).not.toContain("1 of 1");
+    expect(html).not.toContain("You won the day!");
+    expect(html).not.toContain("Today&#x27;s Progress");
+    expect(html).not.toContain("Saved &amp; Paused Goals");
+    expect(html).not.toContain("Cook dinner at home.");
     expect(html).not.toContain("0 Goal Wins");
     expect(html).not.toContain("Part of it");
     expect(html).not.toContain("Larger objective");
@@ -90,186 +82,49 @@ describe("VictoryRoomTopCard", () => {
     expect(html).not.toContain(vrFoundationBtn);
   });
 
-  it("shows an encouraging empty state instead of 0 of 0", () => {
+  it("shows the empty Main Goals state and keeps Other Goals collapsed", () => {
     const html = renderToStaticMarkup(
       React.createElement(VictoryRoomTopCard, {
         ...baseProps,
         goals: [],
-        completedCount: 0,
         showAddGoal: true,
-        futureGoals: [],
-        futureTotal: 0,
       })
     );
-    expect(html).toContain("Add a goal to coach, and today can start counting.");
+    expect(html).toContain("No goals are being coached right now.");
     expect(html).not.toContain("0 of 0");
     expect(html).toContain("+ Add Goal");
     expect(html).toContain('href="/dashboard/victory-room/goals/new"');
-    expect(html).toContain("None yet");
-    expect(html).toContain("Goals you pause or save for later will show up here.");
+    expect(html).toContain("My Other Goals");
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).not.toContain('id="other-goals-panel"');
   });
 
-  it("labels a previously coached paused goal as Paused and keeps its Goal Wins", () => {
-    const html = renderToStaticMarkup(
-      React.createElement(VictoryRoomTopCard, {
-        ...baseProps,
-        futureGoals: [
-          {
-            id: "22222222-2222-4222-8222-222222222222",
-            behaviorStatement: "Train for the half marathon.",
-            overarchingObjective: null,
-            objectivePosture: null,
-            goalWinCount: 3,
-            status: "paused",
-            endedAt: "2026-08-01T00:00:00.000Z",
-          },
-        ],
-        futureTotal: 1,
-      })
-    );
-    expect(html).toContain("Saved &amp; Paused Goals");
-    expect(html).toContain("1 paused goal");
-    expect(html).toContain(">Paused</p>");
-    expect(html).toContain("Train for the half marathon.");
-    expect(html).toContain("3 Goal Wins");
-    expect(html).not.toContain("saved for later");
-  });
-
-  it("keeps a never-coached goal as saved for later", () => {
-    const html = renderToStaticMarkup(React.createElement(VictoryRoomTopCard, baseProps));
-    expect(html).toContain("1 goal saved for later");
-    expect(html).toContain(">Saved for Later</p>");
-    expect(html).not.toContain(">Paused</p>");
-  });
-
-  it("names both paused and saved goals when the section is mixed", () => {
-    const html = renderToStaticMarkup(
-      React.createElement(VictoryRoomTopCard, {
-        ...baseProps,
-        futureGoals: [
-          {
-            id: "22222222-2222-4222-8222-222222222222",
-            behaviorStatement: "Train for the half marathon.",
-            overarchingObjective: null,
-            objectivePosture: null,
-            goalWinCount: 2,
-            status: "paused",
-            endedAt: null,
-          },
-          {
-            id: "33333333-3333-4333-8333-333333333333",
-            behaviorStatement: "Cook dinner at home.",
-            overarchingObjective: null,
-            objectivePosture: null,
-            goalWinCount: 0,
-            status: "paused",
-            endedAt: null,
-          },
-        ],
-        futureTotal: 2,
-      })
-    );
-    expect(html).toContain("1 paused, 1 saved for later");
-    expect(html).toContain(">Paused</p>");
-    expect(html).toContain(">Saved for Later</p>");
-    expect(html).toContain("2 Goal Wins");
-    expect(html).toContain("Cook dinner at home.");
-  });
-
-  it("uses the neutral saved label when coaching history cannot be determined", () => {
-    const html = renderToStaticMarkup(
-      React.createElement(VictoryRoomTopCard, {
-        ...baseProps,
-        futureGoals: [
-          {
-            id: "22222222-2222-4222-8222-222222222222",
-            behaviorStatement: "Cook dinner at home.",
-            overarchingObjective: null,
-            objectivePosture: null,
-            goalWinCount: null,
-            status: "paused",
-            endedAt: null,
-          },
-        ],
-        futureTotal: 1,
-      })
-    );
-    expect(html).toContain(">Saved</p>");
-    expect(html).toContain("1 goal");
-    expect(html).not.toContain(">Paused</p>");
-    expect(html).not.toContain("Saved for Later");
-    expect(html).not.toContain("0 Goal Wins");
-  });
-
-  it("does not classify a partial list as entirely paused or saved", () => {
-    const html = renderToStaticMarkup(
-      React.createElement(VictoryRoomTopCard, {
-        ...baseProps,
-        futureTotal: 5,
-        futureHasMore: true,
-      })
-    );
-    expect(html).toContain("5 saved and paused goals");
-    expect(html).toContain(">Saved for Later</p>");
-    expect(html).toContain("Manage My Goals");
-  });
-
-  it("marks an achieved objective instead of leaving it as an open aspiration", () => {
-    const html = renderToStaticMarkup(
-      React.createElement(VictoryRoomTopCard, {
-        ...baseProps,
-        goals: [{ ...baseGoal, objectivePosture: "achieved", completedToday: false, goalWinCount: null }],
-        completedCount: 0,
-      })
-    );
-    expect(html).toContain("Achieved");
-    expect(html).toContain("0 of 1");
-    expect(html).not.toContain("Goal Win");
-  });
-
-  it("counts only every-day goals and does not show a daily checkbox for the others", () => {
+  it("omits an empty purpose and shows an achieved purpose", () => {
     const html = renderToStaticMarkup(
       React.createElement(VictoryRoomTopCard, {
         ...baseProps,
         goals: [
-          { ...baseGoal, completedToday: true, cadenceKind: "daily" },
+          { ...baseGoal, overarchingObjective: null, objectivePosture: null, goalWinCount: null, completedToday: false },
           {
             ...baseGoal,
             id: "33333333-3333-4333-8333-333333333333",
             behaviorStatement: "Finish the certification by June.",
+            overarchingObjective: "A credential I can use",
+            objectivePosture: "achieved",
             completedToday: false,
             cadenceKind: "non_daily",
+            goalWinCount: 4,
           },
         ],
-        completedCount: 1,
       })
     );
-    expect(html).toContain("1 of 1");
-    expect(html).not.toContain("1 of 2");
-    expect(html).not.toContain("0 of 0");
+    expect(html).toContain("Achieved");
+    expect(html).toContain("A credential I can use");
+    expect(html).toContain("4 Goal Wins");
     expect(html).toContain("Finish the certification by June.");
-    expect(html).not.toContain("Not completed today");
-  });
-
-  it("does not show a zero daily count when every coached goal is not every day", () => {
-    const html = renderToStaticMarkup(
-      React.createElement(VictoryRoomTopCard, {
-        ...baseProps,
-        goals: [
-          {
-            ...baseGoal,
-            completedToday: false,
-            cadenceKind: "non_daily",
-            behaviorStatement: "Lift three times a week.",
-          },
-        ],
-        completedCount: 0,
-      })
-    );
-    expect(html).toContain("count follows goals you agreed to do every day.");
-    expect(html).not.toContain("0 of 0");
-    expect(html).not.toContain("Not completed today");
-    expect(html).toContain("Lift three times a week.");
+    expect(html).not.toContain("1 of 2");
+    const checks = html.match(/role="checkbox"/g) ?? [];
+    expect(checks).toHaveLength(2);
   });
 
   it("shows Edit Identity through the existing edit path", () => {

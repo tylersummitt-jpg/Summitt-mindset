@@ -104,7 +104,9 @@ describe("Victory Room Victory Calendar wiring", () => {
     expect(wins).toBeGreaterThan(top);
     expect(pageSrc).toContain(">Victory Room<");
     expect(pageSrc).toContain("VictoryRoomInfoButton");
-    expect(pageSrc).toContain("memberLocalDateLabel");
+    expect(pageSrc).not.toContain("memberLocalDateLabel");
+    expect(pageSrc).not.toContain("readSavedAndHistoricalGoals");
+    expect(pageSrc).not.toContain("countActiveGoalWinsForCommitments");
     expect(pageSrc).not.toContain("PROUD_MOMENT_STAT_QUOTE");
     expect(pageSrc).not.toContain("Build your identity one day at a time.");
     const infoSrc = fs.readFileSync(

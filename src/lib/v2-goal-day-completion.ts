@@ -71,6 +71,7 @@ export type PresentedActiveGoal = {
   renderedLocalDay: string;
   fingerprint: string;
   completionEligible: boolean;
+  status?: string;
   goalUpdatedAt: string;
   activeWins: { id: string; updatedAt: string; title: string }[];
   restore: { id: string; updatedAt: string } | null;
@@ -176,9 +177,9 @@ function parseGoalDayPresentation(value: unknown): GoalDayPresentation | null {
 }
 
 /**
- * Daily presentation comes from the snapshot that produced the fingerprint.
+ * Presentation comes from the snapshot that produced the fingerprint.
  * The roster supplies order only. A missing or ineligible snapshot cannot
- * authorize a circle.
+ * authorize a circle. Daily and non_daily are both eligible when the snapshot says so.
  */
 export function presentActiveGoalCards(args: {
   roster: ActiveGoalRosterItem[];
@@ -188,7 +189,7 @@ export function presentActiveGoalCards(args: {
   return args.roster.map((goal) => {
     const day = args.snapshots?.get(goal.id) ?? null;
     const shown = day?.goal && day.goal.id === goal.id ? day.goal : null;
-    const eligible = shown?.eligible === true && shown.cadenceKind === "daily";
+    const eligible = shown?.eligible === true;
     const behaviorStatement = shown?.behaviorStatement ?? goal.behaviorStatement;
     const title = shown?.title || behaviorStatement;
     return {
@@ -203,6 +204,7 @@ export function presentActiveGoalCards(args: {
       renderedLocalDay: args.dayKey,
       fingerprint: eligible && day ? day.fingerprint : "",
       completionEligible: eligible,
+      status: shown?.status,
       goalUpdatedAt: shown?.updatedAt ?? "",
       activeWins:
         eligible && day

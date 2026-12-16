@@ -1,12 +1,14 @@
 import { auth, currentUser } from "@clerk/nextjs/server";
 import { NextResponse } from "next/server";
 import { readSessionMembershipEntitlement } from "@/lib/member-entitlement-gate";
-import { resolveUserTimezone } from "@/lib/timezone";
+import { getDateKeyInTimezone, resolveUserTimezone } from "@/lib/timezone";
 import {
   setGoalDayCompletion,
   type GoalDayDesired,
   type GoalDayMode,
 } from "@/lib/v2-goal-day-completion";
+import { isValidOccurredOnDateKey } from "@/lib/v2-win-manual-fields";
+import { readOtherGoalCompletionPage } from "@/lib/v2-win-public-read";
 
 export const dynamic = "force-dynamic";
 
@@ -23,7 +25,7 @@ function failureMessage(reason: string): string {
   if (reason === "account_deletion_blocked") return "This account is being closed.";
   if (reason === "stale_today") return "That day has passed. Refresh Victory Room and try again.";
   if (reason === "future") return "A future day cannot be recorded.";
-  if (reason === "ineligible") return "That goal is not being coached.";
+  if (reason === "ineligible") return "That goal cannot be checked for this day.";
   if (reason === "not_found") return "That accomplishment could not be updated.";
   if (reason === "stale") return "That day changed. Refresh Victory Room and try again.";
   if (reason === "database_failure") return "That could not be saved. Please try again.";
@@ -115,5 +117,86 @@ export async function POST(req: Request) {
     restore: saved.snapshot.restore
       ? { id: saved.snapshot.restore.id, updatedAt: saved.snapshot.restore.updatedAt }
       : null,
+  });
+}
+
+function isCursorTimestamp(value: string): boolean {
+  const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$/.exec(value);
+  if (!match || !isValidOccurredOnDateKey(match[1])) return false;
+  const hour = Number(match[2]);
+  const minute = Number(match[3]);
+  const second = Number(match[4]);
+  return hour <= 23 && minute <= 59 && second <= 60;
+}
+
+function otherGoalsCursor(url: URL): { createdAt: string; id: string } | null | "invalid" {
+  const createdAt = url.searchParams.get("createdAt")?.trim() ?? "";
+  const id = url.searchParams.get("id")?.trim() ?? "";
+  if (!createdAt && !id) return null;
+  if (!createdAt || !id || !UUID_RE.test(id) || !isCursorTimestamp(createdAt)) return "invalid";
+  return { createdAt, id };
+}
+
+function getJson(body: unknown, status = 200) {
+  return NextResponse.json(body, {
+    status,
+    headers: { "Cache-Control": "private, no-store" },
+  });
+}
+
+/** Paused goals for the selected local day. Identity comes from the Clerk session. */
+export async function GET(req: Request) {
+  const { userId } = await auth();
+  if (!userId) return getJson({ ok: false, error: "Please sign in again." }, 401);
+  const entitlement = await readSessionMembershipEntitlement(userId);
+  if (entitlement.status === "lookup_failed") {
+    return getJson({ ok: false, error: "Victory Room could not be verified. Please try again." }, 503);
+  }
+  if (entitlement.status !== "entitled") {
+    return getJson({ ok: false, error: "An active membership is required." }, 403);
+  }
+  const url = new URL(req.url);
+  if (url.searchParams.has("clerkUserId") || url.searchParams.has("userId")) {
+    return getJson({ ok: false, error: "That request could not be read." }, 400);
+  }
+  const dayKey = url.searchParams.get("dayKey")?.trim() ?? "";
+  if (!isValidOccurredOnDateKey(dayKey)) {
+    return getJson({ ok: false, error: "Choose a valid day." }, 400);
+  }
+  const cursor = otherGoalsCursor(url);
+  if (cursor === "invalid") {
+    return getJson({ ok: false, error: "That page could not be read." }, 400);
+  }
+  const user = await currentUser();
+  const timeZone = resolveUserTimezone(
+    user && typeof user.publicMetadata === "object" && user.publicMetadata
+      ? (user.publicMetadata as { timezone?: unknown }).timezone
+      : null
+  );
+  const todayKey = getDateKeyInTimezone(new Date(), timeZone);
+  if (dayKey > todayKey) {
+    return getJson({ ok: false, error: "A future day cannot be shown." }, 400);
+  }
+  const page = await readOtherGoalCompletionPage({
+    clerkUserId: userId,
+    dayKey,
+    timeZone,
+    cursor,
+  });
+  if (!page.ok) {
+    const status = page.error === "database_failure" ? 503 : 400;
+    return getJson(
+      {
+        ok: false,
+        error: page.error === "database_failure" ? "That could not be loaded. Please try again." : "That page could not be read.",
+      },
+      status
+    );
+  }
+  return getJson({
+    ok: true,
+    goals: page.goals,
+    hasMore: page.hasMore,
+    nextCursor: page.nextCursor,
   });
 }
