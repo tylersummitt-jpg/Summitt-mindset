@@ -1,10 +1,21 @@
 import "server-only";
 
 import {
+  collapseThenTrim,
+  isPreservedGoalTimestamp,
+  MANAGEMENT_PURPOSE_MAX,
+  MANAGEMENT_PURPOSE_MIN,
+  MANAGEMENT_ROSTER_MAX,
+  type PurposeWrite,
+  type ReviewedRosterItem,
+} from "@/lib/manage-goal-purpose";
+import {
   V2_COMMITMENT_INTAKE_BEHAVIOR_MAX,
   V2_COMMITMENT_INTAKE_TITLE_MAX,
 } from "@/lib/v2-commitment-intake-validation";
 import { supabaseServer } from "@/lib/supabase-server";
+
+export type { PurposeWrite, ReviewedRosterItem };
 
 /**
  * Shared server-side surface for canonical goal reads and mutations.
@@ -195,6 +206,7 @@ type CreateInput = {
   title: string;
   requestId: string;
   cadenceKind?: "daily" | "non_daily" | null;
+  purpose?: PurposeWrite;
 };
 
 type ExistingGoalInput = {
@@ -212,6 +224,7 @@ export type GoalOperationInput =
       confirmationMessageSid?: string | null;
       title?: string | null;
       cadenceKind?: "daily" | "non_daily" | null;
+      purpose?: PurposeWrite;
     } & ExistingGoalInput & { behaviorStatement: string })
   | ({ kind: "pause" } & ExistingGoalInput)
   | ({ kind: "complete" } & ExistingGoalInput)
@@ -221,6 +234,7 @@ export type GoalOperationInput =
       kind: "replace_with_new";
       outgoingCommitmentId: string;
       expectedUpdatedAt: string;
+      expectedActiveRoster?: ReviewedRosterItem[];
     } & CreateInput)
   | {
       kind: "replace_with_existing";
@@ -230,6 +244,7 @@ export type GoalOperationInput =
       incomingCommitmentId: string;
       incomingExpectedUpdatedAt: string;
       requestId: string;
+      expectedActiveRoster?: ReviewedRosterItem[];
     };
 
 const APPLIED_OUTCOMES = new Set<string>([
@@ -685,6 +700,39 @@ function createTextInvalid(behaviorStatement: string, title: string): boolean {
   );
 }
 
+const GOAL_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function purposeRpcArgs(purpose: PurposeWrite | undefined): Record<string, unknown> | "invalid" | null {
+  if (!purpose) return null;
+  if (purpose.posture === "none") {
+    return purpose.text === null
+      ? { p_objective_posture: "none", p_objective_text: null }
+      : "invalid";
+  }
+  const text = collapseThenTrim(purpose.text);
+  if (text.length < MANAGEMENT_PURPOSE_MIN || text.length > MANAGEMENT_PURPOSE_MAX) return "invalid";
+  return { p_objective_posture: "established", p_objective_text: text };
+}
+
+function rosterRpcArgs(
+  roster: ReviewedRosterItem[] | undefined
+): Record<string, unknown> | "invalid" | null {
+  if (!roster) return null;
+  if (roster.length < 1 || roster.length > MANAGEMENT_ROSTER_MAX) return "invalid";
+  const seen = new Set<string>();
+  const items: Array<{ id: string; updated_at: string }> = [];
+  for (const item of roster) {
+    const id = item.id.trim();
+    if (!GOAL_UUID_RE.test(id) || !isPreservedGoalTimestamp(item.updatedAt)) return "invalid";
+    const key = id.toLowerCase();
+    if (seen.has(key)) return "invalid";
+    seen.add(key);
+    items.push({ id, updated_at: item.updatedAt });
+  }
+  return { p_expected_active_roster: items };
+}
+
 async function callApply(args: {
   operation: string;
   clerkUserId: string;
@@ -696,9 +744,14 @@ async function callApply(args: {
   incomingCommitmentId?: string | null;
   incomingExpectedUpdatedAt?: string | null;
   cadenceKind?: "daily" | "non_daily" | null;
+  purpose?: PurposeWrite;
+  expectedActiveRoster?: ReviewedRosterItem[];
   turn?: { messageSid: string; token: string | null } | null;
 }): Promise<GoalOperationResult> {
   const smsSid = args.turn?.messageSid?.trim() ?? "";
+  const purposeArgs = smsSid ? null : purposeRpcArgs(args.purpose);
+  const rosterArgs = smsSid ? null : rosterRpcArgs(args.expectedActiveRoster);
+  if (purposeArgs === "invalid" || rosterArgs === "invalid") return rejectedInput(args.operation);
   const { data, error } = await supabaseServer.rpc(
     smsSid ? "v2_apply_sms_goal_operation" : "v2_apply_goal_operation",
     {
@@ -714,6 +767,8 @@ async function callApply(args: {
     ...(args.cadenceKind === "daily" || args.cadenceKind === "non_daily"
       ? { p_cadence_kind: args.cadenceKind }
       : {}),
+    ...(purposeArgs ?? {}),
+    ...(rosterArgs ?? {}),
     ...(smsSid
       ? { p_turn_message_sid: smsSid, p_turn_token: args.turn?.token ?? null }
       : {}),
@@ -744,10 +799,13 @@ async function callRefine(
     confirmationMessageSid?: string | null;
     title?: string | null;
     cadenceKind?: "daily" | "non_daily" | null;
+    purpose?: PurposeWrite;
     turn?: { messageSid: string; token: string | null } | null;
   }
 ): Promise<GoalOperationResult> {
   const smsSid = input.turn?.messageSid?.trim() ?? "";
+  const purposeArgs = smsSid ? null : purposeRpcArgs(input.purpose);
+  if (purposeArgs === "invalid") return rejectedInput("refine");
   const { data, error } = await supabaseServer.rpc(smsSid ? "v2_refine_sms_goal" : "v2_refine_goal", {
     p_clerk_user_id: input.clerkUserId,
     p_commitment_id: input.commitmentId,
@@ -759,6 +817,7 @@ async function callRefine(
     ...(input.cadenceKind === "daily" || input.cadenceKind === "non_daily"
       ? { p_cadence_kind: input.cadenceKind }
       : {}),
+    ...(purposeArgs ?? {}),
     ...(smsSid
       ? { p_turn_message_sid: smsSid, p_turn_token: input.turn?.token ?? null }
       : {}),
@@ -795,6 +854,7 @@ export async function runGoalOperation(
         behaviorStatement: input.behaviorStatement,
         title: input.title,
         cadenceKind: input.cadenceKind,
+        purpose: input.purpose,
         turn,
       });
     case "refine":
@@ -827,6 +887,8 @@ export async function runGoalOperation(
         behaviorStatement: input.behaviorStatement,
         title: input.title,
         cadenceKind: input.cadenceKind,
+        purpose: input.purpose,
+        expectedActiveRoster: input.expectedActiveRoster,
         turn,
       });
     case "replace_with_existing":
@@ -838,6 +900,7 @@ export async function runGoalOperation(
         expectedUpdatedAt: input.expectedUpdatedAt,
         incomingCommitmentId: input.incomingCommitmentId,
         incomingExpectedUpdatedAt: input.incomingExpectedUpdatedAt,
+        expectedActiveRoster: input.expectedActiveRoster,
         turn,
       });
     default: {

@@ -1,201 +1,138 @@
 import { auth, currentUser } from "@clerk/nextjs/server";
 import Link from "next/link";
 import { redirect } from "next/navigation";
+import { ManageGoalsExperience } from "@/components/ManageGoalsExperience";
+import { VrIconChevron } from "@/components/VictoryRoomIcons";
 import {
-  GoalObjectiveLine,
-  VictoryGoalCardActions,
-  type VictoryGoalCardModel,
-} from "@/components/VictoryGoalCardActions";
-import {
-  vrAccentLink,
   vrBody,
-  vrBodyMuted,
   vrPageGlow,
   vrPageInner,
   vrPageOuter,
-  vrSectionCard,
   vrSectionTitle,
 } from "@/components/victory-room-visual";
+import { readSessionMembershipEntitlement } from "@/lib/member-entitlement-gate";
+import { readVictoryNavigationContext, withVictoryContext } from "@/lib/member-app-home-path";
+import {
+  MANAGEMENT_OTHER_GOAL_PAGE_SIZE,
+  type ManagedGoalCard,
+} from "@/lib/manage-goal-purpose";
 import {
   readActiveGoals,
   readCoachedGoalCap,
   readSavedAndHistoricalGoals,
   type MemberGoalRecord,
-  type SavedGoalCursor,
 } from "@/lib/v2-goal-operations";
-import { savedGoalPresentation } from "@/components/victory-goal-copy";
 import { countActiveGoalWinsForCommitments } from "@/lib/v2-win-public-read";
 
 export const dynamic = "force-dynamic";
 
-type PageProps = { searchParams?: Promise<{ createdAt?: string; id?: string }> };
+type PageProps = { searchParams?: Promise<{ day?: string; month?: string }> };
 
-function toCard(goal: MemberGoalRecord, counts: Map<string, number | null>): VictoryGoalCardModel {
-  const presentation = savedGoalPresentation({
-    status: goal.status,
-    endedAt: goal.endedAt,
-    goalWinCount: counts.get(goal.id) ?? null,
-  });
+function toCard(goal: MemberGoalRecord, count: number | null): ManagedGoalCard | null {
+  if ((goal.status !== "active" && goal.status !== "paused") || (goal.cadenceKind !== "daily" && goal.cadenceKind !== "non_daily")) {
+    return null;
+  }
   return {
     id: goal.id,
     behaviorStatement: goal.behaviorStatement,
     overarchingObjective: goal.overarchingObjective ?? null,
     objectivePosture: goal.objectivePosture ?? null,
-    updatedAt: goal.updatedAt,
-    status: goal.status === "proposed" ? "paused" : goal.status,
-    goalWinCount: counts.get(goal.id) ?? null,
     cadenceKind: goal.cadenceKind,
-    coachingAction: presentation.action === "" ? undefined : presentation.action,
+    status: goal.status,
+    updatedAt: goal.updatedAt,
+    createdAt: goal.createdAt,
+    goalWinCount: count,
   };
 }
 
-function rowLabel(goal: MemberGoalRecord, counts: Map<string, number | null>): string {
-  return savedGoalPresentation({
-    status: goal.status,
-    endedAt: goal.endedAt,
-    goalWinCount: counts.get(goal.id) ?? null,
-  }).label;
-}
-
-export default async function AllGoalsPage({ searchParams }: PageProps) {
+export default async function ManageGoalsPage({ searchParams }: PageProps) {
   const user = await currentUser();
   if (!user) redirect("/sign-in");
   const { userId } = await auth();
   if (!userId) redirect("/sign-in");
+  const context = readVictoryNavigationContext(searchParams ? await searchParams : {});
+  const backHref = withVictoryContext("/dashboard/victory-room", context);
 
-  const params = searchParams ? await searchParams : {};
-  const cursor: SavedGoalCursor | null =
-    typeof params.createdAt === "string" &&
-    params.createdAt.trim() &&
-    typeof params.id === "string" &&
-    params.id.trim()
-      ? { createdAt: params.createdAt, id: params.id }
-      : null;
+  const entitlement = await readSessionMembershipEntitlement(userId);
+  if (entitlement.status !== "entitled") {
+    return (
+      <div className={`victory-room-route-canvas ${vrPageOuter}`}>
+        <div className={vrPageGlow} aria-hidden />
+        <main className={vrPageInner}>
+          <h1 className={vrSectionTitle}>Manage My Goals</h1>
+          <p className={`${vrBody} mt-3`}>
+            {entitlement.status === "lookup_failed"
+              ? "We couldn't confirm membership. Please try again."
+              : "An active membership is required."}
+          </p>
+        </main>
+      </div>
+    );
+  }
 
   const [activeResult, savedResult, capResult] = await Promise.all([
     readActiveGoals(userId),
-    readSavedAndHistoricalGoals({ clerkUserId: userId, cursor }),
+    readSavedAndHistoricalGoals({
+      clerkUserId: userId,
+      pageSize: MANAGEMENT_OTHER_GOAL_PAGE_SIZE,
+      savedForLaterOnly: true,
+    }),
     readCoachedGoalCap(),
   ]);
 
-  const activeGoals = activeResult.ok ? activeResult.goals : [];
-  const savedGoals = savedResult.ok ? savedResult.goals : [];
+  if (!activeResult.ok || !savedResult.ok) {
+    return (
+      <div className={`victory-room-route-canvas ${vrPageOuter}`}>
+        <div className={vrPageGlow} aria-hidden />
+        <main className={vrPageInner}>
+          <h1 className={vrSectionTitle}>Manage My Goals</h1>
+          <p className={`${vrBody} mt-3`}>Some of your goals could not be loaded.</p>
+          <p className="mt-4">
+            <Link href={backHref} className="inline-flex min-h-11 items-center text-base font-bold text-[#FF892E]">
+              Back to Victory Room
+            </Link>
+          </p>
+        </main>
+      </div>
+    );
+  }
+
   const counts = await countActiveGoalWinsForCommitments({
     clerkUserId: userId,
-    commitmentIds: [...activeGoals, ...savedGoals].map((goal) => goal.id),
+    commitmentIds: [...activeResult.goals, ...savedResult.goals].map((goal) => goal.id),
+  });
+  const mainGoals = activeResult.goals.flatMap((goal) => {
+    const card = toCard(goal, counts.get(goal.id) ?? null);
+    return card ? [card] : [];
+  });
+  const otherGoals = savedResult.goals.flatMap((goal) => {
+    const card = toCard(goal, counts.get(goal.id) ?? null);
+    return card ? [card] : [];
   });
   const cap = capResult.ok && Number.isInteger(capResult.cap) && capResult.cap > 0 ? capResult.cap : null;
-  const atCap = cap != null && activeGoals.length >= cap;
-  const choices = activeGoals.map((goal) => ({
-    id: goal.id,
-    behaviorStatement: goal.behaviorStatement,
-    updatedAt: goal.updatedAt,
-  }));
-  const completed = savedGoals.filter((goal) => goal.status === "completed");
-  const earlier = savedGoals.filter((goal) => goal.status !== "completed");
 
   return (
     <div className={`victory-room-route-canvas ${vrPageOuter}`}>
       <div className={vrPageGlow} aria-hidden />
       <main className={vrPageInner}>
-        <header className="mb-5">
+        <header className="mb-5 flex items-center gap-2">
+          <Link
+            href={backHref}
+            aria-label="Back to Victory Room"
+            className="inline-flex h-11 w-11 items-center justify-center text-[#FF892E]"
+          >
+            <VrIconChevron className="h-6 w-6 rotate-90" />
+          </Link>
           <h1 className={vrSectionTitle}>Manage My Goals</h1>
-          <p className={`${vrBodyMuted} mt-2`}>
-            <Link href="/dashboard/victory-room" className={`${vrAccentLink} inline-flex min-h-11 items-center`}>
-              Back to Victory Room
-            </Link>
-          </p>
         </header>
-
-        {!activeResult.ok || !savedResult.ok ? (
-          <p className={`${vrBody} mb-6`}>Some of your goals could not be loaded.</p>
-        ) : null}
-
-        <section className={vrSectionCard}>
-          <div className="flex items-center justify-between gap-3">
-            <h2 className="text-lg font-bold text-white">Active</h2>
-            {cap != null && activeResult.ok && !atCap ? (
-              <Link href="/dashboard/victory-room/goals/new" className={`${vrAccentLink} inline-flex min-h-11 items-center`}>
-                + Add Goal
-              </Link>
-            ) : null}
-          </div>
-          {activeResult.ok && activeGoals.length === 0 ? (
-            <p className={`${vrBodyMuted} mt-3`}>No coached goals yet.</p>
-          ) : activeResult.ok ? (
-            <ul className="mt-2 divide-y divide-white/10">
-              {activeGoals.map((goal) => (
-                <li key={goal.id} className="py-4">
-                  <GoalObjectiveLine
-                    posture={goal.objectivePosture}
-                    text={goal.overarchingObjective}
-                    className="break-words text-sm text-stone-400"
-                  />
-                  <p className="mt-1 break-words text-lg font-bold text-white">{goal.behaviorStatement}</p>
-                  <VictoryGoalCardActions goal={toCard(goal, counts)} reporting />
-                </li>
-              ))}
-            </ul>
-          ) : null}
-        </section>
-
-        {completed.length > 0 ? (
-          <section className={vrSectionCard}>
-            <h2 className="text-lg font-bold text-white">Completed</h2>
-            <ul className="mt-2 divide-y divide-white/10">
-              {completed.map((goal) => (
-                <li key={goal.id} className="py-4">
-                  <GoalObjectiveLine
-                    posture={goal.objectivePosture}
-                    text={goal.overarchingObjective}
-                    className="break-words text-sm text-stone-400"
-                  />
-                  <p className="mt-1 break-words text-lg font-bold text-white">{goal.behaviorStatement}</p>
-                  <VictoryGoalCardActions
-                    goal={toCard(goal, counts)}
-                    pauseChoices={choices}
-                    atCap={atCap}
-                  />
-                </li>
-              ))}
-            </ul>
-          </section>
-        ) : null}
-
-        {earlier.length > 0 ? (
-          <section className={vrSectionCard}>
-            <h2 className="text-lg font-bold text-white">Saved and earlier</h2>
-            <ul className="mt-2 divide-y divide-white/10">
-              {earlier.map((goal) => (
-                <li key={goal.id} className="py-4">
-                  <p className="text-xs font-semibold text-stone-400">{rowLabel(goal, counts)}</p>
-                  <GoalObjectiveLine
-                    posture={goal.objectivePosture}
-                    text={goal.overarchingObjective}
-                    className="mt-1 break-words text-sm text-stone-400"
-                  />
-                  <p className="mt-1 break-words text-lg font-bold text-white">{goal.behaviorStatement}</p>
-                  <VictoryGoalCardActions
-                    goal={toCard(goal, counts)}
-                    pauseChoices={choices}
-                    atCap={atCap}
-                  />
-                </li>
-              ))}
-            </ul>
-          </section>
-        ) : null}
-
-        {savedResult.ok && savedResult.hasMore && savedResult.nextCursor ? (
-          <p className="mt-2">
-            <Link
-              href={`/dashboard/victory-room/goals?createdAt=${encodeURIComponent(savedResult.nextCursor.createdAt)}&id=${encodeURIComponent(savedResult.nextCursor.id)}`}
-              className={vrAccentLink}
-            >
-              Show more
-            </Link>
-          </p>
-        ) : null}
+        <ManageGoalsExperience
+          mainGoals={mainGoals}
+          otherGoals={otherGoals}
+          otherHasMore={savedResult.hasMore}
+          otherCursor={savedResult.nextCursor}
+          cap={cap}
+          context={context}
+        />
       </main>
     </div>
   );

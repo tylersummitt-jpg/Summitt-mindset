@@ -1,240 +1,356 @@
 "use client";
 
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCallback, useRef, useState } from "react";
-import GoalBuilderClient, { type GoalBuilderAppEditDraft } from "@/components/GoalBuilderClient";
-import type { VictoryGoalChoice } from "@/components/VictoryGoalCardActions";
-import { MEMBER_APP_HOME_PATH } from "@/lib/member-app-home-path";
-import type { GoalPersonalizationInput } from "@/lib/onboarding-goal-personalization";
-import { normalizeIntakeWhitespace } from "@/lib/v2-commitment-intake-validation";
+import { refreshVictorySurfaces } from "@/app/dashboard/victory-room/refresh-action";
+import { ManageGoalForm, type GoalFormDraft } from "@/components/ManageGoalForm";
+import { MainGoalSwitch } from "@/components/MainGoalSwitch";
+import {
+  AMBIGUOUS_CREATE,
+  CREATE_MAYBE_SAVED,
+  CREATE_RETRY_NOTE,
+  createRequestTracker,
+  postGoalOperation,
+  readManagedView,
+  SAVED_UNVERIFIED,
+  UNVERIFIED_GOALS,
+  type GoalWriteResult,
+} from "@/components/manage-goal-request";
+import { withVictoryContext, type VictoryNavigationContext } from "@/lib/member-app-home-path";
+import type { ManagedGoalCard, PurposeWrite } from "@/lib/manage-goal-purpose";
 
-type Step = "builder" | "confirm" | "success";
-
-type Props = {
-  identityAnchor: string;
-  personalizationContext: GoalPersonalizationInput;
-  activeGoals: VictoryGoalChoice[];
-  atCap: boolean;
+type PreparedGoal = {
+  behavior: string;
+  cadence: "daily" | "non_daily";
+  purpose: PurposeWrite | null;
 };
 
-function newRequestId(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
-  }
-  return `00000000-0000-4000-8000-${Date.now().toString(16).padStart(12, "0")}`;
-}
+type FrozenCreate = {
+  body: Record<string, unknown>;
+  summary: string;
+  outgoingLabel: string | null;
+};
 
-export default function NewGoalClient(props: Props) {
+type CreatePhase = "form" | "unresolved" | "saved" | "saved_unverified";
+
+export default function NewGoalClient(props: {
+  category: "main" | "other";
+  context: VictoryNavigationContext;
+}) {
   const router = useRouter();
-  const [step, setStep] = useState<Step>("builder");
-  const [statement, setStatement] = useState("");
-  const [title, setTitle] = useState("");
-  const [cadence, setCadence] = useState<"daily" | "non_daily">("daily");
-  const [builderDraft, setBuilderDraft] = useState<GoalBuilderAppEditDraft | null>(null);
-  const requestId = useRef(newRequestId());
-  const [outgoingId, setOutgoingId] = useState("");
-  const [needsOutgoing, setNeedsOutgoing] = useState(props.atCap);
-  const [savedWithoutCoaching, setSavedWithoutCoaching] = useState(false);
+  const tracker = useRef(createRequestTracker());
+  const inFlight = useRef(false);
+  const alive = useRef(true);
+  const frozen = useRef<FrozenCreate | null>(null);
+  const closed = useRef(false);
+  const [draft, setDraft] = useState<GoalFormDraft>({ purpose: "", behavior: "", cadence: "daily" });
+  const [prepared, setPrepared] = useState<PreparedGoal | null>(null);
+  const [roster, setRoster] = useState<ManagedGoalCard[] | null>(null);
+  const [reviewNonce, setReviewNonce] = useState(0);
+  const [phase, setPhase] = useState<CreatePhase>("form");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const cancelHref = withVictoryContext("/dashboard/victory-room/goals", props.context);
 
-  const pageShellClass = "mx-auto max-w-2xl min-w-0 px-6 py-8 pb-10 md:py-10";
-  const cardClass =
-    "goal-form-card rounded-2xl border border-[var(--border)] bg-white p-6 text-gray-900 shadow-md shadow-gray-900/[0.05] ring-1 ring-black/[0.04] sm:p-8";
-
-  const handleBuilderDraftChange = useCallback((draft: GoalBuilderAppEditDraft) => {
-    setBuilderDraft(draft);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
   }, []);
 
-  function onGoalReady(payload: {
-    title: string;
-    behaviorStatement: string;
-    cadence?: "daily" | "non_daily";
-  }) {
-    setError(null);
-    setTitle(payload.title);
-    setStatement(payload.behaviorStatement);
-    setCadence(payload.cadence === "non_daily" ? "non_daily" : "daily");
-    requestId.current = newRequestId();
-    setStep("confirm");
+  async function finishSaved() {
+    await refreshVictorySurfaces();
+    if (!alive.current) return;
+    router.push(cancelHref);
+    router.refresh();
   }
 
-  async function onConfirm(mode: "coach" | "save") {
-    if (busy) return;
-    const outgoing = props.activeGoals.find((goal) => goal.id === outgoingId) ?? null;
-    if (mode === "coach" && needsOutgoing && !outgoing) {
-      setError("Choose which goal to pause.");
+  function lockSaved() {
+    closed.current = true;
+    frozen.current = null;
+    setPhase("saved");
+    setRoster(null);
+    setError(null);
+  }
+
+  async function openSwitch(preparedGoal: PreparedGoal) {
+    const active = await readManagedView("view=active");
+    if (!alive.current) return;
+    if (!active.ok || active.view !== "active") {
+      setError(UNVERIFIED_GOALS);
       return;
     }
+    setPrepared(preparedGoal);
+    setRoster(active.goals.filter((goal) => goal.status === "active"));
+    setReviewNonce((nonce) => nonce + 1);
+  }
+
+  async function settle(saved: GoalWriteResult, onRejected: () => Promise<void>, keepFrozen = false) {
+    if (!alive.current) return;
+    if (saved.status === "ambiguous") {
+      setPhase("unresolved");
+      setRoster(null);
+      setError(null);
+      return;
+    }
+    if (saved.status === "rejected") {
+      // A later retry can fail before the original receipt is read. That does not
+      // prove the unresolved creation never committed, so the frozen request stays.
+      if (keepFrozen) {
+        setPhase("unresolved");
+        setError(saved.error);
+        return;
+      }
+      frozen.current = null;
+      tracker.current.rotate();
+      setPhase("form");
+      await onRejected();
+      return;
+    }
+    lockSaved();
+    try {
+      await finishSaved();
+    } catch {
+      if (!alive.current) return;
+      setPhase("saved_unverified");
+    }
+  }
+
+  function createBody(result: PreparedGoal): Record<string, unknown> {
+    const payload: Record<string, unknown> = {
+      operation: props.category === "main" ? "create_active" : "create_saved",
+      behaviorStatement: result.behavior,
+      cadence: result.cadence,
+    };
+    if (result.purpose) {
+      payload.objectivePosture = result.purpose.posture;
+      payload.objectiveText = result.purpose.text;
+    }
+    payload.requestId = tracker.current.idFor(payload);
+    return payload;
+  }
+
+  async function submit(result: PreparedGoal) {
+    if (closed.current || frozen.current || phase !== "form" || inFlight.current) return;
+    inFlight.current = true;
     setBusy(true);
     setError(null);
     try {
-      const res = await fetch("/api/v2/goals/operate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "include",
-        body: JSON.stringify(
-          mode === "save"
-            ? {
-                operation: "create_saved",
-                requestId: requestId.current,
-                title: normalizeIntakeWhitespace(title),
-                behaviorStatement: normalizeIntakeWhitespace(statement),
-                cadence,
-              }
-            : outgoing
-              ? {
-                  operation: "replace_with_new",
-                  requestId: requestId.current,
-                  title: normalizeIntakeWhitespace(title),
-                  behaviorStatement: normalizeIntakeWhitespace(statement),
-                  cadence,
-                  outgoingCommitmentId: outgoing.id,
-                  outgoingExpectedUpdatedAt: outgoing.updatedAt,
-                }
-              : {
-                  operation: "create_active",
-                  requestId: requestId.current,
-                  title: normalizeIntakeWhitespace(title),
-                  behaviorStatement: normalizeIntakeWhitespace(statement),
-                  cadence,
-                }
-        ),
-      });
-      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string; code?: string };
-      if (!res.ok || !data.ok) {
-        if (data.code === "needs_outgoing") setNeedsOutgoing(true);
-        if (data.code === "single_active" || data.code === "stale" || data.code === "not_saved") {
-          requestId.current = newRequestId();
+      if (props.category === "main") {
+        const active = await readManagedView("view=active");
+        if (!alive.current) return;
+        if (!active.ok || active.view !== "active") {
+          setError(UNVERIFIED_GOALS);
+          return;
         }
-        setError(data.error || "That goal could not be saved.");
-        return;
+        if (active.cap != null && active.goals.length >= active.cap) {
+          setPrepared(result);
+          setRoster(active.goals.filter((goal) => goal.status === "active"));
+          setReviewNonce((nonce) => nonce + 1);
+          return;
+        }
       }
-      setSavedWithoutCoaching(mode === "save");
-      setStep("success");
-      router.refresh();
-    } catch {
-      setError("That goal could not be saved.");
+      const body = createBody(result);
+      frozen.current = { body, summary: result.behavior, outgoingLabel: null };
+      const saved = await postGoalOperation(body);
+      await settle(saved, async () => {
+        if (saved.status === "rejected" && saved.code === "needs_outgoing" && props.category === "main") {
+          await openSwitch(result);
+          if (!alive.current) return;
+          setError("You already have three Main Goals. Choose one to move.");
+          return;
+        }
+        if (saved.status === "rejected") setError(saved.error);
+      });
     } finally {
-      setBusy(false);
+      inFlight.current = false;
+      if (alive.current) setBusy(false);
     }
   }
 
-  if (step === "success") {
+  async function confirmSwitch(outgoingId: string) {
+    if (closed.current || frozen.current || !prepared || !roster || inFlight.current) return;
+    const outgoing = roster.find((goal) => goal.id === outgoingId);
+    if (!outgoing) return;
+    const payload: Record<string, unknown> = {
+      operation: "replace_with_new",
+      behaviorStatement: prepared.behavior,
+      cadence: prepared.cadence,
+      outgoingCommitmentId: outgoing.id,
+      outgoingExpectedUpdatedAt: outgoing.updatedAt,
+      expectedActiveRoster: roster.map((goal) => ({ id: goal.id, updatedAt: goal.updatedAt })),
+    };
+    if (prepared.purpose) {
+      payload.objectivePosture = prepared.purpose.posture;
+      payload.objectiveText = prepared.purpose.text;
+    }
+    payload.requestId = tracker.current.idFor(payload);
+    const body = payload;
+    frozen.current = { body, summary: prepared.behavior, outgoingLabel: outgoing.behaviorStatement };
+    inFlight.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      const saved = await postGoalOperation(body);
+      await settle(saved, async () => {
+        if (saved.status !== "rejected") return;
+        if (saved.code === "stale") {
+          const active = await readManagedView("view=active");
+          if (!alive.current) return;
+          if (active.ok && active.view === "active") {
+            setRoster(active.goals.filter((goal) => goal.status === "active"));
+          } else {
+            setRoster([]);
+          }
+          setReviewNonce((nonce) => nonce + 1);
+          setError("This goal changed. Review the current Main Goals before switching.");
+          return;
+        }
+        setError(saved.error);
+      });
+    } finally {
+      inFlight.current = false;
+      if (alive.current) setBusy(false);
+    }
+  }
+
+  async function retrySave() {
+    const pending = frozen.current;
+    if (!pending || closed.current || phase !== "unresolved" || inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true);
+    try {
+      const saved = await postGoalOperation(pending.body);
+      await settle(saved, async () => undefined, true);
+    } finally {
+      inFlight.current = false;
+      if (alive.current) setBusy(false);
+    }
+  }
+
+  async function retryNavigation() {
+    if (!closed.current || inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true);
+    try {
+      await finishSaved();
+    } catch {
+      if (alive.current) setPhase("saved_unverified");
+    } finally {
+      inFlight.current = false;
+      if (alive.current) setBusy(false);
+    }
+  }
+
+  const held = frozen.current;
+  const incomingPurpose = prepared?.purpose?.posture === "established" ? prepared.purpose.text : null;
+
+  if (phase === "saved" || phase === "saved_unverified") {
     return (
-      <div className={pageShellClass}>
-        <div className={cardClass}>
-          <h1 className="text-xl font-semibold text-gray-900">Goal saved</h1>
-          <p className="mt-3 text-sm leading-relaxed text-gray-600">
-            {savedWithoutCoaching
-              ? "This goal is saved. It is not being coached, and your coached goals stay as they are."
-              : "This goal is being coached. Your other Goal Wins stay in Victory Room."}
-          </p>
-          <div className="mt-8">
-            <Link href={MEMBER_APP_HOME_PATH} className="member-attention-cta text-center">
-              Back to Victory Room
+      <section aria-labelledby="saved-goal" className="rounded-2xl border border-[#FF892E]/40 bg-[#121a27] p-4">
+        <h2 id="saved-goal" className="text-lg font-bold text-white">
+          {phase === "saved_unverified" ? SAVED_UNVERIFIED : "Your goal was saved."}
+        </h2>
+        {phase === "saved_unverified" ? (
+          <div className="mt-4 flex flex-wrap gap-3">
+            <button
+              type="button"
+              className="inline-flex min-h-11 items-center justify-center rounded-xl bg-[#FF892E] px-4 text-base font-bold text-[#0C121D] disabled:opacity-50"
+              disabled={busy}
+              onClick={() => void retryNavigation()}
+            >
+              Try again
+            </button>
+            <Link
+              href={cancelHref}
+              className="inline-flex min-h-11 items-center justify-center rounded-xl px-4 text-base font-bold text-[#FF892E]"
+            >
+              Back to Manage My Goals
             </Link>
           </div>
+        ) : null}
+      </section>
+    );
+  }
+
+  if (phase === "unresolved") {
+    return (
+      <section
+        role="alert"
+        aria-labelledby="unresolved-create"
+        className="rounded-2xl border border-[#FF892E]/40 bg-[#121a27] p-4"
+      >
+        <h2 id="unresolved-create" className="text-lg font-bold text-white">
+          {AMBIGUOUS_CREATE}
+        </h2>
+        <p className="mt-2 text-sm text-stone-200">{CREATE_RETRY_NOTE}</p>
+        <p className="mt-2 text-sm text-stone-200">{CREATE_MAYBE_SAVED}</p>
+        {error ? <p className="mt-2 text-sm text-stone-200">{error}</p> : null}
+        <p className="mt-3 break-words text-base font-bold text-white">{held?.summary}</p>
+        {held?.outgoingLabel ? (
+          <p className="mt-1 break-words text-sm text-stone-300">Main Goal to move: {held.outgoingLabel}</p>
+        ) : null}
+        <div className="mt-4 flex flex-wrap gap-3">
+          <button
+            type="button"
+            className="inline-flex min-h-11 items-center justify-center rounded-xl bg-[#FF892E] px-4 text-base font-bold text-[#0C121D] disabled:opacity-50"
+            disabled={busy}
+            onClick={() => void retrySave()}
+          >
+            Retry Save
+          </button>
+          <Link
+            href={cancelHref}
+            className="inline-flex min-h-11 items-center justify-center rounded-xl px-4 text-base font-bold text-[#FF892E]"
+          >
+            Back to Manage My Goals
+          </Link>
         </div>
-      </div>
+      </section>
     );
   }
 
   return (
-    <div className={pageShellClass}>
-      <div className={cardClass}>
-        <p className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">Add a Goal</p>
-        <h1 className="mt-2 text-xl font-semibold text-gray-900">A new goal</h1>
-
-        {step === "builder" ? (
-          <>
-            {props.identityAnchor ? (
-              <section className="mb-8 mt-6 rounded-lg border bg-gray-50 p-4">
-                <h2 className="mb-2 text-lg font-bold text-gray-900">My Identity</h2>
-                <p className="text-sm text-gray-700">{props.identityAnchor}</p>
-              </section>
-            ) : null}
-            <GoalBuilderClient
-              mode="app_edit"
-              identityAnchor={props.identityAnchor}
-              personalizationContext={props.personalizationContext}
-              generateEndpoint="/api/v2/commitment/generate-goal-options"
-              appEditDraft={builderDraft}
-              onAppEditDraftChange={handleBuilderDraftChange}
-              backHref={MEMBER_APP_HOME_PATH}
-              showCadenceChoice
-              copy={{ backLabel: "Cancel", continueLabel: "Continue" }}
-              onGoalReady={onGoalReady}
-            />
-          </>
-        ) : null}
-
-        {step === "confirm" ? (
-          <>
-            <div className="mt-6 rounded-lg border border-gray-100 bg-gray-50/80 p-4 text-sm">
-              <p className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">New goal</p>
-              <p className="mt-1 font-medium text-gray-900">{statement.trim()}</p>
-              <p className="mt-2 text-gray-700">{cadence === "non_daily" ? "Not every day" : "Every day"}</p>
-            </div>
-            <p className="mt-4 text-sm leading-relaxed text-gray-600">
-              Coaching this goal uses one of your coached-goal places. Saving it does not. A saved goal does not
-              pause a goal that is already being coached.
-            </p>
-            {needsOutgoing ? (
-              <fieldset className="mt-4 space-y-2">
-                <legend className="text-sm font-medium text-gray-900">
-                  To coach this goal, choose which coached goal to pause
-                </legend>
-                {props.activeGoals.map((goal) => (
-                  <label key={goal.id} className="flex items-start gap-2 text-sm text-gray-800">
-                    <input
-                      type="radio"
-                      name="pause-goal"
-                      value={goal.id}
-                      checked={outgoingId === goal.id}
-                      onChange={() => setOutgoingId(goal.id)}
-                    />
-                    <span>{goal.behaviorStatement}</span>
-                  </label>
-                ))}
-              </fieldset>
-            ) : null}
-            <div className="mt-8 flex flex-wrap gap-3">
-              <button
-                type="button"
-                className="member-attention-cta disabled:cursor-not-allowed disabled:opacity-50"
-                disabled={busy}
-                onClick={() => void onConfirm("coach")}
-              >
-                Coach this goal
-              </button>
-              <button
-                type="button"
-                className="rounded-lg border border-gray-300 bg-white px-4 py-2.5 text-sm font-medium text-gray-900 shadow-sm hover:bg-gray-50 disabled:opacity-50"
-                disabled={busy}
-                onClick={() => void onConfirm("save")}
-              >
-                Save without coaching
-              </button>
-              <button
-                type="button"
-                className="rounded-lg border border-gray-300 bg-white px-4 py-2.5 text-sm font-medium text-gray-900 shadow-sm hover:bg-gray-50 disabled:opacity-50"
-                disabled={busy}
-                onClick={() => setStep("builder")}
-              >
-                Back
-              </button>
-            </div>
-          </>
-        ) : null}
-
-        {error ? (
-          <p className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800" role="alert">
-            {error}
-          </p>
-        ) : null}
-      </div>
+    <div>
+      {roster ? (
+        <MainGoalSwitch
+          key={`${reviewNonce}|${roster.map((goal) => `${goal.id}:${goal.updatedAt}`).join("|")}`}
+          incoming={{
+            behaviorStatement: prepared?.behavior ?? draft.behavior,
+            overarchingObjective: incomingPurpose,
+            objectivePosture: incomingPurpose ? "established" : null,
+            goalWinCount: 0,
+          }}
+          choices={roster}
+          busy={busy}
+          onCancel={() => {
+            if (busy || frozen.current) return;
+            setRoster(null);
+          }}
+          onConfirm={(outgoingId) => void confirmSwitch(outgoingId)}
+        />
+      ) : (
+        <ManageGoalForm
+          category={props.category}
+          mode="create"
+          originalPurpose={null}
+          originalBehavior={null}
+          value={draft}
+          onChange={setDraft}
+          busy={busy}
+          error={error}
+          submitLabel={props.category === "main" ? "Add Main Goal" : "Add Other Goal"}
+          cancelHref={cancelHref}
+          onSubmit={(result) => void submit(result)}
+        />
+      )}
+      {roster && error ? (
+        <p role="alert" className="mt-3 text-sm text-stone-200">
+          {error}
+        </p>
+      ) : null}
     </div>
   );
 }

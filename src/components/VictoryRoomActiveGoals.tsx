@@ -13,6 +13,7 @@ import {
   OTHER_GOALS_INFO_QUOTE,
 } from "@/components/VictoryRoomInfoButton";
 import { VrIconCalendar, VrIconChevron, VrIconTrophy } from "@/components/VictoryRoomIcons";
+import { withVictoryContext } from "@/lib/member-app-home-path";
 
 export type VictoryRoomGoalWinChoice = {
   id: string;
@@ -1074,7 +1075,10 @@ export function VictoryRoomActiveGoals({
       </section>
 
       <Link
-        href="/dashboard/victory-room/goals"
+        href={withVictoryContext("/dashboard/victory-room/goals", {
+          day: selectedDayKey,
+          month: calendarMonth ?? undefined,
+        })}
         className="flex min-h-12 w-full items-center justify-center rounded-xl border-2 border-[#FF892E] px-4 text-base font-bold text-[#FF892E] hover:bg-[#FF892E]/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF892E] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0C121D]"
       >
         Manage My Goals

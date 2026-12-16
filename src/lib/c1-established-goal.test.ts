@@ -62,12 +62,13 @@ describe("established active goal", () => {
   it("keeps Add Goal below the cap and removes the miss sentence", () => {
     const room = readFileSync(join(process.cwd(), "src/app/dashboard/victory-room/page.tsx"), "utf8");
     const goals = readFileSync(
-      join(process.cwd(), "src/app/dashboard/victory-room/goals/page.tsx"),
+      join(process.cwd(), "src/components/ManageGoalsExperience.tsx"),
       "utf8"
     );
     const cards = readFileSync(join(process.cwd(), "src/components/VictoryRoomActiveGoals.tsx"), "utf8");
     expect(room).toContain("activeGoals.length < cap");
-    expect(goals).toContain("!atCap");
+    expect(goals).toContain("Add Main Goal");
+    expect(goals).not.toContain("if (atCap)");
     expect(cards).not.toContain("An open goal is not a miss.");
     expect(cards).toContain("Manage My Goals");
   });

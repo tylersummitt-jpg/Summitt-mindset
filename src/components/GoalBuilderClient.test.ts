@@ -111,13 +111,15 @@ describe("GoalBuilderClient app_edit", () => {
     expect(refine).toContain('operation: "refine"');
     expect(refine).toContain("commitmentId: props.goalId");
     expect(refine).not.toContain("selected_area_id");
+    expect(refine).not.toContain("/api/v2/goals/objective");
     expect(src).toContain("shortNameWhenStartingFromCurrentGoal");
     expect(src).not.toContain('setTitle("Keep current goal")');
     const editPage = fs.readFileSync(
       path.join(process.cwd(), "src/app/dashboard/victory-room/goals/[goalId]/edit/page.tsx"),
       "utf8"
     );
-    expect(editPage).toContain("currentTitle={goalResult.goal.title}");
+    expect(editPage).not.toContain("currentTitle=");
+    expect(editPage).not.toContain("GoalBuilderClient");
   });
 
   it("keeps the stored short name and a name the member already typed", () => {

@@ -25,6 +25,16 @@ export function normalizeIntakeWhitespace(value: string): string {
   return value.trim().replace(/\s+/g, " ");
 }
 
+/**
+ * Same title rule as titleFor in v2-apply-canonical-goal-change.ts:
+ * collapse whitespace, then keep at most 200 characters.
+ */
+export function titleFromActionGoal(statement: string): string {
+  const normalized = normalizeIntakeWhitespace(statement);
+  if (normalized.length <= V2_COMMITMENT_INTAKE_TITLE_MAX) return normalized;
+  return normalized.slice(0, V2_COMMITMENT_INTAKE_TITLE_MAX).trim();
+}
+
 /** Lowercase + trim trailing punctuation for exact-match vague list only. */
 export function normalizeForVagueBehaviorCheck(behavior: string): string {
   let s = normalizeIntakeWhitespace(behavior).toLowerCase();

@@ -3,6 +3,12 @@ export function goalWinCountLabel(count: number | null | undefined): string | nu
   return count === 1 ? "1 Goal Win" : `${count} Goal Wins`;
 }
 
+/** Same wording as Victory Room: zero is shown, and an unknown count stays blank. */
+export function managementGoalWinCountLabel(count: number | null | undefined): string | null {
+  if (typeof count !== "number" || !Number.isInteger(count) || count < 0) return null;
+  return count === 1 ? "1 Goal Win" : `${count} Goal Wins`;
+}
+
 export type SavedGoalPresentation = {
   label: "Paused" | "Saved for Later" | "Saved" | "Completed" | "Earlier" | "Active";
   action: "Resume Coaching" | "Start Coaching" | "Coach this again" | "";

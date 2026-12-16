@@ -1,48 +1,51 @@
 import { auth, currentUser } from "@clerk/nextjs/server";
+import Link from "next/link";
 import { redirect } from "next/navigation";
-import { loadIdentityEditDraft } from "@/lib/load-identity-edit-draft";
-import { readActiveGoals, readCoachedGoalCap } from "@/lib/v2-goal-operations";
+import { VrIconChevron } from "@/components/VictoryRoomIcons";
+import { vrPageGlow, vrPageInner, vrPageOuter, vrSectionTitle } from "@/components/victory-room-visual";
+import { readSessionMembershipEntitlement } from "@/lib/member-entitlement-gate";
+import { readVictoryNavigationContext, withVictoryContext } from "@/lib/member-app-home-path";
 import NewGoalClient from "./new-goal-client";
 
 export const dynamic = "force-dynamic";
 
-export default async function NewGoalPage() {
+type PageProps = {
+  searchParams?: Promise<{ category?: string; day?: string; month?: string }>;
+};
+
+export default async function NewGoalPage({ searchParams }: PageProps) {
   const user = await currentUser();
   if (!user) redirect("/sign-in");
   const { userId } = await auth();
   if (!userId) redirect("/sign-in");
-
-  const [activeResult, capResult, identityDraft] = await Promise.all([
-    readActiveGoals(userId),
-    readCoachedGoalCap(),
-    loadIdentityEditDraft(userId),
-  ]);
-
-  if (!activeResult.ok || !capResult.ok || !Number.isInteger(capResult.cap) || capResult.cap < 1) {
-    return (
-      <main className="mx-auto max-w-2xl px-6 py-10">
-        <h1 className="text-xl font-bold text-white">Add a Goal</h1>
-        <p className="mt-3 text-base text-stone-300">Adding a goal is unavailable right now.</p>
-      </main>
-    );
-  }
+  const params = searchParams ? await searchParams : {};
+  const context = readVictoryNavigationContext(params);
+  const category = params.category === "other" ? "other" : params.category == null || params.category === "" || params.category === "main" ? "main" : null;
+  const backHref = withVictoryContext("/dashboard/victory-room/goals", context);
+  const entitlement = await readSessionMembershipEntitlement(userId);
 
   return (
-    <NewGoalClient
-      identityAnchor={identityDraft.identityAnchorText?.trim() ?? ""}
-      personalizationContext={{
-        ingredientIds: identityDraft.ingredientIds,
-        importantPeople: identityDraft.importantPeople.map((person) => ({
-          relationship_type: person.relationship_type,
-        })),
-        identityAnchor: identityDraft.identityAnchorText?.trim() ?? "",
-      }}
-      activeGoals={activeResult.goals.map((goal) => ({
-        id: goal.id,
-        behaviorStatement: goal.behaviorStatement,
-        updatedAt: goal.updatedAt,
-      }))}
-      atCap={activeResult.goals.length >= capResult.cap}
-    />
+    <div className={`victory-room-route-canvas ${vrPageOuter}`}>
+      <div className={vrPageGlow} aria-hidden />
+      <main className={vrPageInner}>
+        <header className="mb-5 flex items-center gap-2">
+          <Link href={backHref} aria-label="Back to Manage My Goals" className="inline-flex h-11 w-11 items-center justify-center text-[#FF892E]">
+            <VrIconChevron className="h-6 w-6 rotate-90" />
+          </Link>
+          <h1 className={vrSectionTitle}>{category === "other" ? "Add Other Goal" : "Add Main Goal"}</h1>
+        </header>
+        {entitlement.status !== "entitled" ? (
+          <p className="text-base text-stone-200">
+            {entitlement.status === "lookup_failed"
+              ? "We couldn't confirm membership. Please try again."
+              : "An active membership is required."}
+          </p>
+        ) : category == null ? (
+          <p className="text-base text-stone-200">This page could not be opened.</p>
+        ) : (
+          <NewGoalClient category={category} context={context} />
+        )}
+      </main>
+    </div>
   );
 }
