@@ -54,7 +54,7 @@ describe("VictorySeasonWinsSection source", () => {
       path.join(process.cwd(), "src/components/VictorySeasonWinsSection.tsx"),
       "utf8"
     );
-    expect(src).toContain("Victories from this season");
+    expect(src).toContain("Accomplishments");
     expect(src).toContain("VictoryProudMomentsEditChrome");
     expect(src).toContain("buildEditWinHref");
     expect(src).toContain("seasonId");

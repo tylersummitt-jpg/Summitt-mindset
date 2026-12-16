@@ -48,8 +48,7 @@ export default async function VictoryEarlierHistoryPage() {
       <header className="mb-8">
         <h1 className="text-2xl font-semibold tracking-tight text-gray-900">Earlier proof history</h1>
         <p className="mt-3 text-sm leading-relaxed text-gray-600">
-          Past commitments that are not on your current My Seasons list. Proof loads only when you open a
-          chapter.
+          Past goals outside your current list. Accomplishments load when you open one.
         </p>
       </header>
 

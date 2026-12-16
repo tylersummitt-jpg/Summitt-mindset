@@ -582,7 +582,6 @@ describe("applyUserVictoryWinEdit", () => {
       title: "Got my workout done",
       details: "Felt strong today.",
       occurredOn: "2026-08-08",
-      seasonId: "s2",
       expectedUpdatedAt: UPDATED,
       timeZone: "UTC",
     });
@@ -590,11 +589,11 @@ describe("applyUserVictoryWinEdit", () => {
     const args = rpcMock.mock.calls[0][1] as Record<string, unknown>;
     expect(args.p_action_fact).toBe("Lifted weights for 30 minutes");
     expect(args.p_supporting_quote).toBeNull();
-    expect(args.p_commitment_id).toBe("c-new");
+    expect(args.p_commitment_id).toBe("c-old");
     expect(args.p_display_title).toBe("Got my workout done");
   });
 
-  it("date/season-only edit preserves supporting_quote", async () => {
+  it("date-only edit preserves supporting_quote and does not attach a Season", async () => {
     const win = baseWin({
       source_type: "sms_inbound",
       display_title: "Lift",
@@ -662,7 +661,6 @@ describe("applyUserVictoryWinEdit", () => {
       title: "Lift",
       details: "Lift body",
       occurredOn: "2026-08-07",
-      seasonId: "s1",
       expectedUpdatedAt: UPDATED,
       timeZone: "UTC",
     });
@@ -670,7 +668,7 @@ describe("applyUserVictoryWinEdit", () => {
     const args = rpcMock.mock.calls[0][1] as Record<string, unknown>;
     expect(args.p_supporting_quote).toBe("kept going");
     expect(args.p_action_fact).toBe("Lift fact");
-    expect(args.p_commitment_id).toBe("c1");
+    expect(args.p_commitment_id).toBeNull();
   });
 
   const GOAL = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -754,6 +752,12 @@ describe("applyUserVictoryWinEdit", () => {
 
   it("rejects a Season reassignment of a non-Season Victory", async () => {
     mockWinLoad(goalLinkedWin());
+    mockSeasonOwned({
+      id: "s2",
+      clerk_user_id: "user_1",
+      commitment_id: "c-other",
+      status: "active",
+    });
     const result = await applyUserVictoryWinEdit({
       clerkUserId: "user_1",
       winId: "win-1",
@@ -766,13 +770,13 @@ describe("applyUserVictoryWinEdit", () => {
     expect(result).toMatchObject({
       ok: false,
       code: "validation",
-      error: "This Victory stays linked to its goal.",
+      error: "This Victory keeps its current link.",
     });
     expect(rpcMock).not.toHaveBeenCalled();
   });
 
-  it("still removes a real Season when the member clears it and keeps it when the field is omitted", async () => {
-    mockWinLoad(baseWin({ commitment_id: "c1", relationship_type: "season" }));
+  it("keeps a Season-backed goal when an older client sends null or the same Season id", async () => {
+    mockWinLoad(baseWin({ commitment_id: "c1", relationship_type: "goal" }));
     mockSeasonOwned({
       id: "s1",
       clerk_user_id: "user_1",
@@ -783,7 +787,7 @@ describe("applyUserVictoryWinEdit", () => {
       data: [{ result: "applied", updated_at: "2026-08-09T13:00:00.000Z", revision_id: "rev-season" }],
       error: null,
     });
-    const kept = await applyUserVictoryWinEdit({
+    const omitted = await applyUserVictoryWinEdit({
       clerkUserId: "user_1",
       winId: "win-1",
       title: "A",
@@ -791,10 +795,10 @@ describe("applyUserVictoryWinEdit", () => {
       expectedUpdatedAt: UPDATED,
       timeZone: "UTC",
     });
-    expect(kept.ok).toBe(true);
+    expect(omitted.ok).toBe(true);
     expect(rpcMock.mock.calls[0][1]).toMatchObject({ p_commitment_id: "c1" });
 
-    const removed = await applyUserVictoryWinEdit({
+    const cleared = await applyUserVictoryWinEdit({
       clerkUserId: "user_1",
       winId: "win-1",
       title: "A",
@@ -803,8 +807,64 @@ describe("applyUserVictoryWinEdit", () => {
       expectedUpdatedAt: UPDATED,
       timeZone: "UTC",
     });
-    expect(removed.ok).toBe(true);
-    expect(rpcMock.mock.calls.at(-1)?.[1]).toMatchObject({ p_commitment_id: null });
+    expect(cleared.ok).toBe(true);
+    expect(rpcMock.mock.calls.at(-1)?.[1]).toMatchObject({ p_commitment_id: "c1" });
+
+    const sameSeason = await applyUserVictoryWinEdit({
+      clerkUserId: "user_1",
+      winId: "win-1",
+      title: "A",
+      occurredOn: "2026-08-08",
+      seasonId: "s1",
+      expectedUpdatedAt: UPDATED,
+      timeZone: "UTC",
+    });
+    expect(sameSeason.ok).toBe(true);
+    expect(rpcMock.mock.calls.at(-1)?.[1]).toMatchObject({ p_commitment_id: "c1" });
+  });
+
+  it("rejects a Season id that would move or attach an accomplishment", async () => {
+    mockWinLoad(baseWin({ commitment_id: "c1" }));
+    mockSeasonOwned({
+      id: "s2",
+      clerk_user_id: "user_1",
+      commitment_id: "c-other",
+      status: "active",
+    });
+    const moved = await applyUserVictoryWinEdit({
+      clerkUserId: "user_1",
+      winId: "win-1",
+      title: "A",
+      occurredOn: "2026-08-08",
+      seasonId: "s2",
+      expectedUpdatedAt: UPDATED,
+      timeZone: "UTC",
+    });
+    expect(moved).toMatchObject({
+      ok: false,
+      code: "validation",
+      error: "This Victory keeps its current link.",
+    });
+    expect(rpcMock).not.toHaveBeenCalled();
+
+    mockWinLoad(baseWin({ commitment_id: null }));
+    mockSeasonOwned({
+      id: "s2",
+      clerk_user_id: "user_1",
+      commitment_id: "c-other",
+      status: "active",
+    });
+    const attached = await applyUserVictoryWinEdit({
+      clerkUserId: "user_1",
+      winId: "win-1",
+      title: "A",
+      occurredOn: "2026-08-08",
+      seasonId: "s2",
+      expectedUpdatedAt: UPDATED,
+      timeZone: "UTC",
+    });
+    expect(attached).toMatchObject({ ok: false, code: "validation" });
+    expect(rpcMock).not.toHaveBeenCalled();
   });
 
   it("rejects foreign Season", async () => {
@@ -839,8 +899,11 @@ describe("applyUserVictoryWinEdit", () => {
       expectedUpdatedAt: UPDATED,
       timeZone: "UTC",
     });
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.code).toBe("season_not_found");
+    expect(result).toMatchObject({
+      ok: false,
+      code: "validation",
+      error: "This Victory keeps its current link.",
+    });
     expect(rpcMock).not.toHaveBeenCalled();
   });
 

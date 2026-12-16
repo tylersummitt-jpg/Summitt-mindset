@@ -11,16 +11,16 @@ export function VictoryEarlierHistoryIndexSection({
   if (chapters.length === 0) {
     return (
       <p className="rounded-lg border border-stone-200 bg-stone-50/80 px-5 py-4 text-sm leading-relaxed text-gray-700">
-        No earlier chapters to show. My Seasons holds your recent accountability seasons.
+        No earlier goals to show.
       </p>
     );
   }
 
   return (
     <section>
-      <h2 className="text-lg font-semibold text-gray-900">Earlier chapters</h2>
+      <h2 className="text-lg font-semibold text-gray-900">Past Goals</h2>
       <p className="mt-2 text-sm leading-relaxed text-gray-600">
-        These are past commitments that are not part of your current My Seasons view.
+        These are past goals outside your current list.
       </p>
       <ul className="mt-6 space-y-3">
         {chapters.map((ch) => (

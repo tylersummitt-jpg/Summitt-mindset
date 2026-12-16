@@ -183,7 +183,7 @@ describe("v2-victory-earlier-chapter-index", () => {
     });
     expect(index.chapters[0]?.linkTarget).toBe("season");
     expect(index.chapters[0]?.detailHref).toBe("/dashboard/victory-room/seasons/s1");
-    expect(index.chapters[0]?.linkLabel).toBe("View season proof");
+    expect(index.chapters[0]?.linkLabel).toBe("View accomplishments");
     expect(index.chapters[0]?.title).toBe("Walk before work");
     expect(mockSeasonIn).toHaveBeenCalled();
   });
@@ -257,7 +257,7 @@ describe("v2-victory-earlier-chapter-index", () => {
     });
     expect(index.chapters[0]?.linkTarget).toBe("chapter");
     expect(index.chapters[0]?.detailHref).toBe("/dashboard/victory-room/chapters/c2");
-    expect(index.chapters[0]?.linkLabel).toBe("View chapter proof");
+    expect(index.chapters[0]?.linkLabel).toBe("View accomplishments");
     expect(index.chapters[0]?.statusLabel).toBe("Moved to a new standard");
   });
 

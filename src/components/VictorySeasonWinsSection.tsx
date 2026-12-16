@@ -24,7 +24,7 @@ export function VictorySeasonWinsSection({
       className="-mt-4 mb-10"
       addHref="/dashboard/victory-room/add-win"
       addLabel="Add a Victory"
-      sectionTitle={wins.length > 0 ? "Victories from this season" : undefined}
+      sectionTitle={wins.length > 0 ? "Accomplishments" : undefined}
       groups={
         wins.length
           ? [

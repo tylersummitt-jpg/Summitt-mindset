@@ -46,8 +46,8 @@ const FORBIDDEN_WIN_MUTATION_KEYS = [
 ] as const;
 
 /**
- * Omitted means no association change. Null is an explicit Season removal.
- * A blank string or a non-string value is not a removal.
+ * Omitted and null both mean no association change.
+ * A blank string, a non-string, or disagreeing aliases are rejected before any write.
  */
 function readSeasonAssociation(body: Record<string, unknown>): string | null | undefined | "invalid" {
   const hasSnake = Object.prototype.hasOwnProperty.call(body, "season_id");

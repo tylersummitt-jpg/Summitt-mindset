@@ -30,15 +30,7 @@ function formatRange(
   return `Started ${start}`;
 }
 
-function statusLabel(status: string): string {
-  if (status === "active") return "Current season";
-  if (status === "completed") return "Completed season";
-  if (status === "archived") return "Past season";
-  return "Season";
-}
-
 export function VictorySeasonHeader({
-  seasonName,
   status,
   startedAt,
   endedAt,
@@ -46,9 +38,9 @@ export function VictorySeasonHeader({
   timeZone,
 }: VictorySeasonHeaderProps) {
   const active = status === "active";
-  const goalLabel = formatUserFacingGoal({
-    behaviorStatement: goalSnapshot.behaviorStatement,
-  });
+  const behavior =
+    typeof goalSnapshot.behaviorStatement === "string" ? goalSnapshot.behaviorStatement.trim() : "";
+  const heading = behavior || "Earlier accomplishments";
 
   return (
     <header className={`${vrSectionCard} mb-10 ${active ? "border-[#FF892E]/40" : "border-white/12"}`}>
@@ -56,13 +48,15 @@ export function VictorySeasonHeader({
         className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-[#FF892E]/25 to-transparent"
         aria-hidden
       />
-      <p className={vrLabel}>{statusLabel(status)}</p>
-      <h1 className={`${vrSectionTitle} mt-3`}>{seasonName}</h1>
+      <p className={vrLabel}>Goal history</p>
+      <h1 className={`${vrSectionTitle} mt-3`}>{heading}</h1>
       <p className={`${vrBodyMuted} mt-2 text-sm`}>{formatRange(startedAt, endedAt, timeZone)}</p>
-      <p className={`${vrBody} mt-4 text-stone-300`}>
-        <span className="font-medium text-stone-200">Goal this season: </span>
-        {goalLabel}
-      </p>
+      {behavior ? (
+        <p className={`${vrBody} mt-4 text-stone-300`}>
+          <span className="font-medium text-stone-200">Action Goal: </span>
+          {formatUserFacingGoal({ behaviorStatement: behavior })}
+        </p>
+      ) : null}
     </header>
   );
 }

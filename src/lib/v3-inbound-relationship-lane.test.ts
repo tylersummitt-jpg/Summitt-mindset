@@ -2068,10 +2068,12 @@ describe("buildSeasonTransitionRouteAux", () => {
     expect(aux).toContain("Do NOT expose internal labels");
     expect(aux).toMatch(/Never say:.*same_season_sync/);
     expect(aux).toMatch(/Never say:.*snapshot/);
-    expect(aux).toContain("do not claim any season or chapter change");
+    expect(aux).toContain("do not claim the goal changed");
+    expect(aux).not.toContain("new season");
+    expect(aux).not.toContain("You may reference old_season_name");
   });
 
-  it("guides new_chapter language without IDs when chapter changed", () => {
+  it("acknowledges a committed goal change without Season or Chapter product language", () => {
     const aux = buildSeasonTransitionRouteAux({
       ...baseFacts(),
       season_transition_facts: {
@@ -2082,8 +2084,28 @@ describe("buildSeasonTransitionRouteAux", () => {
         new_season_name: "Walking",
       },
     });
-    expect(aux).toContain("new chapter");
-    expect(aux).toContain("never IDs");
+    expect(aux).toContain("a goal change was committed");
+    expect(aux).toContain("Do not speak old_season_name or new_season_name");
+    expect(aux).toContain("Do not describe the change as a Season or a Chapter");
+    expect(aux).not.toContain("new season");
+    expect(aux).not.toContain("new chapter");
+    expect(aux).not.toContain("You may reference old_season_name");
+  });
+
+  it("does not grant a goal-change claim when the same-chapter flag is only legacy context", () => {
+    const aux = buildSeasonTransitionRouteAux({
+      ...baseFacts(),
+      season_transition_facts: {
+        chapter_changed: false,
+        user_facing_transition: "same_chapter",
+        bar_raised_in_same_chapter: true,
+        old_season_name: "Season 1",
+        new_season_name: "Season 1",
+      },
+    });
+    expect(aux).toContain("Do not claim the goal changed");
+    expect(aux).not.toContain("a goal change was committed");
+    expect(aux).not.toContain("You may reference old_season_name");
   });
 
   it("returns empty string when season facts are absent", () => {

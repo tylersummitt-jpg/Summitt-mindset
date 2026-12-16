@@ -24,7 +24,10 @@ describe("VictorySeasonHeader", () => {
       })
     );
     expect(html).toContain("Lift weights for 30 minutes a day");
-    expect(html).toContain("Goal this season:");
+    expect(html).toContain("Action Goal:");
+    expect(html).toContain("Goal history");
+    expect(html).not.toContain("Season 2");
+    expect(html).not.toContain("Current season");
     expect(html).not.toContain("SaaS App");
   });
 
@@ -42,7 +45,9 @@ describe("VictorySeasonHeader", () => {
         timeZone: "UTC",
       })
     );
-    expect(html).toContain("Goal unavailable");
+    expect(html).toContain("Earlier accomplishments");
+    expect(html).not.toContain("Goal unavailable");
+    expect(html).not.toContain("Season 1");
     expect(html).not.toContain("SaaS App");
   });
 });

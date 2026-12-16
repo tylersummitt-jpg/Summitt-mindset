@@ -21,6 +21,8 @@ describe("VictoryEarlierChapterHeader", () => {
       })
     );
     expect(html).toContain("Lift weights for 15 minutes a day");
+    expect(html).toContain("Past Goals");
+    expect(html).not.toContain("Earlier chapters");
     expect(html).not.toContain("SaaS App");
   });
 

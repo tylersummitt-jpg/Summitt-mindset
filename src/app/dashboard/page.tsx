@@ -82,8 +82,8 @@ export default async function DashboardPage() {
       <header className="mb-2">
         <h1 className="text-2xl font-semibold tracking-tight text-gray-900">Daily OS</h1>
         <p className="mt-2 text-sm leading-relaxed text-[var(--muted)]">
-          Utilities for text check-ins, your current bar, guided follow-up, and Coach Pat recommendations. Proof
-          and seasons live in Victory Room.
+          Utilities for text check-ins, your current bar, guided follow-up, and Coach Pat recommendations. Track
+          your progress and accomplishments in Victory Room.
         </p>
       </header>
       <div className="space-y-8">
@@ -210,7 +210,7 @@ export default async function DashboardPage() {
             Victory Room
           </Link>
           {" "}
-          — proof, seasons, and shareable moments.
+          — track your progress and accomplishments.
         </p>
       </div>
     </main>

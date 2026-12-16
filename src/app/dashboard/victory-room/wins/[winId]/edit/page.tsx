@@ -10,7 +10,6 @@ import { readGoalForMember } from "@/lib/v2-goal-operations";
 import {
   authoritativeOccurredOn,
   detailsFieldFromWin,
-  loadManualWinSeasonOptionsForUser,
   loadOwnedActiveWinForEdit,
 } from "@/lib/v2-win-user-edit";
 import { enrichPublicWinsWithMedia } from "@/lib/victory-media/enrich-public-wins-with-media";
@@ -53,16 +52,10 @@ export default async function VictoryRoomEditWinPage({ params, searchParams }: P
   });
   if (!win) notFound();
 
-  const seasonOptions = await loadManualWinSeasonOptionsForUser({
-    clerkUserId: user.id,
-    timeZone,
-  });
-
   const today = getDateKeyInTimezone(new Date(), timeZone);
   const occurredOn = authoritativeOccurredOn(win, timeZone);
-  const associationMode = win.matchedSeasonId ? "season" : win.commitmentId ? "goal" : "independent";
   let goalLabel: string | null = null;
-  if (associationMode === "goal" && win.commitmentId) {
+  if (win.commitmentId) {
     const goal = await readGoalForMember(user.id, win.commitmentId);
     const statement = goal.ok && goal.goal ? goal.goal.behaviorStatement.trim() : "";
     goalLabel = statement || null;
@@ -95,13 +88,10 @@ export default async function VictoryRoomEditWinPage({ params, searchParams }: P
           initialOccurredOn={occurredOn}
           initialTitle={win.displayTitle}
           initialDetails={detailsFieldFromWin(win)}
-          initialSeasonId={win.matchedSeasonId ?? ""}
           expectedUpdatedAt={win.updatedAt}
-          seasonOptions={seasonOptions}
           cancelHref={cancelHref}
-          associationMode={associationMode}
+          hasCommitment={win.commitmentId != null}
           goalLabel={goalLabel}
-          orphanCommitmentNotice={associationMode === "goal" ? false : win.orphanCommitment}
           media={media}
         />
       </main>

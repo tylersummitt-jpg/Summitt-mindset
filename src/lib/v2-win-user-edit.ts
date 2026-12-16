@@ -234,8 +234,9 @@ type VictoryAssociationRequest =
   | { kind: "season"; seasonId: string };
 
 /**
- * undefined means the caller did not ask to change the association.
- * null means an explicit Season removal. A blank or non-string value is not a removal.
+ * undefined and null both leave the current association alone.
+ * A Season id is accepted only when it already points at that same commitment.
+ * A blank or non-string value is rejected and does not write.
  */
 function parseVictoryAssociationRequest(
   seasonId: unknown
@@ -257,7 +258,7 @@ export async function applyUserVictoryWinEdit(args: {
   title: unknown;
   details?: unknown;
   occurredOn: unknown;
-  /** undefined: no association change. null: explicit Season removal. */
+  /** undefined or null: keep the current association. A Season id must already match it. */
   seasonId?: unknown;
   expectedUpdatedAt: unknown;
   timeZone: unknown;
@@ -338,7 +339,7 @@ export async function applyUserVictoryWinEdit(args: {
 
   const association = parseVictoryAssociationRequest(args.seasonId);
   if (association === "invalid") {
-    return { ok: false, error: "That Season isn’t available.", code: "season_not_found" };
+    return { ok: false, error: "Invalid request.", code: "validation" };
   }
 
   if (!occurredAtIsoFromLocalDateKey(occurredOn, args.timeZone)) {
@@ -359,29 +360,22 @@ export async function applyUserVictoryWinEdit(args: {
     };
   }
 
-  const seasonLinked = current.matchedSeasonId != null;
-  const preservedNonSeasonLink = current.commitmentId != null && !seasonLinked;
-  let nextCommitmentId: string | null;
-  if (association.kind === "omitted") {
-    nextCommitmentId = current.commitmentId;
-  } else if (association.kind === "clear") {
-    // Explicit null removes a Season. It does not detach a goal or other non-Season link.
-    nextCommitmentId = preservedNonSeasonLink ? current.commitmentId : null;
-  } else if (preservedNonSeasonLink) {
-    return {
-      ok: false,
-      error: "This Victory stays linked to its goal.",
-      code: "validation",
-    };
-  } else {
+  // Omitted and explicit null keep the commitment, including a legacy Season-backed goal.
+  // A Season id is a no-op only when that Season already uses this same commitment.
+  let nextCommitmentId = current.commitmentId;
+  if (association.kind === "season") {
     const owned = await loadOwnedSeasonForManualWin({
       clerkUserId: clerk,
       seasonId: association.seasonId,
     });
-    if (!owned) {
-      return { ok: false, error: "That Season isn’t available.", code: "season_not_found" };
+    const seasonCommitment = owned?.commitment_id.trim() ?? "";
+    if (!owned || seasonCommitment !== (current.commitmentId ?? "")) {
+      return {
+        ok: false,
+        error: "This Victory keeps its current link.",
+        code: "validation",
+      };
     }
-    nextCommitmentId = owned.commitment_id.trim();
   }
 
   const nextTitle = mapped.display_title;

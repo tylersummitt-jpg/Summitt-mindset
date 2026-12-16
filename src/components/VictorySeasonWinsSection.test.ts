@@ -46,17 +46,17 @@ describe("VictorySeasonWinsSection", () => {
         ],
       })
     );
-    expect(html).toContain("Victories from this season");
+    expect(html).toContain("Accomplishments");
     expect(html).toContain("Done");
     expect(html).toContain("Showed up");
     expect(html).toContain("got it done");
     expect(html).toContain("Add a Victory");
     expect(html).toContain("Edit Victory");
     expect(html).not.toContain("Edit a Victory");
-    expect(html).toContain("Victories from this season");
+    expect(html).toContain("Accomplishments");
     const add = html.indexOf("Add a Victory");
     const edit = html.indexOf("Edit Victory");
-    const seasonTitle = html.indexOf("Victories from this season");
+    const seasonTitle = html.indexOf("Accomplishments");
     const firstCard = html.indexOf("Done");
     expect(add).toBeGreaterThan(-1);
     expect(edit).toBeGreaterThan(add);
@@ -83,7 +83,7 @@ describe("VictorySeasonWinsSection", () => {
     );
     expect(html).toContain("Add a Victory");
     expect(html).not.toContain("Edit Victory");
-    expect(html).not.toContain("Victories from this season");
+    expect(html).not.toContain("Accomplishments");
     expect(html).not.toContain(">Edit<");
     expect(html).not.toContain(">Delete<");
   });

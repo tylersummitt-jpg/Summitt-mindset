@@ -2144,21 +2144,22 @@ export function buildSeasonTransitionRouteAux(f: InboundV3RelationshipFacts): st
   let transitionGuidance = "";
   if (chapterChanged) {
     transitionGuidance = `
-- chapter_changed is true / user_facing_transition is new_chapter: you MAY use simple human language like "new chapter" or "new season" when it fits naturally.
-- You may reference old_season_name or new_season_name when helpful — never IDs or database terms.
-- Do not overexplain season mechanics.`;
+- chapter_changed is true or user_facing_transition is new_chapter: those values mean a goal change was committed. They are internal labels, not words for the member.
+- Acknowledge the change in ordinary language about the goal they are working toward. Use the verified goal wording already in the facts. Prior accomplishments remain part of their progress.
+- Do not describe the change as a Season or a Chapter. Do not speak old_season_name or new_season_name.`;
   } else if (sameChapterBarRaised) {
     // Legacy same-chapter bar-raise facts are retired for saved goal replacement; keep a safe no-claim fallback.
     transitionGuidance = `
-- Do not claim a new chapter or that the same chapter continued. Keep the reply simple and human.`;
+- Do not claim the goal changed and do not claim a new goal started. Keep the reply simple and human.`;
   } else {
     transitionGuidance = `
-- season_transition_facts present but no chapter change signaled: do not claim any season or chapter change. Keep the reply simple and human.`;
+- season_transition_facts are present, but no committed goal change is signaled: do not claim the goal changed. Keep the reply simple and human.`;
   }
 
   return `
 SEASON_TRANSITION (season_transition_facts — coaching context only):
-Use season_transition_facts for honest coaching tone. Do NOT expose internal labels, JSON field names, enums, UUIDs, or engineering terms.
+Use season_transition_facts only to tell whether a goal change was actually committed. Do NOT expose internal labels, JSON field names, enums, UUIDs, or engineering terms.
+Season and Chapter labels in these facts are implementation details, not member-facing product concepts. Do not present an accountability Season or Chapter to the member.
 Never say: same_season_sync, season_transition_applied, same_season_goal_snapshot_synced, snapshot, sync, pending, candidate, RPC, mutation, database, route, payload, classifier, mode, commitment_id, or any UUID.
 ${transitionGuidance}`;
 }

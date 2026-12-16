@@ -238,7 +238,7 @@ export async function loadVictoryEarlierChapterIndex(args: {
       linkTarget,
       seasonId,
       detailHref,
-      linkLabel: linkTarget === "season" ? "View season proof" : "View chapter proof",
+      linkLabel: "View accomplishments",
     };
   });
 

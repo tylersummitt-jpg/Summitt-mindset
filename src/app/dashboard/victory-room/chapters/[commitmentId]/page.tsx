@@ -13,9 +13,9 @@ type PageProps = {
 
 function emptyMessage(hasDerivedProofInWindow: boolean): string {
   if (hasDerivedProofInWindow) {
-    return "There were check-ins in this chapter, but not enough saved proof to show here yet.";
+    return "There were check-ins for this goal, but not enough saved proof to show here yet.";
   }
-  return "Little was captured in text for this chapter — that does not erase the work you did.";
+  return "Little was captured in text for this goal — that does not erase the work you did.";
 }
 
 export default async function VictoryEarlierChapterDetailPage({ params }: PageProps) {
@@ -59,7 +59,7 @@ export default async function VictoryEarlierChapterDetailPage({ params }: PagePr
         <VictorySeasonProofList
           moments={view.proofMoments}
           timeZone={timeZone}
-          heading="Proof from this chapter"
+          heading="Accomplishments"
         />
       )}
     </main>

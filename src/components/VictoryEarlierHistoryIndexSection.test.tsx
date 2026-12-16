@@ -24,8 +24,8 @@ describe("VictoryEarlierHistoryIndexSection", () => {
     const html = renderToStaticMarkup(
       React.createElement(VictoryEarlierHistoryIndexSection, { chapters: [] })
     );
-    expect(html).toContain("No earlier chapters");
-    expect(html).toContain("My Seasons");
+    expect(html).toContain("No earlier goals to show.");
+    expect(html).not.toContain("My Seasons");
   });
 
   it("chapter card uses chapter link label without season wording", () => {
@@ -34,7 +34,8 @@ describe("VictoryEarlierHistoryIndexSection", () => {
         chapters: [row()],
       })
     );
-    expect(html).toContain("Earlier chapters");
+    expect(html).toContain("Past Goals");
+    expect(html).not.toContain("Earlier chapters");
     expect(html).toContain("View chapter proof");
     expect(html).toContain("Completed");
     expect(html).not.toMatch(/proof moments/i);
@@ -48,12 +49,13 @@ describe("VictoryEarlierHistoryIndexSection", () => {
             linkTarget: "season",
             seasonId: "s1",
             detailHref: "/dashboard/victory-room/seasons/s1",
-            linkLabel: "View season proof",
+            linkLabel: "View accomplishments",
           }),
         ],
       })
     );
-    expect(html).toContain("View season proof");
+    expect(html).toContain("View accomplishments");
+    expect(html).not.toContain("View season proof");
     expect(html).toContain("/dashboard/victory-room/seasons/s1");
   });
 

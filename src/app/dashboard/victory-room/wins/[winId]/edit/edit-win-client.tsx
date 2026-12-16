@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { VictoryWinMediaImage } from "@/components/VictoryWinMediaImage";
 import {
   vrAccentLink,
@@ -12,11 +12,7 @@ import {
   vrSectionTitle,
 } from "@/components/victory-room-visual";
 import type { PublicWinMediaDto } from "@/lib/v2-win-public-read";
-import {
-  MANUAL_WIN_DETAILS_MAX,
-  MANUAL_WIN_TITLE_MAX,
-  type ManualWinSeasonOption,
-} from "@/lib/v2-win-manual-fields";
+import { MANUAL_WIN_DETAILS_MAX, MANUAL_WIN_TITLE_MAX } from "@/lib/v2-win-manual-fields";
 import { uploadVictoryMediaTempObject } from "@/lib/victory-media/browser-put-temp-upload";
 import {
   canPreviewVictoryMediaClientMime,
@@ -25,23 +21,6 @@ import {
 } from "@/lib/victory-media/client-upload-mime";
 import { VICTORY_MEDIA_MAX_UPLOAD_BYTES } from "@/lib/victory-media/constants";
 
-export type EditVictoryAssociationMode = "season" | "goal" | "independent";
-
-/**
- * Include season_id only when the member changed a supported Season control.
- * A goal-linked Victory never sends an association field.
- */
-export function editVictoryAssociationField(args: {
-  mode: EditVictoryAssociationMode;
-  initialSeasonId: string;
-  seasonChoice: string;
-}): { season_id: string | null } | null {
-  if (args.mode === "goal") return null;
-  if (args.seasonChoice === args.initialSeasonId) return null;
-  const trimmed = args.seasonChoice.trim();
-  return { season_id: trimmed ? trimmed : null };
-}
-
 type Props = {
   winId: string;
   /** YYYY-MM-DD max selectable (today in user TZ). */
@@ -49,14 +28,12 @@ type Props = {
   initialOccurredOn: string;
   initialTitle: string;
   initialDetails: string;
-  initialSeasonId: string;
   expectedUpdatedAt: string;
-  seasonOptions: ManualWinSeasonOption[];
   cancelHref: string;
-  associationMode: EditVictoryAssociationMode;
-  /** Action Goal wording when the linked goal is still readable. Never invented. */
+  /** True when the accomplishment already has a commitment. The form cannot change it. */
+  hasCommitment: boolean;
+  /** Action Goal wording when that goal is still readable. Never invented. */
   goalLabel?: string | null;
-  orphanCommitmentNotice: boolean;
   /** Optional signed card media from server enrichment. */
   media?: PublicWinMediaDto | null;
 };
@@ -74,7 +51,6 @@ export default function EditWinClient(props: Props) {
   const [title, setTitle] = useState(props.initialTitle);
   const [details, setDetails] = useState(props.initialDetails);
   const [occurredOn, setOccurredOn] = useState(props.initialOccurredOn);
-  const [seasonChoice, setSeasonChoice] = useState(props.initialSeasonId);
   const [expectedUpdatedAt, setExpectedUpdatedAt] = useState(props.expectedUpdatedAt);
   const [currentMedia, setCurrentMedia] = useState<PublicWinMediaDto | null>(
     props.media ?? null
@@ -103,7 +79,6 @@ export default function EditWinClient(props: Props) {
   const replaceFileInputRef = useRef<HTMLInputElement | null>(null);
   const replacementPreviewRef = useRef<string | null>(null);
 
-  const seasonSelectOptions = useMemo(() => props.seasonOptions, [props.seasonOptions]);
   const replaceBusy =
     replacePhase === "uploading" || replacePhase === "replacing";
   const formLocked = saveBusy || removeBusy || replaceBusy || confirmingRemove;
@@ -354,17 +329,11 @@ export default function EditWinClient(props: Props) {
     setSaveBusy(true);
     setError(null);
     try {
-      const association = editVictoryAssociationField({
-        mode: props.associationMode,
-        initialSeasonId: props.initialSeasonId,
-        seasonChoice,
-      });
       const body: Record<string, unknown> = {
         title,
         details: details.trim() ? details : null,
         occurred_on: occurredOn,
         expected_updated_at: expectedUpdatedAt,
-        ...(association ? { season_id: association.season_id } : {}),
       };
 
       const res = await fetch(`/api/v2/wins/${encodeURIComponent(props.winId)}`, {
@@ -465,13 +434,6 @@ export default function EditWinClient(props: Props) {
       </p>
 
       <h1 className={vrSectionTitle}>Edit Victory</h1>
-
-      {props.associationMode !== "goal" && props.orphanCommitmentNotice ? (
-        <p className={`${vrBodyMuted} mt-4 text-sm`}>
-          This Victory’s Season link isn’t on your list. Choosing Not tied to a season will detach it; pick a
-          Season to reattach.
-        </p>
-      ) : null}
 
       <form onSubmit={onSave} className="mt-8 space-y-6">
         <div>
@@ -691,33 +653,13 @@ export default function EditWinClient(props: Props) {
           />
         </div>
 
-        {props.associationMode === "goal" ? (
+        {props.hasCommitment ? (
           <p className={`${vrBodyMuted} text-sm`}>
             {props.goalLabel
               ? `Linked to your goal: ${props.goalLabel}`
-              : "This Victory stays linked to its goal."}
+              : "This Victory keeps its current link."}
           </p>
-        ) : (
-          <div>
-            <label htmlFor="edit-win-season" className={vrLabel}>
-              Season <span className="font-normal text-stone-500">(optional)</span>
-            </label>
-            <select
-              id="edit-win-season"
-              name="season_id"
-              value={seasonChoice}
-              onChange={(e) => setSeasonChoice(e.target.value)}
-              className={inputClass}
-            >
-              <option value="">Not tied to a season</option>
-              {seasonSelectOptions.map((opt) => (
-                <option key={opt.seasonId} value={opt.seasonId}>
-                  {opt.pickerLabel.replace(/\n/g, " · ")}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
+        ) : null}
 
         {error ? (
           <p className="text-sm text-red-300" role="alert">

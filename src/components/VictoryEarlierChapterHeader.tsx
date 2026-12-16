@@ -41,7 +41,7 @@ export function VictoryEarlierChapterHeader({
           href="/dashboard/victory-room/history"
           className="font-medium text-gray-900 underline underline-offset-2"
         >
-          ← Earlier chapters
+          ← Past Goals
         </Link>
       </p>
       <p className="text-xs font-semibold uppercase tracking-wide text-gray-500">

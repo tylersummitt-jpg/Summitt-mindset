@@ -40,23 +40,10 @@ const baseProps = {
   initialOccurredOn: "2026-08-08",
   initialTitle: "Lifted",
   initialDetails: "Felt strong",
-  initialSeasonId: "s2",
   expectedUpdatedAt: "2026-08-09T12:00:00.000Z",
-  seasonOptions: [
-    {
-      seasonId: "s2",
-      seasonName: "Season 2",
-      goalLabel: "Lift",
-      status: "active" as const,
-      startedAt: "2026-08-01T00:00:00Z",
-      endedAt: null,
-      isCurrent: true,
-      pickerLabel: "Season 2\nLift\nAug 1, 2026 – Current",
-    },
-  ],
   cancelHref: "/dashboard/victory-room",
-  associationMode: "season" as const,
-  orphanCommitmentNotice: false,
+  hasCommitment: true,
+  goalLabel: "Lift weights for 30 minutes",
 };
 
 const media = {
@@ -349,39 +336,22 @@ describe("Edit Win media awareness + Replace", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("save omits season_id until the member changes the Season control", async () => {
+  it("save never sends an association field and does not offer a Season control", async () => {
     const user = userEvent.setup();
     fetchMock.mockResolvedValue({
       ok: true,
       status: 200,
       json: async () => ({ ok: true, updated_at: "2026-08-09T13:00:00.000Z" }),
     });
-    const { unmount } = render(React.createElement(EditWinClient, { ...baseProps, media: null }));
+    render(React.createElement(EditWinClient, { ...baseProps, media: null }));
+    expect(screen.getByText("Linked to your goal: Lift weights for 30 minutes")).toBeTruthy();
+    expect(screen.queryByLabelText(/Season/)).toBeNull();
+    expect(screen.queryByText(/Not tied to a season/)).toBeNull();
     await user.click(screen.getByRole("button", { name: "Save Changes" }));
-    const unchanged = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
-    expect(unchanged.season_id).toBeUndefined();
+    const saved = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
+    expect(saved.season_id).toBeUndefined();
+    expect(saved.commitment_id).toBeUndefined();
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain("/api/v2/wins/");
-    fetchMock.mockClear();
-    await user.selectOptions(screen.getByLabelText(/Season/), "");
-    await user.click(screen.getByRole("button", { name: "Save Changes" }));
-    const cleared = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
-    expect(cleared.season_id).toBeNull();
-    unmount();
-
-    fetchMock.mockClear();
-    render(
-      React.createElement(EditWinClient, {
-        ...baseProps,
-        media: null,
-        associationMode: "goal",
-        goalLabel: "Say my affirmations",
-        orphanCommitmentNotice: true,
-      })
-    );
-    await user.click(screen.getByRole("button", { name: "Save Changes" }));
-    const goalSave = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
-    expect(goalSave.season_id).toBeUndefined();
-    expect(screen.queryByText(/Season link isn’t on your list/)).toBeNull();
   });
 
   it("page still uses enricher; remove never refreshes", () => {

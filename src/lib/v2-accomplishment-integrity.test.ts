@@ -1907,6 +1907,59 @@ describe.skipIf(!databaseUrl)("A2 isolated PostgreSQL accomplishment integrity",
     }
   });
 
+  it("keeps a Season-backed commitment and its Season row through an ordinary title edit", async () => {
+    const clerk = "user_keep_season";
+    const commitmentId = await goal(clerk);
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS public.user_accountability_season (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        clerk_user_id text NOT NULL,
+        commitment_id uuid NOT NULL,
+        status text NOT NULL
+      )
+    `);
+    const seasonId = randomUUID();
+    await pool.query(
+      `INSERT INTO public.user_accountability_season (id, clerk_user_id, commitment_id, status)
+       VALUES ($1, $2, $3, 'active')`,
+      [seasonId, clerk, commitmentId]
+    );
+    const saved = await record(clerk, [
+      winItem({ attribution: "independent", commitment_id: commitmentId, source_type: "manual" }),
+    ]);
+    expect(saved[0]?.outcome).toBe("recorded");
+    const winId = String(saved[0]?.result_win_id);
+    const sourceEventId = randomUUID();
+    await pool.query(`UPDATE public.v2_win SET source_event_id = $2 WHERE id = $1`, [winId, sourceEventId]);
+    const edited = await pool.query(
+      `SELECT result FROM public.v2_apply_user_win_edit_mutation(
+         $1, $2, $3, 'Updated title', 'Updated body', $4, $5, NULL, 'Updated title', now(), NULL
+       )`,
+      [winId, clerk, await updatedAt(winId), "2026-12-06T17:00:00.000Z", commitmentId]
+    );
+    expect(edited.rows[0]?.result).toBe("applied");
+    const after = await pool.query(
+      `SELECT commitment_id::text, source_event_id::text, display_title FROM public.v2_win WHERE id = $1`,
+      [winId]
+    );
+    expect(after.rows[0]).toMatchObject({
+      commitment_id: commitmentId,
+      source_event_id: sourceEventId,
+      display_title: "Updated title",
+    });
+    const season = await pool.query(
+      `SELECT commitment_id::text, status FROM public.user_accountability_season WHERE id = $1`,
+      [seasonId]
+    );
+    expect(season.rows[0]).toEqual({ commitment_id: commitmentId, status: "active" });
+    const linked = await pool.query(
+      `SELECT count(*)::int AS n FROM public.v2_win
+       WHERE clerk_user_id = $1 AND commitment_id = $2 AND status = 'active' AND win_kind = 'goal_win'`,
+      [clerk, commitmentId]
+    );
+    expect(linked.rows[0]?.n).toBe(1);
+  });
+
   it("waits for the member lock and leaves both one-active indexes in place", async () => {
     const clerk = "user_locked";
     const commitmentId = await goal(clerk);
