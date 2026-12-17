@@ -5,6 +5,7 @@ import {
   VICTORY_CALENDAR_PATH,
   VICTORY_CALENDAR_SLOT_COUNT,
   VICTORY_CALENDAR_WEEKDAY_COUNT,
+  buildScopedVictoryCalendarHref,
   buildVictoryCalendarGrid,
   buildVictoryCalendarHref,
   formatGoalsDayHeading,
@@ -537,5 +538,58 @@ describe("My Goals day selection", () => {
       monthKey: "2026-09",
       selectedDay: "2026-12-12",
     });
+  });
+
+  it("builds a goal calendar href without replacing the originating Victory Room day", () => {
+    const navigation = {
+      path: "/dashboard/victory-room/goals/00000000-0000-4000-8000-000000000001",
+      monthParam: "winsMonth",
+      dayParam: "winsDay",
+      preserve: { month: "2026-07", day: "2026-07-04" },
+    };
+    expect(
+      buildScopedVictoryCalendarHref({
+        navigation,
+        monthKey: "2026-12",
+        currentMonthKey: "2026-12",
+        todayKey: "2026-12-14",
+        dayKey: "2026-12-14",
+      })
+    ).toBe("/dashboard/victory-room/goals/00000000-0000-4000-8000-000000000001?month=2026-07&day=2026-07-04");
+    expect(
+      buildScopedVictoryCalendarHref({
+        navigation,
+        monthKey: "2026-03",
+        currentMonthKey: "2026-12",
+        todayKey: "2026-12-14",
+        dayKey: "2026-03-01",
+      })
+    ).toBe(
+      "/dashboard/victory-room/goals/00000000-0000-4000-8000-000000000001?month=2026-07&day=2026-07-04&winsMonth=2026-03&winsDay=2026-03-01"
+    );
+    expect(
+      buildScopedVictoryCalendarHref({
+        navigation: { ...navigation, path: "https://example.test" },
+        monthKey: "2026-03",
+        currentMonthKey: "2026-12",
+        todayKey: "2026-12-14",
+        dayKey: "2026-03-01",
+      })
+    ).toBeNull();
+    expect(
+      buildScopedVictoryCalendarHref({
+        navigation: { ...navigation, monthParam: "month" },
+        monthKey: "2026-03",
+        currentMonthKey: "2026-12",
+        todayKey: "2026-12-14",
+        dayKey: "2026-03-01",
+      })
+    ).toBeNull();
+    expect(buildVictoryCalendarHref({
+      monthKey: "2026-09",
+      currentMonthKey: "2026-12",
+      todayKey: "2026-12-14",
+      dayKey: "2026-12-12",
+    })).toBe("/dashboard/victory-room?month=2026-09&day=2026-12-12");
   });
 });

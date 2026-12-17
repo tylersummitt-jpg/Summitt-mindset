@@ -14,12 +14,14 @@ import {
 } from "@/components/victory-room-visual";
 import {
   VICTORY_CALENDAR_WEEKDAY_LABELS,
+  buildScopedVictoryCalendarHref,
   buildVictoryCalendarGrid,
   buildVictoryCalendarHref,
   formatVictoryCalendarMonthLabel,
   nextVictoryCalendarMonth,
   previousVictoryCalendarMonth,
   victoryCalendarDayAccessibleName,
+  type VictoryCalendarNavigation,
 } from "@/lib/v2-victory-calendar";
 
 type VictoryCalendarDayMarker = {
@@ -36,6 +38,7 @@ type VictoryCalendarGridProps = {
   markers: Record<string, VictoryCalendarDayMarker>;
   compact?: boolean;
   onDaySelect?: () => void;
+  navigation?: VictoryCalendarNavigation;
 };
 
 export function VictoryCalendarGrid({
@@ -46,6 +49,7 @@ export function VictoryCalendarGrid({
   markers,
   compact = false,
   onDaySelect,
+  navigation,
 }: VictoryCalendarGridProps) {
   const router = useRouter();
   const slots = buildVictoryCalendarGrid(monthKey);
@@ -55,8 +59,17 @@ export function VictoryCalendarGrid({
   const atCurrentMonth = monthKey >= currentMonthKey;
   const showBackToThisMonth = monthKey !== currentMonthKey;
 
-  function hrefFor(nextMonthKey: string, dayKey: string | null) {
-    return buildVictoryCalendarHref({
+  function hrefFor(nextMonthKey: string, dayKey: string | null): string | null {
+    if (!navigation) {
+      return buildVictoryCalendarHref({
+        monthKey: nextMonthKey,
+        currentMonthKey,
+        todayKey,
+        dayKey,
+      });
+    }
+    return buildScopedVictoryCalendarHref({
+      navigation,
       monthKey: nextMonthKey,
       currentMonthKey,
       todayKey,
@@ -64,7 +77,8 @@ export function VictoryCalendarGrid({
     });
   }
 
-  function go(href: string) {
+  function go(href: string | null) {
+    if (!href) return;
     router.replace(href, { scroll: false });
   }
 

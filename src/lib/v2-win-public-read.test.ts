@@ -20,6 +20,12 @@ const { fromMock, state } = vi.hoisted(() => {
     lastOr: null as string | null,
     lastGte: null as { col: string; val: string } | null,
     lastLt: null as { col: string; val: string } | null,
+    datedCountResult: null as MockCountResult | null,
+    timedCountResult: null as MockCountResult | null,
+    datedDataReads: 0,
+    failDatedDataReadAfter: null as number | null,
+    lastRanges: [] as Array<{ from: number; to: number }>,
+    boundCalls: [] as Array<{ op: "gte" | "lt"; col: string; val: string }>,
   };
 
   const fromMock = vi.fn();
@@ -53,6 +59,9 @@ import {
   loadPublicAllWinsForUser,
   loadPublicVictoryWinsForUser,
   loadPublicVictoryWinsForUserLocalDay,
+  GOAL_WIN_MARKER_PAGE_SIZE,
+  loadGoalWinMonthMarkersForCommitment,
+  loadPublicGoalWinsForCommitmentLocalDay,
   loadVictoryWinMonthMarkersForUser,
   mapV2WinRowToPublicDto,
   quotePostgrestFilterValue,
@@ -91,12 +100,15 @@ function installFromMock() {
       __localDateNull?: boolean;
       __localDateRange?: boolean;
       __localDateEq?: boolean;
+      __wantsCount?: boolean;
+      __range?: { from: number; to: number };
     } = {};
     chain.__eqCalls = [];
 
     chain.select = vi.fn((cols: string, opts?: { count?: string; head?: boolean }) => {
       state.lastSelects.push(cols);
       chain.__isCount = Boolean(opts?.head);
+      chain.__wantsCount = opts?.count === "exact";
       return chain;
     });
     chain.eq = vi.fn((col: string, val: string) => {
@@ -124,14 +136,38 @@ function installFromMock() {
     });
     chain.gte = vi.fn((col: string, val: string) => {
       state.lastGte = { col, val };
+      state.boundCalls.push({ op: "gte", col, val });
       if (col === "occurred_local_date") chain.__localDateRange = true;
       return chain;
     });
     chain.lt = vi.fn((col: string, val: string) => {
       state.lastLt = { col, val };
+      state.boundCalls.push({ op: "lt", col, val });
+      return chain;
+    });
+    chain.range = vi.fn((from: number, to: number) => {
+      state.lastRanges.push({ from, to });
+      chain.__range = { from, to };
       return chain;
     });
     // Per-chain head + win_kind so Promise.all cannot share one count result.
+    const applyRange = (result: { data: unknown[] | null; error: { message: string } | null }) => {
+      if (!chain.__range || result.error || !Array.isArray(result.data)) return result;
+      return { ...result, data: result.data.slice(chain.__range.from, chain.__range.to + 1) };
+    };
+    const finishData = (result: { data: unknown[] | null; error: { message: string } | null }) => {
+      const fullLength = Array.isArray(result.data) ? result.data.length : null;
+      const ranged = applyRange(result);
+      if (!chain.__wantsCount || chain.__isCount) return ranged;
+      const specified = chain.__localDateRange
+        ? state.datedCountResult
+        : chain.__localDateNull
+          ? state.timedCountResult
+          : null;
+      if (specified?.error) return { data: null, error: specified.error, count: null };
+      return { ...ranged, count: specified ? specified.count : fullLength };
+    };
+
     chain.then = (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) => {
       if (chain.__isCount) {
         const kind = chain.__winKind;
@@ -145,13 +181,17 @@ function installFromMock() {
         return Promise.resolve(result).then(resolve, reject);
       }
       if (chain.__localDateRange) {
-        return Promise.resolve(state.datedPageResult ?? { data: [], error: null }).then(resolve, reject);
+        state.datedDataReads += 1;
+        if (state.failDatedDataReadAfter != null && state.datedDataReads > state.failDatedDataReadAfter) {
+          return Promise.resolve({ data: null, error: { message: "later page failed" }, count: null }).then(resolve, reject);
+        }
+        return Promise.resolve(finishData(state.datedPageResult ?? { data: [], error: null })).then(resolve, reject);
       }
       if (chain.__localDateEq) {
         return Promise.resolve(state.explicitDayResult ?? { data: [], error: null }).then(resolve, reject);
       }
       if (chain.__localDateNull) {
-        return Promise.resolve(state.timedPageResult ?? state.pageResult).then(resolve, reject);
+        return Promise.resolve(finishData(state.timedPageResult ?? state.pageResult)).then(resolve, reject);
       }
       return Promise.resolve(state.pageResult).then(resolve, reject);
     };
@@ -935,6 +975,12 @@ function resetPublicReadQueryCapture() {
   state.lastSelects = [];
   state.lastGte = null;
   state.lastLt = null;
+  state.datedCountResult = null;
+  state.timedCountResult = null;
+  state.datedDataReads = 0;
+  state.failDatedDataReadAfter = null;
+  state.lastRanges = [];
+  state.boundCalls = [];
   state.pageResult = { data: [], error: null };
   state.datedPageResult = null;
   state.explicitDayResult = null;
@@ -1446,5 +1492,295 @@ describe("Victory Calendar public-read source policy", () => {
     expect(PUBLIC_READ_SRC).toContain('.is("occurred_local_date", null)');
     expect(PUBLIC_READ_SRC).toContain('gte("occurred_local_date"');
     expect(PUBLIC_READ_SRC).toContain("loadGoalWinCommitmentIdsOnLocalDay");
+  });
+});
+
+const GOAL_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const OTHER_GOAL_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+
+function markerRow(id: string, day: string, overrides: Record<string, unknown> = {}) {
+  return {
+    id,
+    occurred_at: `${day}T16:00:00.000Z`,
+    occurred_local_date: day,
+    win_kind: "goal_win",
+    ...overrides,
+  };
+}
+
+describe("loadGoalWinMonthMarkersForCommitment", () => {
+  beforeEach(() => {
+    resetPublicReadQueryCapture();
+    installFromMock();
+    state.datedCountResult = { count: 0, error: null };
+    state.timedCountResult = { count: 0, error: null };
+    state.datedPageResult = { data: [], error: null };
+    state.timedPageResult = { data: [], error: null };
+  });
+
+  it("filters both branches by member, exact goal, active goal wins, before the page", async () => {
+    state.datedCountResult = { count: 1, error: null };
+    state.datedPageResult = { data: [markerRow("dated", "2026-09-16")], error: null };
+    state.timedCountResult = { count: 1, error: null };
+    state.timedPageResult = {
+      data: [markerRow("timed", "2026-09-12", { occurred_local_date: null, occurred_at: "2026-09-12T16:00:00.000Z" })],
+      error: null,
+    };
+    const result = await loadGoalWinMonthMarkersForCommitment({
+      clerkUserId: "user_1",
+      commitmentId: GOAL_ID,
+      timeZone: "America/New_York",
+      monthKey: "2026-09",
+    });
+    expect(result?.markers).toEqual({
+      "2026-09-16": { count: 1, hasGoalWin: true, hasProudMoment: false },
+      "2026-09-12": { count: 1, hasGoalWin: true, hasProudMoment: false },
+    });
+    expect(state.lastEqCalls).toEqual(
+      expect.arrayContaining([
+        ["clerk_user_id", "user_1"],
+        ["commitment_id", GOAL_ID],
+        ["status", "active"],
+        ["win_kind", "goal_win"],
+      ])
+    );
+    expect(state.lastEqCalls.some((call) => call[0] === "commitment_id" && call[1] === OTHER_GOAL_ID)).toBe(false);
+    expect(state.lastSelects.every((cols) => cols === PUBLIC_WIN_MONTH_MARKER_SELECT_COLUMNS)).toBe(true);
+    expect(state.lastLimit).toBeNull();
+    expect(state.lastRanges[0]).toEqual({ from: 0, to: GOAL_WIN_MARKER_PAGE_SIZE - 1 });
+    expect(enrichMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps an explicit local day when occurred_at falls on another day", async () => {
+    state.datedCountResult = { count: 1, error: null };
+    state.datedPageResult = {
+      data: [markerRow("dated", "2026-09-16", { occurred_at: "2026-08-14T16:00:00.000Z" })],
+      error: null,
+    };
+    const result = await loadGoalWinMonthMarkersForCommitment({
+      clerkUserId: "user_1",
+      commitmentId: GOAL_ID,
+      timeZone: "America/New_York",
+      monthKey: "2026-09",
+    });
+    expect(result?.markers["2026-09-16"]?.count).toBe(1);
+    expect(result?.markers["2026-08-14"]).toBeUndefined();
+  });
+
+  it("uses the member-local month range for undated rows, including a DST month", async () => {
+    const range = localMonthUtcRange("2026-03", "America/Los_Angeles")!;
+    state.timedCountResult = { count: 2, error: null };
+    state.timedPageResult = {
+      data: [
+        markerRow("before", "2026-02-28", { occurred_local_date: null, occurred_at: "2026-03-01T07:30:00.000Z" }),
+        markerRow("on-day", "2026-03-01", { occurred_local_date: null, occurred_at: "2026-03-01T08:30:00.000Z" }),
+      ],
+      error: null,
+    };
+    const result = await loadGoalWinMonthMarkersForCommitment({
+      clerkUserId: "user_1",
+      commitmentId: GOAL_ID,
+      timeZone: "America/Los_Angeles",
+      monthKey: "2026-03",
+    });
+    expect(range.startUtcIso).not.toBe("2026-03-01T00:00:00.000Z");
+    expect(state.boundCalls).toEqual(
+      expect.arrayContaining([
+        { op: "gte", col: "occurred_at", val: range.startUtcIso },
+        { op: "lt", col: "occurred_at", val: range.endUtcIso },
+      ])
+    );
+    expect(result?.markers).toEqual({
+      "2026-03-01": { count: 1, hasGoalWin: true, hasProudMoment: false },
+    });
+  });
+
+  it("keeps December 31 in December and does not mark January 1 there", async () => {
+    state.datedCountResult = { count: 2, error: null };
+    state.datedPageResult = {
+      data: [markerRow("dec", "2026-12-31"), markerRow("jan", "2027-01-01")],
+      error: null,
+    };
+    const result = await loadGoalWinMonthMarkersForCommitment({
+      clerkUserId: "user_1",
+      commitmentId: GOAL_ID,
+      timeZone: "America/New_York",
+      monthKey: "2026-12",
+    });
+    expect(state.boundCalls).toEqual(
+      expect.arrayContaining([{ op: "lt", col: "occurred_local_date", val: "2027-01-01" }])
+    );
+    expect(result?.markers).toEqual({
+      "2026-12-31": { count: 1, hasGoalWin: true, hasProudMoment: false },
+    });
+  });
+
+  it("combines a later page into one day marker and does not stop at 50", async () => {
+    const rows = Array.from({ length: GOAL_WIN_MARKER_PAGE_SIZE + 20 }, (_, index) =>
+      markerRow(
+        `row-${index}`,
+        index < GOAL_WIN_MARKER_PAGE_SIZE ? "2026-09-01" : "2026-09-28"
+      )
+    );
+    state.datedCountResult = { count: rows.length, error: null };
+    state.datedPageResult = { data: rows, error: null };
+    const result = await loadGoalWinMonthMarkersForCommitment({
+      clerkUserId: "user_1",
+      commitmentId: GOAL_ID,
+      timeZone: "America/New_York",
+      monthKey: "2026-09",
+    });
+    expect(result?.markers).toEqual({
+      "2026-09-01": { count: GOAL_WIN_MARKER_PAGE_SIZE, hasGoalWin: true, hasProudMoment: false },
+      "2026-09-28": { count: 20, hasGoalWin: true, hasProudMoment: false },
+    });
+    expect(state.lastRanges).toEqual(
+      expect.arrayContaining([
+        { from: 0, to: GOAL_WIN_MARKER_PAGE_SIZE - 1 },
+        { from: GOAL_WIN_MARKER_PAGE_SIZE, to: GOAL_WIN_MARKER_PAGE_SIZE * 2 - 1 },
+      ])
+    );
+    expect(state.lastLimit).toBeNull();
+  });
+
+  it("does not present the first page when a later page fails", async () => {
+    const rows = Array.from({ length: GOAL_WIN_MARKER_PAGE_SIZE + 5 }, (_, index) => markerRow(`row-${index}`, "2026-09-04"));
+    state.datedCountResult = { count: rows.length, error: null };
+    state.datedPageResult = { data: rows, error: null };
+    state.failDatedDataReadAfter = 1;
+    await expect(
+      loadGoalWinMonthMarkersForCommitment({
+        clerkUserId: "user_1",
+        commitmentId: GOAL_ID,
+        timeZone: "America/New_York",
+        monthKey: "2026-09",
+      })
+    ).resolves.toBeNull();
+  });
+
+  it("does not present a short page as the whole month", async () => {
+    state.datedCountResult = { count: GOAL_WIN_MARKER_PAGE_SIZE + 10, error: null };
+    state.datedPageResult = {
+      data: Array.from({ length: GOAL_WIN_MARKER_PAGE_SIZE }, (_, index) => markerRow(`row-${index}`, "2026-09-04")),
+      error: null,
+    };
+    await expect(
+      loadGoalWinMonthMarkersForCommitment({
+        clerkUserId: "user_1",
+        commitmentId: GOAL_ID,
+        timeZone: "America/New_York",
+        monthKey: "2026-09",
+      })
+    ).resolves.toBeNull();
+  });
+
+  it("rejects a leaked Proud Moment instead of marking the goal calendar", async () => {
+    state.datedCountResult = { count: 1, error: null };
+    state.datedPageResult = { data: [markerRow("proud", "2026-09-04", { win_kind: "proud_moment" })], error: null };
+    await expect(
+      loadGoalWinMonthMarkersForCommitment({
+        clerkUserId: "user_1",
+        commitmentId: GOAL_ID,
+        timeZone: "America/New_York",
+        monthKey: "2026-09",
+      })
+    ).resolves.toBeNull();
+  });
+
+  it("returns an empty month when both branches are successfully empty", async () => {
+    const result = await loadGoalWinMonthMarkersForCommitment({
+      clerkUserId: "user_1",
+      commitmentId: GOAL_ID,
+      timeZone: "America/New_York",
+      monthKey: "2026-09",
+    });
+    expect(result).toEqual({ markers: {} });
+  });
+
+  it("returns null when a branch count fails", async () => {
+    state.datedCountResult = { count: null, error: { message: "count failed" } };
+    await expect(
+      loadGoalWinMonthMarkersForCommitment({
+        clerkUserId: "user_1",
+        commitmentId: GOAL_ID,
+        timeZone: "America/New_York",
+        monthKey: "2026-09",
+      })
+    ).resolves.toBeNull();
+  });
+});
+
+describe("loadPublicGoalWinsForCommitmentLocalDay", () => {
+  beforeEach(() => {
+    resetPublicReadQueryCapture();
+    installFromMock();
+  });
+
+  it("returns only this goal's active goal wins from both day branches", async () => {
+    const range = localDayUtcRange("2026-09-14", "America/Chicago")!;
+    state.explicitDayResult = {
+      data: [
+        winRow({ id: "dated", commitment_id: GOAL_ID, win_kind: "goal_win", occurred_local_date: "2026-09-14" }),
+        winRow({ id: "other-goal", commitment_id: OTHER_GOAL_ID, win_kind: "goal_win", occurred_local_date: "2026-09-14" }),
+        winRow({ id: "proud", commitment_id: GOAL_ID, win_kind: "proud_moment", occurred_local_date: "2026-09-14" }),
+      ],
+      error: null,
+    };
+    state.timedPageResult = {
+      data: [
+        winRow({
+          id: "timed",
+          commitment_id: GOAL_ID,
+          win_kind: "goal_win",
+          occurred_local_date: null,
+          occurred_at: "2026-09-14T18:00:00.000Z",
+        }),
+      ],
+      error: null,
+    };
+    const wins = await loadPublicGoalWinsForCommitmentLocalDay({
+      clerkUserId: "user_1",
+      commitmentId: GOAL_ID,
+      timeZone: "America/Chicago",
+      dayKey: "2026-09-14",
+    });
+    expect(wins?.map((win) => win.id).sort()).toEqual(["dated", "timed"]);
+    expect(state.lastEqCalls).toEqual(
+      expect.arrayContaining([
+        ["clerk_user_id", "user_1"],
+        ["commitment_id", GOAL_ID],
+        ["status", "active"],
+        ["win_kind", "goal_win"],
+        ["occurred_local_date", "2026-09-14"],
+      ])
+    );
+    expect(state.lastGte).toEqual({ col: "occurred_at", val: range.startUtcIso });
+    expect(state.lastLimit).toBe(PUBLIC_WINS_PAGE_LIMIT);
+  });
+
+  it("returns null when either day branch fails", async () => {
+    state.explicitDayResult = { data: [], error: { message: "dated failed" } };
+    state.timedPageResult = { data: [winRow({ id: "timed", commitment_id: GOAL_ID, win_kind: "goal_win" })], error: null };
+    await expect(
+      loadPublicGoalWinsForCommitmentLocalDay({
+        clerkUserId: "user_1",
+        commitmentId: GOAL_ID,
+        timeZone: "America/New_York",
+        dayKey: "2026-09-14",
+      })
+    ).resolves.toBeNull();
+  });
+
+  it("returns an empty day when both branches succeed with no rows", async () => {
+    state.explicitDayResult = { data: [], error: null };
+    state.timedPageResult = { data: [], error: null };
+    await expect(
+      loadPublicGoalWinsForCommitmentLocalDay({
+        clerkUserId: "user_1",
+        commitmentId: GOAL_ID,
+        timeZone: "America/New_York",
+        dayKey: "2026-09-14",
+      })
+    ).resolves.toEqual([]);
   });
 });

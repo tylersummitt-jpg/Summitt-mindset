@@ -530,6 +530,124 @@ export async function loadVictoryWinMonthMarkersForUser(args: {
 }
 
 /**
+ * Page size for one goal's month markers.
+ * This stays at the project's saved-goal page maximum, under the hosted
+ * PostgREST default of 1000 rows. This repository does not set a lower db-max-rows.
+ * The first page also asks for an exact count. A short page whose count is larger
+ * is an incomplete month, not an empty one.
+ */
+export const GOAL_WIN_MARKER_PAGE_SIZE = 100;
+const GOAL_WIN_MARKER_MAX_ROWS = 10_000;
+
+async function readGoalWinMarkerBranch(
+  openPage: () => PromiseLike<{ data: unknown[] | null; error: { message: string } | null; count: number | null }>,
+  nextPage: (from: number) => PromiseLike<{ data: unknown[] | null; error: { message: string } | null }>
+): Promise<MonthMarkerRow[] | null> {
+  const opened = await openPage();
+  if (opened.error || typeof opened.count !== "number" || opened.count < 0) return null;
+  if (opened.count === 0) return [];
+  if (opened.count > GOAL_WIN_MARKER_MAX_ROWS) return null;
+  const rows: MonthMarkerRow[] = [];
+  const seen = new Set<string>();
+  const take = (batch: unknown[] | null): boolean => {
+    if (!batch) return false;
+    for (const raw of batch) {
+      if (!isMonthMarkerRow(raw) || seen.has(raw.id)) return false;
+      if (publicWinKindFromUnknown(raw.win_kind) !== "goal_win") return false;
+      seen.add(raw.id);
+      rows.push(raw);
+    }
+    return true;
+  };
+  const firstBatch = opened.data ?? [];
+  if (!take(firstBatch)) return null;
+  if (firstBatch.length !== Math.min(GOAL_WIN_MARKER_PAGE_SIZE, opened.count)) return null;
+  let from = firstBatch.length;
+  while (rows.length < opened.count) {
+    const next = await nextPage(from);
+    if (next.error || !next.data) return null;
+    const expected = Math.min(GOAL_WIN_MARKER_PAGE_SIZE, opened.count - rows.length);
+    if (next.data.length !== expected || !take(next.data)) return null;
+    from += next.data.length;
+  }
+  return rows.length === opened.count ? rows : null;
+}
+
+/**
+ * Active Goal Win markers for one owned goal and one member-local month.
+ * Null when either branch fails or a later page cannot complete the exact count.
+ * A successful empty month is an empty marker map.
+ */
+export async function loadGoalWinMonthMarkersForCommitment(args: {
+  clerkUserId: string;
+  commitmentId: string;
+  timeZone: string;
+  monthKey: string;
+}): Promise<VictoryWinMonthMarkerResult | null> {
+  const clerkUserId = requireClerkUserId(args.clerkUserId);
+  const commitmentId = args.commitmentId.trim();
+  const range = localMonthUtcRange(args.monthKey, args.timeZone);
+  const nextMonth = nextMonthKey(args.monthKey);
+  if (!commitmentId || !range || !nextMonth) return null;
+
+  const filtered = (headCount: boolean) => {
+    const query = supabaseServer
+      .from("v2_win")
+      .select(
+        PUBLIC_WIN_MONTH_MARKER_SELECT_COLUMNS,
+        headCount ? { count: "exact" } : undefined
+      )
+      .eq("clerk_user_id", clerkUserId)
+      .eq("commitment_id", commitmentId)
+      .eq("status", "active")
+      .eq("win_kind", "goal_win");
+    return query;
+  };
+  const page = (
+    headCount: boolean,
+    from: number,
+    apply: (query: ReturnType<typeof filtered>) => ReturnType<typeof filtered>
+  ) =>
+    apply(filtered(headCount))
+      .order("occurred_at", { ascending: false })
+      .order("id", { ascending: false })
+      .range(from, from + GOAL_WIN_MARKER_PAGE_SIZE - 1);
+
+  const datedFilter = (query: ReturnType<typeof filtered>) =>
+    query.gte("occurred_local_date", `${args.monthKey}-01`).lt("occurred_local_date", `${nextMonth}-01`);
+  const timedFilter = (query: ReturnType<typeof filtered>) =>
+    query.is("occurred_local_date", null).gte("occurred_at", range.startUtcIso).lt("occurred_at", range.endUtcIso);
+
+  const [dated, timed] = await Promise.all([
+    readGoalWinMarkerBranch(
+      () => page(true, 0, datedFilter),
+      (from) => page(false, from, datedFilter)
+    ),
+    readGoalWinMarkerBranch(
+      () => page(true, 0, timedFilter),
+      (from) => page(false, from, timedFilter)
+    ),
+  ]);
+  if (!dated || !timed) return null;
+
+  const markers: Record<string, VictoryWinMonthDayMarker> = {};
+  const seen = new Set<string>();
+  for (const row of [...dated, ...timed]) {
+    if (seen.has(row.id)) continue;
+    seen.add(row.id);
+    const dayKey = accomplishmentCalendarDay({
+      occurredAt: row.occurred_at,
+      occurredLocalDate: row.occurred_local_date,
+      timeZone: args.timeZone,
+      timestampFallback: "always",
+    });
+    if (!dayKey) continue;
+    addMonthMarker(markers, dayKey, args.monthKey, "goal_win");
+  }
+  return { markers };
+}
+
+/**
  * Full public DTOs for one member-local day, with existing media enrichment.
  * An explicit occurred_local_date selects the calendar day. A win without one
  * belongs to the day only when occurred_at is inside the member-local UTC range.
@@ -591,6 +709,65 @@ export async function loadPublicVictoryWinsForUserLocalDay(args: {
   return enrichPublicWinsWithMedia({
     clerkUserId,
     wins: dtos,
+  });
+}
+
+/**
+ * Active Goal Wins for one owned goal on one member-local day.
+ * Null when the day cannot be resolved or either branch fails.
+ * The card list keeps the existing public page bound and is not the month marker source.
+ */
+export async function loadPublicGoalWinsForCommitmentLocalDay(args: {
+  clerkUserId: string;
+  commitmentId: string;
+  timeZone: string;
+  dayKey: string;
+}): Promise<PublicWinDto[] | null> {
+  const clerkUserId = requireClerkUserId(args.clerkUserId);
+  const commitmentId = args.commitmentId.trim();
+  const range = localDayUtcRange(args.dayKey, args.timeZone);
+  if (!commitmentId || !range) return null;
+
+  const scoped = () =>
+    supabaseServer
+      .from("v2_win")
+      .select(PUBLIC_WIN_SELECT_COLUMNS)
+      .eq("clerk_user_id", clerkUserId)
+      .eq("commitment_id", commitmentId)
+      .eq("status", "active")
+      .eq("win_kind", "goal_win");
+  const [dated, timed] = await Promise.all([
+    scoped()
+      .eq("occurred_local_date", args.dayKey)
+      .order("occurred_at", { ascending: false })
+      .order("id", { ascending: false })
+      .limit(PUBLIC_WINS_PAGE_LIMIT),
+    scoped()
+      .is("occurred_local_date", null)
+      .gte("occurred_at", range.startUtcIso)
+      .lt("occurred_at", range.endUtcIso)
+      .order("occurred_at", { ascending: false })
+      .order("id", { ascending: false })
+      .limit(PUBLIC_WINS_PAGE_LIMIT),
+  ]);
+  if (dated.error || timed.error) return null;
+
+  const byId = new Map<string, WinRow>();
+  for (const row of [...(dated.data ?? []), ...(timed.data ?? [])]) {
+    if (!isWinRow(row) || byId.has(row.id)) continue;
+    if (row.commitment_id !== commitmentId || publicWinKindFromUnknown(row.win_kind) !== "goal_win") continue;
+    byId.set(row.id, row);
+  }
+  const ordered = [...byId.values()]
+    .sort((a, b) => {
+      if (a.occurred_at !== b.occurred_at) return a.occurred_at < b.occurred_at ? 1 : -1;
+      if (a.id !== b.id) return a.id < b.id ? 1 : -1;
+      return 0;
+    })
+    .slice(0, PUBLIC_WINS_PAGE_LIMIT);
+  return enrichPublicWinsWithMedia({
+    clerkUserId,
+    wins: ordered.map(mapV2WinRowToPublicDto),
   });
 }
 

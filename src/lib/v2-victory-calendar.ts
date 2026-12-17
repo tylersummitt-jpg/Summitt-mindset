@@ -179,6 +179,75 @@ export function resolveVictoryCalendarPageState(args: {
  * day, including when that day is outside the month. Today on the current month is the bare path.
  * Legacy goalsDay is never written.
  */
+const VIEW_PARAM_RE = /^[A-Za-z][A-Za-z0-9]{0,31}$/;
+
+/** Serializable calendar navigation. Omitted on the Victory Room, which keeps its own href. */
+export type VictoryCalendarNavigation = {
+  path: string;
+  monthParam: string;
+  dayParam: string;
+  preserve?: { month?: string; day?: string };
+};
+
+function internalCalendarPath(path: string): string | null {
+  if (
+    !path.startsWith("/") ||
+    path.startsWith("//") ||
+    path.includes("://") ||
+    path.includes("\\") ||
+    path.includes("?") ||
+    path.includes("#")
+  ) {
+    return null;
+  }
+  return path;
+}
+
+/**
+ * Goal-calendar href. Origin month and day stay on their existing names.
+ * The browsed month and selected day use the supplied names.
+ * The current month and today omit those view parameters.
+ * An external or colliding path returns null.
+ */
+export function buildScopedVictoryCalendarHref(args: {
+  navigation: VictoryCalendarNavigation;
+  monthKey: string;
+  currentMonthKey: string;
+  todayKey: string;
+  dayKey?: string | null;
+}): string | null {
+  const path = internalCalendarPath(args.navigation.path);
+  const monthParam = args.navigation.monthParam;
+  const dayParam = args.navigation.dayParam;
+  if (!path || !VIEW_PARAM_RE.test(monthParam) || !VIEW_PARAM_RE.test(dayParam)) return null;
+  if (monthParam === "month" || monthParam === "day" || dayParam === "month" || dayParam === "day" || monthParam === dayParam) {
+    return null;
+  }
+  if (!isValidOccurredOnDateKey(args.todayKey)) return null;
+  const current = parseVictoryCalendarMonthKey(args.currentMonthKey) ?? args.todayKey.slice(0, 7);
+  let month = parseVictoryCalendarMonthKey(args.monthKey);
+  if (!month || month > current) month = current;
+  const requested = typeof args.dayKey === "string" ? args.dayKey.trim() : "";
+  const day = isValidOccurredOnDateKey(requested) && requested <= args.todayKey ? requested : args.todayKey;
+  const params = new URLSearchParams();
+  const preserveMonth =
+    typeof args.navigation.preserve?.month === "string" && parseVictoryCalendarMonthKey(args.navigation.preserve.month)
+      ? args.navigation.preserve.month
+      : undefined;
+  const preserveDay =
+    typeof args.navigation.preserve?.day === "string" && isValidOccurredOnDateKey(args.navigation.preserve.day)
+      ? args.navigation.preserve.day
+      : undefined;
+  if (preserveMonth) params.set("month", preserveMonth);
+  if (preserveDay) params.set("day", preserveDay);
+  if (!(month === current && day === args.todayKey)) {
+    params.set(monthParam, month);
+    params.set(dayParam, day);
+  }
+  const query = params.toString();
+  return query ? `${path}?${query}` : path;
+}
+
 export function buildVictoryCalendarHref(args: {
   monthKey: string;
   currentMonthKey: string;

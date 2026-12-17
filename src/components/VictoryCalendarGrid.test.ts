@@ -292,6 +292,70 @@ describe("VictoryCalendarGrid", () => {
     expect(screen.getByRole("button", { name: "September 10, 2026, 1 Goal Win" }).className).toContain("min-h-11");
   });
 
+  it("keeps the Victory Room href when no navigation config is supplied", () => {
+    render(
+      React.createElement(VictoryCalendarGrid, {
+        monthKey: "2026-08",
+        currentMonthKey: "2026-09",
+        todayKey: "2026-09-01",
+        selectedDay: "2026-08-12",
+        markers: {},
+      })
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Back to This Month" }));
+    expect(replaceMock).toHaveBeenCalledWith("/dashboard/victory-room?month=2026-09&day=2026-08-12", { scroll: false });
+  });
+
+  it("changes only the individual calendar parameters and preserves the originating day", () => {
+    const navigation = {
+      path: "/dashboard/victory-room/goals/00000000-0000-4000-8000-000000000001",
+      monthParam: "winsMonth",
+      dayParam: "winsDay",
+      preserve: { month: "2026-07", day: "2026-07-04" },
+    };
+    render(
+      React.createElement(VictoryCalendarGrid, {
+        monthKey: "2026-08",
+        currentMonthKey: "2026-09",
+        todayKey: "2026-09-01",
+        selectedDay: "2026-08-12",
+        markers: {},
+        navigation,
+      })
+    );
+    fireEvent.click(screen.getByRole("button", { name: "August 11, 2026, no Victories" }));
+    expect(replaceMock).toHaveBeenCalledWith(
+      "/dashboard/victory-room/goals/00000000-0000-4000-8000-000000000001?month=2026-07&day=2026-07-04&winsMonth=2026-08&winsDay=2026-08-11",
+      { scroll: false }
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Next month" }));
+    expect(replaceMock).toHaveBeenLastCalledWith(
+      "/dashboard/victory-room/goals/00000000-0000-4000-8000-000000000001?month=2026-07&day=2026-07-04&winsMonth=2026-09&winsDay=2026-08-12",
+      { scroll: false }
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Back to This Month" }));
+    expect(replaceMock).toHaveBeenLastCalledWith(
+      "/dashboard/victory-room/goals/00000000-0000-4000-8000-000000000001?month=2026-07&day=2026-07-04&winsMonth=2026-09&winsDay=2026-08-12",
+      { scroll: false }
+    );
+  });
+
+  it("does not navigate to an external calendar path", () => {
+    render(
+      React.createElement(VictoryCalendarGrid, {
+        ...gridBase,
+        markers: {},
+        navigation: {
+          path: "https://example.test/phish",
+          monthParam: "winsMonth",
+          dayParam: "winsDay",
+        },
+      })
+    );
+    fireEvent.click(screen.getByRole("button", { name: "September 14, 2026, no Victories" }));
+    expect(replaceMock).not.toHaveBeenCalled();
+  });
+
   it("drops a goal indicator when that day's marker is removed and restores it without a second source", () => {
     const props = {
       ...gridBase,
