@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1601,5 +1601,429 @@ describe("Manage My Goals", () => {
     expect(screen.getByRole("checkbox", { name: /Action goal 1/ }).getAttribute("aria-checked")).toBe("false");
     expect(screen.queryByText("8 Goal Wins")).toBeNull();
     expect(screen.getAllByText(/Action goal 1/)).toHaveLength(1);
+  });
+
+  it("restores the moved Main Goal to Other Goals after a stale replacement finds room", async () => {
+    const user = userEvent.setup();
+    const day = "2026-12-12";
+    const dayLabel = "Saturday, December 12";
+    const mainA = { ...goal(1, "active"), goalWinCount: 1 };
+    const mainB = { ...goal(2, "active"), goalWinCount: 2 };
+    const mainC = { ...goal(3, "active"), goalWinCount: 4 };
+    const otherD = { ...goal(4, "paused"), goalWinCount: 6 };
+    const pausedC = { ...mainC, status: "paused" as const, goalWinCount: 5 };
+    const dayRow = (
+      card: ManagedGoalCard,
+      checked: boolean,
+      fingerprint: string,
+    ) => ({
+      id: card.id,
+      behaviorStatement: card.behaviorStatement,
+      overarchingObjective: card.overarchingObjective,
+      objectivePosture: card.objectivePosture,
+      completedToday: checked,
+      cadenceKind: card.cadenceKind,
+      goalWinCount: card.goalWinCount,
+      renderedLocalDay: day,
+      fingerprint,
+      completionEligible: true,
+      activeWins: checked
+        ? [{ id: "11111111-1111-4111-8111-111111111111", updatedAt: "2026-12-12T12:00:00.000000Z", title: card.behaviorStatement }]
+        : [],
+      restore: null,
+    });
+    let moved = false;
+    const requests: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      requests.push(`${init?.method ?? "GET"} ${url}`);
+      if (init?.method === "POST") {
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({ ok: false, error: "This goal changed. Refresh and try again.", code: "stale" }),
+        };
+      }
+      if (url.includes("view=goal")) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, view: "goal", goal: otherD }) };
+      }
+      if (url.includes("view=active")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            view: "active",
+            cap: 3,
+            goals: moved ? [mainA, mainB] : [mainA, mainB, mainC],
+          }),
+        };
+      }
+      if (url.includes("view=paused")) return page([pausedC, otherD], false);
+      return { ok: false, status: 500, json: async () => ({ ok: false }) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(
+      <ManageGoalsExperience
+        mainGoals={[mainA, mainB, mainC]}
+        otherGoals={[otherD]}
+        otherHasMore={false}
+        otherCursor={null}
+        cap={3}
+        context={{ day, month: "2026-12" }}
+        checksReady
+        selectedDayKey={day}
+        todayKey="2026-12-16"
+        dayLabel={dayLabel}
+        calendarMonth="2026-12"
+        dayGoals={[
+          dayRow(mainA, false, "a".repeat(32)),
+          dayRow(mainB, true, "b".repeat(32)),
+          dayRow(mainC, true, "c".repeat(32)),
+          dayRow(otherD, false, "d".repeat(32)),
+        ]}
+      />
+    );
+    const otherMenu = within(screen.getByRole("heading", { name: "My Other Goals" }).closest("section")!);
+    await user.click(otherMenu.getByText("Manage"));
+    await user.click(otherMenu.getByRole("button", { name: "Make a Main Goal" }));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Switch Main Goals" })).toBeTruthy());
+    await user.click(screen.getByRole("radio", { name: /Action goal 3/ }));
+    moved = true;
+    await user.click(screen.getByRole("button", { name: "Switch Main Goals" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("heading", { name: "Switch Main Goals" })).toBeNull();
+      expect(screen.getByText("You have room for another Main Goal. No need to move one out.")).toBeTruthy();
+    });
+    const main = within(screen.getByRole("heading", { name: "My Main Goals" }).closest("section")!);
+    const other = within(screen.getByRole("heading", { name: "My Other Goals" }).closest("section")!);
+    expect(main.getByText(mainA.behaviorStatement)).toBeTruthy();
+    expect(main.getByText(mainB.behaviorStatement)).toBeTruthy();
+    expect(main.queryByText(mainC.behaviorStatement)).toBeNull();
+    expect(main.queryByText(otherD.behaviorStatement)).toBeNull();
+    expect(other.getAllByText(pausedC.behaviorStatement)).toHaveLength(1);
+    expect(other.getAllByText(otherD.behaviorStatement)).toHaveLength(1);
+    expect(other.queryByText(mainA.behaviorStatement)).toBeNull();
+    expect(other.queryByText(mainB.behaviorStatement)).toBeNull();
+    expect(main.getByText("1 Goal Win")).toBeTruthy();
+    expect(main.getByText("2 Goal Wins")).toBeTruthy();
+    expect(other.getByText("5 Goal Wins")).toBeTruthy();
+    expect(other.getByText("6 Goal Wins")).toBeTruthy();
+    expect(screen.getByRole("checkbox", { name: `Mark complete for ${dayLabel}: ${mainA.behaviorStatement}` }).getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByRole("checkbox", { name: `Completed ${dayLabel}: ${mainB.behaviorStatement}` }).getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByRole("checkbox", { name: `Completed ${dayLabel}: ${pausedC.behaviorStatement}` }).getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByRole("checkbox", { name: `Mark complete for ${dayLabel}: ${otherD.behaviorStatement}` }).getAttribute("aria-checked")).toBe("false");
+    expect(other.getAllByRole("button", { name: "Make a Main Goal" })).toHaveLength(2);
+    expect(requests.filter((entry) => entry.startsWith("POST "))).toHaveLength(1);
+    expect(requests.some((entry) => entry.includes("view=paused"))).toBe(true);
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  it("does not invent the moved Main Goal when the paused read fails", async () => {
+    const user = userEvent.setup();
+    const day = "2026-12-12";
+    const mainA = { ...goal(1, "active"), goalWinCount: 1 };
+    const mainB = { ...goal(2, "active"), goalWinCount: 2 };
+    const mainC = { ...goal(3, "active"), goalWinCount: 4 };
+    const otherD = { ...goal(4, "paused"), goalWinCount: 6 };
+    let moved = false;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === "POST") {
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({ ok: false, error: "This goal changed. Refresh and try again.", code: "stale" }),
+        };
+      }
+      if (url.includes("view=goal")) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, view: "goal", goal: otherD }) };
+      }
+      if (url.includes("view=active")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            view: "active",
+            cap: 3,
+            goals: moved ? [mainA, mainB] : [mainA, mainB, mainC],
+          }),
+        };
+      }
+      if (url.includes("view=paused")) return { ok: false, status: 500, json: async () => ({ ok: false }) };
+      return { ok: false, status: 500, json: async () => ({ ok: false }) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(
+      <ManageGoalsExperience
+        mainGoals={[mainA, mainB, mainC]}
+        otherGoals={[otherD]}
+        otherHasMore={false}
+        otherCursor={null}
+        cap={3}
+        context={{ day, month: "2026-12" }}
+        checksReady
+        selectedDayKey={day}
+        todayKey="2026-12-16"
+        dayLabel="Saturday, December 12"
+        calendarMonth="2026-12"
+        dayGoals={[mainA, mainB, mainC, otherD].map((card, index) => ({
+          id: card.id,
+          behaviorStatement: card.behaviorStatement,
+          overarchingObjective: card.overarchingObjective,
+          objectivePosture: card.objectivePosture,
+          completedToday: index === 1 || index === 2,
+          cadenceKind: card.cadenceKind,
+          goalWinCount: card.goalWinCount,
+          renderedLocalDay: day,
+          fingerprint: String(index + 1).repeat(32),
+          completionEligible: true,
+          activeWins: [],
+          restore: null,
+        }))}
+      />
+    );
+    const otherMenu = within(screen.getByRole("heading", { name: "My Other Goals" }).closest("section")!);
+    await user.click(otherMenu.getByText("Manage"));
+    await user.click(otherMenu.getByRole("button", { name: "Make a Main Goal" }));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Switch Main Goals" })).toBeTruthy());
+    await user.click(screen.getByRole("radio", { name: /Action goal 3/ }));
+    moved = true;
+    await user.click(screen.getByRole("button", { name: "Switch Main Goals" }));
+    await waitFor(() => expect(screen.getAllByText("Current goals could not be verified.").length).toBeGreaterThan(0));
+    expect(screen.queryByText(mainC.behaviorStatement)).toBeNull();
+    expect(screen.getByText(otherD.behaviorStatement)).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Switch Main Goals" })).toBeNull();
+    expect(fetchMock.mock.calls.filter((call) => call[1]?.method === "POST")).toHaveLength(1);
+    expect(fetchMock.mock.calls.some((call) => String(call[0]).includes("view=paused"))).toBe(true);
+  });
+
+  it("keeps both groups consistent after a stale full replacement is cancelled", async () => {
+    const user = userEvent.setup();
+    const day = "2026-12-12";
+    const dayLabel = "Saturday, December 12";
+    const mainA = { ...goal(1, "active"), goalWinCount: 1 };
+    const mainB = { ...goal(2, "active"), goalWinCount: 2 };
+    const mainC = { ...goal(3, "active"), goalWinCount: 4 };
+    const otherD = { ...goal(4, "paused"), goalWinCount: 6 };
+    const otherE = { ...goal(5, "paused"), goalWinCount: 7 };
+    const freshA = { ...mainA, updatedAt: "2026-12-16T18:00:00.000001Z" };
+    const freshB = { ...mainB, updatedAt: "2026-12-16T18:00:00.000002Z" };
+    const freshE = { ...otherE, status: "active" as const, updatedAt: "2026-12-16T18:00:00.000005Z", goalWinCount: 8 };
+    const pausedC = { ...mainC, status: "paused" as const, updatedAt: "2026-12-16T18:00:00.000003Z", goalWinCount: 5 };
+    const freshD = { ...otherD, updatedAt: "2026-12-16T18:00:00.000004Z" };
+    const dayRow = (card: ManagedGoalCard, checked: boolean, fingerprint: string) => ({
+      id: card.id,
+      behaviorStatement: card.behaviorStatement,
+      overarchingObjective: card.overarchingObjective,
+      objectivePosture: card.objectivePosture,
+      completedToday: checked,
+      cadenceKind: card.cadenceKind,
+      goalWinCount: card.goalWinCount,
+      renderedLocalDay: day,
+      fingerprint,
+      completionEligible: true,
+      activeWins: checked
+        ? [{ id: "11111111-1111-4111-8111-111111111111", updatedAt: "2026-12-12T12:00:00.000000Z", title: card.behaviorStatement }]
+        : [],
+      restore: null,
+    });
+    let moved = false;
+    const requests: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      requests.push(`${init?.method ?? "GET"} ${url}`);
+      if (init?.method === "POST") {
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({ ok: false, error: "This goal changed. Refresh and try again.", code: "stale" }),
+        };
+      }
+      if (url.includes("view=goal")) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, view: "goal", goal: moved ? freshD : otherD }) };
+      }
+      if (url.includes("view=active")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            view: "active",
+            cap: 3,
+            goals: moved ? [freshA, freshB, freshE] : [mainA, mainB, mainC],
+          }),
+        };
+      }
+      if (url.includes("view=paused")) return page([pausedC, freshD], false);
+      return { ok: false, status: 500, json: async () => ({ ok: false }) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(
+      <ManageGoalsExperience
+        mainGoals={[mainA, mainB, mainC]}
+        otherGoals={[otherD, otherE]}
+        otherHasMore={false}
+        otherCursor={null}
+        cap={3}
+        context={{ day, month: "2026-12" }}
+        checksReady
+        selectedDayKey={day}
+        todayKey="2026-12-16"
+        dayLabel={dayLabel}
+        calendarMonth="2026-12"
+        dayGoals={[
+          dayRow(mainA, false, "a".repeat(32)),
+          dayRow(mainB, true, "b".repeat(32)),
+          dayRow(mainC, true, "c".repeat(32)),
+          dayRow(otherD, false, "d".repeat(32)),
+          dayRow(otherE, true, "e".repeat(32)),
+        ]}
+      />
+    );
+    const otherMenu = within(screen.getByRole("heading", { name: "My Other Goals" }).closest("section")!);
+    await user.click(within(otherMenu.getByText(otherD.behaviorStatement).closest("li")!).getByText("Manage"));
+    await user.click(within(otherMenu.getByText(otherD.behaviorStatement).closest("li")!).getByRole("button", { name: "Make a Main Goal" }));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Switch Main Goals" })).toBeTruthy());
+    await user.click(screen.getByRole("radio", { name: /Action goal 3/ }));
+    moved = true;
+    await user.click(screen.getByRole("button", { name: "Switch Main Goals" }));
+    await waitFor(() => expect(screen.getByText("This goal changed. Review the current Main Goals before switching.")).toBeTruthy());
+    expect(screen.getByRole("radio", { name: /Action goal 1/ })).toBeTruthy();
+    expect(screen.getByRole("radio", { name: /Action goal 2/ })).toBeTruthy();
+    expect(screen.getByRole("radio", { name: /Action goal 5/ })).toBeTruthy();
+    expect(screen.queryByRole("radio", { name: /Action goal 3/ })).toBeNull();
+    expect((screen.getAllByRole("radio") as HTMLInputElement[]).every((radio) => !radio.checked)).toBe(true);
+    expect(screen.queryByText("You have room for another Main Goal. No need to move one out.")).toBeNull();
+    expect(fetchMock.mock.calls.filter((call) => call[1]?.method === "POST")).toHaveLength(1);
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("heading", { name: "Switch Main Goals" })).toBeNull();
+    const main = within(screen.getByRole("heading", { name: "My Main Goals" }).closest("section")!);
+    const other = within(screen.getByRole("heading", { name: "My Other Goals" }).closest("section")!);
+    expect(main.getByText(freshA.behaviorStatement)).toBeTruthy();
+    expect(main.getByText(freshB.behaviorStatement)).toBeTruthy();
+    expect(main.getByText(freshE.behaviorStatement)).toBeTruthy();
+    expect(main.queryByText(pausedC.behaviorStatement)).toBeNull();
+    expect(other.getAllByText(pausedC.behaviorStatement)).toHaveLength(1);
+    expect(other.getAllByText(freshD.behaviorStatement)).toHaveLength(1);
+    expect(other.queryByText(freshE.behaviorStatement)).toBeNull();
+    expect(other.getByText("5 Goal Wins")).toBeTruthy();
+    expect(other.getByText("6 Goal Wins")).toBeTruthy();
+    expect(main.getByText("8 Goal Wins")).toBeTruthy();
+    expect(screen.getByRole("checkbox", { name: `Completed ${dayLabel}: ${pausedC.behaviorStatement}` }).getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByRole("checkbox", { name: `Mark complete for ${dayLabel}: ${freshD.behaviorStatement}` }).getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByRole("checkbox", { name: `Completed ${dayLabel}: ${freshE.behaviorStatement}` }).getAttribute("aria-checked")).toBe("true");
+    expect(requests.filter((entry) => entry.startsWith("POST "))).toHaveLength(1);
+    expect(requests.some((entry) => entry.includes("view=paused"))).toBe(true);
+  });
+
+  it("keeps both groups consistent when a stale replacement finds the incoming goal already Main", async () => {
+    const user = userEvent.setup();
+    const day = "2026-12-12";
+    const dayLabel = "Saturday, December 12";
+    const mainA = { ...goal(1, "active"), goalWinCount: 1 };
+    const mainB = { ...goal(2, "active"), goalWinCount: 2 };
+    const mainC = { ...goal(3, "active"), goalWinCount: 4 };
+    const otherD = { ...goal(4, "paused"), goalWinCount: 6 };
+    const otherE = { ...goal(5, "paused"), goalWinCount: 7 };
+    const freshA = { ...mainA, updatedAt: "2026-12-16T18:00:00.000001Z" };
+    const freshB = { ...mainB, updatedAt: "2026-12-16T18:00:00.000002Z" };
+    const freshD = { ...otherD, status: "active" as const, updatedAt: "2026-12-16T18:00:00.000004Z", goalWinCount: 9 };
+    const pausedC = { ...mainC, status: "paused" as const, updatedAt: "2026-12-16T18:00:00.000003Z", goalWinCount: 5 };
+    const dayRow = (card: ManagedGoalCard, checked: boolean, fingerprint: string) => ({
+      id: card.id,
+      behaviorStatement: card.behaviorStatement,
+      overarchingObjective: card.overarchingObjective,
+      objectivePosture: card.objectivePosture,
+      completedToday: checked,
+      cadenceKind: card.cadenceKind,
+      goalWinCount: card.goalWinCount,
+      renderedLocalDay: day,
+      fingerprint,
+      completionEligible: true,
+      activeWins: checked
+        ? [{ id: "11111111-1111-4111-8111-111111111111", updatedAt: "2026-12-12T12:00:00.000000Z", title: card.behaviorStatement }]
+        : [],
+      restore: null,
+    });
+    let moved = false;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === "POST") {
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({ ok: false, error: "This goal changed. Refresh and try again.", code: "stale" }),
+        };
+      }
+      if (url.includes("view=goal")) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, view: "goal", goal: moved ? freshD : otherD }) };
+      }
+      if (url.includes("view=active")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            view: "active",
+            cap: 3,
+            goals: moved ? [freshA, freshB, freshD] : [mainA, mainB, mainC],
+          }),
+        };
+      }
+      if (url.includes("view=paused")) return page([pausedC, otherE], false);
+      return { ok: false, status: 500, json: async () => ({ ok: false }) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(
+      <ManageGoalsExperience
+        mainGoals={[mainA, mainB, mainC]}
+        otherGoals={[otherD, otherE]}
+        otherHasMore={false}
+        otherCursor={null}
+        cap={3}
+        context={{ day, month: "2026-12" }}
+        checksReady
+        selectedDayKey={day}
+        todayKey="2026-12-16"
+        dayLabel={dayLabel}
+        calendarMonth="2026-12"
+        dayGoals={[
+          dayRow(mainA, false, "a".repeat(32)),
+          dayRow(mainB, true, "b".repeat(32)),
+          dayRow(mainC, true, "c".repeat(32)),
+          dayRow(otherD, false, "d".repeat(32)),
+          dayRow(otherE, true, "e".repeat(32)),
+        ]}
+      />
+    );
+    const otherMenu = within(screen.getByRole("heading", { name: "My Other Goals" }).closest("section")!);
+    await user.click(within(otherMenu.getByText(otherD.behaviorStatement).closest("li")!).getByText("Manage"));
+    await user.click(within(otherMenu.getByText(otherD.behaviorStatement).closest("li")!).getByRole("button", { name: "Make a Main Goal" }));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Switch Main Goals" })).toBeTruthy());
+    await user.click(screen.getByRole("radio", { name: /Action goal 3/ }));
+    moved = true;
+    await user.click(screen.getByRole("button", { name: "Switch Main Goals" }));
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Switch Main Goals" })).toBeNull());
+    expect(screen.queryByText("You have room for another Main Goal. No need to move one out.")).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Switch Main Goals" })).toBeNull();
+    expect(screen.queryByText("You have room for another Main Goal. No need to move one out.")).toBeNull();
+    const main = within(screen.getByRole("heading", { name: "My Main Goals" }).closest("section")!);
+    const other = within(screen.getByRole("heading", { name: "My Other Goals" }).closest("section")!);
+    expect(main.getByText(freshA.behaviorStatement)).toBeTruthy();
+    expect(main.getByText(freshB.behaviorStatement)).toBeTruthy();
+    expect(main.getByText(freshD.behaviorStatement)).toBeTruthy();
+    expect(main.queryByText(pausedC.behaviorStatement)).toBeNull();
+    expect(other.getAllByText(pausedC.behaviorStatement)).toHaveLength(1);
+    expect(other.getAllByText(otherE.behaviorStatement)).toHaveLength(1);
+    expect(other.queryByText(freshD.behaviorStatement)).toBeNull();
+    expect(other.getByText("5 Goal Wins")).toBeTruthy();
+    expect(other.getByText("7 Goal Wins")).toBeTruthy();
+    expect(main.getByText("9 Goal Wins")).toBeTruthy();
+    expect(screen.getByRole("checkbox", { name: `Completed ${dayLabel}: ${pausedC.behaviorStatement}` }).getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByRole("checkbox", { name: `Completed ${dayLabel}: ${otherE.behaviorStatement}` }).getAttribute("aria-checked")).toBe("true");
+    expect(fetchMock.mock.calls.filter((call) => call[1]?.method === "POST")).toHaveLength(1);
+    expect(fetchMock.mock.calls.some((call) => String(call[0]).includes("view=paused"))).toBe(true);
   });
 });

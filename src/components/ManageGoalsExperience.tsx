@@ -308,6 +308,47 @@ export function ManageGoalsExperience(props: {
     beginGoalDayCircle(completionRuntime(), goal, submitCircle);
   }
 
+  async function readPausedDepth(depth: number, ticket: number) {
+    let nextCursor: { createdAt: string; id: string } | null = null;
+    let rows: ManagedGoalCard[] = [];
+    let more = false;
+    let pages = 0;
+    for (let index = 0; index < depth; index += 1) {
+      const query = nextCursor
+        ? `view=paused&createdAt=${encodeURIComponent(nextCursor.createdAt)}&id=${encodeURIComponent(nextCursor.id)}`
+        : "view=paused";
+      const page = await readManagedView(query);
+      if (ticket !== epoch.current) return null;
+      if (!page.ok || page.view !== "paused") return { ok: false as const };
+      rows = dedupeGoals([...rows, ...page.goals]);
+      more = page.hasMore;
+      nextCursor = page.nextCursor;
+      pages += 1;
+      if (!more) break;
+    }
+    return { ok: true as const, rows, more, nextCursor, pages };
+  }
+
+  function applyLoadedRoster(
+    activeGoals: ManagedGoalCard[],
+    capValue: number | null,
+    paused: { rows: ManagedGoalCard[]; more: boolean; nextCursor: { createdAt: string; id: string } | null; pages: number },
+  ) {
+    const ids = new Set(activeGoals.map((goal) => goal.id.toLowerCase()));
+    setMainGoals(activeGoals.filter((goal) => goal.status === "active"));
+    setOtherGoals(paused.rows.filter((goal) => goal.status === "paused" && !ids.has(goal.id.toLowerCase())));
+    setHasMore(paused.more && paused.nextCursor != null);
+    setCursor(paused.nextCursor);
+    setCap(capValue);
+    pagesLoaded.current = Math.max(1, paused.pages);
+    const live = new Set(
+      [...activeGoals, ...paused.rows]
+        .filter((goal) => goal.status === "active" || goal.status === "paused")
+        .map((goal) => goal.id),
+    );
+    setDayRows((current) => current.filter((row) => live.has(row.id) && row.renderedLocalDay === props.selectedDayKey));
+  }
+
   async function reload(depth: number, clearOnSuccess: boolean) {
     const ticket = ++epoch.current;
     setReading(true);
@@ -318,38 +359,14 @@ export function ManageGoalsExperience(props: {
       setReading(false);
       return;
     }
-    let nextCursor: { createdAt: string; id: string } | null = null;
-    let rows: ManagedGoalCard[] = [];
-    let more = false;
-    let pages = 0;
-    for (let index = 0; index < depth; index += 1) {
-      const query = nextCursor
-        ? `view=paused&createdAt=${encodeURIComponent(nextCursor.createdAt)}&id=${encodeURIComponent(nextCursor.id)}`
-        : "view=paused";
-      const page = await readManagedView(query);
-      if (ticket !== epoch.current) return;
-      if (!page.ok || page.view !== "paused") {
-        setBanner(UNVERIFIED_GOALS);
-        setReading(false);
-        return;
-      }
-      rows = dedupeGoals([...rows, ...page.goals]);
-      more = page.hasMore;
-      nextCursor = page.nextCursor;
-      pages += 1;
-      if (!more) break;
+    const paused = await readPausedDepth(depth, ticket);
+    if (ticket !== epoch.current || paused == null) return;
+    if (!paused.ok) {
+      setBanner(UNVERIFIED_GOALS);
+      setReading(false);
+      return;
     }
-    const ids = new Set(active.goals.map((goal) => goal.id.toLowerCase()));
-    setMainGoals(active.goals.filter((goal) => goal.status === "active"));
-    setOtherGoals(rows.filter((goal) => goal.status === "paused" && !ids.has(goal.id.toLowerCase())));
-    setHasMore(more && nextCursor != null);
-    setCursor(nextCursor);
-    setCap(active.cap);
-    pagesLoaded.current = Math.max(1, pages);
-    const live = new Set(
-      [...active.goals, ...rows].filter((goal) => goal.status === "active" || goal.status === "paused").map((goal) => goal.id),
-    );
-    setDayRows((current) => current.filter((row) => live.has(row.id) && row.renderedLocalDay === props.selectedDayKey));
+    applyLoadedRoster(active.goals, active.cap, paused);
     if (clearOnSuccess) setBanner(null);
     setReading(false);
     router.refresh();
@@ -535,6 +552,29 @@ export function ManageGoalsExperience(props: {
     setBanner(null);
   }
 
+  function mainMembershipChanged(next: ManagedGoalCard[]) {
+    const current = mainGoalsRef.current.filter((goal) => goal.status === "active");
+    if (current.length !== next.length) return true;
+    const ids = new Set(current.map((goal) => goal.id.toLowerCase()));
+    return next.some((goal) => !ids.has(goal.id.toLowerCase()));
+  }
+
+  async function reconcileChangedGroups(activeGoals: ManagedGoalCard[], capValue: number | null) {
+    const ticket = ++epoch.current;
+    setReading(true);
+    const paused = await readPausedDepth(pagesLoaded.current, ticket);
+    if (ticket !== epoch.current || paused == null) return false;
+    if (!paused.ok) {
+      setBanner(UNVERIFIED_GOALS);
+      setReading(false);
+      return false;
+    }
+    applyLoadedRoster(activeGoals, capValue, paused);
+    setReading(false);
+    router.refresh();
+    return true;
+  }
+
   async function rosterFor(incomingId: string): Promise<MainRosterReview> {
     const [active, incoming] = await Promise.all([
       readManagedView("view=active"),
@@ -543,23 +583,42 @@ export function ManageGoalsExperience(props: {
     if (!active.ok || active.view !== "active" || active.cap == null) return { kind: "unreadable" };
     if (!incoming.ok || incoming.view !== "goal") return { kind: "unreadable" };
     const mains = active.goals.filter((goal) => goal.status === "active");
+    const membershipChanged = mainMembershipChanged(mains);
     setMainGoals(mains);
     setCap(active.cap);
     if (!incoming.goal) {
       setOtherGoals((current) => current.filter((goal) => goal.id !== incomingId));
+      if (membershipChanged && !(await reconcileChangedGroups(active.goals, active.cap))) return { kind: "unreadable" };
       return { kind: "closed", message: "That goal is no longer available." };
     }
     if (incoming.goal.status === "active") {
       setOtherGoals((current) => current.filter((goal) => goal.id !== incomingId));
       if (!mains.some((goal) => goal.id === incoming.goal!.id)) setMainGoals([...mains, incoming.goal]);
+      if (membershipChanged && !(await reconcileChangedGroups(active.goals, active.cap))) return { kind: "unreadable" };
       return { kind: "closed", message: "That goal is already a Main Goal." };
     }
     if (incoming.goal.status !== "paused") {
       setOtherGoals((current) => current.filter((goal) => goal.id !== incomingId));
+      if (membershipChanged && !(await reconcileChangedGroups(active.goals, active.cap))) return { kind: "unreadable" };
       return { kind: "closed", message: "That goal can no longer become a Main Goal." };
     }
     setOtherGoals((current) => current.map((goal) => (goal.id === incomingId ? incoming.goal! : goal)));
-    if (mains.length >= active.cap) return { kind: "full", choices: mains.map(choiceOf) };
+    if (mains.length >= active.cap) {
+      if (membershipChanged && !(await reconcileChangedGroups(active.goals, active.cap))) return { kind: "unreadable" };
+      return { kind: "full", choices: mains.map(choiceOf) };
+    }
+    const ticket = ++epoch.current;
+    setReading(true);
+    const paused = await readPausedDepth(pagesLoaded.current, ticket);
+    if (ticket !== epoch.current || paused == null) return { kind: "unreadable" };
+    if (!paused.ok) {
+      setBanner(UNVERIFIED_GOALS);
+      setReading(false);
+      return { kind: "unreadable" };
+    }
+    applyLoadedRoster(active.goals, active.cap, paused);
+    setReading(false);
+    router.refresh();
     return { kind: "room" };
   }
 
