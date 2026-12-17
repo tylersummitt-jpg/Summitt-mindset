@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
-import { MainGoalSwitch, type SwitchGoalChoice } from "@/components/MainGoalSwitch";
+import { MainGoalSwitch, ROOM_FOR_ANOTHER_MAIN_GOAL, type SwitchGoalChoice } from "@/components/MainGoalSwitch";
 import { GoalObjectiveLine } from "@/components/GoalObjectiveLine";
 import { VrIconTrophy } from "@/components/VictoryRoomIcons";
 import { managementGoalWinCountLabel } from "@/components/victory-goal-copy";
@@ -30,13 +30,19 @@ export type VictoryGoalCardModel = {
 const menuButtonClass =
   "flex min-h-11 w-full items-center rounded-lg px-3 text-left text-sm font-semibold text-stone-200 hover:bg-white/5 disabled:opacity-50";
 
+export type MainRosterReview =
+  | { kind: "full"; choices: SwitchGoalChoice[] }
+  | { kind: "room" }
+  | { kind: "closed"; message: string }
+  | { kind: "unreadable" };
+
 export function VictoryGoalCardActions(props: {
   goal: VictoryGoalCardModel;
   category: "main" | "other";
   atCap: boolean;
   mainChoices: SwitchGoalChoice[];
   context?: VictoryNavigationContext;
-  onRoster: () => Promise<SwitchGoalChoice[] | null>;
+  onRoster: () => Promise<MainRosterReview | null>;
   onSettled: (result: "saved" | "unknown") => void;
 }) {
   const { goal } = props;
@@ -47,6 +53,7 @@ export function VictoryGoalCardActions(props: {
   const deleteRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const wasSwitching = useRef(false);
+  const reviewGen = useRef(0);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -95,28 +102,8 @@ export function VictoryGoalCardActions(props: {
       }
       if (result.status === "rejected") {
         tracker.current.rotate();
-        if (result.code === "needs_outgoing") {
-          const fresh = await props.onRoster();
-          if (fresh && fresh.length > 0) {
-            setChoices(fresh);
-            setSwitching(true);
-            setNote("You already have three Main Goals. Choose one to move.");
-          } else {
-            setNote(result.error);
-          }
-          return;
-        }
-        if (result.code === "stale" && switching) {
-          const fresh = await props.onRoster();
-          if (fresh) {
-            setChoices(fresh);
-            setNote("This goal changed. Review the current Main Goals before switching.");
-          } else {
-            setChoices([]);
-            setNote(UNVERIFIED_GOALS);
-          }
-          setReviewNonce((nonce) => nonce + 1);
-          setSwitching(true);
+        if (result.code === "needs_outgoing" || (result.code === "stale" && switching)) {
+          await showReviewedRoster(result.code === "stale");
           return;
         }
         setNote(result.error);
@@ -133,22 +120,42 @@ export function VictoryGoalCardActions(props: {
     }
   }
 
+  async function showReviewedRoster(afterStale: boolean) {
+    const gen = ++reviewGen.current;
+    const review = await props.onRoster();
+    if (!alive.current || gen !== reviewGen.current) return;
+    if (!review || review.kind === "unreadable" || (review.kind === "full" && review.choices.length === 0)) {
+      setChoices([]);
+      setSwitching(false);
+      setNote(UNVERIFIED_GOALS);
+      return;
+    }
+    if (review.kind === "room") {
+      setChoices([]);
+      setSwitching(false);
+      setNote(ROOM_FOR_ANOTHER_MAIN_GOAL);
+      return;
+    }
+    if (review.kind === "closed") {
+      setChoices([]);
+      setSwitching(false);
+      setNote(review.message);
+      return;
+    }
+    setChoices(review.choices);
+    setReviewNonce((nonce) => nonce + 1);
+    setConfirmDelete(false);
+    setSwitching(true);
+    setNote(afterStale ? "This goal changed. Review the current Main Goals before switching." : null);
+  }
+
   async function openSwitch() {
     if (inFlight.current) return;
     inFlight.current = true;
     setBusy(true);
     setNote(null);
     try {
-      const fresh = await props.onRoster();
-      if (!alive.current) return;
-      if (!fresh || fresh.length === 0) {
-        setNote(UNVERIFIED_GOALS);
-        return;
-      }
-      setChoices(fresh);
-      setSwitching(true);
-      setConfirmDelete(false);
-      setReviewNonce((nonce) => nonce + 1);
+      await showReviewedRoster(false);
     } finally {
       inFlight.current = false;
       if (alive.current) setBusy(false);
@@ -263,7 +270,7 @@ export function VictoryGoalCardActions(props: {
           </button>
         </div>
       </details>
-      {switching ? (
+      {switching && choices.length > 0 ? (
         <MainGoalSwitch
           key={`${reviewNonce}|${goal.updatedAt}|${choices.map((choice) => `${choice.id}:${choice.updatedAt}`).join("|")}`}
           incoming={{
@@ -276,6 +283,7 @@ export function VictoryGoalCardActions(props: {
           busy={busy}
           onCancel={() => {
             if (busy) return;
+            reviewGen.current += 1;
             setSwitching(false);
           }}
           onConfirm={(outgoingId) => {

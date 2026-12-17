@@ -7,6 +7,7 @@ import {
   VICTORY_CALENDAR_WEEKDAY_COUNT,
   buildScopedVictoryCalendarHref,
   buildVictoryCalendarGrid,
+  buildLocatedVictoryCalendarHref,
   buildVictoryCalendarHref,
   formatGoalsDayHeading,
   formatVictoryCalendarDayHeading,
@@ -591,5 +592,28 @@ describe("My Goals day selection", () => {
       todayKey: "2026-12-14",
       dayKey: "2026-12-12",
     })).toBe("/dashboard/victory-room?month=2026-09&day=2026-12-12");
+  });
+});
+
+describe("buildLocatedVictoryCalendarHref", () => {
+  it("keeps Manage My Goals on its own day and month and blocks a future day", () => {
+    expect(
+      buildLocatedVictoryCalendarHref({
+        path: "/dashboard/victory-room/goals",
+        monthKey: "2026-12",
+        currentMonthKey: "2026-12",
+        todayKey: "2026-12-16",
+        dayKey: "2026-12-12",
+      }),
+    ).toBe("/dashboard/victory-room/goals?month=2026-12&day=2026-12-12");
+    expect(
+      buildLocatedVictoryCalendarHref({
+        path: "/dashboard/victory-room/goals",
+        monthKey: "2026-12",
+        currentMonthKey: "2026-12",
+        todayKey: "2026-12-16",
+        dayKey: "2026-12-20",
+      }),
+    ).toBe("/dashboard/victory-room/goals");
   });
 });

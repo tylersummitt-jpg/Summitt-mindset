@@ -14,6 +14,7 @@ import {
 } from "@/components/victory-room-visual";
 import {
   VICTORY_CALENDAR_WEEKDAY_LABELS,
+  buildLocatedVictoryCalendarHref,
   buildScopedVictoryCalendarHref,
   buildVictoryCalendarGrid,
   buildVictoryCalendarHref,
@@ -39,6 +40,7 @@ type VictoryCalendarGridProps = {
   compact?: boolean;
   onDaySelect?: () => void;
   navigation?: VictoryCalendarNavigation;
+  calendarPath?: string;
 };
 
 export function VictoryCalendarGrid({
@@ -50,6 +52,7 @@ export function VictoryCalendarGrid({
   compact = false,
   onDaySelect,
   navigation,
+  calendarPath,
 }: VictoryCalendarGridProps) {
   const router = useRouter();
   const slots = buildVictoryCalendarGrid(monthKey);
@@ -61,6 +64,15 @@ export function VictoryCalendarGrid({
 
   function hrefFor(nextMonthKey: string, dayKey: string | null): string | null {
     if (!navigation) {
+      if (calendarPath) {
+        return buildLocatedVictoryCalendarHref({
+          path: calendarPath,
+          monthKey: nextMonthKey,
+          currentMonthKey,
+          todayKey,
+          dayKey,
+        });
+      }
       return buildVictoryCalendarHref({
         monthKey: nextMonthKey,
         currentMonthKey,

@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { refreshVictorySurfaces } from "@/app/dashboard/victory-room/refresh-action";
 import { ManageGoalForm, type GoalFormDraft } from "@/components/ManageGoalForm";
-import { MainGoalSwitch } from "@/components/MainGoalSwitch";
+import { MainGoalSwitch, ROOM_FOR_ANOTHER_MAIN_GOAL } from "@/components/MainGoalSwitch";
 import {
   AMBIGUOUS_CREATE,
   CREATE_MAYBE_SAVED,
@@ -40,6 +40,7 @@ export default function NewGoalClient(props: {
 }) {
   const router = useRouter();
   const tracker = useRef(createRequestTracker());
+  const reviewGen = useRef(0);
   const inFlight = useRef(false);
   const alive = useRef(true);
   const frozen = useRef<FrozenCreate | null>(null);
@@ -60,6 +61,11 @@ export default function NewGoalClient(props: {
     };
   }, []);
 
+  useEffect(() => {
+    if (roster && roster.length > 0) return;
+    document.getElementById("goal-action")?.focus();
+  }, [roster]);
+
   async function finishSaved() {
     await refreshVictorySurfaces();
     if (!alive.current) return;
@@ -75,16 +81,31 @@ export default function NewGoalClient(props: {
     setError(null);
   }
 
-  async function openSwitch(preparedGoal: PreparedGoal) {
+  async function readCapacity(): Promise<
+    { kind: "full"; goals: ManagedGoalCard[] } | { kind: "room" } | { kind: "unreadable" } | { kind: "ignored" }
+  > {
+    const gen = reviewGen.current;
     const active = await readManagedView("view=active");
-    if (!alive.current) return;
-    if (!active.ok || active.view !== "active") {
-      setError(UNVERIFIED_GOALS);
+    if (!alive.current || gen !== reviewGen.current) return { kind: "ignored" };
+    if (!active.ok || active.view !== "active" || active.cap == null) return { kind: "unreadable" };
+    const goals = active.goals.filter((goal) => goal.status === "active");
+    if (goals.length >= active.cap && goals.length > 0) return { kind: "full", goals };
+    if (goals.length < active.cap) return { kind: "room" };
+    return { kind: "unreadable" };
+  }
+
+  async function openSwitch(preparedGoal: PreparedGoal) {
+    const review = await readCapacity();
+    if (!alive.current || review.kind === "ignored") return;
+    setPrepared(preparedGoal);
+    if (review.kind === "full") {
+      setRoster(review.goals);
+      setReviewNonce((nonce) => nonce + 1);
+      setError("You already have three Main Goals. Choose one to move.");
       return;
     }
-    setPrepared(preparedGoal);
-    setRoster(active.goals.filter((goal) => goal.status === "active"));
-    setReviewNonce((nonce) => nonce + 1);
+    setRoster(null);
+    setError(review.kind === "room" ? ROOM_FOR_ANOTHER_MAIN_GOAL : UNVERIFIED_GOALS);
   }
 
   async function settle(saved: GoalWriteResult, onRejected: () => Promise<void>, keepFrozen = false) {
@@ -139,15 +160,15 @@ export default function NewGoalClient(props: {
     setError(null);
     try {
       if (props.category === "main") {
-        const active = await readManagedView("view=active");
-        if (!alive.current) return;
-        if (!active.ok || active.view !== "active") {
+        const review = await readCapacity();
+        if (!alive.current || review.kind === "ignored") return;
+        if (review.kind === "unreadable") {
           setError(UNVERIFIED_GOALS);
           return;
         }
-        if (active.cap != null && active.goals.length >= active.cap) {
+        if (review.kind === "full") {
           setPrepared(result);
-          setRoster(active.goals.filter((goal) => goal.status === "active"));
+          setRoster(review.goals);
           setReviewNonce((nonce) => nonce + 1);
           return;
         }
@@ -158,8 +179,6 @@ export default function NewGoalClient(props: {
       await settle(saved, async () => {
         if (saved.status === "rejected" && saved.code === "needs_outgoing" && props.category === "main") {
           await openSwitch(result);
-          if (!alive.current) return;
-          setError("You already have three Main Goals. Choose one to move.");
           return;
         }
         if (saved.status === "rejected") setError(saved.error);
@@ -197,15 +216,16 @@ export default function NewGoalClient(props: {
       await settle(saved, async () => {
         if (saved.status !== "rejected") return;
         if (saved.code === "stale") {
-          const active = await readManagedView("view=active");
-          if (!alive.current) return;
-          if (active.ok && active.view === "active") {
-            setRoster(active.goals.filter((goal) => goal.status === "active"));
-          } else {
-            setRoster([]);
+          const review = await readCapacity();
+          if (!alive.current || review.kind === "ignored") return;
+          if (review.kind === "full") {
+            setRoster(review.goals);
+            setReviewNonce((nonce) => nonce + 1);
+            setError("This goal changed. Review the current Main Goals before switching.");
+            return;
           }
-          setReviewNonce((nonce) => nonce + 1);
-          setError("This goal changed. Review the current Main Goals before switching.");
+          setRoster(null);
+          setError(review.kind === "room" ? ROOM_FOR_ANOTHER_MAIN_GOAL : UNVERIFIED_GOALS);
           return;
         }
         setError(saved.error);
@@ -314,7 +334,7 @@ export default function NewGoalClient(props: {
 
   return (
     <div>
-      {roster ? (
+      {roster && roster.length > 0 ? (
         <MainGoalSwitch
           key={`${reviewNonce}|${roster.map((goal) => `${goal.id}:${goal.updatedAt}`).join("|")}`}
           incoming={{
@@ -327,7 +347,9 @@ export default function NewGoalClient(props: {
           busy={busy}
           onCancel={() => {
             if (busy || frozen.current) return;
+            reviewGen.current += 1;
             setRoster(null);
+            setError(null);
           }}
           onConfirm={(outgoingId) => void confirmSwitch(outgoingId)}
         />

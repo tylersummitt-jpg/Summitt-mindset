@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -13,6 +13,10 @@ vi.mock("next/link", () => ({
 
 vi.mock("@/app/dashboard/victory-room/refresh-action", () => ({
   refreshVictorySurfaces: vi.fn(async () => undefined),
+}));
+
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ refresh: vi.fn(), replace: vi.fn(), push: vi.fn() }),
 }));
 
 const STAMPS = [
@@ -57,6 +61,59 @@ afterEach(() => {
 });
 
 describe("Manage My Goals", () => {
+  it("checks an eligible goal from the card without opening Manage", async () => {
+    render(
+      <ManageGoalsExperience
+        mainGoals={[goal(1, "active", "daily")]}
+        otherGoals={[goal(3, "paused", "non_daily")]}
+        otherHasMore={false}
+        otherCursor={null}
+        cap={3}
+        context={{ day: "2026-12-16", month: "2026-12" }}
+        checksReady
+        selectedDayKey="2026-12-16"
+        todayKey="2026-12-16"
+        dayLabel="Today, December 16"
+        dayGoals={[
+          {
+            id: goal(1, "active").id,
+            behaviorStatement: goal(1, "active").behaviorStatement,
+            overarchingObjective: null,
+            objectivePosture: null,
+            completedToday: false,
+            cadenceKind: "daily",
+            goalWinCount: 0,
+            renderedLocalDay: "2026-12-16",
+            fingerprint: "a".repeat(32),
+            completionEligible: true,
+            activeWins: [],
+            restore: null,
+          },
+          {
+            id: goal(3, "paused", "non_daily").id,
+            behaviorStatement: goal(3, "paused", "non_daily").behaviorStatement,
+            overarchingObjective: null,
+            objectivePosture: "declined",
+            completedToday: false,
+            cadenceKind: "non_daily",
+            goalWinCount: 0,
+            renderedLocalDay: "2026-12-16",
+            fingerprint: "b".repeat(32),
+            completionEligible: true,
+            activeWins: [],
+            restore: null,
+          },
+        ]}
+      />
+    );
+    const boxes = screen.getAllByRole("checkbox");
+    expect(boxes).toHaveLength(2);
+    expect(boxes[0]?.getAttribute("aria-label")).toContain("Action goal 1");
+    expect(boxes[0]?.getAttribute("aria-checked")).toBe("false");
+    expect(screen.queryByText("0 Goal Wins")).toBeNull();
+    for (const box of boxes) expect(box.closest("details")).toBeNull();
+  });
+
   it("shows Main Goals first, both cadences, counts, menus, and both explanations", async () => {
     const user = userEvent.setup();
     render(
@@ -248,5 +305,1301 @@ describe("Manage My Goals", () => {
     expect(screen.queryByRole("heading", { name: "Switch Main Goals" })).toBeNull();
     expect(screen.queryByText(other.behaviorStatement)).toBeNull();
     expect(fetchMock.mock.calls.some((call) => call[1]?.method === "POST")).toBe(false);
+  });
+
+  it("checks, unchecks, and restores the displayed day without a second write", async () => {
+    const user = userEvent.setup();
+    const card = goal(1, "active");
+    const win = { id: "11111111-1111-4111-8111-111111111111", updatedAt: "2026-12-16T12:00:00.000000Z", title: card.behaviorStatement };
+    const bodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      bodies.push(body);
+      const checked = body.desired === "checked";
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          checked,
+          fingerprint: checked ? "c".repeat(32) : "b".repeat(32),
+          activeGoalWinCount: checked ? 1 : 0,
+          active: checked ? [win] : [],
+          restore: checked ? null : { id: win.id, updatedAt: win.updatedAt },
+          behaviorStatement: card.behaviorStatement,
+        }),
+      };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const base = {
+      mainGoals: [card],
+      otherGoals: [] as ManagedGoalCard[],
+      otherHasMore: false,
+      otherCursor: null,
+      cap: 3,
+      context: { day: "2026-12-12", month: "2026-12" },
+      checksReady: true,
+      selectedDayKey: "2026-12-12",
+      todayKey: "2026-12-16",
+      dayLabel: "Saturday, December 12",
+      calendarMonth: "2026-12",
+    };
+    const row = {
+      id: card.id,
+      behaviorStatement: card.behaviorStatement,
+      overarchingObjective: card.overarchingObjective ?? null,
+      objectivePosture: card.objectivePosture ?? null,
+      completedToday: false,
+      cadenceKind: card.cadenceKind,
+      goalWinCount: 0,
+      renderedLocalDay: "2026-12-12",
+      fingerprint: "a".repeat(32),
+      completionEligible: true,
+      activeWins: [],
+      restore: null,
+    };
+    const { rerender } = render(<ManageGoalsExperience {...base} dayGoals={[row]} />);
+    expect(screen.getByRole("button", { name: /Choose a day/ }).textContent).toContain("Saturday, December 12");
+    expect(screen.getByRole("link", { name: "Return to Today" }).getAttribute("href")).toBe("/dashboard/victory-room/goals");
+    expect(screen.getByRole("link", { name: "Add Main Goal" }).getAttribute("href")).toContain("day=2026-12-12");
+    await user.click(screen.getByRole("checkbox", { name: /Action goal 1/ }));
+    await waitFor(() => expect(bodies).toHaveLength(1));
+    expect(bodies[0]).toMatchObject({
+      commitmentId: card.id,
+      dayKey: "2026-12-12",
+      mode: "selected",
+      desired: "checked",
+      fingerprint: "a".repeat(32),
+    });
+    rerender(
+      <ManageGoalsExperience
+        {...base}
+        dayGoals={[{ ...row, completedToday: true, fingerprint: "c".repeat(32), goalWinCount: 1, activeWins: [win] }]}
+      />
+    );
+    await waitFor(() => expect(screen.getByRole("checkbox").hasAttribute("disabled")).toBe(false));
+    expect(screen.getByRole("checkbox").getAttribute("aria-checked")).toBe("true");
+    await user.click(screen.getByRole("checkbox"));
+    await waitFor(() => expect(bodies).toHaveLength(2));
+    expect(bodies[1]).toMatchObject({ desired: "unchecked", winId: win.id, fingerprint: "c".repeat(32) });
+    expect(bodies.filter((body) => body.desired === "checked")).toHaveLength(1);
+  });
+
+  it("gives the second Other Goals page its own circle and keeps that page after a refresh", async () => {
+    const user = userEvent.setup();
+    const first = Array.from({ length: 10 }, (_, index) => goal(index + 1, "paused"));
+    const extra = goal(11, "paused");
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/v2/goals/day-completion")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            goals: [
+              {
+                id: extra.id,
+                behaviorStatement: extra.behaviorStatement,
+                completedToday: false,
+                cadenceKind: "daily",
+                goalWinCount: 0,
+                renderedLocalDay: "2026-12-16",
+                fingerprint: "d".repeat(32),
+                completionEligible: true,
+                activeWins: [],
+                restore: null,
+              },
+            ],
+            hasMore: false,
+            nextCursor: null,
+          }),
+        };
+      }
+      return page([extra], false);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const mains = [goal(20, "active"), goal(21, "active"), goal(22, "active")];
+    const dayGoals = [...mains, ...first].map((card) => ({
+      id: card.id,
+      behaviorStatement: card.behaviorStatement,
+      overarchingObjective: card.overarchingObjective ?? null,
+      objectivePosture: card.objectivePosture ?? null,
+      completedToday: false,
+      cadenceKind: card.cadenceKind,
+      goalWinCount: card.goalWinCount,
+      renderedLocalDay: "2026-12-16",
+      fingerprint: card.id.slice(-4).padEnd(32, "e"),
+      completionEligible: true,
+      activeWins: [],
+      restore: null,
+    }));
+    const { rerender } = render(
+      <ManageGoalsExperience
+        mainGoals={[goal(20, "active"), goal(21, "active"), goal(22, "active")]}
+        otherGoals={first}
+        otherHasMore
+        otherCursor={{ createdAt: first[9]!.createdAt, id: first[9]!.id }}
+        cap={3}
+        context={{ day: "2026-12-16", month: "2026-12" }}
+        checksReady
+        selectedDayKey="2026-12-16"
+        todayKey="2026-12-16"
+        dayLabel="Today, December 16"
+        dayGoals={dayGoals}
+      />
+    );
+    expect(screen.getAllByRole("checkbox")).toHaveLength(13);
+    await user.click(screen.getByRole("button", { name: "Show more" }));
+    await waitFor(() => expect(screen.getByText(extra.behaviorStatement)).toBeTruthy());
+    const added = screen.getByRole("checkbox", { name: new RegExp(extra.behaviorStatement) });
+    expect(added.getAttribute("aria-label")).toContain(extra.behaviorStatement);
+    expect(screen.getAllByRole("checkbox")).toHaveLength(14);
+    rerender(
+      <ManageGoalsExperience
+        mainGoals={[goal(20, "active"), goal(21, "active"), goal(22, "active")]}
+        otherGoals={first}
+        otherHasMore
+        otherCursor={{ createdAt: first[9]!.createdAt, id: first[9]!.id }}
+        cap={3}
+        context={{ day: "2026-12-16", month: "2026-12" }}
+        checksReady
+        selectedDayKey="2026-12-16"
+        todayKey="2026-12-16"
+        dayLabel="Today, December 16"
+        dayGoals={dayGoals.map((row) => ({ ...row, fingerprint: "f".repeat(32) }))}
+      />
+    );
+    expect(screen.getByText(extra.behaviorStatement)).toBeTruthy();
+    expect(screen.getByRole("checkbox", { name: new RegExp(extra.behaviorStatement) })).toBeTruthy();
+  });
+
+  it("does not borrow a neighboring snapshot when the day page does not match", async () => {
+    const user = userEvent.setup();
+    const first = [goal(1, "paused")];
+    const extra = goal(11, "paused");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/api/v2/goals/day-completion")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              goals: [
+                {
+                  id: first[0]!.id,
+                  behaviorStatement: first[0]!.behaviorStatement,
+                  completedToday: true,
+                  renderedLocalDay: "2026-12-16",
+                  fingerprint: "a".repeat(32),
+                  completionEligible: true,
+                  activeWins: [],
+                  restore: null,
+                },
+              ],
+              hasMore: false,
+              nextCursor: null,
+            }),
+          };
+        }
+        return page([extra], false);
+      }),
+    );
+    render(
+      <ManageGoalsExperience
+        mainGoals={[]}
+        otherGoals={first}
+        otherHasMore
+        otherCursor={{ createdAt: first[0]!.createdAt, id: first[0]!.id }}
+        cap={3}
+        context={{}}
+        checksReady
+        selectedDayKey="2026-12-16"
+        todayKey="2026-12-16"
+        dayLabel="Today, December 16"
+        dayGoals={[
+          {
+            id: first[0]!.id,
+            behaviorStatement: first[0]!.behaviorStatement,
+            overarchingObjective: null,
+            objectivePosture: null,
+            completedToday: false,
+            goalWinCount: 0,
+            renderedLocalDay: "2026-12-16",
+            fingerprint: "b".repeat(32),
+            completionEligible: true,
+            activeWins: [],
+            restore: null,
+          },
+        ]}
+      />
+    );
+    await user.click(screen.getByRole("button", { name: "Show more" }));
+    await waitFor(() => expect(screen.getByText(extra.behaviorStatement)).toBeTruthy());
+    expect(screen.queryByRole("checkbox", { name: new RegExp(`Action goal 11`) })).toBeNull();
+    expect(screen.getByText("That day's checks could not be matched. Try again.")).toBeTruthy();
+    expect(screen.getByRole("checkbox", { name: /Action goal 1/ }).getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("leaves the circle checked when one of two wins is removed", async () => {
+    const user = userEvent.setup();
+    const card = goal(1, "active");
+    const first = { id: "11111111-1111-4111-8111-111111111111", updatedAt: "2026-12-16T12:00:00.000000Z", title: "Morning walk" };
+    const second = { id: "22222222-2222-4222-8222-222222222222", updatedAt: "2026-12-16T13:00:00.000000Z", title: "Evening walk" };
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        checked: true,
+        fingerprint: "c".repeat(32),
+        activeGoalWinCount: 1,
+        active: [second],
+        restore: null,
+      }),
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const row = {
+      id: card.id,
+      behaviorStatement: card.behaviorStatement,
+      overarchingObjective: null,
+      objectivePosture: null,
+      completedToday: true,
+      cadenceKind: "daily" as const,
+      goalWinCount: 2,
+      renderedLocalDay: "2026-12-16",
+      fingerprint: "a".repeat(32),
+      completionEligible: true,
+      activeWins: [first, second],
+      restore: null,
+    };
+    const { rerender } = render(
+      <ManageGoalsExperience
+        mainGoals={[card]}
+        otherGoals={[]}
+        otherHasMore={false}
+        otherCursor={null}
+        cap={3}
+        context={{}}
+        checksReady
+        selectedDayKey="2026-12-16"
+        todayKey="2026-12-16"
+        dayLabel="Today, December 16"
+        dayGoals={[row]}
+      />
+    );
+    await user.click(screen.getByRole("checkbox"));
+    expect(fetchMock).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Morning walk" }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
+    expect(body).toMatchObject({ desired: "unchecked", winId: first.id, commitmentId: card.id, dayKey: "2026-12-16" });
+    rerender(
+      <ManageGoalsExperience
+        mainGoals={[card]}
+        otherGoals={[]}
+        otherHasMore={false}
+        otherCursor={null}
+        cap={3}
+        context={{}}
+        checksReady
+        selectedDayKey="2026-12-16"
+        todayKey="2026-12-16"
+        dayLabel="Today, December 16"
+        dayGoals={[{ ...row, fingerprint: "c".repeat(32), goalWinCount: 1, activeWins: [second] }]}
+      />
+    );
+    await waitFor(() => expect(screen.getByRole("checkbox").hasAttribute("disabled")).toBe(false));
+    expect(screen.getByRole("checkbox").getAttribute("aria-checked")).toBe("true");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops a late save after the day changes and does not post it again", async () => {
+    const user = userEvent.setup();
+    const card = goal(1, "active");
+    let release: (value: unknown) => void = () => undefined;
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    const fetchMock = vi.fn(() => pending);
+    vi.stubGlobal("fetch", fetchMock);
+    const row = {
+      id: card.id,
+      behaviorStatement: card.behaviorStatement,
+      overarchingObjective: null,
+      objectivePosture: null,
+      completedToday: false,
+      cadenceKind: "daily" as const,
+      goalWinCount: 0,
+      renderedLocalDay: "2026-12-12",
+      fingerprint: "a".repeat(32),
+      completionEligible: true,
+      activeWins: [],
+      restore: null,
+    };
+    const { rerender } = render(
+      <ManageGoalsExperience
+        mainGoals={[card]}
+        otherGoals={[]}
+        otherHasMore={false}
+        otherCursor={null}
+        cap={3}
+        context={{}}
+        checksReady
+        selectedDayKey="2026-12-12"
+        todayKey="2026-12-16"
+        dayLabel="Saturday, December 12"
+        dayGoals={[row]}
+      />
+    );
+    await user.click(screen.getByRole("checkbox"));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    rerender(
+      <ManageGoalsExperience
+        mainGoals={[card]}
+        otherGoals={[]}
+        otherHasMore={false}
+        otherCursor={null}
+        cap={3}
+        context={{}}
+        checksReady
+        selectedDayKey="2026-12-16"
+        todayKey="2026-12-16"
+        dayLabel="Today, December 16"
+        dayGoals={[{ ...row, renderedLocalDay: "2026-12-16", fingerprint: "b".repeat(32) }]}
+      />
+    );
+    release({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, checked: true, fingerprint: "c".repeat(32), activeGoalWinCount: 1, active: [], restore: null }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.getByRole("checkbox").getAttribute("aria-checked")).toBe("false");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps management available when the day's checks cannot be loaded", () => {
+    render(
+      <ManageGoalsExperience
+        mainGoals={[goal(1, "active")]}
+        otherGoals={[]}
+        otherHasMore={false}
+        otherCursor={null}
+        cap={3}
+        context={{}}
+        checksReady={false}
+        selectedDayKey="2026-12-16"
+        todayKey="2026-12-16"
+        dayLabel="Today, December 16"
+        dayGoals={[]}
+      />
+    );
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(screen.getByText("That day's checks could not be loaded.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Move to Other Goals" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+  });
+
+  it("checks the second Other Goals page and keeps that goal after fresh first-page props", async () => {
+    const user = userEvent.setup();
+    const first = Array.from({ length: 10 }, (_, index) => goal(index + 1, "paused"));
+    const extra = goal(11, "paused");
+    const mains = [goal(20, "active"), goal(21, "active"), goal(22, "active")];
+    const calls: string[] = [];
+    const posts: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        calls.push(`${init?.method ?? "GET"} ${url}`);
+        if ((init?.method ?? "GET") === "POST") {
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          posts.push(body);
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              checked: true,
+              fingerprint: "c".repeat(32),
+              activeGoalWinCount: 1,
+              active: [],
+              restore: null,
+              behaviorStatement: extra.behaviorStatement,
+            }),
+          };
+        }
+        if (url.includes("/api/v2/goals/day-completion")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              goals: [
+                {
+                  id: extra.id,
+                  behaviorStatement: extra.behaviorStatement,
+                  completedToday: false,
+                  cadenceKind: "daily",
+                  goalWinCount: 2,
+                  renderedLocalDay: "2026-12-16",
+                  fingerprint: "d".repeat(32),
+                  completionEligible: true,
+                  activeWins: [],
+                  restore: null,
+                },
+              ],
+              hasMore: false,
+              nextCursor: null,
+            }),
+          };
+        }
+        return page([extra], false);
+      }),
+    );
+    const dayGoals = [...mains, ...first].map((card) => ({
+      id: card.id,
+      behaviorStatement: card.behaviorStatement,
+      overarchingObjective: card.overarchingObjective ?? null,
+      objectivePosture: card.objectivePosture ?? null,
+      completedToday: false,
+      cadenceKind: card.cadenceKind,
+      goalWinCount: card.goalWinCount,
+      renderedLocalDay: "2026-12-16",
+      fingerprint: "e".repeat(32),
+      completionEligible: true,
+      activeWins: [],
+      restore: null,
+    }));
+    const props = {
+      mainGoals: mains,
+      otherGoals: first,
+      otherHasMore: true,
+      otherCursor: { createdAt: first[9]!.createdAt, id: first[9]!.id },
+      cap: 3,
+      context: { day: "2026-12-16", month: "2026-12" },
+      checksReady: true,
+      selectedDayKey: "2026-12-16",
+      todayKey: "2026-12-16",
+      dayLabel: "Today, December 16",
+      dayGoals,
+    };
+    const { rerender } = render(<ManageGoalsExperience {...props} />);
+    await user.click(screen.getByRole("button", { name: "Show more" }));
+    const added = await screen.findByRole("checkbox", { name: new RegExp(extra.behaviorStatement) });
+    expect(calls.filter((call) => call.startsWith("GET"))).toEqual([
+      `GET /api/v2/goals/operate?view=paused&createdAt=${encodeURIComponent(first[9]!.createdAt)}&id=${encodeURIComponent(first[9]!.id)}`,
+      `GET /api/v2/goals/day-completion?dayKey=2026-12-16&createdAt=${encodeURIComponent(first[9]!.createdAt)}&id=${encodeURIComponent(first[9]!.id)}`,
+    ]);
+    await user.click(added);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toMatchObject({
+      commitmentId: extra.id,
+      dayKey: "2026-12-16",
+      desired: "checked",
+      fingerprint: "d".repeat(32),
+    });
+    rerender(
+      <ManageGoalsExperience
+        {...props}
+        dayGoals={dayGoals.map((row) => ({ ...row, fingerprint: "f".repeat(32), completedToday: false }))}
+      />
+    );
+    const kept = await screen.findByRole("checkbox", { name: new RegExp(extra.behaviorStatement) });
+    await waitFor(() => expect(kept.hasAttribute("disabled")).toBe(false));
+    expect(kept.getAttribute("aria-checked")).toBe("true");
+    expect(kept.closest("li")?.textContent).toContain("1 Goal Win");
+    expect(kept.closest("li")?.textContent).toContain(extra.behaviorStatement);
+    expect(posts).toHaveLength(1);
+  });
+
+  it("ignores a late second-page save after the day leaves and returns", async () => {
+    const user = userEvent.setup();
+    const first = Array.from({ length: 10 }, (_, index) => goal(index + 1, "paused"));
+    const extra = goal(11, "paused");
+    let release: (value: unknown) => void = () => undefined;
+    const pending = new Promise((resolve) => {
+      release = resolve;
+    });
+    let posts = 0;
+    let todayReads = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if ((init?.method ?? "GET") === "POST") {
+          posts += 1;
+          return pending;
+        }
+        if (url.includes("/api/v2/goals/day-completion")) {
+          const today = url.includes("dayKey=2026-12-16");
+          if (today) todayReads += 1;
+          const read = today ? todayReads : 0;
+          const checked = today && read >= 3;
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              goals: [
+                {
+                  id: extra.id,
+                  behaviorStatement: extra.behaviorStatement,
+                  completedToday: checked,
+                  cadenceKind: "daily",
+                  goalWinCount: checked ? 4 : 2,
+                  renderedLocalDay: today ? "2026-12-16" : "2026-12-15",
+                  fingerprint: (checked ? "f" : today ? "e" : "b").repeat(32),
+                  completionEligible: true,
+                  activeWins: [],
+                  restore: null,
+                },
+              ],
+              hasMore: false,
+              nextCursor: null,
+            }),
+          });
+        }
+        return Promise.resolve(page([extra], false));
+      }),
+    );
+    const dayGoals = first.map((card) => ({
+      id: card.id,
+      behaviorStatement: card.behaviorStatement,
+      overarchingObjective: card.overarchingObjective ?? null,
+      objectivePosture: card.objectivePosture ?? null,
+      completedToday: false,
+      cadenceKind: card.cadenceKind,
+      goalWinCount: card.goalWinCount,
+      renderedLocalDay: "2026-12-16",
+      fingerprint: "a".repeat(32),
+      completionEligible: true,
+      activeWins: [],
+      restore: null,
+    }));
+    const base = {
+      mainGoals: [] as ManagedGoalCard[],
+      otherGoals: first,
+      otherHasMore: true,
+      otherCursor: { createdAt: first[9]!.createdAt, id: first[9]!.id },
+      cap: 3,
+      checksReady: true,
+      todayKey: "2026-12-16",
+      context: { day: "2026-12-16", month: "2026-12" },
+    };
+    const { rerender } = render(
+      <ManageGoalsExperience {...base} selectedDayKey="2026-12-16" dayLabel="Today, December 16" dayGoals={dayGoals} />
+    );
+    await user.click(screen.getByRole("button", { name: "Show more" }));
+    await user.click(await screen.findByRole("checkbox", { name: new RegExp(extra.behaviorStatement) }));
+    expect(posts).toBe(1);
+    expect(dayGoals).toHaveLength(10);
+    expect(dayGoals.some((row) => row.id === extra.id)).toBe(false);
+    rerender(
+      <ManageGoalsExperience
+        {...base}
+        selectedDayKey="2026-12-15"
+        dayLabel="Monday, December 15"
+        context={{ day: "2026-12-15", month: "2026-12" }}
+        dayGoals={dayGoals.map((row) => ({ ...row, renderedLocalDay: "2026-12-15", fingerprint: "c".repeat(32) }))}
+      />
+    );
+    const away = await screen.findByRole("checkbox", { name: new RegExp(extra.behaviorStatement) });
+    expect(away.getAttribute("aria-checked")).toBe("false");
+    rerender(
+      <ManageGoalsExperience
+        {...base}
+        selectedDayKey="2026-12-16"
+        dayLabel="Today, December 16"
+        context={{ day: "2026-12-16", month: "2026-12" }}
+        dayGoals={dayGoals.map((row) => ({ ...row, fingerprint: "d".repeat(32) }))}
+      />
+    );
+    const early = await screen.findByRole("checkbox", { name: new RegExp(extra.behaviorStatement) });
+    expect(early.getAttribute("aria-checked")).toBe("false");
+    expect(early.closest("li")?.textContent).toContain("2 Goal Wins");
+    release({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        checked: true,
+        fingerprint: "9".repeat(32),
+        activeGoalWinCount: 9,
+        active: [],
+        restore: null,
+      }),
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("checkbox", { name: new RegExp(extra.behaviorStatement) }).getAttribute("aria-checked")).toBe("true"),
+    );
+    const recovered = screen.getByRole("checkbox", { name: new RegExp(extra.behaviorStatement) });
+    expect(recovered.closest("li")?.textContent).toContain("4 Goal Wins");
+    expect(screen.queryByText("9 Goal Wins")).toBeNull();
+    expect(screen.getByRole("checkbox", { name: /Action goal 1 stays/ }).getAttribute("aria-checked")).toBe("false");
+    expect(posts).toBe(1);
+    expect(todayReads).toBe(3);
+  });
+
+  it("retries an unconfirmed second-page check by reading, without a second completion", async () => {
+    const user = userEvent.setup();
+    const first = [goal(1, "paused")];
+    const extra = goal(11, "paused");
+    let posts = 0;
+    const posted: Array<Record<string, unknown>> = [];
+    let extraReads = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if ((init?.method ?? "GET") === "POST") {
+          posts += 1;
+          posted.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (url.includes("/api/v2/goals/day-completion") && url.includes("createdAt")) {
+          extraReads += 1;
+          if (extraReads === 2) return { ok: false, status: 500, json: async () => ({ ok: false }) };
+          const recovered = extraReads > 2;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              goals: [
+                {
+                  id: extra.id,
+                  behaviorStatement: extra.behaviorStatement,
+                  completedToday: false,
+                  cadenceKind: "daily",
+                  goalWinCount: recovered ? 3 : 2,
+                  renderedLocalDay: "2026-12-16",
+                  fingerprint: (recovered ? "f" : "d").repeat(32),
+                  completionEligible: true,
+                  activeWins: [],
+                  restore: null,
+                },
+              ],
+              hasMore: false,
+              nextCursor: null,
+            }),
+          };
+        }
+        return page([extra], false);
+      }),
+    );
+    render(
+      <ManageGoalsExperience
+        mainGoals={[]}
+        otherGoals={first}
+        otherHasMore
+        otherCursor={{ createdAt: first[0]!.createdAt, id: first[0]!.id }}
+        cap={3}
+        context={{}}
+        checksReady
+        selectedDayKey="2026-12-16"
+        todayKey="2026-12-16"
+        dayLabel="Today, December 16"
+        dayGoals={[
+          {
+            id: first[0]!.id,
+            behaviorStatement: first[0]!.behaviorStatement,
+            overarchingObjective: null,
+            objectivePosture: null,
+            completedToday: false,
+            cadenceKind: "daily",
+            goalWinCount: 0,
+            renderedLocalDay: "2026-12-16",
+            fingerprint: "a".repeat(32),
+            completionEligible: true,
+            activeWins: [],
+            restore: null,
+          },
+        ]}
+      />
+    );
+    await user.click(screen.getByRole("button", { name: "Show more" }));
+    await user.click(await screen.findByRole("checkbox", { name: new RegExp(extra.behaviorStatement) }));
+    await waitFor(() => expect(screen.getByText("That day's checks could not be loaded.")).toBeTruthy());
+    expect(screen.queryByRole("checkbox", { name: new RegExp(extra.behaviorStatement) })).toBeNull();
+    expect(posts).toBe(1);
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    const restored = await screen.findByRole("checkbox", { name: new RegExp(extra.behaviorStatement) });
+    expect(restored.hasAttribute("disabled")).toBe(false);
+    expect(restored.getAttribute("aria-checked")).toBe("false");
+    expect(restored.closest("li")?.textContent).toContain("3 Goal Wins");
+    expect(posts).toBe(1);
+    await user.click(restored);
+    await waitFor(() => expect(posts).toBe(2));
+    expect(posted[1]).toMatchObject({
+      commitmentId: extra.id,
+      dayKey: "2026-12-16",
+      fingerprint: "f".repeat(32),
+      desired: "checked",
+    });
+  });
+
+  it("does not enable a circle when Show more returns a promoted goal and a mismatched snapshot", async () => {
+    const user = userEvent.setup();
+    const first = [goal(1, "paused")];
+    const promoted = { ...goal(11, "paused"), status: "active" as const };
+    const added = goal(12, "paused");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).includes("/api/v2/goals/day-completion")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              goals: [
+                {
+                  id: first[0]!.id,
+                  behaviorStatement: first[0]!.behaviorStatement,
+                  completedToday: true,
+                  renderedLocalDay: "2026-12-16",
+                  fingerprint: "a".repeat(32),
+                  completionEligible: true,
+                  activeWins: [],
+                  restore: null,
+                },
+                {
+                  id: promoted.id,
+                  behaviorStatement: promoted.behaviorStatement,
+                  completedToday: true,
+                  renderedLocalDay: "2026-12-16",
+                  fingerprint: "b".repeat(32),
+                  completionEligible: true,
+                  activeWins: [],
+                  restore: null,
+                },
+              ],
+              hasMore: false,
+              nextCursor: null,
+            }),
+          };
+        }
+        return page([promoted, added], false);
+      }),
+    );
+    render(
+      <ManageGoalsExperience
+        mainGoals={[]}
+        otherGoals={first}
+        otherHasMore
+        otherCursor={{ createdAt: first[0]!.createdAt, id: first[0]!.id }}
+        cap={3}
+        context={{}}
+        checksReady
+        selectedDayKey="2026-12-16"
+        todayKey="2026-12-16"
+        dayLabel="Today, December 16"
+        dayGoals={[
+          {
+            id: first[0]!.id,
+            behaviorStatement: first[0]!.behaviorStatement,
+            overarchingObjective: null,
+            objectivePosture: null,
+            completedToday: false,
+            cadenceKind: "daily",
+            goalWinCount: 1,
+            renderedLocalDay: "2026-12-16",
+            fingerprint: "c".repeat(32),
+            completionEligible: true,
+            activeWins: [],
+            restore: null,
+          },
+        ]}
+      />
+    );
+    await user.click(screen.getByRole("button", { name: "Show more" }));
+    await waitFor(() => expect(screen.getByText(added.behaviorStatement)).toBeTruthy());
+    expect(screen.queryByText(promoted.behaviorStatement)).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: /Action goal 12/ })).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: /Action goal 11/ })).toBeNull();
+    expect(screen.getByRole("checkbox", { name: /Action goal 1/ }).getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByText("That day's checks could not be matched. Try again.")).toBeTruthy();
+  });
+
+  it("loads yesterday's check for an Other Goal past the first page", async () => {
+    const user = userEvent.setup();
+    const first = Array.from({ length: 10 }, (_, index) => goal(index + 1, "paused"));
+    const extra = goal(11, "paused");
+    const calls: string[] = [];
+    const posts: Array<Record<string, unknown>> = [];
+    let releaseYesterday: (value: unknown) => void = () => undefined;
+    const yesterdayRead = new Promise((resolve) => {
+      releaseYesterday = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        calls.push(`${init?.method ?? "GET"} ${url}`);
+        if ((init?.method ?? "GET") === "POST") {
+          posts.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              checked: true,
+              fingerprint: "c".repeat(32),
+              activeGoalWinCount: 4,
+              active: [],
+              restore: null,
+              behaviorStatement: extra.behaviorStatement,
+            }),
+          });
+        }
+        if (url.includes("dayKey=2026-12-15")) return yesterdayRead;
+        if (url.includes("/api/v2/goals/day-completion")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              goals: [
+                {
+                  id: extra.id,
+                  behaviorStatement: extra.behaviorStatement,
+                  completedToday: false,
+                  cadenceKind: "daily",
+                  goalWinCount: 2,
+                  renderedLocalDay: "2026-12-16",
+                  fingerprint: "d".repeat(32),
+                  completionEligible: true,
+                  activeWins: [],
+                  restore: null,
+                },
+              ],
+              hasMore: false,
+              nextCursor: null,
+            }),
+          });
+        }
+        return Promise.resolve(page([extra], false));
+      }),
+    );
+    const dayGoals = first.map((card) => ({
+      id: card.id,
+      behaviorStatement: card.behaviorStatement,
+      overarchingObjective: card.overarchingObjective ?? null,
+      objectivePosture: card.objectivePosture ?? null,
+      completedToday: false,
+      cadenceKind: card.cadenceKind,
+      goalWinCount: card.goalWinCount,
+      renderedLocalDay: "2026-12-16",
+      fingerprint: "e".repeat(32),
+      completionEligible: true,
+      activeWins: [],
+      restore: null,
+    }));
+    const props = {
+      mainGoals: [] as ManagedGoalCard[],
+      otherGoals: first,
+      otherHasMore: true,
+      otherCursor: { createdAt: first[9]!.createdAt, id: first[9]!.id },
+      cap: 3,
+      context: { day: "2026-12-16", month: "2026-12" },
+      checksReady: true,
+      selectedDayKey: "2026-12-16",
+      todayKey: "2026-12-16",
+      dayLabel: "Today, December 16",
+      dayGoals,
+    };
+    const { rerender } = render(<ManageGoalsExperience {...props} />);
+    await user.click(screen.getByRole("button", { name: "Show more" }));
+    expect(await screen.findByRole("checkbox", { name: new RegExp(extra.behaviorStatement) })).toBeTruthy();
+    rerender(
+      <ManageGoalsExperience
+        {...props}
+        context={{ day: "2026-12-15", month: "2026-12" }}
+        selectedDayKey="2026-12-15"
+        dayLabel="Monday, December 15"
+        dayGoals={dayGoals.map((row) => ({ ...row, renderedLocalDay: "2026-12-15", fingerprint: "a".repeat(32) }))}
+      />
+    );
+    expect(screen.getByText(extra.behaviorStatement)).toBeTruthy();
+    expect(screen.queryByRole("checkbox", { name: new RegExp(extra.behaviorStatement) })).toBeNull();
+    const yesterdayUrl = `GET /api/v2/goals/day-completion?dayKey=2026-12-15&createdAt=${encodeURIComponent(first[9]!.createdAt)}&id=${encodeURIComponent(first[9]!.id)}`;
+    await waitFor(() => expect(calls).toContain(yesterdayUrl));
+    releaseYesterday({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        goals: [
+          {
+            id: extra.id,
+            behaviorStatement: extra.behaviorStatement,
+            completedToday: true,
+            cadenceKind: "daily",
+            goalWinCount: 4,
+            renderedLocalDay: "2026-12-15",
+            fingerprint: "b".repeat(32),
+            completionEligible: true,
+            activeWins: [{ id: "11111111-1111-4111-8111-111111111111", updatedAt: "2026-12-15T12:00:00.000000Z", title: extra.behaviorStatement }],
+            restore: null,
+          },
+        ],
+        hasMore: false,
+        nextCursor: null,
+      }),
+    });
+    const yesterday = await screen.findByRole("checkbox", { name: new RegExp(extra.behaviorStatement) });
+    expect(yesterday.getAttribute("aria-checked")).toBe("true");
+    expect(yesterday.closest("li")?.textContent).toContain("4 Goal Wins");
+    await user.click(yesterday);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toMatchObject({
+      commitmentId: extra.id,
+      dayKey: "2026-12-15",
+      mode: "selected",
+      desired: "unchecked",
+      fingerprint: "b".repeat(32),
+    });
+    rerender(
+      <ManageGoalsExperience
+        {...props}
+        context={{ day: "2026-12-15", month: "2026-12" }}
+        selectedDayKey="2026-12-15"
+        dayLabel="Monday, December 15"
+        dayGoals={dayGoals.map((row) => ({ ...row, renderedLocalDay: "2026-12-15", fingerprint: "f".repeat(32), completedToday: false }))}
+      />
+    );
+    expect(screen.getByRole("checkbox", { name: new RegExp(extra.behaviorStatement) }).getAttribute("aria-checked")).toBe("true");
+    expect(posts).toHaveLength(1);
+    expect(screen.getAllByText(extra.behaviorStatement)).toHaveLength(1);
+  });
+
+  it("does not read a later page when Show more was never used", async () => {
+    const first = Array.from({ length: 10 }, (_, index) => goal(index + 1, "paused"));
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const dayGoals = first.map((card) => ({
+      id: card.id,
+      behaviorStatement: card.behaviorStatement,
+      overarchingObjective: null,
+      objectivePosture: null,
+      completedToday: false,
+      cadenceKind: card.cadenceKind,
+      goalWinCount: card.goalWinCount,
+      renderedLocalDay: "2026-12-16",
+      fingerprint: "a".repeat(32),
+      completionEligible: true,
+      activeWins: [],
+      restore: null,
+    }));
+    const props = {
+      mainGoals: [] as ManagedGoalCard[],
+      otherGoals: first,
+      otherHasMore: true,
+      otherCursor: { createdAt: first[9]!.createdAt, id: first[9]!.id },
+      cap: 3,
+      context: { day: "2026-12-16", month: "2026-12" },
+      checksReady: true,
+      selectedDayKey: "2026-12-16",
+      todayKey: "2026-12-16",
+      dayLabel: "Today, December 16",
+      dayGoals,
+    };
+    const { rerender } = render(<ManageGoalsExperience {...props} />);
+    rerender(
+      <ManageGoalsExperience
+        {...props}
+        selectedDayKey="2026-12-15"
+        dayLabel="Monday, December 15"
+        dayGoals={dayGoals.map((row) => ({ ...row, renderedLocalDay: "2026-12-15" }))}
+      />
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(screen.getAllByRole("checkbox")).toHaveLength(10);
+  });
+
+  it("continues Show more on the new day past the second page", async () => {
+    const user = userEvent.setup();
+    const first = Array.from({ length: 10 }, (_, index) => goal(index + 1, "paused"));
+    const second = Array.from({ length: 10 }, (_, index) => goal(index + 11, "paused"));
+    const third = [goal(21, "paused")];
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        calls.push(url);
+        const day = url.includes("dayKey=2026-12-15") ? "2026-12-15" : "2026-12-16";
+        const cards = url.includes(second[9]!.id) ? third : second;
+        if (url.includes("/api/v2/goals/day-completion")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              goals: cards.map((card) => ({
+                id: card.id,
+                behaviorStatement: card.behaviorStatement,
+                completedToday: card.id === third[0]!.id,
+                cadenceKind: "daily",
+                goalWinCount: card.id === third[0]!.id ? 6 : 1,
+                renderedLocalDay: day,
+                fingerprint: "b".repeat(32),
+                completionEligible: true,
+                activeWins: [],
+                restore: null,
+              })),
+              hasMore: false,
+              nextCursor: null,
+            }),
+          });
+        }
+        return Promise.resolve(page(cards, cards === second));
+      }),
+    );
+    const dayGoals = first.map((card) => ({
+      id: card.id,
+      behaviorStatement: card.behaviorStatement,
+      overarchingObjective: null,
+      objectivePosture: null,
+      completedToday: false,
+      cadenceKind: card.cadenceKind,
+      goalWinCount: card.goalWinCount,
+      renderedLocalDay: "2026-12-16",
+      fingerprint: "a".repeat(32),
+      completionEligible: true,
+      activeWins: [],
+      restore: null,
+    }));
+    const { rerender } = render(
+      <ManageGoalsExperience
+        mainGoals={[]}
+        otherGoals={first}
+        otherHasMore
+        otherCursor={{ createdAt: first[9]!.createdAt, id: first[9]!.id }}
+        cap={3}
+        context={{ day: "2026-12-16", month: "2026-12" }}
+        checksReady
+        selectedDayKey="2026-12-16"
+        todayKey="2026-12-16"
+        dayLabel="Today, December 16"
+        dayGoals={dayGoals}
+      />
+    );
+    await user.click(screen.getByRole("button", { name: "Show more" }));
+    expect(await screen.findByText(second[0]!.behaviorStatement)).toBeTruthy();
+    rerender(
+      <ManageGoalsExperience
+        mainGoals={[]}
+        otherGoals={first}
+        otherHasMore
+        otherCursor={{ createdAt: first[9]!.createdAt, id: first[9]!.id }}
+        cap={3}
+        context={{ day: "2026-12-15", month: "2026-12" }}
+        checksReady
+        selectedDayKey="2026-12-15"
+        todayKey="2026-12-16"
+        dayLabel="Monday, December 15"
+        dayGoals={dayGoals.map((row) => ({ ...row, renderedLocalDay: "2026-12-15" }))}
+      />
+    );
+    const yesterdayUrl = `/api/v2/goals/day-completion?dayKey=2026-12-15&createdAt=${encodeURIComponent(first[9]!.createdAt)}&id=${encodeURIComponent(first[9]!.id)}`;
+    await waitFor(() => expect(calls.some((call) => call.includes(yesterdayUrl))).toBe(true));
+    expect(await screen.findByRole("checkbox", { name: new RegExp(second[0]!.behaviorStatement) })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Show more" }));
+    const thirdUrl = `/api/v2/goals/day-completion?dayKey=2026-12-15&createdAt=${encodeURIComponent(second[9]!.createdAt)}&id=${encodeURIComponent(second[9]!.id)}`;
+    await waitFor(() => expect(calls.some((call) => call.includes(thirdUrl))).toBe(true));
+    const later = await screen.findByRole("checkbox", { name: new RegExp(third[0]!.behaviorStatement) });
+    expect(later.getAttribute("aria-checked")).toBe("true");
+    expect(later.closest("li")?.textContent).toContain("6 Goal Wins");
+    expect(screen.getAllByText(second[0]!.behaviorStatement)).toHaveLength(1);
+  });
+
+  it("drops a late prior-day read and a promoted page without checking the wrong goal", async () => {
+    const user = userEvent.setup();
+    const first = [goal(1, "paused")];
+    const extra = goal(11, "paused");
+    const added = goal(31, "paused");
+    const promoted = { ...extra, status: "active" as const };
+    let releasePrior: (value: unknown) => void = () => undefined;
+    const priorRead = new Promise((resolve) => {
+      releasePrior = resolve;
+    });
+    let held = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("dayKey=2026-12-15") && !held) {
+          held = true;
+          return priorRead;
+        }
+        if (url.includes("/api/v2/goals/day-completion")) {
+          const neighbor = held;
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              goals: [
+                neighbor
+                  ? {
+                      id: first[0]!.id,
+                      behaviorStatement: first[0]!.behaviorStatement,
+                      completedToday: true,
+                      renderedLocalDay: "2026-12-16",
+                      fingerprint: "a".repeat(32),
+                      completionEligible: true,
+                      goalWinCount: 8,
+                      activeWins: [],
+                      restore: null,
+                    }
+                  : {
+                      id: extra.id,
+                      behaviorStatement: extra.behaviorStatement,
+                      completedToday: false,
+                      renderedLocalDay: "2026-12-16",
+                      fingerprint: "d".repeat(32),
+                      completionEligible: true,
+                      goalWinCount: 2,
+                      activeWins: [],
+                      restore: null,
+                    },
+              ],
+              hasMore: false,
+              nextCursor: null,
+            }),
+          });
+        }
+        if (held) return Promise.resolve(page([promoted, added], false));
+        return Promise.resolve(page([extra], false));
+      }),
+    );
+    const { rerender } = render(
+      <ManageGoalsExperience
+        mainGoals={[]}
+        otherGoals={first}
+        otherHasMore
+        otherCursor={{ createdAt: first[0]!.createdAt, id: first[0]!.id }}
+        cap={3}
+        context={{}}
+        checksReady
+        selectedDayKey="2026-12-16"
+        todayKey="2026-12-16"
+        dayLabel="Today, December 16"
+        dayGoals={[
+          {
+            id: first[0]!.id,
+            behaviorStatement: first[0]!.behaviorStatement,
+            overarchingObjective: null,
+            objectivePosture: null,
+            completedToday: false,
+            cadenceKind: "daily",
+            goalWinCount: 1,
+            renderedLocalDay: "2026-12-16",
+            fingerprint: "c".repeat(32),
+            completionEligible: true,
+            activeWins: [],
+            restore: null,
+          },
+        ]}
+      />
+    );
+    await user.click(screen.getByRole("button", { name: "Show more" }));
+    expect(await screen.findByRole("checkbox", { name: new RegExp(extra.behaviorStatement) })).toBeTruthy();
+    rerender(
+      <ManageGoalsExperience
+        mainGoals={[]}
+        otherGoals={first}
+        otherHasMore
+        otherCursor={{ createdAt: first[0]!.createdAt, id: first[0]!.id }}
+        cap={3}
+        context={{}}
+        checksReady
+        selectedDayKey="2026-12-15"
+        todayKey="2026-12-16"
+        dayLabel="Monday, December 15"
+        dayGoals={[
+          {
+            id: first[0]!.id,
+            behaviorStatement: first[0]!.behaviorStatement,
+            overarchingObjective: null,
+            objectivePosture: null,
+            completedToday: false,
+            cadenceKind: "daily",
+            goalWinCount: 1,
+            renderedLocalDay: "2026-12-15",
+            fingerprint: "d".repeat(32),
+            completionEligible: true,
+            activeWins: [],
+            restore: null,
+          },
+        ]}
+      />
+    );
+    await waitFor(() => expect(held).toBe(true));
+    expect(screen.queryByRole("checkbox", { name: new RegExp(extra.behaviorStatement) })).toBeNull();
+    rerender(
+      <ManageGoalsExperience
+        mainGoals={[]}
+        otherGoals={first}
+        otherHasMore
+        otherCursor={{ createdAt: first[0]!.createdAt, id: first[0]!.id }}
+        cap={3}
+        context={{}}
+        checksReady
+        selectedDayKey="2026-12-16"
+        todayKey="2026-12-16"
+        dayLabel="Today, December 16"
+        dayGoals={[
+          {
+            id: first[0]!.id,
+            behaviorStatement: first[0]!.behaviorStatement,
+            overarchingObjective: null,
+            objectivePosture: null,
+            completedToday: false,
+            cadenceKind: "daily",
+            goalWinCount: 1,
+            renderedLocalDay: "2026-12-16",
+            fingerprint: "e".repeat(32),
+            completionEligible: true,
+            activeWins: [],
+            restore: null,
+          },
+        ]}
+      />
+    );
+    releasePrior({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        goals: [
+          {
+            id: extra.id,
+            behaviorStatement: extra.behaviorStatement,
+            completedToday: true,
+            renderedLocalDay: "2026-12-15",
+            fingerprint: "b".repeat(32),
+            completionEligible: true,
+            goalWinCount: 8,
+            activeWins: [],
+            restore: null,
+          },
+        ],
+        hasMore: false,
+        nextCursor: null,
+      }),
+    });
+    await waitFor(() => expect(screen.getByText(added.behaviorStatement)).toBeTruthy());
+    expect(screen.queryByText(extra.behaviorStatement)).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: /Action goal 31/ })).toBeNull();
+    expect(screen.getByRole("checkbox", { name: /Action goal 1/ }).getAttribute("aria-checked")).toBe("false");
+    expect(screen.queryByText("8 Goal Wins")).toBeNull();
+    expect(screen.getAllByText(/Action goal 1/)).toHaveLength(1);
   });
 });

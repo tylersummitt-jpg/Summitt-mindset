@@ -351,6 +351,70 @@ describe("Add Goal", () => {
     expect(fetchMock.mock.calls.filter((call) => call[1]?.method === "POST")).toHaveLength(1);
   });
 
+  it("closes a stale Main Goal switch when the fresh roster has room and does not write", async () => {
+    const user = userEvent.setup();
+    let activeReads = 0;
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({ ok: false, error: "This goal changed. Refresh and try again.", code: "stale" }),
+        };
+      }
+      activeReads += 1;
+      return activeGoals(activeReads === 1 ? 3 : 2);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<NewGoalClient category="main" context={{}} />);
+    await fill(user, "Lose 25 pounds");
+    await user.click(screen.getByRole("button", { name: "Add Main Goal" }));
+    await user.click(screen.getByRole("radio", { name: /Main action 0/ }));
+    await user.click(screen.getByRole("button", { name: "Switch Main Goals" }));
+    expect(fetchMock.mock.calls.filter((call) => call[1]?.method === "POST")).toHaveLength(1);
+    expect(screen.queryByRole("heading", { name: "Switch Main Goals" })).toBeNull();
+    expect(screen.getByText("You have room for another Main Goal. No need to move one out.")).toBeTruthy();
+    expect((screen.getByLabelText("What will you do to get there?") as HTMLTextAreaElement).value).toBe(ACTION);
+    expect((screen.getByLabelText("What are you working toward?") as HTMLTextAreaElement).value).toBe("Lose 25 pounds");
+    await user.click(screen.getByRole("button", { name: "Add Main Goal" }));
+    const posts = fetchMock.mock.calls.filter((call) => call[1]?.method === "POST");
+    expect(posts).toHaveLength(2);
+    const body = JSON.parse(String(posts[1]?.[1]?.body));
+    expect(body.operation).toBe("create_active");
+    expect(body.behaviorStatement).toBe(ACTION);
+    expect(body.objectiveText).toBe("Lose 25 pounds");
+    expect(body.outgoingCommitmentId).toBeUndefined();
+    expect(body.expectedActiveRoster).toBeUndefined();
+    expect(body.requestId).not.toBe(JSON.parse(String(posts[0]?.[1]?.body)).requestId);
+  });
+
+  it("closes a stale Main Goal switch when the roster cannot be read and keeps the draft", async () => {
+    const user = userEvent.setup();
+    let activeReads = 0;
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({ ok: false, error: "This goal changed. Refresh and try again.", code: "stale" }),
+        };
+      }
+      activeReads += 1;
+      if (activeReads === 1) return activeGoals(3);
+      return { ok: false, status: 500, json: async () => ({ ok: false }) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<NewGoalClient category="main" context={{}} />);
+    await fill(user, "Lose 25 pounds");
+    await user.click(screen.getByRole("button", { name: "Add Main Goal" }));
+    await user.click(screen.getByRole("radio", { name: /Main action 0/ }));
+    await user.click(screen.getByRole("button", { name: "Switch Main Goals" }));
+    expect(screen.queryByRole("heading", { name: "Switch Main Goals" })).toBeNull();
+    expect(screen.getByText("Current goals could not be verified.")).toBeTruthy();
+    expect((screen.getByLabelText("What will you do to get there?") as HTMLTextAreaElement).value).toBe(ACTION);
+    expect(fetchMock.mock.calls.filter((call) => call[1]?.method === "POST")).toHaveLength(1);
+  });
+
   it("does not automatically retry a stale Main Goal switch", async () => {
     const user = userEvent.setup();
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {

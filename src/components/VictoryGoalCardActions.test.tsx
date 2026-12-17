@@ -46,7 +46,7 @@ const baseProps = {
   category: "other" as const,
   atCap: true,
   mainChoices: choices,
-  onRoster: vi.fn(async () => choices),
+  onRoster: vi.fn(async () => ({ kind: "full" as const, choices })),
   onSettled: vi.fn(),
 };
 
@@ -116,6 +116,90 @@ describe("VictoryGoalCardActions replacement", () => {
     fireEvent.click(confirm);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     release({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  });
+
+  it("closes a stale replacement when the reviewed roster has room and does not write again", async () => {
+    const user = userEvent.setup();
+    let reviews = 0;
+    const onRoster = vi.fn(async () => {
+      reviews += 1;
+      if (reviews === 1) return { kind: "full" as const, choices };
+      return { kind: "room" as const };
+    });
+    const fetchMock = vi.fn(async () => ({
+      ok: false,
+      status: 409,
+      json: async () => ({ ok: false, error: "This goal changed. Refresh and try again.", code: "stale" }),
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<VictoryGoalCardActions goal={incoming} {...baseProps} onRoster={onRoster} />);
+    await user.click(screen.getByRole("button", { name: "Make a Main Goal" }));
+    await user.click(screen.getByRole("radio", { name: /Walk after dinner/ }));
+    await user.click(screen.getByRole("button", { name: "Switch Main Goals" }));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("heading", { name: "Switch Main Goals" })).toBeNull();
+    expect(screen.queryByRole("radio")).toBeNull();
+    expect(screen.getByText("You have room for another Main Goal. No need to move one out.")).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("requires a new choice when a stale roster is still full", async () => {
+    const user = userEvent.setup();
+    let reviews = 0;
+    const refreshed = choices.map((choice) => ({ ...choice, updatedAt: "2026-08-03T00:00:00.000000Z" }));
+    const onRoster = vi.fn(async () => {
+      reviews += 1;
+      return { kind: "full" as const, choices: reviews === 1 ? choices : refreshed };
+    });
+    let posts = 0;
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
+      posts += 1;
+      if (posts === 1) {
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({ ok: false, error: "This goal changed. Refresh and try again.", code: "stale" }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<VictoryGoalCardActions goal={incoming} {...baseProps} onRoster={onRoster} />);
+    await user.click(screen.getByRole("button", { name: "Make a Main Goal" }));
+    await user.click(screen.getByRole("radio", { name: /Walk after dinner/ }));
+    await user.click(screen.getByRole("button", { name: "Switch Main Goals" }));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const radios = screen.getAllByRole("radio") as HTMLInputElement[];
+    expect(radios.every((radio) => !radio.checked)).toBe(true);
+    expect((screen.getByRole("button", { name: "Switch Main Goals" }) as HTMLButtonElement).disabled).toBe(true);
+    await user.click(screen.getByRole("radio", { name: /Walk after dinner/ }));
+    await user.click(screen.getByRole("button", { name: "Switch Main Goals" }));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const body = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
+    expect(body.outgoingExpectedUpdatedAt).toBe("2026-08-03T00:00:00.000000Z");
+    expect(body.expectedActiveRoster[0].updatedAt).toBe("2026-08-03T00:00:00.000000Z");
+  });
+
+  it("closes the chooser when the fresh roster cannot be read", async () => {
+    const user = userEvent.setup();
+    let reviews = 0;
+    const onRoster = vi.fn(async () => {
+      reviews += 1;
+      return reviews === 1 ? { kind: "full" as const, choices } : { kind: "unreadable" as const };
+    });
+    const fetchMock = vi.fn(async () => ({
+      ok: false,
+      status: 409,
+      json: async () => ({ ok: false, error: "This goal changed. Refresh and try again.", code: "stale" }),
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<VictoryGoalCardActions goal={incoming} {...baseProps} onRoster={onRoster} />);
+    await user.click(screen.getByRole("button", { name: "Make a Main Goal" }));
+    await user.click(screen.getByRole("radio", { name: /Stretch at noon/ }));
+    await user.click(screen.getByRole("button", { name: "Switch Main Goals" }));
+    expect(screen.queryByRole("heading", { name: "Switch Main Goals" })).toBeNull();
+    expect(screen.getByText("Current goals could not be verified.")).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("makes a Main Goal directly when a place is open", async () => {

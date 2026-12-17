@@ -248,6 +248,29 @@ export function buildScopedVictoryCalendarHref(args: {
   return query ? `${path}?${query}` : path;
 }
 
+/**
+ * Same day rules as the Victory Room calendar, on a member page that already
+ * owns `month` and `day`. The scoped helper refuses those names.
+ */
+export function buildLocatedVictoryCalendarHref(args: {
+  path: string;
+  monthKey: string;
+  currentMonthKey: string;
+  todayKey: string;
+  dayKey?: string | null;
+}): string | null {
+  const path = internalCalendarPath(args.path);
+  if (!path) return null;
+  if (!isValidOccurredOnDateKey(args.todayKey)) return path;
+  const current = parseVictoryCalendarMonthKey(args.currentMonthKey) ?? args.todayKey.slice(0, 7);
+  let month = parseVictoryCalendarMonthKey(args.monthKey);
+  if (!month || month > current) month = current;
+  const requested = acceptedCalendarDay(args.dayKey, args.todayKey);
+  const day = requested ?? args.todayKey;
+  if (month === current && day === args.todayKey) return path;
+  return `${path}?month=${encodeURIComponent(month)}&day=${encodeURIComponent(day)}`;
+}
+
 export function buildVictoryCalendarHref(args: {
   monthKey: string;
   currentMonthKey: string;

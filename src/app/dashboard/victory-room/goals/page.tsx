@@ -12,6 +12,9 @@ import {
 } from "@/components/victory-room-visual";
 import { readSessionMembershipEntitlement } from "@/lib/member-entitlement-gate";
 import { readVictoryNavigationContext, withVictoryContext } from "@/lib/member-app-home-path";
+import { getDateKeyInTimezone, resolveUserTimezone } from "@/lib/timezone";
+import { presentActiveGoalCards, type GoalDaySnapshot } from "@/lib/v2-goal-day-completion";
+import { formatGoalsDayHeading, resolveVictoryCalendarPageState } from "@/lib/v2-victory-calendar";
 import {
   MANAGEMENT_OTHER_GOAL_PAGE_SIZE,
   type ManagedGoalCard,
@@ -22,11 +25,32 @@ import {
   readSavedAndHistoricalGoals,
   type MemberGoalRecord,
 } from "@/lib/v2-goal-operations";
-import { countActiveGoalWinsForCommitments } from "@/lib/v2-win-public-read";
+import { countActiveGoalWinsForCommitments, loadGoalDaySnapshots } from "@/lib/v2-win-public-read";
+
+/** The installed plural snapshot function returns NULL above 10 items. */
+const SNAPSHOT_BATCH_MAX = 10;
 
 export const dynamic = "force-dynamic";
 
 type PageProps = { searchParams?: Promise<{ day?: string; month?: string }> };
+
+async function loadManageGoalDaySnapshots(args: {
+  clerkUserId: string;
+  commitmentIds: string[];
+  timeZone: string;
+  dayKey: string;
+}): Promise<Map<string, GoalDaySnapshot> | null> {
+  const ids = [...new Set(args.commitmentIds.map((id) => id.trim()).filter(Boolean))];
+  if (ids.length === 0) return new Map();
+  const merged = new Map<string, GoalDaySnapshot>();
+  for (let index = 0; index < ids.length; index += SNAPSHOT_BATCH_MAX) {
+    const batch = ids.slice(index, index + SNAPSHOT_BATCH_MAX);
+    const part = await loadGoalDaySnapshots({ ...args, commitmentIds: batch });
+    if (!part) return null;
+    for (const [id, snapshot] of part) merged.set(id, snapshot);
+  }
+  return merged;
+}
 
 function toCard(goal: MemberGoalRecord, count: number | null): ManagedGoalCard | null {
   if ((goal.status !== "active" && goal.status !== "paused") || (goal.cadenceKind !== "daily" && goal.cadenceKind !== "non_daily")) {
@@ -50,7 +74,15 @@ export default async function ManageGoalsPage({ searchParams }: PageProps) {
   if (!user) redirect("/sign-in");
   const { userId } = await auth();
   if (!userId) redirect("/sign-in");
-  const context = readVictoryNavigationContext(searchParams ? await searchParams : {});
+  const requested = readVictoryNavigationContext(searchParams ? await searchParams : {});
+  const timeZone = resolveUserTimezone(user.publicMetadata?.timezone);
+  const todayKey = getDateKeyInTimezone(new Date(), timeZone);
+  const calendar = resolveVictoryCalendarPageState({
+    requestedMonth: requested.month,
+    requestedDay: requested.day,
+    todayKey,
+  }) ?? { monthKey: todayKey.slice(0, 7), selectedDay: todayKey };
+  const context = { day: calendar.selectedDay, month: calendar.monthKey };
   const backHref = withVictoryContext("/dashboard/victory-room", context);
 
   const entitlement = await readSessionMembershipEntitlement(userId);
@@ -97,10 +129,30 @@ export default async function ManageGoalsPage({ searchParams }: PageProps) {
     );
   }
 
-  const counts = await countActiveGoalWinsForCommitments({
+  const visibleGoals = [...activeResult.goals, ...savedResult.goals];
+  const snapshots = await loadManageGoalDaySnapshots({
     clerkUserId: userId,
-    commitmentIds: [...activeResult.goals, ...savedResult.goals].map((goal) => goal.id),
+    commitmentIds: visibleGoals.map((goal) => goal.id),
+    timeZone,
+    dayKey: calendar.selectedDay,
   });
+  const dayGoals = presentActiveGoalCards({
+    roster: visibleGoals.map((goal) => ({
+      id: goal.id,
+      behaviorStatement: goal.behaviorStatement,
+      overarchingObjective: goal.overarchingObjective ?? null,
+      objectivePosture: goal.objectivePosture ?? null,
+      cadenceKind: goal.cadenceKind,
+    })),
+    snapshots,
+    dayKey: calendar.selectedDay,
+  });
+  const counts = snapshots
+    ? new Map(dayGoals.map((goal) => [goal.id, goal.goalWinCount]))
+    : await countActiveGoalWinsForCommitments({
+        clerkUserId: userId,
+        commitmentIds: visibleGoals.map((goal) => goal.id),
+      });
   const mainGoals = activeResult.goals.flatMap((goal) => {
     const card = toCard(goal, counts.get(goal.id) ?? null);
     return card ? [card] : [];
@@ -132,6 +184,12 @@ export default async function ManageGoalsPage({ searchParams }: PageProps) {
           otherCursor={savedResult.nextCursor}
           cap={cap}
           context={context}
+          checksReady={snapshots != null}
+          selectedDayKey={calendar.selectedDay}
+          todayKey={todayKey}
+          dayLabel={formatGoalsDayHeading(calendar.selectedDay, todayKey) ?? "Today"}
+          calendarMonth={calendar.monthKey}
+          dayGoals={dayGoals}
         />
       </main>
     </div>

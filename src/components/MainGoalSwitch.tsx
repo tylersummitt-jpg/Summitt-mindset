@@ -4,6 +4,13 @@ import { useEffect, useRef, useState } from "react";
 import { GoalObjectiveLine } from "@/components/GoalObjectiveLine";
 import { managementGoalWinCountLabel } from "@/components/victory-goal-copy";
 
+export const ROOM_FOR_ANOTHER_MAIN_GOAL = "You have room for another Main Goal. No need to move one out.";
+
+function mainGoalCountWords(count: number): string {
+  if (count === 3) return "three";
+  return String(count);
+}
+
 export type SwitchGoalChoice = {
   id: string;
   behaviorStatement: string;
@@ -57,7 +64,7 @@ export function MainGoalSwitch(props: {
         Switch Main Goals
       </h3>
       <p className="mt-2 text-base text-stone-200">
-        You already have three Main Goals. Choose one to move to Other Goals.
+        You already have {mainGoalCountWords(props.choices.length)} Main Goals. Choose one to move to Other Goals.
       </p>
       <div className="mt-4 rounded-xl border border-white/10 bg-[#0C121D] p-3">
         <p className="text-xs font-semibold uppercase tracking-wide text-[#FF892E]">Incoming goal</p>
