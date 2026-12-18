@@ -418,6 +418,7 @@ export function buildInboundSolBriefExactContractPromptAppendix(): string {
     "occurrence_local_date: YYYY-MM-DD only when the member established that calendar day, including a relative day such as three days ago measured from message_for.local_date. Null when the day is not established. Never invent a clock time. A past day is not today's check-in. A volunteered miss or partial on a past day is independent. explicit is a historical Goal Win or Proud Moment, not a miss.",
     "attribution: accountability_reply | independent | explicit. accountability_reply only when the text answers one supplied open question; copy that question's text, source_message_sid, and asked_at. independent is a report with no question, including a volunteered miss. explicit is a historical Goal Win or Proud Moment already being named, not a miss and not a new check-in.",
     "existing_win_id: copy a supplied recent accomplishment id when the member is referring to that already-recorded win. Else null. Never invent an id.",
+    "For an already-recorded performance with no unambiguous supplied match, use kind not_saved for that item. A null existing_win_id alone does not establish a new performance.",
     "outcome: completed | partial | missed | attempt | plan | unclear | not_applicable",
     "confidence: low | medium | high. evidence: short grounded quote or paraphrase, empty only when not_applicable.",
     "grounded_action stays evidence language, not trophy chrome. display_title, display_body, supporting_quote, and why_meaningful are archival presentation only.",

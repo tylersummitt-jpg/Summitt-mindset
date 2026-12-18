@@ -8,8 +8,10 @@ import {
   INBOUND_SOL_INTERPRETER_SYSTEM_PROMPT,
   INBOUND_SOL_INTERPRETER_MODEL,
   INBOUND_SOL_INTERPRETER_REASONING_EFFORT,
+  buildInboundSolInterpreterMessages,
   statedScheduleOmitsMinute,
 } from "@/lib/inbound-sol-brief-interpreter";
+import { INBOUND_COACHING_BRIEF_OPENAI_JSON_SCHEMA_V1 } from "@/lib/inbound-sol-brief-json-schema";
 import {
   INBOUND_SOL_WRITER_SYSTEM_PROMPT,
   INBOUND_SOL_WRITER_MODEL,
@@ -276,6 +278,76 @@ describe("inbound Sol contracts", () => {
       "You never receive image bytes, URLs, or Storage paths"
     );
     expect(INBOUND_SOL_INTERPRETER_SYSTEM_PROMPT).not.toContain("within 24");
+  });
+
+  it("retelling rule is assembled once on the inbound brief and leaves the schema contract unchanged", () => {
+    const messages = buildInboundSolInterpreterMessages(packet("Checking in.", []));
+    const system = String(messages[0]?.content ?? "");
+    const guidance =
+      "A question about whether an earlier performance was recorded is not a new accomplishment. For that question alone use kind not_saved. When the member retells a performance they say they already recorded, never create another win for it. Reuse existing_win_id only if one supplied recent accomplishment clearly identifies that same performance. A matching goal and day alone are insufficient. If the match is missing or ambiguous, use kind not_saved for that retelling. Do not claim independent verification without evidence. Evaluate other parts of the same message separately. Preserve first-time reports, genuinely separate performances even on the same goal and day, and distinct Proud Moments under the usual rules.";
+    const clarification =
+      "For an already-recorded performance with no unambiguous supplied match, use kind not_saved for that item. A null existing_win_id alone does not establish a new performance.";
+    expect(system.split(guidance).length - 1).toBe(1);
+    expect(system.split(clarification).length - 1).toBe(1);
+    expect(system.indexOf(guidance)).toBeGreaterThan(
+      system.indexOf(
+        "existing_win_id copies a supplied recent accomplishment id when they mean that already-recorded win. Do not invent an id. Mentioning it again is not a new win."
+      )
+    );
+    expect(system.indexOf(clarification)).toBeGreaterThan(
+      system.indexOf(
+        "existing_win_id: copy a supplied recent accomplishment id when the member is referring to that already-recorded win. Else null. Never invent an id."
+      )
+    );
+    expect(system).toContain(
+      "existing_win_id copies a supplied recent accomplishment id when they mean that already-recorded win. Do not invent an id. Mentioning it again is not a new win."
+    );
+    expect(system).toContain(
+      "existing_win_id: copy a supplied recent accomplishment id when the member is referring to that already-recorded win. Else null. Never invent an id."
+    );
+    expect(system).toContain(
+      "Questions, coaching instructions, product questions, and corrections are not accomplishments."
+    );
+    expect(system).toContain("kind proud_moment has goal_id null.");
+    expect(system).toContain("Several may belong to the same goal.");
+    expect(system).toContain(
+      "attribution accountability_reply only when the newest text answers one supplied open question."
+    );
+    expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).not.toContain(guidance);
+    expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).not.toContain(clarification);
+    const items =
+      INBOUND_COACHING_BRIEF_OPENAI_JSON_SCHEMA_V1.properties.inbound.properties.accomplishments
+        .items;
+    expect(items.properties.existing_win_id).toEqual({
+      anyOf: [{ type: "string" }, { type: "null" }],
+    });
+    expect(items.properties.kind.enum).toEqual([
+      "goal_win",
+      "proud_moment",
+      "missed",
+      "partial",
+      "not_saved",
+    ]);
+    expect(items.required).toEqual([
+      "kind",
+      "goal_id",
+      "attribution",
+      "existing_win_id",
+      "outcome",
+      "confidence",
+      "evidence",
+      "grounded_action",
+      "question_text",
+      "question_source_message_sid",
+      "question_asked_at",
+      "recognition_mode",
+      "display_title",
+      "display_body",
+      "supporting_quote",
+      "why_meaningful",
+      "goal_link",
+      "occurrence_local_date",
+    ]);
   });
 
   it("MEANINGFUL WIN Phase 2A: life capture broadens; Goal Win completion stays null", () => {
