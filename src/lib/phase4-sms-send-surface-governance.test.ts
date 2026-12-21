@@ -378,7 +378,64 @@ describe("Phase 4.1 — secondary FVG normalCoaching policy (fail-closed relatio
     expect(onboarding).not.toContain("applyFinalVoiceOwnershipGate");
     expect(onboarding).not.toMatch(/\bsendSMS\s*\(/);
     expect(onboarding).not.toContain("buildOnboardingTransactionalSmsDeliverySnapshot");
-    expect(onboarding).toContain("syncSmsAudience");
+    expect(onboarding).toContain("runFinishSetup");
+    expect(onboarding).not.toContain("syncSmsAudience");
+    const coordinator = fs.readFileSync(
+      path.join(REPO_ROOT, "src/lib/onboarding-finish-setup-coordinator.ts"),
+      "utf8"
+    );
+    expect(coordinator).not.toMatch(/\bsendSMS\s*\(/);
+    expect(coordinator).not.toContain("syncSmsAudience");
+    expect(coordinator).toContain('rpc("sob_finish_setup_finalize"');
+    const identitySave = fs.readFileSync(
+      path.join(REPO_ROOT, "src/lib/onboarding-persist-identity.ts"),
+      "utf8"
+    );
+    const goalSave = fs.readFileSync(
+      path.join(REPO_ROOT, "src/lib/onboarding-persist-commitment.ts"),
+      "utf8"
+    );
+    expect(identitySave).not.toContain("sms_audience");
+    expect(goalSave).not.toContain("sms_audience");
+    const sql = fs.readFileSync(
+      path.join(REPO_ROOT, "supabase/migrations/20261218140000_sob_finish_setup.sql"),
+      "utf8"
+    );
+    const acceptStart = sql.indexOf("CREATE FUNCTION public.sob_accept_onboarding_finish_setup");
+    const activateStart = sql.indexOf("CREATE FUNCTION public.sob_finish_setup_activate");
+    const finalizeStart = sql.indexOf("CREATE FUNCTION public.sob_finish_setup_finalize");
+    const finalizeEnd = sql.indexOf("$sob_finish_setup_finalize$;");
+    expect(acceptStart).toBeGreaterThanOrEqual(0);
+    expect(activateStart).toBeGreaterThanOrEqual(0);
+    expect(finalizeStart).toBeGreaterThan(acceptStart);
+    expect(finalizeEnd).toBeGreaterThan(finalizeStart);
+    const acceptFn = sql.slice(acceptStart, sql.indexOf("$sob_accept_onboarding_finish_setup$;"));
+    const activateFn = sql.slice(activateStart, sql.indexOf("$sob_finish_setup_activate$;"));
+    const finalizeFn = sql.slice(finalizeStart, finalizeEnd);
+    expect(sql.indexOf("$sob_accept_onboarding_finish_setup$;")).toBeGreaterThan(acceptStart);
+    expect(sql.indexOf("$sob_finish_setup_activate$;")).toBeGreaterThan(activateStart);
+    expect(acceptFn).not.toMatch(/INSERT INTO public\.sms_audience/);
+    expect(activateFn).not.toMatch(/INSERT INTO public\.sms_audience/);
+    expect(activateFn).not.toMatch(/UPDATE public\.sms_audience/);
+    const firstEnabledCheck = finalizeFn.indexOf("IF p_expected_sms_enabled THEN");
+    const disabledCheck = finalizeFn.indexOf("ELSE", firstEnabledCheck);
+    const writeMarker = finalizeFn.indexOf("Any failure from here must abort all writes in this call.");
+    const enabledWrite = finalizeFn.indexOf("IF p_expected_sms_enabled THEN", writeMarker);
+    const verifiedWrite = finalizeFn.indexOf("SET verified_at = clock_timestamp()");
+    expect(firstEnabledCheck).toBeGreaterThanOrEqual(0);
+    expect(disabledCheck).toBeGreaterThan(firstEnabledCheck);
+    expect(writeMarker).toBeGreaterThan(disabledCheck);
+    expect(enabledWrite).toBeGreaterThan(writeMarker);
+    expect(verifiedWrite).toBeGreaterThan(enabledWrite);
+    const disabledChecks = finalizeFn.slice(disabledCheck, writeMarker);
+    const enabledWrites = finalizeFn.slice(enabledWrite, verifiedWrite);
+    expect(disabledChecks).toContain("Leave both records entirely untouched");
+    expect(disabledChecks).not.toContain("INSERT INTO public.sms_audience");
+    expect(disabledChecks).not.toContain("UPDATE public.sms_audience");
+    expect(enabledWrites).toContain("INSERT INTO public.sms_audience");
+    expect(finalizeFn.slice(verifiedWrite)).not.toContain("INSERT INTO public.sms_audience");
+    expect(finalizeFn).toContain("verified_enrolled");
+    expect(finalizeFn).toContain("verified_off");
   });
 
   it("post-churn-winback is Phase 4.5 deprecated (no send / NS / FVG / signed link)", () => {

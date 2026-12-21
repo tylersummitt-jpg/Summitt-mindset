@@ -50,7 +50,8 @@ describe("SoB onboarding guards", () => {
 
   it("page guard uses centralized resolver", () => {
     const src = readSrc("src/lib/onboarding-sob-page-guard.ts");
-    expect(src).toContain("resolveOnboardingSobRedirect");
+    expect(src).toContain("resolveOnboardingVisit");
+    expect(src).toContain("return visit.decision");
   });
 
   it("all six canonical onboarding pages call requireOnboardingSobPath", () => {
@@ -92,29 +93,60 @@ describe("SoB onboarding guards", () => {
     expect(existsSync(join(ROOT, "src/app/api/onboarding/why/route.ts"))).toBe(false);
   });
 
-  it("identity API does not write life_desires and clears review ack after save", () => {
+  it("identity API does not write life_desires and saves through the transactional identity function", () => {
     const src = readSrc("src/app/api/onboarding/identity/route.ts");
     expect(src).not.toContain("life_desires");
-    expect(src).toContain("clearProposedCommitmentReviewAcknowledgment");
+    expect(src).not.toContain("clearProposedCommitmentReviewAcknowledgment");
+    expect(src).toContain("persistOnboardingIdentity");
+    expect(src).toContain("export async function PUT");
     expect(src).toContain("ok: true");
-    expect(src).toContain("identity_anchor_text: normalizedAnchor");
+    expect(src).toContain("identity_anchor_text: result.identityAnchorText");
   });
 
-  it("identity page loads draft data for resume", () => {
+  it("identity page loads one fail-closed member-owned read for the form and save start", () => {
     const page = readSrc("src/app/onboarding/identity/page.tsx");
-    expect(page).toContain("loadIdentityOnboardingDraft");
+    expect(page).not.toContain("loadIdentityOnboardingDraft");
+    expect(page).toContain("loadActiveOnboardingImportantPeople");
     expect(page).toContain("initialImportantPeople");
+    expect(page).toContain("initialIntakeOrigin");
+    expect(page).toContain("initialUseMineAnyway");
+    expect(page).toContain("Could not load your identity. Reload this page to try again.");
     expect(page).not.toContain("people_summary");
   });
 
-  it("SMS API requires review_acknowledged_at for proposed-only incomplete users", () => {
-    const src = readSrc("src/app/api/onboarding/sms/route.ts");
-    expect(src).toContain("review_acknowledged_at");
-    expect(src).toContain(
-      "Please review your Identity and Current Goal before connecting SMS."
+  it("unfinished visit reads deletion without a live membership lookup", () => {
+    const src = readSrc("src/lib/onboarding-sob-gates.ts");
+    const visit = src.slice(src.indexOf("export async function getOnboardingVisitDecision"));
+    expect(visit).toContain("evaluateEntitlementRestorationForAccountDeletion");
+    expect(visit).toContain('receipt.state !== "absent"');
+    const verified = visit.slice(
+      visit.indexOf('receipt.state === "verified"'),
+      visit.indexOf('receipt.state !== "absent"')
     );
+    expect(verified).toContain("currentAccessAllowsSetup");
+    const incomplete = visit.slice(visit.indexOf('receipt.state !== "absent"'));
+    expect(incomplete).toContain("evaluateEntitlementRestorationForAccountDeletion");
+    expect(incomplete).not.toContain("readFinishSetupMembership");
+    expect(incomplete).not.toContain("currentAccessAllowsSetup");
+  });
+
+  it("SMS API uses one Finish Setup PUT and refuses the legacy POST", () => {
+    const src = readSrc("src/app/api/onboarding/sms/route.ts");
+    expect(src).toContain("export async function PUT");
+    expect(src).toContain("runFinishSetup");
+    expect(src).toContain("readFinishSetupReceipt");
+    expect(src).toContain('kind: "submit"');
+    expect(src).toContain('kind: "resume"');
+    expect(src).toContain("setup_verified");
+    expect(src).toContain("This page is out of date. Refresh and check your setup.");
+    expect(src).not.toContain("updateClerkPublicMetadata");
+    expect(src).not.toContain("syncSmsAudience");
     expect(src).not.toMatch(/\|\s*"needs_why"/);
     expect(src).not.toMatch(/\.from\(["']life_desires/);
+    const complete = readSrc("src/app/api/onboarding/complete/route.ts");
+    expect(complete).toContain("This page is out of date. Refresh and check your setup.");
+    expect(complete).not.toContain("runSobCompleteOnboardingActivation");
+    expect(complete).not.toContain("healSmsAudience");
   });
 
   it("legacy relationships API is not writable (410 Gone)", () => {

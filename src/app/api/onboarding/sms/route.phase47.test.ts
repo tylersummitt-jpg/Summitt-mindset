@@ -59,32 +59,31 @@ describe("Onboarding SMS route — no outbound send (static)", () => {
     expect(src).not.toContain("sms_last_outbound_context");
   });
 
-  it("requires smsDisclosureAccepted when smsEnabled is true", () => {
+  it("requires literal smsDisclosureAccepted true on a fresh submit", () => {
     const src = fs.readFileSync(ROUTE_PATH, "utf8");
-    expect(src).toContain("smsDisclosureAccepted !== true");
+    expect(src).toContain("parsed.smsDisclosureAccepted !== true");
+    expect(src).toContain("smsDisclosureAccepted: true");
   });
 
-  it("requires review_acknowledged_at before SMS when proposed and no active", () => {
+  it("forwards the five reviewed fields and refuses mixed or extra keys", () => {
     const src = fs.readFileSync(ROUTE_PATH, "utf8");
-    expect(src).toContain("review_acknowledged_at");
-    expect(src).toContain(
-      "Please review your Identity and Current Goal before connecting SMS."
-    );
+    expect(src).toContain("reviewAcknowledgedAt");
+    expect(src).toContain("reviewBinding");
+    expect(src).toContain("identityUpdatedAt");
+    expect(src).toContain("runFinishSetup");
+    expect(src).not.toContain("...parsed");
     expect(src).not.toMatch(/\|\s*"needs_why"/);
     expect(src).not.toMatch(/\.from\(["']life_desires/);
     expect(src).not.toContain("/api/onboarding/why");
   });
 
-  it("still persists consent, phone, identity, delivery state, and audience", () => {
+  it("does not persist consent, phone, identity, delivery state, or audience in the route", () => {
     const src = fs.readFileSync(ROUTE_PATH, "utf8");
-    expect(src).toContain("smsEnabled");
-    expect(src).toContain("smsTimePreference");
-    expect(src).toContain("phoneNumber");
-    expect(src).toContain("smsDisclosureAccepted");
-    expect(src).toContain("smsStopHelpDisclosureShownAt");
-    expect(src).toContain("loadOrCreateSmsDeliveryState");
-    expect(src).toContain("sms_identities");
-    expect(src).toContain("syncSmsAudience");
+    expect(src).toContain("runFinishSetup");
+    expect(src).not.toContain("updateClerkPublicMetadata");
+    expect(src).not.toContain("loadOrCreateSmsDeliveryState");
+    expect(src).not.toContain("sms_identities");
+    expect(src).not.toContain("syncSmsAudience");
   });
 
   it("does not write v2_commitment_sms_thread_memory or use sms_send_events", () => {
@@ -93,37 +92,38 @@ describe("Onboarding SMS route — no outbound send (static)", () => {
     expect(src).not.toContain("sms_send_events");
   });
 
-  it("keeps APP-041B2b second deletion check after identity/phone work", () => {
+  it("leaves deletion and membership checks to the coordinator", () => {
     const src = fs.readFileSync(ROUTE_PATH, "utf8");
-    expect(src).toContain("second check after identity/phone work");
-    expect(src).toContain("evaluateOutboundSmsForAccountDeletion");
-    expect(src).toContain("isAccountDeletionOutboundSmsError");
-    const identityUpsertIdx = src.indexOf("stopped_at: null");
-    const deletionCheckIdx = src.indexOf("second check after identity/phone work");
-    const audienceIdx = src.indexOf("await syncSmsAudience");
-    expect(identityUpsertIdx).toBeGreaterThan(-1);
-    expect(deletionCheckIdx).toBeGreaterThan(identityUpsertIdx);
-    expect(audienceIdx).toBeGreaterThan(deletionCheckIdx);
+    const coordinator = fs.readFileSync(
+      path.join(REPO_ROOT, "src/lib/onboarding-finish-setup-coordinator.ts"),
+      "utf8"
+    );
+    expect(src).toContain("runFinishSetup");
+    expect(src).not.toContain("evaluateOutboundSmsForAccountDeletion");
+    expect(coordinator).toContain("evaluateEntitlementRestorationForAccountDeletion");
+    expect(coordinator).toContain("readFinishSetupMembership");
   });
 
-  it("SMS client still continues to Complete after a successful save", () => {
+  it("SMS client continues to Complete only after verified setup", () => {
     const client = fs.readFileSync(
       path.join(REPO_ROOT, "src/app/onboarding/sms/sms-client.tsx"),
       "utf8"
     );
     expect(client).toContain('fetch("/api/onboarding/sms"');
-    expect(client).toContain('router.push("/onboarding/complete")');
+    expect(client).toContain('method: "PUT"');
+    expect(client).toContain('payload.code === "setup_verified"');
+    expect(client).toContain('window.location.replace("/onboarding/complete")');
+    expect(client).not.toContain('method: "POST"');
   });
 
-  it("Complete still requires SMS consent and still activates onboarding", () => {
+  it("Complete POST refuses without activating onboarding", () => {
     const complete = fs.readFileSync(
       path.join(REPO_ROOT, "src/app/api/onboarding/complete/route.ts"),
       "utf8"
     );
-    expect(complete).toContain("hasValidSmsConsent");
-    expect(complete).toContain("SMS consent is required before finishing onboarding");
-    expect(complete).toContain("runSobCompleteOnboardingActivation");
-    expect(complete).toContain("onboardingCompleted: true");
+    expect(complete).toContain("This page is out of date. Refresh and check your setup.");
+    expect(complete).not.toContain("runSobCompleteOnboardingActivation");
+    expect(complete).not.toContain("onboardingCompleted: true");
     expect(complete).not.toMatch(/\bsendSMS\s*\(/);
   });
 
@@ -189,38 +189,19 @@ vi.mock("@clerk/nextjs/server", () => ({
   auth: () => authMock(),
 }));
 
-const getClerkPublicMetadataMock = vi.fn();
-vi.mock("@/lib/clerk-rest", () => ({
-  getClerkPublicMetadata: (...args: unknown[]) => getClerkPublicMetadataMock(...args),
+const diagnosticMock = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/onboarding-journey-diagnostics.server", () => ({
+  recordOnboardingApiEvent: (...args: unknown[]) => diagnosticMock(...args),
 }));
 
-const updateClerkPublicMetadataMock = vi.fn();
-vi.mock("@/lib/clerk-public-metadata", () => ({
-  updateClerkPublicMetadata: (...args: unknown[]) => updateClerkPublicMetadataMock(...args),
+const runFinishSetupMock = vi.fn();
+vi.mock("@/lib/onboarding-finish-setup-coordinator", () => ({
+  runFinishSetup: (...args: unknown[]) => runFinishSetupMock(...args),
 }));
 
-const syncSmsAudienceMock = vi.fn();
-vi.mock("@/lib/sms-audience-sync", () => ({
-  syncSmsAudience: (...args: unknown[]) => syncSmsAudienceMock(...args),
-}));
-
-vi.mock("@/lib/account-deletion/deletion-guards", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/account-deletion/deletion-guards")>();
-  return {
-    ...actual,
-    hasUnresolvedAccountDeletionRequest: vi.fn(async () => false),
-    evaluateOutboundSmsForAccountDeletion: vi.fn(async () => ({
-      decision: "allowed" as const,
-    })),
-  };
-});
-
-const loadOrCreateSmsDeliveryStateMock = vi.hoisted(() =>
-  vi.fn(async () => ({ data: {}, error: null }))
-);
-vi.mock("@/lib/sms-daily-delivery-body", () => ({
-  loadOrCreateSmsDeliveryState: (...args: unknown[]) =>
-    loadOrCreateSmsDeliveryStateMock(...args),
+const receiptMock = vi.fn();
+vi.mock("@/lib/onboarding-finish-setup-receipt", () => ({
+  readFinishSetupReceipt: (...args: unknown[]) => receiptMock(...args),
 }));
 
 const sendSMSMock = vi.hoisted(() => vi.fn());
@@ -229,100 +210,28 @@ vi.mock("@/lib/twilio", () => ({
   isTwilioReady: () => true,
 }));
 
-type SupabaseSmsMockOptions = {
-  proposed?: { id: string } | null;
-  active?: { id: string } | null;
-  reviewAcknowledgedAt?: string | null;
-  intakeMissing?: boolean;
+const VALID_SUBMIT = {
+  kind: "submit",
+  renderedMemberId: "user_onb_1",
+  identityVersionId: "11111111-1111-4111-8111-111111111111",
+  identityUpdatedAt: "2026-12-18T12:00:00.123456+00:00",
+  commitmentId: "22222222-2222-4222-8222-222222222222",
+  reviewAcknowledgedAt: "2026-12-18T12:05:00.654321+00:00",
+  reviewBinding: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  phoneNumber: "5551234567",
+  smsDisclosureAccepted: true,
+  timezone: "America/Chicago",
 };
 
-const smsIdentitiesUpsertMock = vi.hoisted(() => vi.fn(async () => ({ error: null })));
-
-function makeSupabaseFrom(options: SupabaseSmsMockOptions = {}) {
-  const {
-    proposed = null,
-    active = { id: "cmt_active" },
-    reviewAcknowledgedAt = "2026-05-01T12:00:00.000Z",
-    intakeMissing = false,
-  } = options;
-
-  return vi.fn((table: string) => {
-    if (table === "v2_commitment") {
-      return {
-        select: () => ({
-          eq: () => ({
-            eq: (_key: string, status: string) => {
-              if (status === "proposed") {
-                return {
-                  order: () => ({
-                    limit: () => ({
-                      maybeSingle: vi.fn(async () => ({ data: proposed, error: null })),
-                    }),
-                  }),
-                };
-              }
-              if (status === "active") {
-                const count = active ? 1 : 0;
-                return {
-                  is: () => Promise.resolve({ count, error: null }),
-                  maybeSingle: vi.fn(async () => ({ data: active, error: null })),
-                };
-              }
-              return {
-                maybeSingle: vi.fn(async () => ({ data: null, error: null })),
-              };
-            },
-          }),
-        }),
-      };
-    }
-    if (table === "v2_commitment_intake") {
-      return {
-        select: () => ({
-          eq: () => ({
-            eq: () => ({
-              maybeSingle: vi.fn(async () => ({
-                data: intakeMissing
-                  ? null
-                  : {
-                      commitment_id: proposed?.id ?? "prop_1",
-                      review_acknowledged_at: reviewAcknowledgedAt,
-                    },
-                error: null,
-              })),
-            }),
-          }),
-        }),
-      };
-    }
-    if (table === "sms_identities") {
-      return {
-        select: () => ({
-          eq: () => ({
-            maybeSingle: vi.fn(async () => ({ data: null, error: null })),
-          }),
-        }),
-        upsert: smsIdentitiesUpsertMock,
-        update: () => ({
-          eq: vi.fn(async () => ({ error: null })),
-        }),
-      };
-    }
-    return {};
+function putOnboardingSms(body: unknown, contentType: string | null = "application/json") {
+  const headers: Record<string, string> = {};
+  if (contentType != null) headers["Content-Type"] = contentType;
+  return new Request("http://localhost/api/onboarding/sms", {
+    method: "PUT",
+    body: JSON.stringify(body),
+    headers,
   });
 }
-
-const fromMock = vi.hoisted(() => vi.fn());
-
-const clerkMetadataState = vi.hoisted(() => ({
-  value: { onboardingCompleted: false } as Record<string, unknown>,
-}));
-
-vi.mock("@/lib/supabase-server", () => ({
-  supabaseServer: {
-    from: fromMock,
-  },
-}));
 
 function postOnboardingSms(body: Record<string, unknown>) {
   return new Request("http://localhost/api/onboarding/sms", {
@@ -332,199 +241,248 @@ function postOnboardingSms(body: Record<string, unknown>) {
   });
 }
 
-const VALID_SMS_BODY = {
-  smsEnabled: true,
-  smsDisclosureAccepted: true,
-  phoneNumber: "5551234567",
-};
-
-describe("Onboarding SMS POST — persist consent, no send", () => {
+describe("Onboarding SMS PUT — one coordinator call", () => {
   beforeEach(async () => {
     vi.resetModules();
     vi.clearAllMocks();
-    clerkMetadataState.value = { onboardingCompleted: false };
-    fromMock.mockImplementation(makeSupabaseFrom());
     authMock.mockResolvedValue({ userId: "user_onb_1" });
-    getClerkPublicMetadataMock.mockImplementation(async () => ({ ...clerkMetadataState.value }));
-    updateClerkPublicMetadataMock.mockImplementation(async (_userId, fields) => {
-      Object.assign(clerkMetadataState.value, fields);
+    runFinishSetupMock.mockResolvedValue({
+      status: "verified_enrolled",
+      operationId: "33333333-3333-4333-8333-333333333333",
     });
-    syncSmsAudienceMock.mockResolvedValue(undefined);
-    loadOrCreateSmsDeliveryStateMock.mockResolvedValue({ data: {}, error: null });
-    smsIdentitiesUpsertMock.mockResolvedValue({ error: null });
+    receiptMock.mockResolvedValue({
+      state: "pending",
+      operationId: "33333333-3333-4333-8333-333333333333",
+    });
     sendSMSMock.mockResolvedValue({ sid: "SM_should_not_send" });
-    const { evaluateOutboundSmsForAccountDeletion, hasUnresolvedAccountDeletionRequest } =
-      await import("@/lib/account-deletion/deletion-guards");
-    vi.mocked(evaluateOutboundSmsForAccountDeletion).mockResolvedValue({
-      decision: "allowed",
-    });
-    vi.mocked(hasUnresolvedAccountDeletionRequest).mockResolvedValue(false);
+    diagnosticMock.mockReset();
   });
 
-  it("returns 200 for valid onboarding SMS setup without sendSMS", async () => {
-    const { POST } = await import("./route");
-    const res = await POST(postOnboardingSms(VALID_SMS_BODY));
+  it("returns setup_verified for a direct verified_enrolled result", async () => {
+    const { PUT } = await import("./route");
+    const res = await PUT(putOnboardingSms(VALID_SUBMIT));
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true });
+    expect(await res.json()).toEqual({ ok: true, code: "setup_verified" });
+    expect(runFinishSetupMock).toHaveBeenCalledTimes(1);
+    expect(runFinishSetupMock).toHaveBeenCalledWith("user_onb_1", VALID_SUBMIT);
     expect(sendSMSMock).not.toHaveBeenCalled();
   });
 
-  it("persists phone, smsEnabled, consent, time preference, and disclosure timestamp", async () => {
-    const { POST } = await import("./route");
-    const res = await POST(postOnboardingSms(VALID_SMS_BODY));
+  it("returns setup_verified for verified_off", async () => {
+    runFinishSetupMock.mockResolvedValue({
+      status: "verified_off",
+      operationId: "33333333-3333-4333-8333-333333333333",
+    });
+    const { PUT } = await import("./route");
+    const res = await PUT(putOnboardingSms(VALID_SUBMIT));
     expect(res.status).toBe(200);
-
-    const persistCall = updateClerkPublicMetadataMock.mock.calls.find((call) => {
-      const fields = call[1] as Record<string, unknown>;
-      return fields.smsEnabled === true;
-    });
-    expect(persistCall).toBeTruthy();
-    expect(persistCall![1]).toMatchObject({
-      smsEnabled: true,
-      smsTimePreference: "morning",
-      phoneNumber: "+15551234567",
-      smsDisclosureAccepted: true,
-    });
-    const fields = persistCall![1] as Record<string, unknown>;
-    expect(typeof fields.smsStopHelpDisclosureShownAt).toBe("string");
-    expect(String(fields.smsStopHelpDisclosureShownAt).length).toBeGreaterThan(0);
-    expect(fields.onboardingTransactionalConsentSmsSentAt).toBeUndefined();
-    expect(fields.onboardingTransactionalConsentSmsPhoneE164).toBeUndefined();
+    expect(await res.json()).toEqual({ ok: true, code: "setup_verified" });
   });
 
-  it("initializes sms_delivery_state and upserts sms_identities", async () => {
-    const { POST } = await import("./route");
-    const res = await POST(postOnboardingSms(VALID_SMS_BODY));
+  it("does not treat verified_history as success", async () => {
+    runFinishSetupMock.mockResolvedValue({
+      status: "verified_history",
+      operationId: "33333333-3333-4333-8333-333333333333",
+    });
+    const { PUT } = await import("./route");
+    const res = await PUT(putOnboardingSms(VALID_SUBMIT));
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ ok: false, code: "recheck" });
+  });
+
+  it("maps timezone_required to choose_timezone", async () => {
+    runFinishSetupMock.mockResolvedValue({ status: "hold", reason: "timezone_required" });
+    const { PUT } = await import("./route");
+    const res = await PUT(putOnboardingSms({ ...VALID_SUBMIT, timezone: "" }));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ ok: false, code: "choose_timezone" });
+  });
+
+  it("does not convert a pending submit into Resume", async () => {
+    runFinishSetupMock.mockResolvedValue({ status: "hold", reason: "pending_requires_resume" });
+    const { PUT } = await import("./route");
+    const res = await PUT(putOnboardingSms(VALID_SUBMIT));
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ ok: false, code: "pending_resume" });
+    expect(runFinishSetupMock).toHaveBeenCalledTimes(1);
+    expect(runFinishSetupMock.mock.calls[0][1]).toMatchObject({ kind: "submit" });
+  });
+
+  it("refuses a stale rendered member before the coordinator", async () => {
+    const { PUT } = await import("./route");
+    const res = await PUT(putOnboardingSms({ ...VALID_SUBMIT, renderedMemberId: "user_other" }));
+    expect(res.status).toBe(409);
+    expect(runFinishSetupMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses mixed bodies and extra keys before the coordinator", async () => {
+    const { PUT } = await import("./route");
+    const mixed = await PUT(
+      putOnboardingSms({ ...VALID_SUBMIT, expectedOperationId: "33333333-3333-4333-8333-333333333333" })
+    );
+    expect(mixed.status).toBe(400);
+    expect(runFinishSetupMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses missing consent before the coordinator", async () => {
+    const { PUT } = await import("./route");
+    const res = await PUT(putOnboardingSms({ ...VALID_SUBMIT, smsDisclosureAccepted: false }));
+    expect(res.status).toBe(400);
+    expect(runFinishSetupMock).not.toHaveBeenCalled();
+  });
+
+  it("explicit Resume uses the server pending operation id", async () => {
+    const { PUT } = await import("./route");
+    const res = await PUT(
+      putOnboardingSms({ kind: "resume", renderedMemberId: "user_onb_1" })
+    );
     expect(res.status).toBe(200);
-    expect(loadOrCreateSmsDeliveryStateMock).toHaveBeenCalledWith("user_onb_1");
-    expect(smsIdentitiesUpsertMock).toHaveBeenCalledWith({
-      phone_number: "+15551234567",
-      clerk_user_id: "user_onb_1",
-      sms_enabled: true,
-      stopped_at: null,
+    expect(runFinishSetupMock).toHaveBeenCalledTimes(1);
+    expect(runFinishSetupMock).toHaveBeenCalledWith("user_onb_1", {
+      kind: "resume",
+      renderedMemberId: "user_onb_1",
+      expectedOperationId: "33333333-3333-4333-8333-333333333333",
     });
   });
 
-  it("syncSmsAudience still runs and is not gated on Twilio", async () => {
-    const { POST } = await import("./route");
-    const res = await POST(postOnboardingSms(VALID_SMS_BODY));
-    expect(res.status).toBe(200);
-    expect(syncSmsAudienceMock).toHaveBeenCalledTimes(1);
-    expect(syncSmsAudienceMock).toHaveBeenCalledWith({
-      userId: "user_onb_1",
-      phoneNumber: "+15551234567",
-      smsEnabled: true,
-      timezone: null,
-      smsTimePreference: "morning",
-      summittSubscribed: null,
-    });
+  it("Resume does not start a new operation when the receipt is not pending", async () => {
+    receiptMock.mockResolvedValue({ state: "absent" });
+    const { PUT } = await import("./route");
+    const res = await PUT(
+      putOnboardingSms({ kind: "resume", renderedMemberId: "user_onb_1" })
+    );
+    expect(res.status).toBe(409);
+    expect(runFinishSetupMock).not.toHaveBeenCalled();
   });
 
-  it("returns 400 when smsEnabled without smsDisclosureAccepted", async () => {
-    const { POST } = await import("./route");
-    const res = await POST(
-      postOnboardingSms({
-        smsEnabled: true,
-        smsDisclosureAccepted: false,
+  it("returns 401 when there is no session", async () => {
+    authMock.mockResolvedValue({ userId: null });
+    const { PUT } = await import("./route");
+    const res = await PUT(putOnboardingSms(VALID_SUBMIT));
+    expect(res.status).toBe(401);
+    expect(runFinishSetupMock).not.toHaveBeenCalled();
+  });
+
+  it("accepts JSON with a charset parameter", async () => {
+    const { PUT } = await import("./route");
+    const res = await PUT(putOnboardingSms(VALID_SUBMIT, "application/json; charset=utf-8"));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, code: "setup_verified" });
+    expect(runFinishSetupMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a missing or non-JSON media type before the coordinator", async () => {
+    const { PUT } = await import("./route");
+    const missingReq = new Request("http://localhost/api/onboarding/sms", {
+      method: "PUT",
+      body: JSON.stringify(VALID_SUBMIT),
+    });
+    missingReq.headers.delete("content-type");
+    expect(missingReq.headers.get("content-type")).toBeNull();
+    const missing = await PUT(missingReq);
+    expect(missing.status).toBe(400);
+    expect(missing.headers.get("Cache-Control")).toBe("no-store");
+    expect(await missing.json()).toMatchObject({ ok: false, code: "invalid_input" });
+
+    const plain = await PUT(putOnboardingSms(VALID_SUBMIT, "text/plain"));
+    expect(plain.status).toBe(400);
+    expect(await plain.json()).toMatchObject({ ok: false, code: "invalid_input" });
+    expect(runFinishSetupMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses omitted consent before the coordinator", async () => {
+    const { PUT } = await import("./route");
+    const { smsDisclosureAccepted: _omit, ...withoutConsent } = VALID_SUBMIT;
+    const res = await PUT(putOnboardingSms(withoutConsent));
+    expect(res.status).toBe(400);
+    expect(runFinishSetupMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses a Resume body that carries submit fields", async () => {
+    const { PUT } = await import("./route");
+    const res = await PUT(
+      putOnboardingSms({
+        kind: "resume",
+        renderedMemberId: "user_onb_1",
         phoneNumber: "5551234567",
       })
     );
     expect(res.status).toBe(400);
-    expect(sendSMSMock).not.toHaveBeenCalled();
-    expect(updateClerkPublicMetadataMock).not.toHaveBeenCalled();
-    expect(syncSmsAudienceMock).not.toHaveBeenCalled();
+    expect(runFinishSetupMock).not.toHaveBeenCalled();
   });
 
-  it("returns 400 when proposed exists but review_acknowledged_at is null", async () => {
-    fromMock.mockImplementation(
-      makeSupabaseFrom({
-        proposed: { id: "prop_1" },
-        active: null,
-        reviewAcknowledgedAt: null,
-      })
-    );
-    const { POST } = await import("./route");
-    const res = await POST(postOnboardingSms(VALID_SMS_BODY));
-    expect(res.status).toBe(400);
-    const body = await res.json();
-    expect(body.error).toContain("Please review your Identity and Current Goal");
-    expect(updateClerkPublicMetadataMock).not.toHaveBeenCalled();
-    expect(sendSMSMock).not.toHaveBeenCalled();
-    expect(syncSmsAudienceMock).not.toHaveBeenCalled();
+  it("does not treat a coordinator hold as success", async () => {
+    runFinishSetupMock.mockResolvedValue({ status: "hold", reason: "activation_confirmed" });
+    const { PUT } = await import("./route");
+    const res = await PUT(putOnboardingSms(VALID_SUBMIT));
+    expect(res.status).not.toBe(200);
+    expect(await res.json()).toMatchObject({ ok: false });
   });
 
-  it("proceeds when proposed exists and review_acknowledged_at is set", async () => {
-    fromMock.mockImplementation(
-      makeSupabaseFrom({
-        proposed: { id: "prop_1" },
-        active: null,
-        reviewAcknowledgedAt: "2026-05-01T12:00:00.000Z",
-      })
-    );
-    const { POST } = await import("./route");
-    const res = await POST(postOnboardingSms(VALID_SMS_BODY));
-    expect(res.status).toBe(200);
-    expect(updateClerkPublicMetadataMock).toHaveBeenCalled();
-    expect(syncSmsAudienceMock).toHaveBeenCalledTimes(1);
-    expect(sendSMSMock).not.toHaveBeenCalled();
-  });
-
-  it("repeated same phone still 200 and never sends", async () => {
-    const { POST } = await import("./route");
-    const res1 = await POST(postOnboardingSms(VALID_SMS_BODY));
-    expect(res1.status).toBe(200);
-    const res2 = await POST(postOnboardingSms(VALID_SMS_BODY));
-    expect(res2.status).toBe(200);
-    expect(sendSMSMock).not.toHaveBeenCalled();
-    expect(syncSmsAudienceMock).toHaveBeenCalledTimes(2);
-    expect(clerkMetadataState.value.onboardingTransactionalConsentSmsSentAt).toBeUndefined();
-  });
-
-  it("APP-041B2b blocked_due_to_deletion → 409, no send, no latch, no audience sync", async () => {
-    const { evaluateOutboundSmsForAccountDeletion } = await import(
-      "@/lib/account-deletion/deletion-guards"
-    );
-    vi.mocked(evaluateOutboundSmsForAccountDeletion).mockResolvedValueOnce({
-      decision: "blocked_due_to_deletion",
-      scope: "unresolved",
-    });
-    const { POST } = await import("./route");
-    const res = await POST(postOnboardingSms(VALID_SMS_BODY));
+  it("keeps pending_requires_resume as a neutral pending_resume hold", async () => {
+    runFinishSetupMock.mockResolvedValue({ status: "hold", reason: "pending_requires_resume" });
+    const { PUT } = await import("./route");
+    const res = await PUT(putOnboardingSms(VALID_SUBMIT));
     expect(res.status).toBe(409);
-    const json = await res.json();
-    expect(json.error).toBe("account_deletion_in_progress");
-    expect(sendSMSMock).not.toHaveBeenCalled();
-    expect(syncSmsAudienceMock).not.toHaveBeenCalled();
-    expect(clerkMetadataState.value.onboardingTransactionalConsentSmsSentAt).toBeUndefined();
+    expect(await res.json()).toMatchObject({ ok: false, code: "pending_resume" });
+    const outcomes = diagnosticMock.mock.calls.map((call) => call[0] as { outcome: string; errorCode?: string });
+    expect(outcomes.some((event) => event.outcome === "request_received")).toBe(true);
+    expect(outcomes.some((event) => event.outcome === "save_failed")).toBe(false);
+    expect(outcomes.some((event) => event.outcome === "step_advanced")).toBe(false);
   });
 
-  it("APP-041B2b lookup_failed → 500 retryable, not deletion-in-progress", async () => {
-    const { evaluateOutboundSmsForAccountDeletion } = await import(
-      "@/lib/account-deletion/deletion-guards"
+  it("keeps verified_history and prior or receipt recheck holds diagnostically neutral", async () => {
+    const { PUT } = await import("./route");
+    for (const result of [
+      { status: "verified_history", operationId: "33333333-3333-4333-8333-333333333333" },
+      { status: "hold", reason: "prior_verification" },
+      { status: "hold", reason: "historical_complete" },
+      { status: "hold", reason: "receipt_changed" },
+    ] as const) {
+      diagnosticMock.mockClear();
+      runFinishSetupMock.mockResolvedValue(result);
+      const res = await PUT(putOnboardingSms(VALID_SUBMIT));
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({ ok: false, code: "recheck" });
+      const outcomes = diagnosticMock.mock.calls.map((call) => call[0] as { outcome: string });
+      expect(outcomes.some((event) => event.outcome === "save_failed")).toBe(false);
+      expect(outcomes.some((event) => event.outcome === "step_advanced")).toBe(false);
+    }
+  });
+
+  it("records a real conflict hold as save_failed conflict", async () => {
+    runFinishSetupMock.mockResolvedValue({ status: "hold", reason: "clerk_conflict" });
+    const { PUT } = await import("./route");
+    const res = await PUT(putOnboardingSms(VALID_SUBMIT));
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ ok: false, code: "conflict" });
+    const outcomes = diagnosticMock.mock.calls.map(
+      (call) => call[0] as { outcome: string; errorCode?: string }
     );
-    vi.mocked(evaluateOutboundSmsForAccountDeletion).mockResolvedValueOnce({
-      decision: "lookup_failed",
-    });
-    const { POST } = await import("./route");
-    const res = await POST(postOnboardingSms(VALID_SMS_BODY));
-    expect(res.status).toBe(500);
-    const json = await res.json();
-    expect(json.error).toBe("sms_temporarily_unavailable");
-    expect(json.error).not.toBe("account_deletion_in_progress");
-    expect(sendSMSMock).not.toHaveBeenCalled();
-    expect(syncSmsAudienceMock).not.toHaveBeenCalled();
-    expect(clerkMetadataState.value.onboardingTransactionalConsentSmsSentAt).toBeUndefined();
+    expect(outcomes).toContainEqual(
+      expect.objectContaining({ outcome: "save_failed", errorCode: "conflict" })
+    );
+    expect(outcomes.some((event) => event.outcome === "step_advanced")).toBe(false);
   });
 
-  it("onboardingCompleted true returns 403 before persistence", async () => {
-    clerkMetadataState.value = {
-      onboardingCompleted: true,
-    };
+  it("still advances diagnostics on direct verified success", async () => {
+    const { PUT } = await import("./route");
+    const res = await PUT(putOnboardingSms(VALID_SUBMIT));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, code: "setup_verified" });
+    const outcomes = diagnosticMock.mock.calls.map((call) => call[0] as { outcome: string });
+    expect(outcomes.some((event) => event.outcome === "step_advanced")).toBe(true);
+  });
+
+  it("legacy POST refuses without calling the coordinator", async () => {
     const { POST } = await import("./route");
-    const res = await POST(postOnboardingSms(VALID_SMS_BODY));
-    expect(res.status).toBe(403);
+    const postHandler: (req: Request) => Promise<Response> = POST;
+    const res = await postHandler(postOnboardingSms({ smsEnabled: true }));
+    expect(res.status).toBe(409);
+    const body = await res.json();
+    expect(body.ok).toBe(false);
+    expect(body.error).toContain("Refresh and check your setup");
+    expect(runFinishSetupMock).not.toHaveBeenCalled();
     expect(sendSMSMock).not.toHaveBeenCalled();
-    expect(updateClerkPublicMetadataMock).not.toHaveBeenCalled();
-    expect(syncSmsAudienceMock).not.toHaveBeenCalled();
   });
 });

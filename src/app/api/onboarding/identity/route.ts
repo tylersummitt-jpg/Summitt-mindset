@@ -10,11 +10,18 @@ import {
   validatePreferredNameTiered,
 } from "@/lib/onboarding-intake-validation";
 import {
-  parseImportantPeopleFromBody,
+  loadActiveOnboardingImportantPeople,
+  onboardingPeopleLengthError,
+  parseOnboardingImportantPeopleFromBody,
   persistOnboardingIdentity,
 } from "@/lib/onboarding-persist-identity";
-import { clearProposedCommitmentReviewAcknowledgment } from "@/lib/onboarding-reset-review-ack";
+import {
+  onboardingPeopleSubmissionAgrees,
+  parseEditedImportantPeopleTypes,
+  parseOnboardingIdentitySaveStart,
+} from "@/lib/onboarding-review-revision";
 import { normalizeIdentityAnchorText } from "@/lib/v2-identity-anchor-validation";
+import { normalizeOnboardingGoalText } from "@/lib/onboarding-review-revision";
 import {
   IDENTITY_INGREDIENT_OTHER_ID,
   normalizeIngredientIds,
@@ -23,15 +30,21 @@ import {
 const ROUTE = "/api/onboarding/identity";
 
 const UI_SESSION = "Your session expired. Please sign in again.";
-const UI_SAVE_RETRY = "We couldn’t save this step. Please try again in a moment.";
 const UI_SAVE_GENERIC = "We couldn’t save this step. Please try again.";
+const REFRESH_OLD_CLIENT = "This page is out of date. Reload My Identity and try again.";
 
-function parseIntakeOrigin(raw: unknown): "user_written" | "generated" | "template" {
-  if (raw === "generated" || raw === "template") return raw;
-  return "user_written";
+function parseIntakeOrigin(
+  raw: unknown
+): "user_written" | "generated" | "template" | null {
+  if (raw === "user_written" || raw === "generated" || raw === "template") return raw;
+  return null;
 }
 
-export async function POST(req: Request) {
+export async function POST() {
+  return NextResponse.json({ error: REFRESH_OLD_CLIENT }, { status: 409 });
+}
+
+export async function PUT(req: Request) {
   let diagnosticUserId: string | null = null;
   try {
     const { userId } = await auth();
@@ -57,6 +70,27 @@ export async function POST(req: Request) {
     }
 
     const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+    const parsedStart = parseOnboardingIdentitySaveStart(body);
+    if (!parsedStart.ok || parsedStart.start.clerkUserId !== userId) {
+      await note("validation_blocked", "invalid_input");
+      return Response.json({ error: "Reload My Identity and try again." }, { status: 400 });
+    }
+
+    if (!Array.isArray(body.important_people)) {
+      await note("validation_blocked", "invalid_input");
+      return Response.json({ error: "Reload My Identity and try again." }, { status: 400 });
+    }
+
+    const intakeOrigin = parseIntakeOrigin(body.intake_origin);
+    if (
+      !intakeOrigin ||
+      typeof body.use_mine_anyway !== "boolean" ||
+      typeof body.replace_important_people !== "boolean"
+    ) {
+      await note("validation_blocked", "invalid_input");
+      return Response.json({ error: "Reload My Identity and try again." }, { status: 400 });
+    }
+
     const intakeWeakAccept = body.intake_weak_accept === true;
 
     const preferredTier = validatePreferredNameTiered(body.preferred_name);
@@ -103,18 +137,54 @@ export async function POST(req: Request) {
 
     const preferredName =
       typeof body.preferred_name === "string"
-        ? body.preferred_name.trim().replace(/\s+/g, " ")
+        ? normalizeOnboardingGoalText(body.preferred_name)
         : "";
 
     const responsibilityRaw =
-      typeof body.responsibility === "string" ? body.responsibility.trim() : "";
+      typeof body.responsibility === "string"
+        ? normalizeOnboardingGoalText(body.responsibility)
+        : "";
     const responsibility =
-      responsibilityRaw.length > 0
-        ? responsibilityRaw.slice(0, 500).replace(/\s+/g, " ")
-        : null;
+      responsibilityRaw.length > 0 ? responsibilityRaw.slice(0, 500) : null;
 
-    const importantPeople = parseImportantPeopleFromBody(body.important_people);
-    const replaceImportantPeople = body.replace_important_people !== false;
+    const parsedPeople = parseOnboardingImportantPeopleFromBody(body.important_people);
+    if (!parsedPeople.ok) {
+      await note("validation_blocked", "invalid_input");
+      return Response.json({ error: parsedPeople.error }, { status: 400 });
+    }
+    const importantPeople = parsedPeople.people;
+    const parsedEditedTypes = parseEditedImportantPeopleTypes(
+      body.edited_important_people_types
+    );
+    if (!parsedEditedTypes.ok) {
+      await note("validation_blocked", "invalid_input");
+      return Response.json({ error: "Reload My Identity and try again." }, { status: 400 });
+    }
+    const originalPeople = parsedStart.start.importantPeople;
+    if (parsedStart.start.kind === "empty") {
+      const loadedPeople = await loadActiveOnboardingImportantPeople(userId);
+      if (!loadedPeople.ok) {
+        await note("save_failed", "persistence");
+        return NextResponse.json({ error: UI_SAVE_GENERIC }, { status: 500 });
+      }
+    }
+    const lengthError = onboardingPeopleLengthError(importantPeople, originalPeople);
+    if (lengthError) {
+      await note("validation_blocked", "invalid_input");
+      return Response.json({ error: lengthError }, { status: 400 });
+    }
+    const replaceImportantPeople = body.replace_important_people;
+    if (
+      !onboardingPeopleSubmissionAgrees({
+        originalPeople,
+        requestedPeople: importantPeople,
+        editedTypes: parsedEditedTypes.types,
+        replaceImportantPeople,
+      })
+    ) {
+      await note("validation_blocked", "invalid_input");
+      return Response.json({ error: "Reload My Identity and try again." }, { status: 400 });
+    }
 
     const clarityScore =
       typeof body.clarity_score === "number" && Number.isFinite(body.clarity_score)
@@ -125,12 +195,13 @@ export async function POST(req: Request) {
 
     const result = await persistOnboardingIdentity({
       clerkUserId: userId,
+      start: parsedStart.start,
       preferredName,
       identityAnchorText: normalizedAnchor,
       ingredientIds,
       otherText: otherTextRaw ? otherTextRaw.slice(0, 400) : null,
-      intakeOrigin: parseIntakeOrigin(body.intake_origin),
-      useMineAnyway: intakeWeakAccept || body.use_mine_anyway === true,
+      intakeOrigin,
+      useMineAnyway: body.use_mine_anyway,
       clarityScore,
       importantPeople,
       responsibility,
@@ -139,15 +210,23 @@ export async function POST(req: Request) {
 
     if (!result.ok) {
       await note("save_failed", "persistence");
-      return NextResponse.json({ error: result.error }, { status: 500 });
+      return NextResponse.json({ error: result.error }, { status: result.status ?? 500 });
     }
 
-    await clearProposedCommitmentReviewAcknowledgment(userId);
+    if (
+      (parsedStart.start.kind === "existing" &&
+        result.versionId !== parsedStart.start.versionId) ||
+      normalizeOnboardingGoalText(result.identityAnchorText) !==
+        normalizeOnboardingGoalText(normalizedAnchor)
+    ) {
+      await note("save_failed", "persistence");
+      return NextResponse.json({ error: UI_SAVE_GENERIC }, { status: 500 });
+    }
 
     return Response.json({
       ok: true,
       versionId: result.versionId,
-      identity_anchor_text: normalizedAnchor,
+      identity_anchor_text: result.identityAnchorText,
     });
   } catch (err) {
     console.error(ROUTE, err);

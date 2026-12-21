@@ -91,6 +91,22 @@ export async function POST(req: Request) {
         ? body.preferred_name.trim().replace(/\s+/g, " ")
         : "";
 
+    if (Array.isArray(body.important_people)) {
+      for (const item of body.important_people) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Record<string, unknown>;
+        if (rec.relationship_type !== "team_player_staff") continue;
+        const teamName =
+          typeof rec.display_name === "string" ? rec.display_name.trim() : "";
+        if (teamName.length > 120) {
+          return NextResponse.json(
+            { ok: false, error: "Keep who you lead or serve to 120 characters." },
+            { status: 400 }
+          );
+        }
+      }
+    }
+
     const importantPeople = parseImportantPeopleFromBody(body.important_people);
     const replaceImportantPeople = body.replace_important_people !== false;
 

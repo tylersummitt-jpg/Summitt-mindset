@@ -1,12 +1,19 @@
 import { auth } from "@clerk/nextjs/server";
 import { getClerkPublicMetadata } from "@/lib/clerk-rest";
-import { supabaseServer } from "@/lib/supabase-server";
+import { parseOnboardingReviewDisplayFacts } from "@/lib/onboarding-review-revision";
+import { runSobAcknowledgeOnboardingReview } from "@/lib/onboarding-save-identity";
+
+const REFRESH_OLD_CLIENT = "This page is out of date. Reload Review your setup and try again.";
 
 /**
- * POST /api/onboarding/review
- * Persists Review acknowledgment for the current proposed commitment.
+ * PUT /api/onboarding/review
+ * Acknowledges Review for the exact displayed identity and proposal.
  */
 export async function POST() {
+  return Response.json({ error: REFRESH_OLD_CLIENT }, { status: 409 });
+}
+
+export async function PUT(req: Request) {
   try {
     const { userId } = await auth();
     if (!userId) {
@@ -18,49 +25,34 @@ export async function POST() {
       return Response.json({ ok: true });
     }
 
-    const { data: proposed } = await supabaseServer
-      .from("v2_commitment")
-      .select("id")
-      .eq("clerk_user_id", userId)
-      .eq("status", "proposed")
-      .order("created_at", { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    if (!proposed?.id) {
+    const body = await req.json().catch(() => ({}));
+    const parsed = parseOnboardingReviewDisplayFacts(body);
+    if (!parsed.ok || parsed.facts.clerkUserId !== userId) {
       return Response.json(
-        { error: "Save your current goal before continuing." },
+        { error: "Reload Review your setup and try again." },
         { status: 400 }
       );
     }
 
-    const { data: intake } = await supabaseServer
-      .from("v2_commitment_intake")
-      .select("commitment_id, review_acknowledged_at")
-      .eq("commitment_id", proposed.id)
-      .eq("clerk_user_id", userId)
-      .maybeSingle();
+    const saved = await runSobAcknowledgeOnboardingReview({
+      clerkUserId: userId,
+      facts: parsed.facts,
+    });
 
-    if (!intake?.commitment_id) {
-      return Response.json(
-        { error: "Goal intake is missing. Please save your current goal again." },
-        { status: 400 }
-      );
+    if (!saved.ok) {
+      const status =
+        saved.code === "stale" ||
+        saved.code === "unsafe" ||
+        saved.code === "active_goal" ||
+        saved.code === "account_deletion_blocked"
+          ? 409
+          : saved.code === "no_identity" || saved.code === "invalid"
+            ? 400
+            : 500;
+      return Response.json({ error: saved.message }, { status });
     }
 
-    const nowIso = new Date().toISOString();
-    const { error } = await supabaseServer
-      .from("v2_commitment_intake")
-      .update({ review_acknowledged_at: nowIso, updated_at: nowIso })
-      .eq("commitment_id", proposed.id)
-      .eq("clerk_user_id", userId);
-
-    if (error) {
-      console.error("[onboarding/review] update failed", error);
-      return Response.json({ error: "Failed to save review." }, { status: 500 });
-    }
-
-    return Response.json({ ok: true });
+    return Response.json({ ok: true, commitmentId: saved.commitmentId });
   } catch (err) {
     console.error("[onboarding/review]", err);
     return Response.json({ error: "Server error" }, { status: 500 });

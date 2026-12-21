@@ -35,9 +35,12 @@ vi.mock("@/lib/v2-persist-identity-edit", () => ({
   persistAppIdentityEdit: (...args: unknown[]) => persistMock(...args),
 }));
 
-vi.mock("@/lib/onboarding-persist-identity", () => ({
-  parseImportantPeopleFromBody: vi.fn(() => []),
-}));
+vi.mock("@/lib/onboarding-persist-identity", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/onboarding-persist-identity")>(
+    "@/lib/onboarding-persist-identity"
+  );
+  return actual;
+});
 
 const validBody = {
   preferred_name: "Alex",
@@ -194,6 +197,92 @@ describe("POST /api/v2/identity/edit", () => {
     expect(json.versionId).toBe("ver_new");
     expect(json.identity_anchor_text).toBe(validBody.identity_anchor_text);
     expect(persistMock).toHaveBeenCalled();
+  });
+
+  it("keeps a 40, 41, and 120 character team through the shared parser", async () => {
+    loadDraftMock.mockResolvedValue({
+      activeIdentityVersionId: "ver_old",
+      preferredName: "Alex",
+      identityAnchorText: "Old anchor",
+      ingredientIds: ["coach"],
+      otherText: null,
+      intakeOrigin: "generated",
+      useMineAnyway: false,
+      clarityScore: 80,
+      importantPeople: [],
+    });
+    const { POST } = await import("./route");
+    for (const length of [40, 41, 120]) {
+      persistMock.mockClear();
+      const team = "T".repeat(length);
+      const res = await POST(
+        new Request("http://localhost/api/v2/identity/edit", {
+          method: "POST",
+          body: JSON.stringify({
+            ...validBody,
+            expected_active_version_id: "ver_old",
+            important_people: [{ display_name: team, relationship_type: "team_player_staff" }],
+          }),
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+      expect(res.status).toBe(200);
+      expect(persistMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          importantPeople: [{ display_name: team, relationship_type: "team_player_staff" }],
+        })
+      );
+    }
+  });
+
+  it("rejects a 121-character team before persist instead of dropping it", async () => {
+    const { POST } = await import("./route");
+    const res = await POST(
+      new Request("http://localhost/api/v2/identity/edit", {
+        method: "POST",
+        body: JSON.stringify({
+          ...validBody,
+          important_people: [
+            { display_name: "T".repeat(121), relationship_type: "team_player_staff" },
+          ],
+        }),
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({
+      ok: false,
+      error: "Keep who you lead or serve to 120 characters.",
+    });
+    expect(persistMock).not.toHaveBeenCalled();
+  });
+
+  it("still drops a 41-character child name in the shared parser", async () => {
+    const { POST } = await import("./route");
+    const res = await POST(
+      new Request("http://localhost/api/v2/identity/edit", {
+        method: "POST",
+        body: JSON.stringify({
+          ...validBody,
+          important_people: [
+            { display_name: "C".repeat(40), relationship_type: "child" },
+            { display_name: "D".repeat(41), relationship_type: "child" },
+            { display_name: "S".repeat(40), relationship_type: "spouse_partner" },
+            { display_name: "P".repeat(41), relationship_type: "spouse_partner" },
+          ],
+        }),
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(persistMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        importantPeople: [
+          { display_name: "C".repeat(40), relationship_type: "child" },
+          { display_name: "S".repeat(40), relationship_type: "spouse_partner" },
+        ],
+      })
+    );
   });
 
   it("returns 409 during low_pressure_reactivation", async () => {

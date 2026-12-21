@@ -28,6 +28,12 @@ import {
   validateCommitmentTitleIntake,
 } from "@/lib/v2-commitment-intake-validation";
 import { UseMineAnywayPanel } from "@/components/onboarding-sob/use-mine-anyway";
+import {
+  isOnboardingGoalUuid,
+  onboardingGoalSaveStartPayload,
+  type OnboardingGoalIntakeOrigin,
+  type OnboardingGoalSaveStart,
+} from "@/lib/onboarding-review-revision";
 
 const WRITE_OWN_TITLE_PLACEHOLDER = "Be present after work";
 const WRITE_OWN_BEHAVIOR_PLACEHOLDER =
@@ -88,8 +94,12 @@ export type GoalBuilderClientProps = {
   initialBehaviorStatement?: string | null;
   /** Restores focus area selection (onboarding resume/testing only). */
   initialSelectedAreaId?: GoalAreaId | "" | null;
+  initialSelectedTemplateId?: string | null;
+  initialIntakeOrigin?: OnboardingGoalIntakeOrigin | null;
   initialWarnMessage?: string | null;
   initialWeakAccept?: boolean;
+  /** Onboarding only. Facts loaded by My Current Goal, sent back with the save. */
+  onboardingSaveStart?: OnboardingGoalSaveStart | null;
   /** App edit: live active bar — display only, not preloaded into editor. */
   initialLiveBehaviorStatement?: string | null;
   /** App edit: stored short name, used only by Start from current goal. */
@@ -121,8 +131,11 @@ export default function GoalBuilderClient({
   initialTitle,
   initialBehaviorStatement,
   initialSelectedAreaId = "",
+  initialSelectedTemplateId = null,
+  initialIntakeOrigin = "user_written",
   initialWarnMessage = null,
   initialWeakAccept = false,
+  onboardingSaveStart = null,
   initialLiveBehaviorStatement,
   currentTitle = null,
   currentCadence = null,
@@ -184,10 +197,12 @@ export default function GoalBuilderClient({
     }
     return currentCadence === "non_daily" ? "non_daily" : "daily";
   });
-  const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(() =>
+    isAppEdit ? null : initialSelectedTemplateId
+  );
   const [intakeOrigin, setIntakeOrigin] = useState<
     "user_written" | "generated" | "template" | "recommended"
-  >("user_written");
+  >(() => (isAppEdit ? "user_written" : initialIntakeOrigin ?? "user_written"));
   const [generatedGoals, setGeneratedGoals] = useState<
     { title: string; behaviorStatement: string }[]
   >(() => (isAppEdit && appEditDraft ? appEditDraft.generatedGoals : []));
@@ -419,12 +434,15 @@ export default function GoalBuilderClient({
       selected_template_id: selectedTemplateId,
       intake_origin: intakeOrigin,
       intake_weak_accept: weakAccept,
+      ...(onboardingSaveStart
+        ? onboardingGoalSaveStartPayload(onboardingSaveStart)
+        : { save_contract: "sob-onboarding-v2" }),
     };
 
     setSaving(true);
     try {
       const res = await fetch("/api/onboarding/commitment", {
-        method: "POST",
+        method: "PUT",
         headers: attemptId
           ? onboardingDiagnosticHeaders(attemptId)
           : { "Content-Type": "application/json" },
@@ -436,6 +454,18 @@ export default function GoalBuilderClient({
 
       if (!res.ok) {
         setError(typeof data?.error === "string" ? data.error : "Something went wrong.");
+        setSaving(false);
+        return;
+      }
+
+      if (
+        data?.ok !== true ||
+        typeof data.commitmentId !== "string" ||
+        !isOnboardingGoalUuid(data.commitmentId) ||
+        ((onboardingSaveStart?.kind === "existing" || onboardingSaveStart?.kind === "repair") &&
+          data.commitmentId !== onboardingSaveStart.commitmentId)
+      ) {
+        setError("Reload My Current Goal and try again.");
         setSaving(false);
         return;
       }

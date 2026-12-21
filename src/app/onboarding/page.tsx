@@ -15,7 +15,28 @@ export default async function OnboardingPage(): Promise<ReactElement> {
 
   const md = (user.publicMetadata || {}) as Record<string, unknown>;
 
-  await requireOnboardingSobPath(user.id, md, "/onboarding");
+  const decision = await requireOnboardingSobPath(user.id, md, "/onboarding");
+
+  if (decision.status !== "needs_identity") {
+    return (
+      <div className="text-center space-y-6">
+        <h1 className="text-3xl font-bold">Check your setup</h1>
+        <p className="text-base text-gray-600 leading-relaxed max-w-xl mx-auto">
+          We could not confirm the next setup step from this page. Check my setup
+          or contact support. This page will not start setup over.
+        </p>
+        <p>
+          <a href="/onboarding/sms" className="underline">
+            Check my setup
+          </a>
+          {" · "}
+          <a href="/support" className="underline">
+            Support
+          </a>
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="text-center space-y-12">

@@ -108,11 +108,17 @@ describe("CommitmentClient", () => {
       path.join(__dirname, "page.tsx"),
       "utf8"
     );
-    const identityIdx = pageSrc.indexOf("My Identity");
-    const goalIdx = pageSrc.indexOf("My Current Goal");
+    const identityRecap =
+      '<h2 className="text-lg font-bold text-gray-900 mb-2">My Identity</h2>';
+    const goalHeading =
+      '<h1 className="text-3xl font-bold mb-3">My Current Goal</h1>';
+    const identityIdx = pageSrc.indexOf(identityRecap);
     expect(identityIdx).toBeGreaterThanOrEqual(0);
+    const goalIdx = pageSrc.indexOf(goalHeading, identityIdx);
     expect(goalIdx).toBeGreaterThan(identityIdx);
-    expect(pageSrc).toContain("Give Coach Pat one thing to hold you accountable to.");
+    expect(pageSrc.indexOf("Give Coach Pat one thing to hold you accountable to.")).toBeGreaterThan(
+      goalIdx
+    );
   });
 
   it("does not add My Why or life_desires artifacts", () => {

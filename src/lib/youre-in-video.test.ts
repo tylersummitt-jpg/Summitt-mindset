@@ -198,8 +198,8 @@ describe("You're In video milestones", () => {
     const home = readFileSync(join(root, "src/lib/member-app-home-path.ts"), "utf8");
     const mobile = readFileSync(join(root, "src/lib/mobile-measurement.ts"), "utf8");
     expect(completeRoute).not.toContain("youre_in_");
-    expect(button).toContain('fetch("/api/onboarding/complete"');
-    expect(button).toContain('router.replace("/film-room")');
+    expect(button).toContain('href="/film-room"');
+    expect(button).not.toContain('fetch("/api/onboarding/complete"');
     expect(button).not.toContain("youre-in-video");
     expect(page).toContain("data-youre-in-player");
     expect(page).toContain('allow="fullscreen; picture-in-picture"');

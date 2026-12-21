@@ -7,6 +7,8 @@ import {
 import { loadOperatingSnapshot } from "@/lib/admin-operating-snapshot.server";
 import { loadAuthRestoreAdminSummary } from "@/lib/auth-restore-diagnostic.server";
 import type { AuthRestoreAdminSummary } from "@/lib/auth-restore-diagnostic";
+import { loadOnboardingHealth } from "@/lib/admin-onboarding-health.server";
+import type { OnboardingHealthView } from "@/lib/admin-onboarding-health-display";
 
 import { OperatingScreen } from "../operating-screen";
 
@@ -59,6 +61,15 @@ export default async function AdminRetentionPage({
       recentIosPrompts: [],
     };
   }
+  let onboardingHealth: OnboardingHealthView = {
+    status: "unavailable",
+    reason: "receipt_unreadable",
+  };
+  try {
+    onboardingHealth = await loadOnboardingHealth();
+  } catch {
+    onboardingHealth = { status: "unavailable", reason: "receipt_unreadable" };
+  }
   return (
     <OperatingScreen
       focus="retention"
@@ -67,6 +78,7 @@ export default async function AdminRetentionPage({
       cancellationComments={cancellationComments}
       deletionComments={deletionComments}
       authRestore={authRestore}
+      onboardingHealth={onboardingHealth}
     />
   );
 }

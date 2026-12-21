@@ -38,7 +38,10 @@ describe("member app home routing (Package 5)", () => {
   it("CompleteOnboardingButton enters the Film Room without changing member home", () => {
     const src = readSrc("src/components/CompleteOnboardingButton.tsx");
     const home = readSrc("src/lib/member-app-home-path.ts");
-    expect(src).toContain('router.replace("/film-room")');
+    expect(src).toContain("Enter the Film Room");
+    expect(src).toContain('href="/film-room"');
+    expect(src).not.toContain("/api/onboarding");
+    expect(src).not.toContain("Finish Setup");
     expect(src).not.toContain("router.refresh()");
     expect(src).not.toContain('router.push("/dashboard/victory-room")');
     expect(home).toContain('MEMBER_APP_HOME_PATH = "/dashboard/victory-room"');

@@ -19,17 +19,26 @@ import {
 } from "@/lib/onboarding-identity-templates";
 import {
   buildImportantPeopleFromFields,
+  buildOnboardingPeopleSaveIntent,
   importantPeopleFieldsFromRows,
   isGenericWeakIdentityAnchor,
   showsGrandkidsNamesField,
   showsKidsNamesField,
+  ONBOARDING_TEAM_NAME_MAX,
   showsLeadServeField,
   showsSpouseNameField,
   WEAK_IDENTITY_PROMPT,
   WEAK_IDENTITY_SUGGESTIONS,
   type ImportantPeopleFieldValues,
   type ImportantPersonRow,
+  type OnboardingPeopleFieldKey,
 } from "@/lib/onboarding-identity-ui";
+import {
+  isOnboardingGoalUuid,
+  normalizeOnboardingGoalText,
+  onboardingIdentitySaveStartPayload,
+  type OnboardingIdentitySaveStart,
+} from "@/lib/onboarding-review-revision";
 
 const WRITE_OWN_PLACEHOLDER =
   "I am committed to being a steady presence for my family and a consistent leader for my organization.";
@@ -41,6 +50,10 @@ export const EDIT_GENERATED_OPTION_LABEL = "Edit this below";
 
 function normalizeText(input: string): string {
   return input.trim().replace(/\s+/g, " ");
+}
+
+function normalizeOnboardingFormText(input: string, onboarding: boolean): string {
+  return onboarding ? normalizeOnboardingGoalText(input) : normalizeText(input);
 }
 
 function strFromSaved(v: string | null | undefined): string {
@@ -56,6 +69,8 @@ export type IdentityBuilderInitial = {
   initialGeneratedOptions?: string[];
   initialEditorMode?: "closed" | "write-own" | "edit";
   initialGenerationFailed?: boolean;
+  initialIntakeOrigin?: "user_written" | "generated" | "template";
+  initialUseMineAnyway?: boolean;
 };
 
 export type IdentityBuilderCopy = {
@@ -69,6 +84,8 @@ export type IdentityBuilderCopy = {
 export type IdentityBuilderClientProps = IdentityBuilderInitial & {
   mode: "onboarding" | "app_edit";
   saveEndpoint: string;
+  saveMethod?: "POST" | "PUT";
+  onboardingSaveStart?: OnboardingIdentitySaveStart | null;
   generateEndpoint?: string;
   backHref: string;
   continueLabel: string;
@@ -100,6 +117,8 @@ const APP_EDIT_DEFAULT_COPY: Partial<IdentityBuilderCopy> = {
 export function IdentityBuilderClient({
   mode,
   saveEndpoint,
+  saveMethod = "POST",
+  onboardingSaveStart = null,
   generateEndpoint = "/api/onboarding/generate-identity-options",
   backHref,
   continueLabel,
@@ -115,6 +134,8 @@ export function IdentityBuilderClient({
   initialGeneratedOptions = [],
   initialEditorMode = "closed",
   initialGenerationFailed = false,
+  initialIntakeOrigin,
+  initialUseMineAnyway,
 }: IdentityBuilderClientProps): ReactElement {
   const modeCopy = mode === "app_edit" ? APP_EDIT_DEFAULT_COPY : {};
   const copy = { ...DEFAULT_COPY, ...modeCopy, ...copyOverrides };
@@ -132,6 +153,15 @@ export function IdentityBuilderClient({
   const [peopleFields, setPeopleFields] = useState<ImportantPeopleFieldValues>(() =>
     importantPeopleFieldsFromRows(initialImportantPeople)
   );
+  const [initialPeopleFields] = useState<ImportantPeopleFieldValues>(() =>
+    importantPeopleFieldsFromRows(initialImportantPeople)
+  );
+  const [initialImportantPeopleRows] = useState(initialImportantPeople);
+  const [peopleFieldNotice, setPeopleFieldNotice] = useState<{
+    field: OnboardingPeopleFieldKey;
+    error: string;
+    ambiguous: boolean;
+  } | null>(null);
 
   const [generatedOptions, setGeneratedOptions] = useState<string[]>(initialGeneratedOptions);
   const [generating, setGenerating] = useState(false);
@@ -143,9 +173,9 @@ export function IdentityBuilderClient({
     initialEditorMode
   );
   const [intakeOrigin, setIntakeOrigin] = useState<"user_written" | "generated" | "template">(
-    resumeIdentity ? "generated" : "user_written"
+    initialIntakeOrigin ?? (resumeIdentity ? "generated" : "user_written")
   );
-  const [weakAccept, setWeakAccept] = useState(false);
+  const [weakAccept, setWeakAccept] = useState(initialUseMineAnyway === true);
   const [showWeakPanel, setShowWeakPanel] = useState(false);
   const [generationFailed, setGenerationFailed] = useState(initialGenerationFailed);
 
@@ -174,7 +204,8 @@ export function IdentityBuilderClient({
     [ingredientIds]
   );
 
-  const hasFinalIdentity = normalizeText(identityAnchor).length > 0;
+  const hasFinalIdentity =
+    normalizeOnboardingFormText(identityAnchor, mode === "onboarding").length > 0;
   const showGeneratedOptions = generatedOptions.length > 0;
   const showPostGenerateActions = hasGeneratedOnce && showGeneratedOptions;
   const showGenerationFailureEscape = generationFailed && !showGeneratedOptions;
@@ -186,7 +217,7 @@ export function IdentityBuilderClient({
     editorMode === "closed";
 
   const canContinue =
-    normalizeText(preferredName).length > 0 &&
+    normalizeOnboardingFormText(preferredName, mode === "onboarding").length > 0 &&
     hasFinalIdentity &&
     !(showWeakPanel && !weakAccept);
 
@@ -225,6 +256,12 @@ export function IdentityBuilderClient({
     value: ImportantPeopleFieldValues[K]
   ) {
     setPeopleFields((prev) => ({ ...prev, [key]: value }));
+    setPeopleFieldNotice((prev) => (prev?.field === key ? null : prev));
+  }
+
+  function restoreOriginalPeopleField(field: OnboardingPeopleFieldKey) {
+    setPeopleFields((prev) => ({ ...prev, [field]: initialPeopleFields[field] }));
+    setPeopleFieldNotice(null);
   }
 
   function markGenerationFailed() {
@@ -247,12 +284,24 @@ export function IdentityBuilderClient({
       return;
     }
 
+    if (showLeadServeField && peopleFields.leadServeText.trim().length > ONBOARDING_TEAM_NAME_MAX) {
+      setError("Keep who you lead or serve to 120 characters.");
+      return;
+    }
     setGenerating(true);
     try {
       const draftWords =
         resumeIdentity && normalizeText(identityAnchor)
           ? normalizeText(identityAnchor)
           : null;
+      const generatePeople = [...importantPeople];
+      if (!showLeadServeField) {
+        for (const row of initialImportantPeopleRows) {
+          if (row.relationship_type === "team_player_staff") {
+            generatePeople.push(row);
+          }
+        }
+      }
       const res = await fetch(generateEndpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -261,7 +310,7 @@ export function IdentityBuilderClient({
           preferred_name: name,
           ingredient_ids: ingredientIds,
           other_text: showOtherField ? otherText.trim() || null : null,
-          important_people: importantPeople,
+          important_people: generatePeople,
           user_written_words: draftWords,
         }),
       });
@@ -345,14 +394,14 @@ export function IdentityBuilderClient({
     };
     note("submission_attempted");
 
-    const name = normalizeText(preferredName);
+    const name = normalizeOnboardingFormText(preferredName, mode === "onboarding");
     if (!name) {
       setError("Add what Coach Pat should call you.");
       note("validation_blocked", "missing_name");
       return;
     }
 
-    const anchor = normalizeText(identityAnchor);
+    const anchor = normalizeOnboardingFormText(identityAnchor, mode === "onboarding");
     if (!anchor) {
       setError("Choose or write your identity statement.");
       note("validation_blocked", "missing_anchor");
@@ -365,27 +414,94 @@ export function IdentityBuilderClient({
       return;
     }
 
+    const originalPeople =
+      mode === "onboarding"
+        ? onboardingSaveStart
+          ? onboardingSaveStart.importantPeople
+          : initialImportantPeopleRows
+        : [];
+    let onboardingPeople = importantPeople;
+    let editedPeopleTypes: string[] = [];
+    let replaceImportantPeople = true;
+    if (mode === "onboarding") {
+      const intent = buildOnboardingPeopleSaveIntent({
+        originalPeople: originalPeople as ImportantPersonRow[],
+        initialFields: initialPeopleFields,
+        currentFields: peopleFields,
+        visible: {
+          kids: showKidsField,
+          spouse: showSpouseField,
+          grandkids: showGrandkidsField,
+          team: showLeadServeField,
+        },
+      });
+      if (!intent.ok) {
+        setPeopleFieldNotice({
+          field: intent.field,
+          error: intent.error,
+          ambiguous: intent.ambiguous,
+        });
+        setError(intent.error);
+        note("validation_blocked");
+        return;
+      }
+      onboardingPeople = intent.people;
+      editedPeopleTypes = intent.editedTypes;
+      replaceImportantPeople = intent.replaceImportantPeople;
+      setPeopleFieldNotice(null);
+    }
+    let appEditPeople = importantPeople;
+    if (mode === "app_edit") {
+      if (showLeadServeField && peopleFields.leadServeText.trim().length > ONBOARDING_TEAM_NAME_MAX) {
+        setError("Keep who you lead or serve to 120 characters.");
+        note("validation_blocked");
+        return;
+      }
+      if (!showLeadServeField) {
+        appEditPeople = [...importantPeople];
+        for (const row of initialImportantPeopleRows) {
+          if (row.relationship_type === "team_player_staff") {
+            appEditPeople.push(row);
+          }
+        }
+      }
+    }
     const payload: Record<string, unknown> = {
       preferred_name: name,
       identity_anchor_text: anchor,
       ingredient_ids: ingredientIds,
-      other_text: showOtherField ? otherText.trim() || null : null,
+      other_text: showOtherField
+        ? otherText.trim() || null
+        : mode === "onboarding" && onboardingSaveStart?.kind === "existing"
+          ? onboardingSaveStart.otherText
+          : null,
       intake_origin: intakeOrigin,
       intake_weak_accept: weakAccept,
       use_mine_anyway: weakAccept,
-      important_people: importantPeople,
-      replace_important_people: true,
+      important_people: mode === "onboarding" ? onboardingPeople : appEditPeople,
+      replace_important_people: mode === "onboarding" ? replaceImportantPeople : true,
     };
+    if (mode === "onboarding") {
+      payload.edited_important_people_types = editedPeopleTypes;
+    }
 
     if (expectedActiveVersionId) {
       payload.expected_active_version_id = expectedActiveVersionId;
+    }
+
+    if (mode === "onboarding") {
+      if (!onboardingSaveStart) {
+        setError("Reload My Identity and try again.");
+        return;
+      }
+      Object.assign(payload, onboardingIdentitySaveStartPayload(onboardingSaveStart));
     }
 
     setSaving(true);
 
     try {
       const res = await fetch(saveEndpoint, {
-        method: "POST",
+        method: mode === "onboarding" ? saveMethod : "POST",
         headers: attemptId
           ? onboardingDiagnosticHeaders(attemptId)
           : { "Content-Type": "application/json" },
@@ -424,12 +540,25 @@ export function IdentityBuilderClient({
         return;
       }
 
-      if (
+      if (mode === "onboarding") {
+        if (
+          data?.ok !== true ||
+          typeof data.versionId !== "string" ||
+          !isOnboardingGoalUuid(data.versionId) ||
+          typeof data.identity_anchor_text !== "string" ||
+          normalizeOnboardingGoalText(data.identity_anchor_text) !==
+            normalizeOnboardingGoalText(anchor) ||
+          (onboardingSaveStart?.kind === "existing" &&
+            data.versionId !== onboardingSaveStart.versionId)
+        ) {
+          setError("We couldn’t save your identity. Please try again.");
+          setSaving(false);
+          return;
+        }
+      } else if (
         data?.ok !== true ||
         typeof data.versionId !== "string" ||
-        data.versionId.trim().length === 0 ||
-        typeof data.identity_anchor_text !== "string" ||
-        data.identity_anchor_text.trim().length === 0
+        typeof data.identity_anchor_text !== "string"
       ) {
         setError("We couldn’t save your identity. Please try again.");
         setSaving(false);
@@ -546,6 +675,20 @@ export function IdentityBuilderClient({
                   className="w-full border rounded-lg p-3 text-sm bg-white"
                   placeholder="Child name(s)"
                 />
+                {mode === "onboarding" && peopleFieldNotice?.field === "kidsNames" ? (
+                  <div className="mt-2 space-y-2">
+                    <p className="text-sm text-red-600">{peopleFieldNotice.error}</p>
+                    {peopleFieldNotice.ambiguous ? (
+                      <button
+                        type="button"
+                        onClick={() => restoreOriginalPeopleField("kidsNames")}
+                        className="text-sm font-medium text-[var(--brand)] underline underline-offset-2"
+                      >
+                        Keep original kids&apos; names
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
             ) : null}
 
@@ -562,6 +705,20 @@ export function IdentityBuilderClient({
                   className="w-full border rounded-lg p-3 text-sm bg-white"
                   placeholder="Your spouse or partner's first name"
                 />
+                {mode === "onboarding" && peopleFieldNotice?.field === "spouseName" ? (
+                  <div className="mt-2 space-y-2">
+                    <p className="text-sm text-red-600">{peopleFieldNotice.error}</p>
+                    {peopleFieldNotice.ambiguous ? (
+                      <button
+                        type="button"
+                        onClick={() => restoreOriginalPeopleField("spouseName")}
+                        className="text-sm font-medium text-[var(--brand)] underline underline-offset-2"
+                      >
+                        Keep original spouse or partner name
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
             ) : null}
 
@@ -578,6 +735,20 @@ export function IdentityBuilderClient({
                   className="w-full border rounded-lg p-3 text-sm bg-white"
                   placeholder="Grandchild name(s)"
                 />
+                {mode === "onboarding" && peopleFieldNotice?.field === "grandkidsNames" ? (
+                  <div className="mt-2 space-y-2">
+                    <p className="text-sm text-red-600">{peopleFieldNotice.error}</p>
+                    {peopleFieldNotice.ambiguous ? (
+                      <button
+                        type="button"
+                        onClick={() => restoreOriginalPeopleField("grandkidsNames")}
+                        className="text-sm font-medium text-[var(--brand)] underline underline-offset-2"
+                      >
+                        Keep original grandkids&apos; names
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
             ) : null}
 
@@ -594,6 +765,20 @@ export function IdentityBuilderClient({
                   className="w-full border rounded-lg p-3 text-sm bg-white"
                   placeholder="My team, players, students, staff, etc."
                 />
+                {mode === "onboarding" && peopleFieldNotice?.field === "leadServeText" ? (
+                  <div className="mt-2 space-y-2">
+                    <p className="text-sm text-red-600">{peopleFieldNotice.error}</p>
+                    {peopleFieldNotice.ambiguous ? (
+                      <button
+                        type="button"
+                        onClick={() => restoreOriginalPeopleField("leadServeText")}
+                        className="text-sm font-medium text-[var(--brand)] underline underline-offset-2"
+                      >
+                        Keep original team value
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
             ) : null}
           </div>

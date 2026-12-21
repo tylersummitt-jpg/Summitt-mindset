@@ -1,13 +1,21 @@
 import "server-only";
 
-import { supabaseServer } from "@/lib/supabase-server";
-import { computeIdentityRefreshDueAtIsoFromNow } from "@/lib/v2-identity-anchor";
-import { ONBOARDING_IDENTITY_ANCHOR_SOURCE } from "@/lib/v2-identity-anchor-validation";
 import {
-  buildPeopleSummaryMirror,
   isImportantPeopleRelationshipType,
   type ImportantPeopleRelationshipType,
 } from "@/lib/onboarding-people-summary";
+import {
+  ONBOARDING_PERSON_NAME_MAX,
+  ONBOARDING_TEAM_NAME_MAX,
+  type ImportantPersonRow,
+} from "@/lib/onboarding-identity-ui";
+import {
+  isEditableOnboardingPeopleType,
+  isPreservedOnboardingPeopleType,
+  type OnboardingIdentitySaveStart,
+} from "@/lib/onboarding-review-revision";
+import { runSobSaveOnboardingIdentity } from "@/lib/onboarding-save-identity";
+import { supabaseServer } from "@/lib/supabase-server";
 
 export type ImportantPersonInput = {
   display_name: string;
@@ -16,6 +24,7 @@ export type ImportantPersonInput = {
 
 export type PersistIdentityInput = {
   clerkUserId: string;
+  start: OnboardingIdentitySaveStart;
   preferredName: string;
   identityAnchorText: string;
   ingredientIds: string[];
@@ -30,116 +39,33 @@ export type PersistIdentityInput = {
 
 export async function persistOnboardingIdentity(
   input: PersistIdentityInput
-): Promise<{ ok: true; versionId: string } | { ok: false; error: string }> {
-  const nowIso = new Date().toISOString();
-
-  const { data: existingVersion } = await supabaseServer
-    .from("user_identity_version")
-    .select("id, version_number")
-    .eq("clerk_user_id", input.clerkUserId)
-    .eq("is_active", true)
-    .maybeSingle();
-
-  let versionId: string;
-
-  if (existingVersion?.id) {
-    const { error: updErr } = await supabaseServer
-      .from("user_identity_version")
-      .update({
-        identity_anchor_text: input.identityAnchorText,
-        intake_origin: input.intakeOrigin,
-        ingredient_ids: input.ingredientIds,
-        other_text: input.otherText,
-        use_mine_anyway: input.useMineAnyway,
-        clarity_score: input.clarityScore,
-        updated_at: nowIso,
-      })
-      .eq("id", existingVersion.id);
-
-    if (updErr) {
-      console.error("[persist-identity] version update failed", updErr);
-      return { ok: false, error: "We couldn’t save this step. Please try again." };
-    }
-    versionId = existingVersion.id;
-  } else {
-    const { data: inserted, error: insErr } = await supabaseServer
-      .from("user_identity_version")
-      .insert({
-        clerk_user_id: input.clerkUserId,
-        version_number: 1,
-        identity_anchor_text: input.identityAnchorText,
-        intake_origin: input.intakeOrigin,
-        ingredient_ids: input.ingredientIds,
-        other_text: input.otherText,
-        use_mine_anyway: input.useMineAnyway,
-        clarity_score: input.clarityScore,
-        is_active: true,
-      })
-      .select("id")
-      .maybeSingle();
-
-    if (insErr || !inserted?.id) {
-      console.error("[persist-identity] version insert failed", insErr);
-      return { ok: false, error: "We couldn’t save this step. Please try again." };
-    }
-    versionId = inserted.id as string;
+): Promise<
+  | { ok: true; versionId: string; identityAnchorText: string }
+  | { ok: false; error: string; status?: number }
+> {
+  const saved = await runSobSaveOnboardingIdentity(input);
+  if (!saved.ok) {
+    const status =
+      saved.code === "stale" ||
+      saved.code === "unsafe" ||
+      saved.code === "account_deletion_blocked"
+        ? 409
+        : saved.code === "invalid"
+          ? 400
+          : 500;
+    return { ok: false, error: saved.message, status };
   }
-
-  const mirror = buildPeopleSummaryMirror(
-    input.importantPeople.map((p) => ({ relationship_type: p.relationship_type }))
-  );
-
-  const profileRow: Record<string, unknown> = {
-    clerk_user_id: input.clerkUserId,
-    preferred_name: input.preferredName,
-    identity_anchor_text: input.identityAnchorText,
-    active_identity_version_id: versionId,
-    identity_source: ONBOARDING_IDENTITY_ANCHOR_SOURCE,
-    identity_last_confirmed_at: nowIso,
-    identity_refresh_due_at: computeIdentityRefreshDueAtIsoFromNow(),
-    people_summary: mirror,
+  if (
+    (input.start.kind === "existing" && saved.versionId !== input.start.versionId) ||
+    saved.identityAnchorText !== input.identityAnchorText
+  ) {
+    return { ok: false, error: "We couldn’t save this step. Please try again.", status: 500 };
+  }
+  return {
+    ok: true,
+    versionId: saved.versionId,
+    identityAnchorText: saved.identityAnchorText,
   };
-
-  if (input.responsibility != null) {
-    profileRow.responsibility = input.responsibility;
-  }
-
-  const { error: profErr } = await supabaseServer
-    .from("user_profiles")
-    .upsert(profileRow, { onConflict: "clerk_user_id" });
-
-  if (profErr) {
-    console.error("[persist-identity] profile upsert failed", profErr);
-    return { ok: false, error: "We couldn’t save this step. Please try again." };
-  }
-
-  if (input.replaceImportantPeople) {
-    await supabaseServer
-      .from("important_people")
-      .update({ is_active: false, removed_at: nowIso, updated_at: nowIso })
-      .eq("clerk_user_id", input.clerkUserId)
-      .eq("source", "onboarding")
-      .is("removed_at", null);
-
-    if (input.importantPeople.length > 0) {
-      const rows = input.importantPeople.map((p) => ({
-        clerk_user_id: input.clerkUserId,
-        display_name: p.display_name,
-        relationship_type: p.relationship_type,
-        source: "onboarding",
-        is_private: true,
-        is_active: true,
-      }));
-
-      const { error: pplErr } = await supabaseServer.from("important_people").insert(rows);
-      if (pplErr) {
-        console.error("[persist-identity] important_people insert failed", pplErr);
-        return { ok: false, error: "We couldn’t save this step. Please try again." };
-      }
-    }
-  }
-
-  return { ok: true, versionId };
 }
 
 export function parseImportantPeopleFromBody(
@@ -150,12 +76,117 @@ export function parseImportantPeopleFromBody(
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const rec = item as Record<string, unknown>;
-    const name =
-      typeof rec.display_name === "string" ? rec.display_name.trim() : "";
-    if (!name || name.length > 40) continue;
     const rel = rec.relationship_type;
     if (!isImportantPeopleRelationshipType(rel)) continue;
+    const name =
+      typeof rec.display_name === "string" ? rec.display_name.trim() : "";
+    const max =
+      rel === "team_player_staff" ? ONBOARDING_TEAM_NAME_MAX : ONBOARDING_PERSON_NAME_MAX;
+    if (!name || name.length > max) continue;
     out.push({ display_name: name, relationship_type: rel });
   }
   return out;
+}
+
+export function parseOnboardingImportantPeopleFromBody(
+  raw: unknown
+):
+  | { ok: true; people: ImportantPersonInput[] }
+  | { ok: false; error: string } {
+  if (!Array.isArray(raw)) {
+    return { ok: false, error: "Reload My Identity and try again." };
+  }
+  const people: ImportantPersonInput[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") {
+      return { ok: false, error: "Reload My Identity and try again." };
+    }
+    const rec = item as Record<string, unknown>;
+    const name =
+      typeof rec.display_name === "string" ? rec.display_name.trim() : "";
+    const rel = rec.relationship_type;
+    if (!name || !isImportantPeopleRelationshipType(rel)) {
+      return { ok: false, error: "Reload My Identity and try again." };
+    }
+    people.push({ display_name: name, relationship_type: rel });
+  }
+  return { ok: true, people };
+}
+
+export function onboardingPeopleLengthError(
+  people: ImportantPersonInput[],
+  originalPeople: Array<{ display_name: string; relationship_type: string }>
+): string | null {
+  const unusedOriginals = originalPeople.map((original) => ({
+    display_name: original.display_name,
+    relationship_type: original.relationship_type,
+    used: false,
+  }));
+  for (const person of people) {
+    const carried = unusedOriginals.find(
+      (original) =>
+        !original.used &&
+        original.relationship_type === person.relationship_type &&
+        original.display_name === person.display_name
+    );
+    if (carried) {
+      carried.used = true;
+      continue;
+    }
+    const max =
+      person.relationship_type === "team_player_staff"
+        ? ONBOARDING_TEAM_NAME_MAX
+        : ONBOARDING_PERSON_NAME_MAX;
+    if (person.display_name.length > max) {
+      if (person.relationship_type === "team_player_staff") {
+        return "Keep who you lead or serve to 120 characters.";
+      }
+      if (person.relationship_type === "spouse_partner") {
+        return "Keep the spouse or partner name to 40 characters.";
+      }
+      if (person.relationship_type === "grandchild") {
+        return "Keep each grandchild's name to 40 characters.";
+      }
+      if (person.relationship_type === "child") {
+        return "Keep each child's name to 40 characters.";
+      }
+      return "Keep each name within the allowed length.";
+    }
+  }
+  return null;
+}
+
+export function parseActiveOnboardingImportantPeople(
+  rows: unknown
+): ImportantPersonRow[] | null {
+  if (!Array.isArray(rows)) return null;
+  const people: ImportantPersonRow[] = [];
+  for (const row of rows) {
+    if (!row || typeof row !== "object") return null;
+    const rec = row as Record<string, unknown>;
+    const name = typeof rec.display_name === "string" ? rec.display_name.trim() : "";
+    const rel = typeof rec.relationship_type === "string" ? rec.relationship_type : "";
+    if (!name || (!isEditableOnboardingPeopleType(rel) && !isPreservedOnboardingPeopleType(rel))) {
+      return null;
+    }
+    people.push({ display_name: name, relationship_type: rel });
+  }
+  return people;
+}
+
+export async function loadActiveOnboardingImportantPeople(
+  clerkUserId: string
+): Promise<{ ok: true; people: ImportantPersonRow[] } | { ok: false }> {
+  const { data: peopleRows, error: peopleError } = await supabaseServer
+    .from("important_people")
+    .select("display_name, relationship_type")
+    .eq("clerk_user_id", clerkUserId)
+    .eq("source", "onboarding")
+    .eq("is_active", true)
+    .is("removed_at", null);
+
+  if (peopleError) return { ok: false };
+  const people = parseActiveOnboardingImportantPeople(peopleRows);
+  if (!people) return { ok: false };
+  return { ok: true, people };
 }

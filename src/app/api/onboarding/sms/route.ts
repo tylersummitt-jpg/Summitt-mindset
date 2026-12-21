@@ -1,334 +1,304 @@
-// src/app/api/onboarding/sms/route.ts
-
 import { auth } from "@clerk/nextjs/server";
-import { updateClerkPublicMetadata } from "@/lib/clerk-public-metadata";
 import type { OnboardingDiagnosticErrorCode } from "@/lib/onboarding-journey-diagnostics";
 import { recordOnboardingApiEvent } from "@/lib/onboarding-journey-diagnostics.server";
-import { getClerkPublicMetadata } from "@/lib/clerk-rest";
-import { supabaseServer } from "@/lib/supabase-server";
-import { syncSmsAudience } from "@/lib/sms-audience-sync";
-import {
-  ACCOUNT_DELETION_IN_PROGRESS_BODY,
-  evaluateOutboundSmsForAccountDeletion,
-  hasUnresolvedAccountDeletionRequest,
-  isAccountDeletionOutboundSmsError,
-} from "@/lib/account-deletion/deletion-guards";
-import { loadOrCreateSmsDeliveryState } from "@/lib/sms-daily-delivery-body";
+import { runFinishSetup, type FinishSetupResult } from "@/lib/onboarding-finish-setup-coordinator";
+import { readFinishSetupReceipt } from "@/lib/onboarding-finish-setup-receipt";
 
-/**
- * ======================================================
- * POST /api/onboarding/sms (CANONICAL)
- * ======================================================
- *
- * PURPOSE:
- * - Capture SMS consent
- * - Normalize + store phone
- * - Sync sms_identities (Supabase)
- * - Initialize sms_delivery_state
- * - Sync sms_audience so scheduled Morning/Evening/Weekly texts can send
- *
- * This route does not send an onboarding confirmation or welcome SMS.
- * The first outbound is a scheduled Coach Pat TTO (or another existing outbound path).
- *
- * NON-NEGOTIABLES:
- * - smsTimePreference: early_morning | morning | midday | evening (default: morning)
- * - Consent is stored in Clerk from the on-screen disclosure; this route does not emit SMS
- */
+const NO_STORE = {
+  "Content-Type": "application/json",
+  "Cache-Control": "no-store",
+} as const;
 
-/**
- * Normalize to E.164 (US-focused for now).
- */
-function normalizeToE164(input: string): string | null {
-  if (!input) return null;
+const LEGACY_POST_ERROR =
+  "This page is out of date. Refresh and check your setup.";
 
-  const digits = input.replace(/\D/g, "");
+const SUBMIT_KEYS = [
+  "kind",
+  "renderedMemberId",
+  "identityVersionId",
+  "identityUpdatedAt",
+  "commitmentId",
+  "reviewAcknowledgedAt",
+  "reviewBinding",
+  "phoneNumber",
+  "smsDisclosureAccepted",
+  "timezone",
+] as const;
 
-  if (digits.length === 10) return `+1${digits}`;
-  if (digits.length === 11 && digits.startsWith("1")) return `+${digits}`;
-  if (input.startsWith("+") && digits.length >= 11) return `+${digits}`;
+const RESUME_KEYS = ["kind", "renderedMemberId"] as const;
 
-  return null;
+function json(status: number, body: Record<string, unknown>): Response {
+  return new Response(JSON.stringify(body), { status, headers: NO_STORE });
 }
 
-export async function POST(req: Request) {
-  let diagnosticUserId: string | null = null;
+function fail(status: number, code: string, error: string): Response {
+  return json(status, { ok: false, code, error });
+}
+
+function note(
+  req: Request,
+  clerkUserId: string,
+  outcome: "request_received" | "validation_blocked" | "save_failed" | "step_advanced",
+  errorCode: OnboardingDiagnosticErrorCode = "none"
+): void {
+  try {
+    recordOnboardingApiEvent({
+      request: req,
+      clerkUserId,
+      step: "texts",
+      outcome,
+      errorCode,
+    });
+  } catch {
+    // Diagnostics must never skip or repeat setup.
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function exactKeys(body: Record<string, unknown>, keys: readonly string[]): boolean {
+  const actual = Object.keys(body);
+  if (actual.length !== keys.length) return false;
+  return keys.every((key) => Object.prototype.hasOwnProperty.call(body, key));
+}
+
+function boundedString(value: unknown, max: number): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= max;
+}
+
+function jsonMediaType(req: Request): boolean {
+  const raw = req.headers.get("content-type");
+  if (!raw) return false;
+  return raw.split(";")[0].trim().toLowerCase() === "application/json";
+}
+
+function notePutResult(
+  req: Request,
+  clerkUserId: string,
+  result: FinishSetupResult
+): void {
+  if (result.status === "verified_enrolled" || result.status === "verified_off") {
+    note(req, clerkUserId, "step_advanced");
+    return;
+  }
+  if (result.status === "verified_history") return;
+  const reason = result.reason;
+  if (
+    reason === "prior_verification" ||
+    reason === "historical_complete" ||
+    reason === "receipt_changed" ||
+    reason === "pending_requires_resume"
+  ) {
+    return;
+  }
+  if (
+    reason === "missing_consent" ||
+    reason === "invalid_phone" ||
+    reason === "timezone_required"
+  ) {
+    note(req, clerkUserId, "validation_blocked", "invalid_input");
+    return;
+  }
+  if (
+    reason === "unauthenticated" ||
+    reason === "blocked_due_to_deletion" ||
+    reason === "no_grant_found" ||
+    reason === "subscription_projection_stale"
+  ) {
+    note(req, clerkUserId, "save_failed", "forbidden");
+    return;
+  }
+  if (
+    reason === "receipt_unreadable" ||
+    reason === "clerk_unavailable" ||
+    reason === "schedule_unreadable" ||
+    reason === "setup_read_failed" ||
+    reason === "lookup_failed" ||
+    reason === "missing_clerk_user_id" ||
+    reason === "stripe_unavailable" ||
+    reason === "apple_unavailable" ||
+    reason.endsWith("_unconfirmed") ||
+    reason.endsWith("_unavailable")
+  ) {
+    note(req, clerkUserId, "save_failed", "server");
+    return;
+  }
+  note(req, clerkUserId, "save_failed", "conflict");
+}
+
+function mapHold(reason: string): Response {
+  if (reason === "missing_consent" || reason === "invalid_phone") {
+    return fail(400, "invalid_input", "Check your mobile number and consent, then try again.");
+  }
+  if (reason === "timezone_required") {
+    return fail(400, "choose_timezone", "Choose your time zone, then tap Finish Setup again.");
+  }
+  if (
+    reason === "unauthenticated" ||
+    reason === "blocked_due_to_deletion" ||
+    reason === "no_grant_found" ||
+    reason === "subscription_projection_stale"
+  ) {
+    return fail(403, "forbidden", "This setup cannot continue on this account right now.");
+  }
+  if (reason === "stale_form" || reason === "stale" || reason === "stale_review") {
+    return fail(409, "stale", "This setup form is out of date. Check my setup.");
+  }
+  if (reason === "pending_requires_resume") {
+    return fail(409, "pending_resume", "Setup is already in progress. Resume setup to continue.");
+  }
+  if (
+    reason === "prior_verification" ||
+    reason === "historical_complete" ||
+    reason === "receipt_changed"
+  ) {
+    return fail(409, "recheck", "Check my setup to see the current status.");
+  }
+  if (
+    reason === "receipt_unreadable" ||
+    reason === "clerk_unavailable" ||
+    reason === "schedule_unreadable" ||
+    reason === "setup_read_failed" ||
+    reason === "lookup_failed" ||
+    reason === "missing_clerk_user_id" ||
+    reason === "stripe_unavailable" ||
+    reason === "apple_unavailable" ||
+    reason.endsWith("_unconfirmed") ||
+    reason.endsWith("_unavailable")
+  ) {
+    return fail(503, "unavailable", "Setup could not be confirmed. Check my setup.");
+  }
+  return fail(409, "conflict", "Setup needs a fresh check. Use Check my setup or contact support.");
+}
+
+function mapResult(result: FinishSetupResult): Response {
+  if (result.status === "verified_enrolled" || result.status === "verified_off") {
+    return json(200, { ok: true, code: "setup_verified" });
+  }
+  if (result.status === "verified_history") {
+    return fail(409, "recheck", "Check my setup to see the current status.");
+  }
+  return mapHold(result.reason);
+}
+
+export async function POST() {
   try {
     const { userId } = await auth();
-
     if (!userId) {
-      return new Response(JSON.stringify({ error: "Unauthorized" }), {
-        status: 401,
-      });
+      return fail(401, "unauthorized", "Sign in to continue.");
     }
-    diagnosticUserId = userId;
+    return fail(409, "recheck", LEGACY_POST_ERROR);
+  } catch {
+    return fail(503, "unavailable", "Setup could not be confirmed. Check my setup.");
+  }
+}
 
-    const note = (
-      outcome: "request_received" | "validation_blocked" | "save_failed",
-      errorCode: OnboardingDiagnosticErrorCode = "none"
-    ) => recordOnboardingApiEvent({ request: req, clerkUserId: userId, step: "texts", outcome, errorCode });
-
-    await note("request_received");
-
-    if (await hasUnresolvedAccountDeletionRequest(userId)) {
-      await note("save_failed", "account_deletion");
-      return new Response(
-        JSON.stringify({ error: "Account deletion in progress." }),
-        { status: 409 }
-      );
+export async function PUT(req: Request) {
+  let userId: string | null = null;
+  try {
+    const session = await auth();
+    userId = session.userId ?? null;
+    if (!userId) {
+      return fail(401, "unauthorized", "Sign in to continue.");
     }
 
-    const publicMd = await getClerkPublicMetadata(userId);
-    if (publicMd?.onboardingCompleted === true) {
-      await note("save_failed", "forbidden");
-      return new Response(JSON.stringify({ error: "Onboarding already completed." }), {
-        status: 403,
-      });
+    note(req, userId, "request_received");
+
+    if (!jsonMediaType(req)) {
+      note(req, userId, "validation_blocked", "invalid_input");
+      return fail(400, "invalid_input", "Check your setup details and try again.");
     }
 
-    const { data: proposed } = await supabaseServer
-      .from("v2_commitment")
-      .select("id")
-      .eq("clerk_user_id", userId)
-      .eq("status", "proposed")
-      .order("created_at", { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    const { count: activeCount, error: activeCountError } = await supabaseServer
-      .from("v2_commitment")
-      .select("id", { count: "exact", head: true })
-      .eq("clerk_user_id", userId)
-      .eq("status", "active")
-      .is("member_deleted_at", null);
-
-    if (activeCountError) {
-      await note("validation_blocked", "missing_goal");
-      return new Response(JSON.stringify({ error: "Could not check your commitment." }), {
-        status: 503,
-      });
-    }
-
-    if (!proposed?.id && (activeCount ?? 0) === 0) {
-      await note("validation_blocked", "missing_goal");
-      return new Response(
-        JSON.stringify({ error: "Save your commitment before SMS setup." }),
-        { status: 400 }
-      );
-    }
-
-    if (proposed?.id && (activeCount ?? 0) === 0) {
-      const { data: intake } = await supabaseServer
-        .from("v2_commitment_intake")
-        .select("commitment_id, review_acknowledged_at")
-        .eq("commitment_id", proposed.id)
-        .eq("clerk_user_id", userId)
-        .maybeSingle();
-
-      if (!intake?.commitment_id) {
-        await note("validation_blocked", "missing_goal");
-        return new Response(
-          JSON.stringify({
-            error: "Goal intake is missing. Please save your current goal again.",
-          }),
-          { status: 400 }
-        );
-      }
-
-      const reviewAcknowledged =
-        intake.review_acknowledged_at != null &&
-        String(intake.review_acknowledged_at).trim().length > 0;
-
-      if (!reviewAcknowledged) {
-        await note("validation_blocked", "missing_review");
-        return new Response(
-          JSON.stringify({
-            error:
-              "Please review your Identity and Current Goal before connecting SMS.",
-          }),
-          { status: 400 }
-        );
-      }
-    }
-
-    const body = await req.json().catch(() => ({}));
-    const smsEnabled = body?.smsEnabled === true;
-
-    /** Onboarding no longer asks for send time; legacy cron expects a preference bucket. */
-    const smsTimePreference = "morning" as const;
-
-    if (smsEnabled && body?.smsDisclosureAccepted !== true) {
-      await note("validation_blocked", "missing_consent");
-      return new Response(JSON.stringify({ error: "Consent required." }), {
-        status: 400,
-      });
-    }
-
-    let normalizedPhone: string | null = null;
-
-    if (smsEnabled) {
-      normalizedPhone = normalizeToE164(body?.phoneNumber || "");
-
-      if (!normalizedPhone) {
-        await note("validation_blocked", "invalid_phone");
-        return new Response(JSON.stringify({ error: "Invalid phone number." }), {
-          status: 400,
-        });
-      }
-
-      // Prevent one phone being attached to two users
-      const { data: existing } = await supabaseServer
-        .from("sms_identities")
-        .select("clerk_user_id")
-        .eq("phone_number", normalizedPhone)
-        .maybeSingle();
-
-      if (existing && existing.clerk_user_id !== userId) {
-        await note("validation_blocked", "phone_in_use");
-        return new Response(
-          JSON.stringify({ error: "Phone number already in use." }),
-          { status: 400 }
-        );
-      }
-    }
-
-    // ---------------------------------------
-    // Update Clerk metadata (source of truth)
-    // ---------------------------------------
-    await updateClerkPublicMetadata(userId, {
-      smsEnabled,
-      smsTimePreference,
-      phoneNumber: normalizedPhone,
-      smsDisclosureAccepted: smsEnabled ? true : false,
-      smsStopHelpDisclosureShownAt: new Date().toISOString(),
-    });
-
+    let parsed: unknown;
     try {
-      const stateRes = await loadOrCreateSmsDeliveryState(userId);
-      if (stateRes.error) {
-        console.error("[onboarding/sms] sms_delivery_state init failed", {
-          userId,
-          error: stateRes.error,
-        });
-      }
-    } catch (e) {
-      console.error("[onboarding/sms] sms_delivery_state init threw", userId, e);
+      parsed = await req.json();
+    } catch {
+      note(req, userId, "validation_blocked", "invalid_input");
+      return fail(400, "invalid_input", "Check your setup details and try again.");
     }
 
-    // ---------------------------------------
-    // Sync Supabase sms_identities
-    // ---------------------------------------
-    if (smsEnabled && normalizedPhone) {
-      await supabaseServer.from("sms_identities").upsert({
-        phone_number: normalizedPhone,
-        clerk_user_id: userId,
-        sms_enabled: true,
-        stopped_at: null,
+    if (!isPlainObject(parsed)) {
+      note(req, userId, "validation_blocked", "invalid_input");
+      return fail(400, "invalid_input", "Check your setup details and try again.");
+    }
+
+    const kind = parsed.kind;
+    if (kind === "submit") {
+      if (!exactKeys(parsed, SUBMIT_KEYS)) {
+        note(req, userId, "validation_blocked", "invalid_input");
+        return fail(400, "invalid_input", "Check your setup details and try again.");
+      }
+      if (
+        !boundedString(parsed.renderedMemberId, 128) ||
+        !boundedString(parsed.identityVersionId, 64) ||
+        !boundedString(parsed.identityUpdatedAt, 64) ||
+        !boundedString(parsed.commitmentId, 64) ||
+        !boundedString(parsed.reviewAcknowledgedAt, 64) ||
+        !boundedString(parsed.reviewBinding, 64) ||
+        typeof parsed.phoneNumber !== "string" ||
+        parsed.phoneNumber.length > 32 ||
+        parsed.smsDisclosureAccepted !== true ||
+        typeof parsed.timezone !== "string" ||
+        parsed.timezone.length > 80
+      ) {
+        note(req, userId, "validation_blocked", "invalid_input");
+        return fail(400, "invalid_input", "Check your mobile number and consent, then try again.");
+      }
+      if (parsed.renderedMemberId !== userId) {
+        note(req, userId, "validation_blocked", "conflict");
+        return fail(409, "stale", "This setup form is out of date. Check my setup.");
+      }
+
+      const result = await runFinishSetup(userId, {
+        kind: "submit",
+        renderedMemberId: parsed.renderedMemberId,
+        identityVersionId: parsed.identityVersionId,
+        identityUpdatedAt: parsed.identityUpdatedAt,
+        commitmentId: parsed.commitmentId,
+        reviewAcknowledgedAt: parsed.reviewAcknowledgedAt,
+        reviewBinding: parsed.reviewBinding,
+        phoneNumber: parsed.phoneNumber,
+        smsDisclosureAccepted: true,
+        timezone: parsed.timezone,
       });
+      notePutResult(req, userId, result);
+      return mapResult(result);
     }
 
-    if (!smsEnabled && normalizedPhone) {
-      await supabaseServer
-        .from("sms_identities")
-        .update({ sms_enabled: false })
-        .eq("phone_number", normalizedPhone);
-    }
-    if (!smsEnabled && !normalizedPhone) {
-      await supabaseServer
-        .from("sms_identities")
-        .update({ sms_enabled: false })
-        .eq("clerk_user_id", userId);
-    }
-
-    // APP-041B2b: second check after identity/phone work.
-    // Previously ran immediately before the onboarding confirmation send.
-    // Send is removed; this check remains so deletion safety is not weakened.
-    if (smsEnabled && normalizedPhone) {
-      try {
-        const postIdentityDeletion = await evaluateOutboundSmsForAccountDeletion(
-          userId
-        );
-        if (postIdentityDeletion.decision === "blocked_due_to_deletion") {
-          await note("save_failed", "account_deletion");
-          return new Response(
-            JSON.stringify(ACCOUNT_DELETION_IN_PROGRESS_BODY),
-            { status: 409 }
-          );
-        }
-        if (
-          postIdentityDeletion.decision === "lookup_failed" ||
-          postIdentityDeletion.decision === "missing_clerk_user_id"
-        ) {
-          // Neutral retryable server error — do not claim deletion is in progress.
-          await note("save_failed", "server");
-          return new Response(
-            JSON.stringify({
-              error: "sms_temporarily_unavailable",
-              message: "Please try again.",
-            }),
-            { status: 500 }
-          );
-        }
-      } catch (e) {
-        if (isAccountDeletionOutboundSmsError(e)) {
-          if (e.outcome === "blocked_due_to_deletion") {
-            await note("save_failed", "account_deletion");
-            return new Response(
-              JSON.stringify(ACCOUNT_DELETION_IN_PROGRESS_BODY),
-              { status: 409 }
-            );
-          }
-          await note("save_failed", "server");
-          return new Response(
-            JSON.stringify({
-              error: "sms_temporarily_unavailable",
-              message: "Please try again.",
-            }),
-            { status: 500 }
-          );
-        }
-        throw e;
+    if (kind === "resume") {
+      if (!exactKeys(parsed, RESUME_KEYS) || !boundedString(parsed.renderedMemberId, 128)) {
+        note(req, userId, "validation_blocked", "invalid_input");
+        return fail(400, "invalid_input", "Check your setup details and try again.");
       }
-    }
-
-    let phoneForSync = normalizedPhone;
-    if (!smsEnabled && !normalizedPhone) {
-      const existing = await getClerkPublicMetadata(userId);
-      let existingPhone = existing?.phoneNumber ?? null;
-      if (!existingPhone) {
-        const { data: identity } = await supabaseServer
-          .from("sms_identities")
-          .select("phone_number")
-          .eq("clerk_user_id", userId)
-          .maybeSingle();
-        existingPhone = identity?.phone_number ?? null;
+      if (parsed.renderedMemberId !== userId) {
+        note(req, userId, "validation_blocked", "conflict");
+        return fail(409, "stale", "This setup form is out of date. Check my setup.");
       }
-      phoneForSync = existingPhone;
-    }
 
-    await syncSmsAudience({
-      userId: userId,
-      phoneNumber: phoneForSync,
-      smsEnabled: smsEnabled,
-      timezone: null,
-      smsTimePreference: smsTimePreference,
-      summittSubscribed: null
-    });
+      const receipt = await readFinishSetupReceipt(userId);
+      if (receipt.state === "unreadable") {
+        note(req, userId, "save_failed", "server");
+        return fail(503, "unavailable", "Setup could not be confirmed. Check my setup.");
+      }
+      if (receipt.state !== "pending") {
+        return fail(409, "recheck", "Check my setup to see the current status.");
+      }
 
-    return new Response(JSON.stringify({ ok: true }), { status: 200 });
-  } catch (err) {
-    console.error("ONBOARDING SMS ERROR:", err);
-    if (diagnosticUserId) {
-      await recordOnboardingApiEvent({
-        request: req,
-        clerkUserId: diagnosticUserId,
-        step: "texts",
-        outcome: "save_failed",
-        errorCode: "server",
+      const result = await runFinishSetup(userId, {
+        kind: "resume",
+        renderedMemberId: parsed.renderedMemberId,
+        expectedOperationId: receipt.operationId,
       });
+      notePutResult(req, userId, result);
+      return mapResult(result);
     }
 
-    return new Response(JSON.stringify({ error: "Server error" }), {
-      status: 500,
-    });
+    note(req, userId, "validation_blocked", "invalid_input");
+    return fail(400, "invalid_input", "Check your setup details and try again.");
+  } catch {
+    if (userId) note(req, userId, "save_failed", "server");
+    return fail(503, "unavailable", "Setup could not be confirmed. Check my setup.");
   }
 }

@@ -2,7 +2,6 @@ import type { ReactElement } from "react";
 import { headers } from "next/headers";
 import { currentUser } from "@clerk/nextjs/server";
 import { redirect } from "next/navigation";
-import OnboardingProgress from "@/components/onboarding-progress";
 import { scheduleOnboardingDiagnostic } from "@/lib/onboarding-journey-diagnostics.server";
 import CompleteOnboardingButton from "@/components/CompleteOnboardingButton";
 import { YoureInVideoTracker } from "@/components/youre-in-video-tracker";
@@ -15,6 +14,22 @@ export const dynamic = "force-dynamic";
 
 const WELCOME_VIMEO_ID = "1244458037";
 
+function noteCompleteReached(clerkUserId: string, userAgent: string | null): void {
+  try {
+    scheduleOnboardingDiagnostic({
+      clerkUserId,
+      step: "complete",
+      outcome: "step_reached",
+      journeyId: "server",
+      attemptId: crypto.randomUUID(),
+      userAgent,
+      source: "server",
+    });
+  } catch {
+    // Diagnostics must never block the welcome page.
+  }
+}
+
 export default async function CompletePage(): Promise<ReactElement> {
   const user = await currentUser();
 
@@ -23,35 +38,32 @@ export default async function CompletePage(): Promise<ReactElement> {
   }
 
   const md = (user.publicMetadata || {}) as Record<string, unknown>;
-  await requireOnboardingSobPath(user.id, md, "/onboarding/complete");
-  scheduleOnboardingDiagnostic({
-    clerkUserId: user.id,
-    step: "complete",
-    outcome: "step_reached",
-    journeyId: "server",
-    attemptId: crypto.randomUUID(),
-    userAgent: (await headers()).get("user-agent"),
-    source: "server",
-  });
+  const decision = await requireOnboardingSobPath(user.id, md, "/onboarding/complete");
+  noteCompleteReached(user.id, (await headers()).get("user-agent"));
 
-  const { data: profile } = await supabaseServer
-    .from("user_profiles")
-    .select("preferred_name, identity_anchor_text, identity_source")
-    .eq("clerk_user_id", user.id)
-    .maybeSingle();
+  if (decision.status !== "welcome_ready") {
+    redirect("/onboarding/sms");
+  }
 
-  const { data: proposedCommitment } = await supabaseServer
-    .from("v2_commitment")
-    .select("id, title, behavior_statement")
-    .eq("clerk_user_id", user.id)
-    .eq("status", "proposed")
-    .order("created_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
+  let identityAnchor: string | null = null;
+  let goalTitle: string | null = null;
+  let goalBehavior: string | null = null;
 
-  let commitmentForSummary = proposedCommitment;
+  try {
+    const { data: profile } = await supabaseServer
+      .from("user_profiles")
+      .select("preferred_name, identity_anchor_text, identity_source")
+      .eq("clerk_user_id", user.id)
+      .maybeSingle();
 
-  if (!commitmentForSummary?.id) {
+    const idSrc =
+      typeof profile?.identity_source === "string" ? profile.identity_source.trim() : null;
+    identityAnchor =
+      typeof profile?.identity_anchor_text === "string" &&
+      isQuotableIdentitySource(idSrc)
+        ? profile.identity_anchor_text.trim()
+        : null;
+
     const { data: activeCommitments, count: activeCount, error: activeError } = await supabaseServer
       .from("v2_commitment")
       .select("id, title, behavior_statement", { count: "exact" })
@@ -59,28 +71,24 @@ export default async function CompletePage(): Promise<ReactElement> {
       .eq("status", "active")
       .is("member_deleted_at", null);
 
-    commitmentForSummary =
+    const commitmentForSummary =
       !activeError && activeCount === 1 ? (activeCommitments?.[0] ?? null) : null;
+    goalTitle =
+      typeof commitmentForSummary?.title === "string" ? commitmentForSummary.title : null;
+    goalBehavior =
+      typeof commitmentForSummary?.behavior_statement === "string"
+        ? commitmentForSummary.behavior_statement
+        : null;
+  } catch {
+    identityAnchor = null;
+    goalTitle = null;
+    goalBehavior = null;
   }
 
-  const idSrc =
-    typeof profile?.identity_source === "string" ? profile.identity_source.trim() : null;
-  const identityAnchor =
-    typeof profile?.identity_anchor_text === "string" &&
-    isQuotableIdentitySource(idSrc)
-      ? profile.identity_anchor_text.trim()
-      : null;
-
-  const phone =
-    typeof md.phoneNumber === "string" && md.phoneNumber.trim().length > 0
-      ? md.phoneNumber.trim()
-      : null;
   const welcomeVideoSrc = buildVimeoPlayerEmbedUrl(WELCOME_VIMEO_ID);
 
   return (
     <div className="space-y-8 text-center">
-      <OnboardingProgress currentStep={4} />
-
       <h1 className="text-4xl font-bold">You&apos;re In!</h1>
 
       {welcomeVideoSrc ? (
@@ -106,17 +114,18 @@ export default async function CompletePage(): Promise<ReactElement> {
             <span className="font-semibold">Identity:</span> {identityAnchor}
           </p>
         ) : null}
-        {commitmentForSummary?.title ? (
+        {goalTitle ? (
           <p className="text-sm text-gray-800">
-            <span className="font-semibold">Current Goal:</span> {commitmentForSummary.title}
+            <span className="font-semibold">Current Goal:</span> {goalTitle}
           </p>
         ) : null}
-        {commitmentForSummary?.behavior_statement ? (
-          <p className="text-sm text-gray-800">{commitmentForSummary.behavior_statement}</p>
+        {goalBehavior ? (
+          <p className="text-sm text-gray-800">{goalBehavior}</p>
         ) : null}
         <p className="text-sm text-gray-800">
-          <span className="font-semibold">Daily texts:</span>{" "}
-          {phone ? `on, at ${phone}` : "on"}
+          <a href="/user" className="underline">
+            Manage daily texts in Account
+          </a>
         </p>
       </section>
 

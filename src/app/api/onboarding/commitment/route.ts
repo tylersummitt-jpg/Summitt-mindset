@@ -13,11 +13,18 @@ import {
   validateGoalBehaviorTiered,
   validateGoalTitleTiered,
 } from "@/lib/onboarding-intake-validation";
-import {
-  buildCoherenceForCommitment,
-  persistCommitmentSidecar,
-} from "@/lib/onboarding-persist-commitment";
+import { buildCoherenceForCommitment } from "@/lib/onboarding-persist-commitment";
 import { getTemplateById, isGoalAreaId } from "@/lib/onboarding-goal-templates";
+import {
+  isOnboardingGoalIntakeOrigin,
+  normalizeOnboardingGoalText,
+  parseOnboardingGoalSaveStart,
+  preserveExactTimestamp,
+} from "@/lib/onboarding-review-revision";
+import { runSobSaveOnboardingCommitment } from "@/lib/onboarding-save-commitment";
+
+const REFRESH_OLD_CLIENT =
+  "This page is out of date. Reload My Current Goal and try again.";
 
 function parseIntakeOrigin(
   raw: unknown
@@ -26,7 +33,11 @@ function parseIntakeOrigin(
   return "user_written";
 }
 
-export async function POST(req: Request) {
+export async function POST() {
+  return new Response(JSON.stringify({ error: REFRESH_OLD_CLIENT }), { status: 409 });
+}
+
+export async function PUT(req: Request) {
   let diagnosticUserId: string | null = null;
   try {
     const { userId } = await auth();
@@ -138,17 +149,20 @@ export async function POST(req: Request) {
       return new Response(JSON.stringify({ error: "Invalid goal template." }), { status: 400 });
     }
 
-    const { data: profile } = await supabaseServer
+    const { data: profile, error: profileError } = await supabaseServer
       .from("user_profiles")
       .select("identity_anchor_text, active_identity_version_id")
       .eq("clerk_user_id", userId)
       .maybeSingle();
 
-    const identityAnchor =
-      typeof profile?.identity_anchor_text === "string"
-        ? profile.identity_anchor_text.trim()
-        : "";
-    if (!identityAnchor || !profile?.active_identity_version_id) {
+    if (profileError) {
+      await note("save_failed", "persistence");
+      return new Response(JSON.stringify({ error: "Could not check your identity." }), {
+        status: 503,
+      });
+    }
+
+    if (!profile?.active_identity_version_id) {
       await note("validation_blocked", "missing_identity");
       return new Response(
         JSON.stringify({ error: "Save your identity before choosing a goal." }),
@@ -156,108 +170,162 @@ export async function POST(req: Request) {
       );
     }
 
-    const title = normalizeIntakeWhitespace(titleRaw);
-    const behaviorStatement = normalizeIntakeWhitespace(behaviorRaw);
-
-    const { error: delErr } = await supabaseServer
-      .from("v2_commitment")
-      .delete()
+    const { data: identityVersion, error: identityError } = await supabaseServer
+      .from("user_identity_version")
+      .select("id, clerk_user_id, identity_anchor_text, is_active, updated_at")
+      .eq("id", profile.active_identity_version_id)
       .eq("clerk_user_id", userId)
-      .eq("status", "proposed");
-
-    if (delErr) {
-      console.error("[onboarding/commitment] delete proposed failed", delErr);
-      await note("save_failed", "persistence");
-      return new Response(JSON.stringify({ error: "Failed to reset commitment draft" }), {
-        status: 500,
-      });
-    }
-
-    const { data: row, error: insertErr } = await supabaseServer
-      .from("v2_commitment")
-      .insert({
-        clerk_user_id: userId,
-        status: "proposed",
-        title,
-        commitment_type: "accountability",
-        behavior_statement: behaviorStatement,
-        success_criteria: null,
-        cadence_kind: "daily",
-        tone_preference: null,
-        reachability_window: {},
-        source: "onboarding_v2",
-      })
-      .select("id")
       .maybeSingle();
 
-    if (insertErr || !row?.id) {
-      console.error("[onboarding/commitment] insert failed", insertErr);
+    if (identityError) {
       await note("save_failed", "persistence");
-      return new Response(JSON.stringify({ error: "Failed to save commitment" }), {
-        status: 500,
+      return new Response(JSON.stringify({ error: "Could not check your identity." }), {
+        status: 503,
       });
     }
 
-    const commitmentId = row.id as string;
+    const identityAnchor =
+      typeof identityVersion?.identity_anchor_text === "string"
+        ? normalizeOnboardingGoalText(identityVersion.identity_anchor_text)
+        : "";
+    const identityUpdatedAt = preserveExactTimestamp(identityVersion?.updated_at);
+    if (
+      !identityVersion?.id ||
+      identityVersion.clerk_user_id !== userId ||
+      identityVersion.is_active !== true ||
+      !identityAnchor ||
+      !identityUpdatedAt ||
+      normalizeOnboardingGoalText(profile.identity_anchor_text) !== identityAnchor
+    ) {
+      await note("validation_blocked", "missing_identity");
+      return new Response(
+        JSON.stringify({ error: "Save your identity before choosing a goal." }),
+        { status: 400 }
+      );
+    }
 
-    const { error: eventErr } = await supabaseServer.from("v2_commitment_event").insert({
-      commitment_id: commitmentId,
-      clerk_user_id: userId,
-      event_type: "created",
-      source: "onboarding_v2",
-      payload_json: {},
-      idempotency_key: `onboarding_commitment_created:${commitmentId}`,
-    });
-
-    if (eventErr) {
-      console.error("[onboarding/commitment] event insert failed", eventErr);
-      await supabaseServer.from("v2_commitment").delete().eq("id", commitmentId);
-      await note("save_failed", "persistence");
-      return new Response(JSON.stringify({ error: "Failed to record commitment event" }), {
-        status: 500,
+    const parsedStart = parseOnboardingGoalSaveStart(body);
+    if (!parsedStart.ok || parsedStart.start.clerkUserId !== userId) {
+      await note("validation_blocked", "invalid_input");
+      return new Response(JSON.stringify({ error: "Reload My Current Goal and try again." }), {
+        status: 400,
       });
+    }
+
+    const title = normalizeIntakeWhitespace(titleRaw);
+    const behaviorStatement = normalizeIntakeWhitespace(behaviorRaw);
+    const intakeOrigin = isOnboardingGoalIntakeOrigin(body?.intake_origin)
+      ? body.intake_origin
+      : parseIntakeOrigin(body?.intake_origin);
+    const identityVersionId = identityVersion.id;
+
+    const bridgeQuestionOmitted = !Object.prototype.hasOwnProperty.call(
+      body ?? {},
+      "bridge_question_asked"
+    );
+    const userResponseOmitted = !Object.prototype.hasOwnProperty.call(body ?? {}, "user_response");
+    let bridgeQuestionAsked =
+      typeof body?.bridge_question_asked === "string" ? body.bridge_question_asked : null;
+    let userResponse = typeof body?.user_response === "string" ? body.user_response : null;
+
+    if (
+      (bridgeQuestionOmitted || userResponseOmitted) &&
+      (parsedStart.start.kind === "existing" || parsedStart.start.kind === "repair")
+    ) {
+      const { data: storedCoherence, error: coherenceError } = await supabaseServer
+        .from("goal_coherence_log")
+        .select("bridge_question_asked, user_response")
+        .eq("commitment_id", parsedStart.start.commitmentId)
+        .eq("clerk_user_id", userId)
+        .maybeSingle();
+      if (coherenceError) {
+        await note("save_failed", "persistence");
+        return new Response(JSON.stringify({ error: "Could not check your current goal." }), {
+          status: 503,
+        });
+      }
+      if (bridgeQuestionOmitted) {
+        bridgeQuestionAsked =
+          typeof storedCoherence?.bridge_question_asked === "string"
+            ? storedCoherence.bridge_question_asked
+            : null;
+      }
+      if (userResponseOmitted) {
+        userResponse =
+          typeof storedCoherence?.user_response === "string" ? storedCoherence.user_response : null;
+      }
     }
 
     const coherence = buildCoherenceForCommitment({
       selectedAreaId,
       selectedTemplateId,
-      intakeOrigin: parseIntakeOrigin(body?.intake_origin),
+      intakeOrigin,
       useMineAnyway: intakeWeakAccept,
-      identityVersionId: profile.active_identity_version_id as string,
+      identityVersionId,
       identityAnchor,
       goalTitle: title,
       goalBehavior: behaviorStatement,
-      bridgeQuestionAsked:
-        typeof body?.bridge_question_asked === "string" ? body.bridge_question_asked : null,
-      userResponse: typeof body?.user_response === "string" ? body.user_response : null,
+      bridgeQuestionAsked,
+      userResponse,
     });
 
-    const sidecar = await persistCommitmentSidecar(
-      {
-        clerkUserId: userId,
-        commitmentId,
+    const saved = await runSobSaveOnboardingCommitment({
+      clerkUserId: userId,
+      start: parsedStart.start,
+      requested: {
+        title,
+        behaviorStatement,
         selectedAreaId,
         selectedTemplateId,
-        intakeOrigin: parseIntakeOrigin(body?.intake_origin),
+        intakeOrigin,
         useMineAnyway: intakeWeakAccept,
-        identityVersionId: profile.active_identity_version_id as string,
-        identityAnchor,
-        goalTitle: title,
-        goalBehavior: behaviorStatement,
-        bridgeQuestionAsked:
-          typeof body?.bridge_question_asked === "string" ? body.bridge_question_asked : null,
-        userResponse: typeof body?.user_response === "string" ? body.user_response : null,
       },
-      coherence
-    );
+      identityVersionId,
+      identityAnchor,
+      coherence,
+      bridgeQuestionAsked,
+      userResponse,
+      bridgeQuestionOmitted,
+      userResponseOmitted,
+    });
 
-    if (!sidecar.ok) {
-      await supabaseServer.from("v2_commitment").delete().eq("id", commitmentId);
-      await note("save_failed", "persistence");
-      return new Response(JSON.stringify({ error: sidecar.error }), { status: 500 });
+    if (!saved.ok) {
+      const diagnosticCode: OnboardingDiagnosticErrorCode =
+        saved.code === "account_deletion_blocked"
+          ? "account_deletion"
+          : saved.code === "no_identity"
+            ? "missing_identity"
+            : saved.code === "active_goal" || saved.code === "conflict" || saved.code === "stale" || saved.code === "unsafe"
+              ? "conflict"
+              : saved.code === "invalid"
+                ? "invalid_input"
+                : "persistence";
+      await note(
+        saved.code === "invalid" || saved.code === "no_identity" ? "validation_blocked" : "save_failed",
+        diagnosticCode
+      );
+      const status =
+        saved.code === "active_goal" ||
+        saved.code === "conflict" ||
+        saved.code === "stale" ||
+        saved.code === "unsafe" ||
+        saved.code === "account_deletion_blocked"
+          ? 409
+          : saved.code === "no_identity" || saved.code === "invalid"
+            ? 400
+            : 500;
+      return new Response(JSON.stringify({ error: saved.message }), { status });
     }
 
-    return Response.json({ ok: true, commitmentId });
+    if (
+      (parsedStart.start.kind === "existing" || parsedStart.start.kind === "repair") &&
+      saved.commitmentId !== parsedStart.start.commitmentId
+    ) {
+      await note("save_failed", "persistence");
+      return new Response(JSON.stringify({ error: "Failed to save commitment" }), { status: 500 });
+    }
+
+    return Response.json({ ok: true, commitmentId: saved.commitmentId });
   } catch (err) {
     console.error("[onboarding/commitment]", err);
     if (diagnosticUserId) {

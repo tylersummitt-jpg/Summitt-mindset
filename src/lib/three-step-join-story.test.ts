@@ -178,7 +178,7 @@ describe("3-step join story copy alignment", () => {
     const layout = readSrc("src/app/onboarding/layout.tsx");
     expect(layout).not.toContain("STEP 3 OF 3");
     expect(layout).toContain("Set Up Coach Pat");
-    expect(layout).toContain("coachCompleteHero ? null");
+    expect(layout).toContain("coachCompleteHero || welcomePath ? null");
 
     const coachStart = layout.indexOf('aria-label="Coach onboarding steps"');
     const consumerHeader = layout.indexOf("Set Up Coach Pat");
@@ -191,7 +191,7 @@ describe("3-step join story copy alignment", () => {
     expect(coachBlock).not.toContain("STEP 3 OF 3");
   });
 
-  it("progress uses four part names, not Onboarding step X of 5", () => {
+  it("progress uses three part names, not Onboarding step X of 5", () => {
     const src = readSrc("src/components/onboarding-progress.tsx");
     expect(src).toContain(
       "PART {currentStep} OF {STEPS.length} — {STEPS[currentStep - 1].label.toUpperCase()}"
@@ -199,18 +199,16 @@ describe("3-step join story copy alignment", () => {
     expect(src).not.toContain("Onboarding step");
 
     expect(renderToStaticMarkup(React.createElement(OnboardingProgress, { currentStep: 1 }))).toContain(
-      "PART 1 OF 4 — IDENTITY"
+      "PART 1 OF 3 — IDENTITY"
     );
     expect(renderToStaticMarkup(React.createElement(OnboardingProgress, { currentStep: 2 }))).toContain(
-      "PART 2 OF 4 — GOAL"
+      "PART 2 OF 3 — GOAL"
     );
     expect(renderToStaticMarkup(React.createElement(OnboardingProgress, { currentStep: 3 }))).toContain(
-      "PART 3 OF 4 — TEXTS"
+      "PART 3 OF 3 — TEXTS"
     );
-    expect(src).toContain('{ label: "You\'re In" }');
-    expect(renderToStaticMarkup(React.createElement(OnboardingProgress, { currentStep: 4 }))).toContain(
-      "PART 4 OF 4"
-    );
+    expect(src).not.toContain('{ label: "You\'re In" }');
+    expect(src).toContain("currentStep: 1 | 2 | 3");
   });
 
   it("welcome keeps short duration copy and does not list five parts", () => {
@@ -229,11 +227,12 @@ describe("3-step join story copy alignment", () => {
     expect(client).toContain('continueLabel="Continue to My Current Goal →"');
   });
 
-  it("Review button points to Daily Texts without changing the POST", () => {
+  it("Review button points to Daily Texts without changing the PUT", () => {
     const src = readSrc("src/app/onboarding/review/review-acknowledge-button.tsx");
     expect(src).toContain("Looks Right — Next: Daily Texts →");
     expect(src).not.toContain("Looks right →");
     expect(src).toContain('fetch("/api/onboarding/review"');
+    expect(src).toContain('method: "PUT"');
     expect(src).toContain('router.push("/onboarding/sms")');
   });
 
@@ -245,7 +244,7 @@ describe("3-step join story copy alignment", () => {
       "This is where Summitt Mindset does its best work — daily accountability"
     );
     expect(page).toContain("texts from Coach Pat.");
-    expect(client).toContain("Continue to Finish Setup →");
+    expect(client).toContain("Finish Setup");
     expect(client).toContain(SMS_LEGAL_CONSENT);
     expect(client).toContain("Reply STOP to opt out");
     expect(client).toContain("Reply HELP for help");
@@ -253,20 +252,26 @@ describe("3-step join story copy alignment", () => {
     expect(client).toContain('href="/terms"');
     expect(client).toContain('href="/sms"');
     expect(client).toContain("smsDisclosureAccepted: true");
+    expect(client).toContain('method: "PUT"');
+    expect(client).toContain('window.location.replace("/onboarding/complete")');
+    expect(client).not.toContain('method: "POST"');
   });
 
-  it("Complete is You're In and enters the Film Room after the completion API", () => {
+  it("Complete is You're In and Film Room is navigation only", () => {
     const page = readSrc("src/app/onboarding/complete/page.tsx");
     const button = readSrc("src/components/CompleteOnboardingButton.tsx");
     expect(page).toContain("You&apos;re In!");
     expect(page).toContain("Your Setup");
     expect(page).toContain("1244458037");
     expect(page).toContain("buildVimeoPlayerEmbedUrl");
+    expect(page).toContain("Manage daily texts in Account");
+    expect(page).not.toContain("Daily texts:");
+    expect(page).not.toContain("OnboardingProgress");
     expect(button).toContain("Enter the Film Room");
     expect(button).not.toContain("type=\"checkbox\"");
-    expect(button).toContain('fetch("/api/onboarding/complete"');
-    expect(button).toContain('router.replace("/film-room")');
-    expect(button).not.toContain("router.refresh()");
+    expect(button).toContain('href="/film-room"');
+    expect(button).not.toContain('fetch("/api/onboarding/complete"');
+    expect(button).not.toContain("user?.reload");
     expect(button).not.toContain('router.push("/dashboard/victory-room")');
   });
 });

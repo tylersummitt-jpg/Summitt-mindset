@@ -1,4 +1,5 @@
 import type { ReactElement, ReactNode } from "react";
+import { headers } from "next/headers";
 import { currentUser } from "@clerk/nextjs/server";
 import { redirect } from "next/navigation";
 import { OnboardingEmailBanner } from "@/components/onboarding-email-banner";
@@ -159,6 +160,14 @@ export default async function OnboardingLayout({
     mdOnboarding?.acquisitionSource === "coach" &&
     mdOnboarding?.onboardingCompleted === true;
 
+  let welcomePath = false;
+  try {
+    const matched = (await headers()).get("x-matched-path") ?? "";
+    welcomePath = matched === "/onboarding/complete" || matched.endsWith("/onboarding/complete");
+  } catch {
+    welcomePath = false;
+  }
+
   return (
     <OnboardingShellMain>
       <div
@@ -218,7 +227,7 @@ export default async function OnboardingLayout({
               </li>
             </ol>
           </div>
-        ) : coachCompleteHero ? null : (
+        ) : coachCompleteHero || welcomePath ? null : (
           <div className="mb-4 px-1 text-center">
             <p className="text-sm font-semibold leading-snug text-gray-900">
               Set Up Coach Pat

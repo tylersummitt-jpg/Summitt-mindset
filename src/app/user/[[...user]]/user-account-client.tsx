@@ -257,6 +257,9 @@ function AccountTopCard({
                   {ACCOUNT_DELETION_SUPPORT_EMAIL_DISPLAY}
                 </a>
               </p>
+              <p className={vrBody}>
+                <a href="/onboarding/sms">Check my setup</a>
+              </p>
             </AccountCard>
 
             {showDailyTexts ? <DailyTextsSection /> : null}

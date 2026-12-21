@@ -49,11 +49,40 @@ describe("APP-041B2b path hardening wire", () => {
     expect(src).toContain("isAccountDeletionOutboundSmsError");
   });
 
-  it("onboarding has second pre-send deletion check", () => {
-    const src = read("src/app/api/onboarding/sms/route.ts");
-    expect(src).toContain("second check after identity/phone work");
-    expect(src).toContain("evaluateOutboundSmsForAccountDeletion");
-    expect(src).toContain("isAccountDeletionOutboundSmsError");
+  it("onboarding Finish Setup enforces deletion before activation and in finalize", () => {
+    const route = read("src/app/api/onboarding/sms/route.ts");
+    const coordinator = read("src/lib/onboarding-finish-setup-coordinator.ts");
+    const sql = read("supabase/migrations/20261218140000_sob_finish_setup.sql");
+    expect(route).toContain("runFinishSetup");
+    expect(route).not.toContain("evaluateOutboundSmsForAccountDeletion");
+    expect(route).not.toContain("isAccountDeletionOutboundSmsError");
+    expect(coordinator).toContain("evaluateEntitlementRestorationForAccountDeletion");
+    const throughActivation = coordinator.indexOf("async function runFinishSetupThroughActivation");
+    const finishActivation = coordinator.indexOf("async function finishActivation");
+    const submitFresh = coordinator.indexOf("async function submitFresh");
+    const finishAfter = coordinator.indexOf("async function finishAfterActivation");
+    const resultType = coordinator.indexOf("export type FinishSetupResult");
+    expect(throughActivation).toBeGreaterThanOrEqual(0);
+    expect(finishActivation).toBeGreaterThanOrEqual(0);
+    expect(submitFresh).toBeGreaterThan(finishActivation);
+    expect(resultType).toBeGreaterThan(throughActivation);
+    expect(finishAfter).toBeGreaterThanOrEqual(0);
+    const entry = coordinator.slice(throughActivation, resultType);
+    const activate = coordinator.slice(finishActivation, submitFresh);
+    const after = coordinator.slice(finishAfter);
+    expect(entry).toContain("evaluateEntitlementRestorationForAccountDeletion");
+    expect(activate).toContain("evaluateEntitlementRestorationForAccountDeletion");
+    expect(after).toContain("evaluateEntitlementRestorationForAccountDeletion");
+    expect(after.indexOf("evaluateEntitlementRestorationForAccountDeletion")).toBeLessThan(
+      after.indexOf("finalizeSetup")
+    );
+    const sqlFinalizeStart = sql.indexOf("CREATE FUNCTION public.sob_finish_setup_finalize");
+    const sqlFinalizeEnd = sql.indexOf("$sob_finish_setup_finalize$;");
+    expect(sqlFinalizeStart).toBeGreaterThanOrEqual(0);
+    expect(sqlFinalizeEnd).toBeGreaterThan(sqlFinalizeStart);
+    const sqlFinalize = sql.slice(sqlFinalizeStart, sqlFinalizeEnd);
+    expect(sqlFinalize).toContain("sms_account_deletion_member_blocked");
+    expect(sqlFinalize).toContain("account_deletion_blocked");
   });
 
   it("inbound coach maps transport deletion to cancelled terminal", () => {
