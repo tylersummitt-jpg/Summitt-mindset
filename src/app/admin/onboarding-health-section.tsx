@@ -6,6 +6,7 @@ import {
   ONBOARDING_HEALTH_COMMUNICATION_LABEL,
   ONBOARDING_HEALTH_PAGE_SIZE,
   ONBOARDING_HEALTH_SETUP_LABEL,
+  onboardingHealthMemberMatchesSearch,
   type OnboardingHealthSetupState,
   type OnboardingHealthView,
 } from "@/lib/admin-onboarding-health-display";
@@ -13,12 +14,15 @@ import {
 export function OnboardingHealthSection({ view }: { view: OnboardingHealthView }) {
   const [page, setPage] = useState(0);
   const [filter, setFilter] = useState<"all" | OnboardingHealthSetupState>("all");
+  const [search, setSearch] = useState("");
 
   const filtered = useMemo(() => {
     if (view.status !== "ready") return [];
-    if (filter === "all") return view.members;
-    return view.members.filter((member) => member.setupState === filter);
-  }, [filter, view]);
+    return view.members.filter((member) => {
+      if (filter !== "all" && member.setupState !== filter) return false;
+      return onboardingHealthMemberMatchesSearch(member, search);
+    });
+  }, [filter, search, view]);
 
   const pageCount = Math.max(1, Math.ceil(filtered.length / ONBOARDING_HEALTH_PAGE_SIZE));
   const safePage = Math.min(page, pageCount - 1);
@@ -42,6 +46,19 @@ export function OnboardingHealthSection({ view }: { view: OnboardingHealthView }
           ) : null}
           {view.members.length === 0 ? <p>No onboarding-health members are currently listed.</p> : null}
           <div className="flex flex-wrap items-center gap-3 text-xs text-gray-600">
+            <label>
+              Search{" "}
+              <input
+                className="rounded border border-gray-300 px-2 py-1 text-xs text-gray-800"
+                type="search"
+                value={search}
+                onChange={(event) => {
+                  setSearch(event.target.value);
+                  setPage(0);
+                }}
+                placeholder="Name, email, or Clerk ID"
+              />
+            </label>
             <label>
               Filter{" "}
               <select
@@ -68,7 +85,11 @@ export function OnboardingHealthSection({ view }: { view: OnboardingHealthView }
           <div className="space-y-3">
             {visible.map((member) => (
               <div key={member.clerkUserId} className="rounded border border-gray-100 px-3 py-2">
-                <p className="font-medium text-gray-900">{member.clerkUserId}</p>
+                <p className="font-medium text-gray-900">{member.displayName}</p>
+                {member.email && member.email !== member.displayName ? (
+                  <p className="text-xs text-gray-600">{member.email}</p>
+                ) : null}
+                <p className="text-xs text-gray-500">Clerk ID {member.clerkUserId}</p>
                 <p>{ONBOARDING_HEALTH_SETUP_LABEL[member.setupState]}</p>
                 <p>{ONBOARDING_HEALTH_COMMUNICATION_LABEL[member.communicationState]}</p>
                 {member.lastRecoveryOutcome ? (

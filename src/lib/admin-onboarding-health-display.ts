@@ -42,6 +42,8 @@ export type OnboardingHealthFirstText = {
 
 export type OnboardingHealthMember = {
   clerkUserId: string;
+  displayName: string;
+  email: string | null;
   setupState: OnboardingHealthSetupState;
   communicationState: OnboardingHealthCommunicationState;
   pendingOperationId: string | null;
@@ -50,6 +52,16 @@ export type OnboardingHealthMember = {
   firstText: OnboardingHealthFirstText;
   resumeEligible: boolean;
 };
+
+export function onboardingHealthMemberMatchesSearch(
+  member: Pick<OnboardingHealthMember, "clerkUserId" | "displayName" | "email">,
+  rawQuery: string,
+): boolean {
+  const query = rawQuery.trim().toLowerCase();
+  if (!query) return true;
+  const haystacks = [member.displayName, member.email, member.clerkUserId];
+  return haystacks.some((value) => typeof value === "string" && value.toLowerCase().includes(query));
+}
 
 export type OnboardingHealthView =
   | { status: "unavailable"; reason: string }

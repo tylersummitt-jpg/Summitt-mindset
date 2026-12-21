@@ -14,8 +14,16 @@ const state = vi.hoisted(() => {
     sms_tto_generation_batches: [],
   };
   let failTable: string | null = null;
-  let clerkUsers: Array<{ id: string; public_metadata: Record<string, unknown> }> = [];
+  let clerkUsers: Array<{
+    id: string;
+    first_name?: string | null;
+    email_addresses?: Array<{ id: string; email_address: string }>;
+    primary_email_address_id?: string | null;
+    public_metadata: Record<string, unknown>;
+  }> = [];
   let clerkFail = false;
+  let clerkListCalls = 0;
+  let clerkUserLookups = 0;
   const ranges: Array<{ table: string; from: number; to: number }> = [];
 
   function from(table: string) {
@@ -71,7 +79,15 @@ const state = vi.hoisted(() => {
     get clerkUsers() {
       return clerkUsers;
     },
-    set clerkUsers(value: Array<{ id: string; public_metadata: Record<string, unknown> }>) {
+    set clerkUsers(
+      value: Array<{
+        id: string;
+        first_name?: string | null;
+        email_addresses?: Array<{ id: string; email_address: string }>;
+        primary_email_address_id?: string | null;
+        public_metadata: Record<string, unknown>;
+      }>,
+    ) {
       clerkUsers = value;
     },
     get clerkFail() {
@@ -79,6 +95,18 @@ const state = vi.hoisted(() => {
     },
     set clerkFail(value: boolean) {
       clerkFail = value;
+    },
+    get clerkListCalls() {
+      return clerkListCalls;
+    },
+    set clerkListCalls(value: number) {
+      clerkListCalls = value;
+    },
+    get clerkUserLookups() {
+      return clerkUserLookups;
+    },
+    set clerkUserLookups(value: number) {
+      clerkUserLookups = value;
     },
   };
 });
@@ -91,8 +119,16 @@ vi.mock("@/lib/supabase-server", () => ({
 
 vi.mock("@/lib/admin-customers-dashboard", () => ({
   listAllSubscribedClerkUsers: async () => {
+    state.clerkListCalls += 1;
     if (state.clerkFail) throw new Error("clerk unavailable");
     return state.clerkUsers;
+  },
+}));
+
+vi.mock("@/lib/clerk-rest", () => ({
+  getClerkUser: async () => {
+    state.clerkUserLookups += 1;
+    throw new Error("per-member Clerk lookup is not allowed");
   },
 }));
 
@@ -126,6 +162,8 @@ describe("loadOnboardingHealth", () => {
     state.failTable = null;
     state.clerkUsers = [];
     state.clerkFail = false;
+    state.clerkListCalls = 0;
+    state.clerkUserLookups = 0;
     state.ranges.length = 0;
     prefsState.rows = new Map();
   });
@@ -163,6 +201,87 @@ describe("loadOnboardingHealth", () => {
     expect(view.members.some((member) => member.clerkUserId === "user_pending_outside")).toBe(true);
     expect(view.members.find((member) => member.clerkUserId === "user_pending_outside")?.resumeEligible).toBe(true);
     expect(state.ranges.some((range) => range.table === "sob_onboarding_finish_acceptance" && range.from === 250)).toBe(true);
+    expect(state.clerkListCalls).toBe(1);
+    expect(state.clerkUserLookups).toBe(0);
+  });
+
+  it("attaches preferred name, Clerk first name, email, or Clerk ID to the matching member", async () => {
+    state.clerkUsers = [
+      {
+        id: "user_preferred",
+        first_name: "ClerkPreferred",
+        email_addresses: [{ id: "em_preferred", email_address: "preferred@example.test" }],
+        primary_email_address_id: "em_preferred",
+        public_metadata: { onboardingCompleted: true, timezone: "America/Chicago" },
+      },
+      {
+        id: "user_first",
+        first_name: "Casey",
+        email_addresses: [{ id: "em_first", email_address: "casey@example.test" }],
+        primary_email_address_id: "em_first",
+        public_metadata: { onboardingCompleted: true, timezone: "America/Chicago" },
+      },
+      {
+        id: "user_email",
+        first_name: "  ",
+        email_addresses: [
+          { id: "em_other", email_address: "other@example.test" },
+          { id: "em_primary", email_address: "primary@example.test" },
+        ],
+        primary_email_address_id: "em_primary",
+        public_metadata: { onboardingCompleted: true, timezone: "America/Chicago" },
+      },
+      {
+        id: "user_id_only",
+        first_name: null,
+        public_metadata: { onboardingCompleted: true, timezone: "America/Chicago" },
+      },
+    ];
+    state.tables.user_profiles = [
+      { clerk_user_id: "user_preferred", preferred_name: "Shannon", identity_anchor_text: "steady" },
+      { clerk_user_id: "user_first", preferred_name: "  ", identity_anchor_text: "steady" },
+    ];
+    const view = await loadOnboardingHealth();
+    expect(view.status).toBe("ready");
+    if (view.status !== "ready") return;
+    expect(view.members.find((member) => member.clerkUserId === "user_preferred")).toMatchObject({
+      displayName: "Shannon",
+      email: "preferred@example.test",
+    });
+    expect(view.members.find((member) => member.clerkUserId === "user_first")).toMatchObject({
+      displayName: "Casey",
+      email: "casey@example.test",
+    });
+    expect(view.members.find((member) => member.clerkUserId === "user_email")).toMatchObject({
+      displayName: "primary@example.test",
+      email: "primary@example.test",
+    });
+    expect(view.members.find((member) => member.clerkUserId === "user_id_only")).toMatchObject({
+      displayName: "user_id_only",
+      email: null,
+    });
+    expect(state.clerkListCalls).toBe(1);
+    expect(state.clerkUserLookups).toBe(0);
+  });
+
+  it("keeps pending receipts identifiable when Clerk identity data is missing", async () => {
+    state.clerkFail = true;
+    state.tables.sob_onboarding_finish_acceptance = [receipt("user_pending")];
+    state.tables.user_profiles = [
+      { clerk_user_id: "user_pending", preferred_name: "Hop", identity_anchor_text: "ready" },
+    ];
+    const view = await loadOnboardingHealth();
+    expect(view.status).toBe("ready");
+    if (view.status !== "ready") return;
+    expect(view.members).toEqual([
+      expect.objectContaining({
+        clerkUserId: "user_pending",
+        displayName: "Hop",
+        email: null,
+        resumeEligible: true,
+      }),
+    ]);
+    expect(state.clerkUserLookups).toBe(0);
   });
 
   it("still shows pending receipts when the Clerk list cannot be read", async () => {

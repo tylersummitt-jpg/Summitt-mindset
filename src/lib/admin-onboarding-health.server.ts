@@ -10,6 +10,8 @@ import {
   type OnboardingHealthMember,
   type OnboardingHealthView,
 } from "@/lib/admin-onboarding-health";
+import { extractPrimaryEmail } from "@/lib/quotes-book-fulfillment-reminder";
+import { resolvePreferredName } from "@/lib/resolve-preferred-name";
 import {
   proactiveSendSlotForOwner,
   resolveProactiveSchedule,
@@ -260,7 +262,10 @@ export async function loadOnboardingHealth(now = new Date()): Promise<Onboarding
   }
 
   let clerkListAvailable = true;
-  const clerkById = new Map<string, { onboardingCompleted: boolean; timezone: unknown }>();
+  const clerkById = new Map<
+    string,
+    { onboardingCompleted: boolean; timezone: unknown; firstName: string | null; email: string | null }
+  >();
   try {
     const subscribed = await listAllSubscribedClerkUsers();
     for (const user of subscribed) {
@@ -268,6 +273,8 @@ export async function loadOnboardingHealth(now = new Date()): Promise<Onboarding
       clerkById.set(user.id, {
         onboardingCompleted: md.onboardingCompleted === true,
         timezone: md.timezone,
+        firstName: typeof user.first_name === "string" ? user.first_name : null,
+        email: extractPrimaryEmail(user),
       });
     }
   } catch {
@@ -396,8 +403,12 @@ export async function loadOnboardingHealth(now = new Date()): Promise<Onboarding
       if (windowLookups.length > 0) cadenceEvidenceLookups.set(clerkUserId, windowLookups);
     }
 
+    const email = clerk?.email ?? null;
+    const resolvedName = resolvePreferredName(profile?.preferred_name, clerk?.firstName);
     members.push({
       clerkUserId,
+      displayName: resolvedName ?? email ?? clerkUserId,
+      email,
       setupState,
       communicationState,
       pendingOperationId: receipt && !receipt.verified_at ? receipt.operation_id : null,
