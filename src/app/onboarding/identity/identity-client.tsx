@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, type ReactElement } from "react";
-import { useRouter } from "next/navigation";
 import {
   IdentityBuilderClient,
   EDIT_GENERATED_OPTION_LABEL,
@@ -18,7 +17,6 @@ export type IdentityClientInitial = IdentityBuilderInitial & {
 };
 
 export default function IdentityClient(props: IdentityClientInitial = {}): ReactElement {
-  const router = useRouter();
   const { onboardingSaveStart = null, ...builderProps } = props;
 
   useEffect(() => {
@@ -39,8 +37,7 @@ export default function IdentityClient(props: IdentityClientInitial = {}): React
       backHref="/onboarding"
       continueLabel="Continue to My Current Goal →"
       onSaveSuccess={() => {
-        router.push("/onboarding/commitment");
-        router.refresh();
+        window.location.assign("/onboarding/commitment");
       }}
     />
   );

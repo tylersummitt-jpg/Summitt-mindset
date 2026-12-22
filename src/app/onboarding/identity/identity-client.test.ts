@@ -2,12 +2,8 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import fs from "fs";
 import path from "path";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { toggleIdentityIngredient } from "@/lib/onboarding-identity-templates";
-
-vi.mock("next/navigation", () => ({
-  useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
-}));
 
 import IdentityClient, {
   EDIT_GENERATED_OPTION_LABEL,
@@ -24,7 +20,9 @@ const WRITE_OWN_PLACEHOLDER =
 const OLD_PLACEHOLDER = "I am becoming someone who follows through when it matters.";
 
 function renderIdentity(props: React.ComponentProps<typeof IdentityClient> = {}) {
-  return renderToStaticMarkup(React.createElement(IdentityClient, props));
+  return renderToStaticMarkup(
+    React.createElement(IdentityClient, props as never)
+  );
 }
 
 describe("IdentityClient", () => {
@@ -95,7 +93,7 @@ describe("IdentityClient", () => {
     expect(html).not.toContain("<textarea");
     expect(html).not.toContain(OLD_PLACEHOLDER);
     expect(html).not.toContain("After you pick ingredients, generate options or write your own");
-    expect(html).not.toContain("Write my own");
+    expect(html).toContain("Write my own");
     expect(html).not.toContain("Edit my statement");
   });
 
@@ -277,7 +275,8 @@ describe("IdentityClient", () => {
       "utf8"
     );
     expect(src).toContain('saveEndpoint="/api/onboarding/identity"');
-    expect(src).toContain('router.push("/onboarding/commitment")');
+    expect(src).toContain('window.location.assign("/onboarding/commitment")');
+    expect(src).not.toContain("router.push");
     expect(src).toContain("onSaveSuccess");
   });
 });

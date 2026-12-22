@@ -19,6 +19,9 @@ describe("onboarding journey interpretation", () => {
   it("distinguishes validation, technical failure, and an attempt with no outcome", () => {
     expect(diagnosticKind("validation_blocked", "missing_consent")).toBe("validation_blocked");
     expect(diagnosticKind("save_failed", "persistence")).toBe("confirmed_technical_error");
+    expect(diagnosticKind("save_failed", "conflict")).toBe("protected_conflict");
+    expect(diagnosticKind("save_failed", "account_deletion")).toBe("account_restriction");
+    expect(diagnosticKind("client_error", "request_failed")).toBe("confirmed_technical_error");
     expect(diagnosticKind("generation_attempted", "none")).toBe("operation_attempted_no_outcome");
     expect(diagnosticKind("acknowledgment_failed", "invalid_input")).toBe("validation_blocked");
     expect(diagnosticKind("acknowledgment_failed", "server")).toBe("confirmed_technical_error");

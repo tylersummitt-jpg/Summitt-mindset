@@ -2,7 +2,11 @@ import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { IdentityBuilderClient } from "@/components/IdentityBuilderClient";
+import {
+  IdentityBuilderClient,
+  ONBOARDING_IDENTITY_AMBIGUOUS_ERROR,
+  ONBOARDING_IDENTITY_SAVED_MESSAGE,
+} from "@/components/IdentityBuilderClient";
 import IdentityClient from "@/app/onboarding/identity/identity-client";
 
 const IDENTITY =
@@ -25,12 +29,8 @@ const EXISTING_START = {
   responsibility: null,
 };
 
-const push = vi.fn();
-const refresh = vi.fn();
-
-vi.mock("next/navigation", () => ({
-  useRouter: () => ({ push, refresh }),
-}));
+const assign = vi.fn();
+const reload = vi.fn();
 
 vi.mock("next/link", () => ({
   default: ({
@@ -125,9 +125,13 @@ function peopleFieldRegion(placeholder: string): HTMLElement {
 
 describe("IdentityBuilderClient save success contract", () => {
   beforeEach(() => {
-    push.mockReset();
-    refresh.mockReset();
+    assign.mockReset();
+    reload.mockReset();
     vi.stubGlobal("fetch", vi.fn());
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { assign, reload, href: "http://localhost/onboarding/identity" },
+    });
   });
 
   afterEach(() => {
@@ -201,10 +205,10 @@ describe("IdentityBuilderClient save success contract", () => {
     );
 
     await waitFor(() => {
-      expect(push).toHaveBeenCalledWith("/onboarding/commitment");
+      expect(assign).toHaveBeenCalledWith("/onboarding/commitment");
     });
-    expect(refresh).toHaveBeenCalled();
     expect(screen.queryByText(SAVE_FALSE_FAILURE)).toBeNull();
+    expect(await screen.findByText(ONBOARDING_IDENTITY_SAVED_MESSAGE)).toBeTruthy();
   });
 
   it("rejects the pre-fix 200 { success, versionId } body as a false failure", async () => {
@@ -230,9 +234,10 @@ describe("IdentityBuilderClient save success contract", () => {
       screen.getByRole("button", { name: "Continue to My Current Goal →" })
     );
 
-    expect(await screen.findByText(SAVE_FALSE_FAILURE)).toBeTruthy();
+    expect(await screen.findByText(ONBOARDING_IDENTITY_AMBIGUOUS_ERROR)).toBeTruthy();
+    expect(screen.queryByText(SAVE_FALSE_FAILURE)).toBeNull();
     expect(onSaveSuccess).not.toHaveBeenCalled();
-    expect(push).not.toHaveBeenCalled();
+    expect(assign).not.toHaveBeenCalled();
   });
 
   it("surfaces 500 persistence failure without calling onSaveSuccess", async () => {
@@ -260,11 +265,12 @@ describe("IdentityBuilderClient save success contract", () => {
       screen.getByRole("button", { name: "Continue to My Current Goal →" })
     );
 
-    expect(
-      await screen.findByText("We couldn’t save this step. Please try again.")
-    ).toBeTruthy();
+    expect(await screen.findByText(ONBOARDING_IDENTITY_AMBIGUOUS_ERROR)).toBeTruthy();
     expect(screen.queryByText(SAVE_FALSE_FAILURE)).toBeNull();
     expect(onSaveSuccess).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole("button", { name: "Retry the same save" })
+    ).toBeTruthy();
   });
 
   it("Edit Identity still succeeds only on canonical 200", async () => {

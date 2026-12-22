@@ -2,7 +2,10 @@ import { auth } from "@clerk/nextjs/server";
 import { NextResponse } from "next/server";
 import { getClerkPublicMetadata } from "@/lib/clerk-rest";
 import { recordOnboardingApiEvent } from "@/lib/onboarding-journey-diagnostics.server";
-import type { OnboardingDiagnosticErrorCode } from "@/lib/onboarding-journey-diagnostics";
+import {
+  sanitizeDiagnosticId,
+  type OnboardingDiagnosticErrorCode,
+} from "@/lib/onboarding-journey-diagnostics";
 import {
   requireWeakAcceptForWarn,
   validateIdentityAnchorTiered,
@@ -20,7 +23,7 @@ import {
   parseEditedImportantPeopleTypes,
   parseOnboardingIdentitySaveStart,
 } from "@/lib/onboarding-review-revision";
-import { normalizeIdentityAnchorText } from "@/lib/v2-identity-anchor-validation";
+import { V2_IDENTITY_ANCHOR_MAX_CHARS } from "@/lib/v2-identity-anchor-validation";
 import { normalizeOnboardingGoalText } from "@/lib/onboarding-review-revision";
 import {
   IDENTITY_INGREDIENT_OTHER_ID,
@@ -32,6 +35,24 @@ const ROUTE = "/api/onboarding/identity";
 const UI_SESSION = "Your session expired. Please sign in again.";
 const UI_SAVE_GENERIC = "We couldn’t save this step. Please try again.";
 const REFRESH_OLD_CLIENT = "This page is out of date. Reload My Identity and try again.";
+const UI_IDENTITY_LENGTH = "Keep your identity to 220 characters.";
+
+function validatedAttemptId(req: Request): string | null {
+  const attemptId = sanitizeDiagnosticId(req.headers.get("x-onboarding-attempt"), "");
+  return attemptId || null;
+}
+
+function logIdentitySaveFailure(args: {
+  persistCode: string;
+  status: number;
+  attemptId: string | null;
+}): void {
+  console.error(ROUTE, {
+    persistCode: args.persistCode,
+    status: args.status,
+    attemptId: args.attemptId,
+  });
+}
 
 function parseIntakeOrigin(
   raw: unknown
@@ -64,7 +85,10 @@ export async function PUT(req: Request) {
     if (existing?.onboardingCompleted === true) {
       await note("save_failed", "forbidden");
       return NextResponse.json(
-        { error: "Use Edit identity in Victory Room to update your identity." },
+        {
+          error: "Use Edit identity in Victory Room to update your identity.",
+          code: "onboarding_completed",
+        },
         { status: 403 }
       );
     }
@@ -92,6 +116,11 @@ export async function PUT(req: Request) {
     }
 
     const intakeWeakAccept = body.intake_weak_accept === true;
+    const canonicalAnchor = normalizeOnboardingGoalText(body.identity_anchor_text);
+    if (canonicalAnchor.length > V2_IDENTITY_ANCHOR_MAX_CHARS) {
+      await note("validation_blocked", "invalid_input");
+      return Response.json({ error: UI_IDENTITY_LENGTH }, { status: 400 });
+    }
 
     const preferredTier = validatePreferredNameTiered(body.preferred_name);
     if (preferredTier.tier === "block") {
@@ -114,7 +143,7 @@ export async function PUT(req: Request) {
     }
 
     const anchorTier = requireWeakAcceptForWarn(
-      validateIdentityAnchorTiered(body.identity_anchor_text, { intakeWeakAccept }),
+      validateIdentityAnchorTiered(canonicalAnchor, { intakeWeakAccept }),
       intakeWeakAccept
     );
     if (anchorTier.tier === "block") {
@@ -129,7 +158,7 @@ export async function PUT(req: Request) {
       );
     }
 
-    const normalizedAnchor = normalizeIdentityAnchorText(body.identity_anchor_text);
+    const normalizedAnchor = canonicalAnchor;
     if (!normalizedAnchor) {
       await note("validation_blocked", "missing_anchor");
       return Response.json({ error: "Add who you are becoming." }, { status: 400 });
@@ -209,8 +238,32 @@ export async function PUT(req: Request) {
     });
 
     if (!result.ok) {
-      await note("save_failed", "persistence");
-      return NextResponse.json({ error: result.error }, { status: result.status ?? 500 });
+      const status = result.status ?? 500;
+      const persistCode = result.code;
+      logIdentitySaveFailure({
+        persistCode,
+        status,
+        attemptId: validatedAttemptId(req),
+      });
+      if (persistCode === "stale" || persistCode === "unsafe") {
+        await note("save_failed", "conflict");
+      } else if (persistCode === "account_deletion_blocked") {
+        await note("save_failed", "account_deletion");
+      } else if (persistCode === "invalid") {
+        await note("validation_blocked", "invalid_input");
+      } else {
+        await note("save_failed", "persistence");
+      }
+      const conflictCode =
+        persistCode === "stale" ||
+        persistCode === "unsafe" ||
+        persistCode === "account_deletion_blocked"
+          ? persistCode
+          : null;
+      return NextResponse.json(
+        conflictCode ? { error: result.error, code: conflictCode } : { error: result.error },
+        { status }
+      );
     }
 
     if (
@@ -219,6 +272,11 @@ export async function PUT(req: Request) {
       normalizeOnboardingGoalText(result.identityAnchorText) !==
         normalizeOnboardingGoalText(normalizedAnchor)
     ) {
+      logIdentitySaveFailure({
+        persistCode: "error",
+        status: 500,
+        attemptId: validatedAttemptId(req),
+      });
       await note("save_failed", "persistence");
       return NextResponse.json({ error: UI_SAVE_GENERIC }, { status: 500 });
     }
@@ -229,8 +287,12 @@ export async function PUT(req: Request) {
       versionId: result.versionId,
       identity_anchor_text: result.identityAnchorText,
     });
-  } catch (err) {
-    console.error(ROUTE, err);
+  } catch {
+    logIdentitySaveFailure({
+      persistCode: "server",
+      status: 500,
+      attemptId: validatedAttemptId(req),
+    });
     if (diagnosticUserId) {
       await recordOnboardingApiEvent({
         request: req,

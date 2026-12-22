@@ -47,6 +47,10 @@ vi.mock("@/lib/supabase-server", () => ({
 }));
 
 const persistMock = vi.hoisted(() => vi.fn());
+const recordOnboardingApiEventMock = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/onboarding-journey-diagnostics.server", () => ({
+  recordOnboardingApiEvent: (...args: unknown[]) => recordOnboardingApiEventMock(...args),
+}));
 vi.mock("@/lib/onboarding-persist-identity", async () => {
   const actual = await vi.importActual<typeof import("@/lib/onboarding-persist-identity")>(
     "@/lib/onboarding-persist-identity"
@@ -104,6 +108,7 @@ describe("PUT /api/onboarding/identity", () => {
       versionId: IDENTITY_VERSION,
       identityAnchorText: validBody.identity_anchor_text,
     });
+    recordOnboardingApiEventMock.mockReset();
   });
 
   it("rejects an empty-start save that omits the original people snapshot", async () => {
@@ -224,6 +229,7 @@ describe("PUT /api/onboarding/identity", () => {
     expect(res.status).toBe(403);
     const body = await res.json();
     expect(body.error).toBe("Use Edit identity in Victory Room to update your identity.");
+    expect(body.code).toBe("onboarding_completed");
     expect(persistMock).not.toHaveBeenCalled();
   });
 
@@ -409,6 +415,7 @@ describe("PUT /api/onboarding/identity", () => {
       ok: false,
       error: "We couldn’t save this step. Please try again.",
       status: 500,
+      code: "error",
     });
     const { PUT } = await import("./route");
     const res = await PUT(
@@ -429,6 +436,7 @@ describe("PUT /api/onboarding/identity", () => {
       ok: false,
       error: "This identity changed since the page loaded. Reload My Identity to continue.",
       status: 409,
+      code: "stale",
     });
     const { PUT } = await import("./route");
     const res = await PUT(
@@ -439,6 +447,13 @@ describe("PUT /api/onboarding/identity", () => {
       })
     );
     expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({
+      error: "This identity changed since the page loaded. Reload My Identity to continue.",
+      code: "stale",
+    });
+    expect(recordOnboardingApiEventMock).toHaveBeenCalledWith(
+      expect.objectContaining({ outcome: "save_failed", errorCode: "conflict" })
+    );
   });
 
   it("rejects a mismatched account start before writing", async () => {
@@ -870,5 +885,114 @@ describe("PUT /api/onboarding/identity", () => {
     await expect(loadActiveOnboardingImportantPeople("user_2abc")).resolves.toEqual({
       ok: false,
     });
+  });
+
+  it("accepts exactly 220 canonical identity characters", async () => {
+    const identity = `I am becoming ${"a".repeat(206)}`;
+    expect(identity.length).toBe(220);
+    persistMock.mockResolvedValue({
+      ok: true,
+      versionId: IDENTITY_VERSION,
+      identityAnchorText: identity,
+    });
+    const { PUT } = await import("./route");
+    const res = await PUT(
+      new Request("http://localhost/api/onboarding/identity", {
+        method: "PUT",
+        body: JSON.stringify({ ...validBody, identity_anchor_text: identity }),
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(persistMock).toHaveBeenCalledWith(
+      expect.objectContaining({ identityAnchorText: identity })
+    );
+  });
+
+  it("rejects 221 canonical identity characters before persistence", async () => {
+    const identity = `I am becoming ${"a".repeat(207)}`;
+    expect(identity.length).toBe(221);
+    const { PUT } = await import("./route");
+    const res = await PUT(
+      new Request("http://localhost/api/onboarding/identity", {
+        method: "PUT",
+        body: JSON.stringify({ ...validBody, identity_anchor_text: identity }),
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({
+      error: "Keep your identity to 220 characters.",
+    });
+    expect(persistMock).not.toHaveBeenCalled();
+    expect(recordOnboardingApiEventMock).toHaveBeenCalledWith(
+      expect.objectContaining({ outcome: "validation_blocked", errorCode: "invalid_input" })
+    );
+  });
+
+  it("normalizes NBSP and line breaks to the same canonical identity", async () => {
+    const { PUT } = await import("./route");
+    const res = await PUT(
+      new Request("http://localhost/api/onboarding/identity", {
+        method: "PUT",
+        body: JSON.stringify({
+          ...validBody,
+          identity_anchor_text:
+            "  A steadier parent who follows through\u00A0on small promises every day.  \n",
+        }),
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(persistMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        identityAnchorText: validBody.identity_anchor_text,
+      })
+    );
+  });
+
+  it("returns machine-readable codes for unsafe and account deletion conflicts", async () => {
+    const { PUT } = await import("./route");
+    persistMock.mockResolvedValue({
+      ok: false,
+      error: "This identity cannot be changed from onboarding. Reload My Identity or contact support if this continues.",
+      status: 409,
+      code: "unsafe",
+    });
+    const unsafe = await PUT(
+      new Request("http://localhost/api/onboarding/identity", {
+        method: "PUT",
+        body: JSON.stringify(validBody),
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+    expect(unsafe.status).toBe(409);
+    expect(await unsafe.json()).toEqual({
+      error:
+        "This identity cannot be changed from onboarding. Reload My Identity or contact support if this continues.",
+      code: "unsafe",
+    });
+
+    persistMock.mockResolvedValue({
+      ok: false,
+      error: "This account cannot save identity right now.",
+      status: 409,
+      code: "account_deletion_blocked",
+    });
+    const blocked = await PUT(
+      new Request("http://localhost/api/onboarding/identity", {
+        method: "PUT",
+        body: JSON.stringify(validBody),
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+    expect(blocked.status).toBe(409);
+    expect(await blocked.json()).toEqual({
+      error: "This account cannot save identity right now.",
+      code: "account_deletion_blocked",
+    });
+    expect(recordOnboardingApiEventMock).toHaveBeenCalledWith(
+      expect.objectContaining({ outcome: "save_failed", errorCode: "account_deletion" })
+    );
   });
 });

@@ -37,11 +37,23 @@ export type PersistIdentityInput = {
   replaceImportantPeople: boolean;
 };
 
+export type PersistOnboardingIdentityFailureCode =
+  | "stale"
+  | "unsafe"
+  | "account_deletion_blocked"
+  | "invalid"
+  | "error";
+
 export async function persistOnboardingIdentity(
   input: PersistIdentityInput
 ): Promise<
   | { ok: true; versionId: string; identityAnchorText: string }
-  | { ok: false; error: string; status?: number }
+  | {
+      ok: false;
+      error: string;
+      status?: number;
+      code: PersistOnboardingIdentityFailureCode;
+    }
 > {
   const saved = await runSobSaveOnboardingIdentity(input);
   if (!saved.ok) {
@@ -53,13 +65,18 @@ export async function persistOnboardingIdentity(
         : saved.code === "invalid"
           ? 400
           : 500;
-    return { ok: false, error: saved.message, status };
+    return { ok: false, error: saved.message, status, code: saved.code };
   }
   if (
     (input.start.kind === "existing" && saved.versionId !== input.start.versionId) ||
     saved.identityAnchorText !== input.identityAnchorText
   ) {
-    return { ok: false, error: "We couldn’t save this step. Please try again.", status: 500 };
+    return {
+      ok: false,
+      error: "We couldn’t save this step. Please try again.",
+      status: 500,
+      code: "error",
+    };
   }
   return {
     ok: true,

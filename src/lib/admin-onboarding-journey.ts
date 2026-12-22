@@ -7,6 +7,8 @@ export type JourneyEvidenceKind =
   | "verified_setup"
   | "confirmed_technical_error"
   | "validation_blocked"
+  | "protected_conflict"
+  | "account_restriction"
   | "operation_attempted_no_outcome"
   | "no_subsequent_interaction"
   | "historical_unavailable"
@@ -56,6 +58,8 @@ export const JOURNEY_KIND_LABEL: Record<JourneyEvidenceKind, string> = {
   verified_setup: "Verified setup",
   confirmed_technical_error: "Confirmed technical error",
   validation_blocked: "Validation blocked",
+  protected_conflict: "Protected concurrency conflict",
+  account_restriction: "Account restriction",
   operation_attempted_no_outcome: "Operation attempted with no observed outcome",
   no_subsequent_interaction: "No subsequent interaction observed",
   historical_unavailable: "Historical evidence unavailable",
@@ -168,6 +172,8 @@ export function diagnosticKind(outcome: string, errorCode: string): JourneyEvide
   ) {
     return "validation_blocked";
   }
+  if (outcome === "save_failed" && errorCode === "conflict") return "protected_conflict";
+  if (outcome === "save_failed" && errorCode === "account_deletion") return "account_restriction";
   if (
     outcome === "load_failed" ||
     outcome === "save_failed" ||

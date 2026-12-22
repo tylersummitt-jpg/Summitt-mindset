@@ -26,7 +26,8 @@ describe("Onboarding identity API matches IdentityBuilderClient success contract
     );
     expect(src).toContain("ok: true");
     expect(src).toContain("versionId: result.versionId");
-    expect(src).toContain("identity_anchor_text: normalizedAnchor");
+    expect(src).toContain("identity_anchor_text: result.identityAnchorText");
+    expect(src).toContain("canonicalAnchor.length > V2_IDENTITY_ANCHOR_MAX_CHARS");
     expect(src).not.toMatch(
       /return Response\.json\(\{\s*success:\s*true,\s*versionId:/
     );
