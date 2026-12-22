@@ -50,7 +50,7 @@ export async function PUT(req: Request) {
     diagnosticUserId = userId;
 
     const note = (
-      outcome: "request_received" | "validation_blocked" | "save_failed",
+      outcome: "request_received" | "validation_blocked" | "save_failed" | "save_succeeded",
       errorCode: OnboardingDiagnosticErrorCode = "none"
     ) => recordOnboardingApiEvent({ request: req, clerkUserId: userId, step: "goal", outcome, errorCode });
 
@@ -325,6 +325,7 @@ export async function PUT(req: Request) {
       return new Response(JSON.stringify({ error: "Failed to save commitment" }), { status: 500 });
     }
 
+    await note("save_succeeded");
     return Response.json({ ok: true, commitmentId: saved.commitmentId });
   } catch (err) {
     console.error("[onboarding/commitment]", err);

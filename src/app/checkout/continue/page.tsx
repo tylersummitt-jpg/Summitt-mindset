@@ -1,14 +1,15 @@
 import type { ReactElement } from "react";
 import { auth } from "@clerk/nextjs/server";
 import { cookies } from "next/headers";
-import { notFound, redirect } from "next/navigation";
+import { redirect } from "next/navigation";
 
+import { CheckoutSignInRecovery } from "@/app/checkout/checkout-sign-in-recovery";
 import { HostedTestContinueClient } from "@/app/checkout/hosted-test/continue/hosted-test-continue-client";
+import { checkoutBindingAccess } from "@/lib/stripe-first-checkout/binding-recovery";
 import {
   CHECKOUT_BINDING_COOKIE,
   PUBLIC_CHECKOUT_CONTINUE_PATH,
 } from "@/lib/stripe-first-checkout/constants";
-import { hostedCompletionBrowserPresent } from "@/lib/stripe-first-checkout/credentials";
 import { signInUrlPreservingInternalRedirect } from "@/lib/safe-redirect";
 import { noteSignInRedirectIssued } from "@/lib/stripe-first-checkout/signup-diagnostics";
 
@@ -21,8 +22,8 @@ export const metadata = {
 
 export default async function PublicCheckoutContinuePage(): Promise<ReactElement> {
   const jar = await cookies();
-  if (!hostedCompletionBrowserPresent(jar.get(CHECKOUT_BINDING_COOKIE)?.value)) {
-    notFound();
+  if ((await checkoutBindingAccess(jar.get(CHECKOUT_BINDING_COOKIE)?.value)) === "recovery") {
+    return <CheckoutSignInRecovery />;
   }
   const { userId } = await auth();
   if (!userId) {

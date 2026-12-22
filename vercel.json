@@ -47,6 +47,10 @@
     {
       "path": "/api/cron/onboarding-finish-setup-resume",
       "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/cron/onboarding-unfinished-setup-reminder",
+      "schedule": "*/5 * * * *"
     }
   ]
 }

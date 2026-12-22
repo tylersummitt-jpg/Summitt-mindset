@@ -1,6 +1,6 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { OnboardingHealthSection } from "@/app/admin/onboarding-health-section";
 import type { OnboardingHealthMember, OnboardingHealthView } from "@/lib/admin-onboarding-health-display";
@@ -34,6 +34,7 @@ function member(
 describe("OnboardingHealthSection", () => {
   afterEach(() => {
     cleanup();
+    vi.unstubAllGlobals();
   });
 
   it("lets Tyler reach members beyond the first 40 and shows displayed versus total counts", async () => {
@@ -153,5 +154,176 @@ describe("OnboardingHealthSection", () => {
     expect(screen.getByText("Showing 1–3 of 3 matching members. 45 relevant members in total.")).toBeTruthy();
     expect(screen.getByText("Member 043")).toBeTruthy();
     expect(screen.queryByText("Member 001")).toBeNull();
+  });
+
+  it("clicks Inspect journey, loads recent history, and retrieves earlier retained events", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("diagnosticBeforeAt")) {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            journey: {
+              intentId: "11111111-1111-4111-8111-111111111111",
+              correlationNote: "Checkout and diagnostic records share this Clerk customer.",
+              browserNote: "Checkout start: iphone, safari, in_app_browser, instagram. Later return: mac, chrome, browser, none.",
+              reminderNote: "No reminder ledger row. That is not proof an email was sent, skipped, or ineligible.",
+              currentStateNote:
+                "Current authoritative setup is verified completion at 2026-12-22T01:00:00.000Z. Earlier technical errors remain inspectable and do not change that current status.",
+              completenessNote: "The retained events loaded for this inspection are shown. Authoritative setup state is listed separately.",
+              items: [
+                {
+                  at: "2026-12-21T21:00:00.000Z",
+                  label: "identity interaction_started",
+                  detail: "Earlier retained diagnostic event.",
+                  kind: "recorded",
+                  authority: "client",
+                },
+              ],
+              checkouts: [],
+              earlierDiagnostics: null,
+              earlierFailures: null,
+              earlierCheckouts: null,
+            },
+          }),
+        };
+      }
+      if (url.includes("failureBeforeAt")) {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            journey: {
+              intentId: "11111111-1111-4111-8111-111111111111",
+              correlationNote: "Checkout and diagnostic records share this Clerk customer.",
+              browserNote: "Checkout start: iphone, safari, in_app_browser, instagram. Later return: mac, chrome, browser, none.",
+              reminderNote: "No reminder ledger row. That is not proof an email was sent, skipped, or ineligible.",
+              currentStateNote:
+                "Current authoritative setup is verified completion at 2026-12-22T01:00:00.000Z. Earlier technical errors remain inspectable and do not change that current status.",
+              completenessNote: "The retained events loaded for this inspection are shown. Authoritative setup state is listed separately.",
+              items: [
+                {
+                  at: "2026-12-21T20:06:00.000Z",
+                  label: "Checkout technical failure",
+                  detail: "Earlier retained technical failure.",
+                  kind: "confirmed_technical_error",
+                  authority: "server",
+                },
+              ],
+              checkouts: [],
+              earlierDiagnostics: null,
+              earlierFailures: null,
+              earlierCheckouts: null,
+            },
+          }),
+        };
+      }
+      if (url.includes("checkoutBeforeAt")) {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            journey: {
+              intentId: "11111111-1111-4111-8111-111111111111",
+              correlationNote: "Checkout and diagnostic records share this Clerk customer.",
+              browserNote: "Checkout start: iphone, safari, in_app_browser, instagram. Later return: mac, chrome, browser, none.",
+              reminderNote: "No reminder ledger row. That is not proof an email was sent, skipped, or ineligible.",
+              currentStateNote:
+                "Current authoritative setup is verified completion at 2026-12-22T01:00:00.000Z. Earlier technical errors remain inspectable and do not change that current status.",
+              completenessNote: "The retained events loaded for this inspection are shown. Authoritative setup state is listed separately.",
+              items: [],
+              checkouts: [
+                {
+                  intentId: "44444444-4444-4444-8444-444444444444",
+                  createdAt: "2026-12-20T20:00:00.000Z",
+                  confirmedAt: "2026-12-20T20:05:00.000Z",
+                },
+              ],
+              earlierDiagnostics: null,
+              earlierFailures: null,
+              earlierCheckouts: null,
+            },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          journey: {
+            intentId: "11111111-1111-4111-8111-111111111111",
+            correlationNote: "Checkout and diagnostic records share this Clerk customer.",
+            browserNote: "Checkout start: iphone, safari, in_app_browser, instagram. Later return: mac, chrome, browser, none.",
+            reminderNote: "No reminder ledger row. That is not proof an email was sent, skipped, or ineligible.",
+            currentStateNote:
+              "Current authoritative setup is verified completion at 2026-12-22T01:00:00.000Z. Earlier technical errors remain inspectable and do not change that current status.",
+            completenessNote: "This page is not the complete customer journey. Earlier retained events exist and can be retrieved.",
+            items: [
+              {
+                at: "2026-12-22T01:00:00.000Z",
+                label: "Verified completion",
+                detail: "Finish Setup verification recorded.",
+                kind: "verified_setup",
+                authority: "database",
+              },
+            ],
+            checkouts: [
+              {
+                intentId: "11111111-1111-4111-8111-111111111111",
+                createdAt: "2026-12-21T20:00:00.000Z",
+                confirmedAt: "2026-12-21T20:05:00.000Z",
+              },
+            ],
+            earlierDiagnostics: { at: "2026-12-22T00:10:00.000Z", id: "22222222-2222-4222-8222-222222222222" },
+            earlierFailures: { at: "2026-12-21T20:06:00.000Z", id: "33333333-3333-4333-8333-333333333333" },
+            earlierCheckouts: { at: "2026-12-20T20:00:00.000Z", id: "44444444-4444-4444-8444-444444444444" },
+          },
+        }),
+      };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(
+      <OnboardingHealthSection
+        view={{ status: "ready", clerkListAvailable: true, members: [member(1, "verified_setup")] }}
+      />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Inspect journey" }));
+    expect(await screen.findByText(/Verified completion/)).toBeTruthy();
+    expect(screen.getByText(/not the complete customer journey/)).toBeTruthy();
+    expect(screen.getByText(/Current authoritative setup is verified completion/)).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "Load earlier diagnostic events" }));
+    expect(await screen.findByText(/Earlier retained diagnostic event/)).toBeTruthy();
+    expect(screen.getByText(/Current authoritative setup is verified completion/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Load earlier technical failures" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Load earlier checkout records" })).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "Load earlier technical failures" }));
+    expect(await screen.findByText(/Earlier retained technical failure/)).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "Load earlier checkout records" }));
+    expect(await screen.findByRole("button", { name: "Inspect checkout 44444444-4444-4444-8444-444444444444" })).toBeTruthy();
+    expect(screen.getByText(/Current authoritative setup is verified completion/)).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    vi.unstubAllGlobals();
+  });
+
+  it("shows unresolved checkouts separately and does not treat a missing receipt as failure", () => {
+    const view: OnboardingHealthView = {
+      status: "ready",
+      clerkListAvailable: true,
+      checkoutReadAvailable: true,
+      unresolvedCheckouts: [
+        {
+          intentId: "11111111-1111-4111-8111-111111111111",
+          confirmedAt: "2026-12-21T12:00:00.000Z",
+          label: "Account not provisioned",
+        },
+      ],
+      members: [member(1, "historical_completed_without_receipt")],
+    };
+    render(<OnboardingHealthSection view={view} />);
+    expect(screen.getByText("Confirmed checkouts without an account")).toBeTruthy();
+    expect(screen.getByText(/Account not provisioned/)).toBeTruthy();
+    expect(screen.getAllByText("Historical completed setup without receipt").length).toBeGreaterThan(1);
+    expect(screen.queryByRole("button", { name: "Recheck pending setup" })).toBeNull();
   });
 });

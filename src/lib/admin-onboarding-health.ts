@@ -57,6 +57,20 @@ function populatedSid(value: string | null | undefined): boolean {
   return typeof value === "string" && value.trim() !== "";
 }
 
+export function adminIdentityIsComplete(profile: {
+  preferred_name?: string | null;
+  identity_anchor_text?: string | null;
+  active_identity_version_id?: string | null;
+} | null | undefined): boolean {
+  const name = typeof profile?.preferred_name === "string" && profile.preferred_name.trim().length > 0;
+  const anchor =
+    typeof profile?.identity_anchor_text === "string" && profile.identity_anchor_text.trim().length > 0;
+  const version =
+    typeof profile?.active_identity_version_id === "string" &&
+    profile.active_identity_version_id.trim().length > 0;
+  return name && anchor && version;
+}
+
 export function classifyOnboardingSetupState(args: {
   hasIdentity: boolean;
   hasGoal: boolean;

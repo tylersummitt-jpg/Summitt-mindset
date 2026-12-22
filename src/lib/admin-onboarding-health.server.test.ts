@@ -12,6 +12,7 @@ const state = vi.hoisted(() => {
     sms_daily_drafts: [],
     sms_send_events: [],
     sms_tto_generation_batches: [],
+    checkout_browser_intents: [],
   };
   let failTable: string | null = null;
   let clerkUsers: Array<{
@@ -39,6 +40,14 @@ const state = vi.hoisted(() => {
       },
       in(column: string, values: unknown[]) {
         filters.push((row) => values.includes(row[column]));
+        return builder;
+      },
+      eq(column: string, value: unknown) {
+        filters.push((row) => row[column] === value);
+        return builder;
+      },
+      gte(column: string, value: unknown) {
+        filters.push((row) => String(row[column] ?? "") >= String(value ?? ""));
         return builder;
       },
       order(column: string) {
@@ -488,5 +497,78 @@ describe("loadOnboardingHealth", () => {
     expect(view.members[0]?.firstText.detail).toBe(
       "The saved setup receipt could not be read. That is not completion.",
     );
+  });
+
+  it("requires the member-facing identity fields and keeps historical completion", async () => {
+    state.clerkUsers = [
+      { id: "user_partial", public_metadata: { onboardingCompleted: false, timezone: "America/Chicago" } },
+      { id: "user_complete_identity", public_metadata: { onboardingCompleted: false, timezone: "America/Chicago" } },
+      { id: "user_historical", public_metadata: { onboardingCompleted: true, timezone: "America/Chicago" } },
+    ];
+    state.tables.user_profiles = [
+      { clerk_user_id: "user_partial", preferred_name: "Pat", identity_anchor_text: "steady", active_identity_version_id: null },
+      {
+        clerk_user_id: "user_complete_identity",
+        preferred_name: "Pat",
+        identity_anchor_text: "steady",
+        active_identity_version_id: "ver_1",
+      },
+      { clerk_user_id: "user_historical", preferred_name: null, identity_anchor_text: null, active_identity_version_id: null },
+    ];
+    const view = await loadOnboardingHealth(new Date("2026-12-21T18:00:00.000Z"));
+    expect(view.status).toBe("ready");
+    if (view.status !== "ready") return;
+    expect(view.members.find((member) => member.clerkUserId === "user_partial")?.setupState).toBe("no_saved_setup");
+    expect(view.members.find((member) => member.clerkUserId === "user_complete_identity")?.setupState).toBe(
+      "identity_saved",
+    );
+    expect(view.members.find((member) => member.clerkUserId === "user_historical")?.setupState).toBe(
+      "historical_completed_without_receipt",
+    );
+    expect(state.clerkUserLookups).toBe(0);
+  });
+
+  it("lists unresolved checkouts separately from subscribed members", async () => {
+    state.clerkUsers = [
+      { id: "user_linked", public_metadata: { onboardingCompleted: false, timezone: "America/Chicago" } },
+    ];
+    state.tables.checkout_browser_intents = [
+      {
+        id: "11111111-1111-4111-8111-111111111111",
+        livemode: true,
+        clerk_user_id: null,
+        stripe_trial_confirmed_at: "2026-12-21T12:00:00.000Z",
+        clerk_user_provisioned_at: null,
+        session_started_at: null,
+        onboarding_reached_at: null,
+        hold_released_at: null,
+      },
+      {
+        id: "22222222-2222-4222-8222-222222222222",
+        livemode: true,
+        clerk_user_id: "user_linked",
+        stripe_trial_confirmed_at: "2026-12-21T13:00:00.000Z",
+        clerk_user_provisioned_at: "2026-12-21T13:01:00.000Z",
+        session_started_at: null,
+        onboarding_reached_at: null,
+        hold_released_at: null,
+      },
+    ];
+    const view = await loadOnboardingHealth(new Date("2026-12-21T18:00:00.000Z"));
+    expect(view.status).toBe("ready");
+    if (view.status !== "ready") return;
+    expect(view.members.map((member) => member.clerkUserId)).toEqual(["user_linked"]);
+    expect(view.unresolvedCheckouts).toEqual([
+      {
+        intentId: "11111111-1111-4111-8111-111111111111",
+        confirmedAt: "2026-12-21T12:00:00.000Z",
+        label: "Account not provisioned",
+      },
+    ]);
+    expect(view.members[0]?.checkout?.accountProvisioned).toBe("recorded");
+    expect(view.members[0]?.checkout?.sessionStarted).toBe("not_recorded");
+    expect(view.members[0]?.checkout?.billingNote).toContain("not current Stripe billing truth");
+    expect(state.clerkListCalls).toBe(1);
+    expect(state.clerkUserLookups).toBe(0);
   });
 });

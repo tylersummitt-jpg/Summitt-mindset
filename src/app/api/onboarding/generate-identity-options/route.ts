@@ -1,5 +1,9 @@
 import { auth } from "@clerk/nextjs/server";
-import { generateIdentityOptions } from "@/lib/onboarding-generation";
+import { recordOnboardingApiEvent } from "@/lib/onboarding-journey-diagnostics.server";
+import {
+  ONBOARDING_GENERATION_SERVER_DEADLINE_MS,
+  generateIdentityOptionsDetailed,
+} from "@/lib/onboarding-generation";
 import {
   normalizeIngredientIds,
   type IdentityGenerationContext,
@@ -52,24 +56,66 @@ export async function POST(req: Request) {
     userWrittenWords,
   };
 
-  let rawOptions: string[];
+  const bounded = req.headers.get("x-onboarding-generation-deadline") === "1";
+  if (bounded) {
+    recordOnboardingApiEvent({
+      request: req,
+      clerkUserId: userId,
+      step: "identity",
+      outcome: "generation_attempted",
+    });
+  }
+  let generated: { options: string[]; source: "model" | "fallback"; deadlineExceeded: boolean };
   try {
-    rawOptions = await generateIdentityOptions(ctx);
+    generated = await generateIdentityOptionsDetailed(ctx, {
+      signal: req.signal,
+      deadlineMs: bounded ? ONBOARDING_GENERATION_SERVER_DEADLINE_MS : undefined,
+    });
   } catch (err) {
     console.error("[generate-identity-options] generation failed", err);
+    recordOnboardingApiEvent({
+      request: req,
+      clerkUserId: userId,
+      step: "identity",
+      outcome: "generation_failed",
+      errorCode: "generation_failed",
+    });
     return Response.json(
       { error: "Could not generate identity options right now." },
       { status: 503 }
     );
   }
 
-  const options = normalizeGeneratedOptions(rawOptions);
+  const options = normalizeGeneratedOptions(generated.options);
   if (options.length === 0) {
+    recordOnboardingApiEvent({
+      request: req,
+      clerkUserId: userId,
+      step: "identity",
+      outcome: "generation_failed",
+      errorCode: "generation_failed",
+    });
     return Response.json(
       { error: "Could not generate identity options right now." },
       { status: 503 }
     );
   }
 
-  return Response.json({ options: options.slice(0, 5) });
+  if (generated.deadlineExceeded) {
+    recordOnboardingApiEvent({
+      request: req,
+      clerkUserId: userId,
+      step: "identity",
+      outcome: "generation_timed_out",
+      errorCode: "timed_out",
+    });
+  }
+  recordOnboardingApiEvent({
+    request: req,
+    clerkUserId: userId,
+    step: "identity",
+    outcome: generated.source === "model" ? "generation_succeeded" : "generation_fallback_used",
+  });
+
+  return Response.json({ options: options.slice(0, 5), source: generated.source });
 }

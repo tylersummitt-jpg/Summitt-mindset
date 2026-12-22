@@ -1128,4 +1128,30 @@ describe("IdentityBuilderClient save success contract", () => {
     ]);
     expect(posted.replace_important_people).toBe(false);
   });
+
+  it("shows Write my own before generation and explains a disabled Continue", async () => {
+    render(
+      <IdentityBuilderClient
+        mode="onboarding"
+        saveEndpoint="/api/onboarding/identity"
+        saveMethod="PUT"
+        backHref="/onboarding"
+        continueLabel="Continue to My Current Goal →"
+        initialPreferredName=""
+        initialIdentityAnchor=""
+        initialIntakeOrigin="user_written"
+        initialUseMineAnyway={false}
+        onboardingSaveStart={EMPTY_START}
+        onSaveSuccess={vi.fn()}
+      />
+    );
+    expect(screen.getByRole("button", { name: "Write my own" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Continue to My Current Goal →" })).toHaveProperty(
+      "disabled",
+      true
+    );
+    expect(screen.getByText("Add what Coach Pat should call you before continuing.")).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "Write my own" }));
+    expect(screen.getByLabelText("Write your identity statement")).toBeTruthy();
+  });
 });

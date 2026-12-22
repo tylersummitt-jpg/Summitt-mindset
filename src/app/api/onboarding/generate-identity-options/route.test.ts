@@ -15,7 +15,15 @@ vi.mock("@/lib/onboarding-persist-identity", () => ({
 
 const generateMock = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/onboarding-generation", () => ({
-  generateIdentityOptions: (...args: unknown[]) => generateMock(...args),
+  ONBOARDING_GENERATION_SERVER_DEADLINE_MS: 45_000,
+  ONBOARDING_GENERATION_ROUTE_MAX_DURATION_SECONDS: 60,
+  generateIdentityOptionsDetailed: async (...args: unknown[]) => {
+    const options = await generateMock(...args);
+    return { options, source: "model", deadlineExceeded: false };
+  },
+}));
+vi.mock("@/lib/onboarding-journey-diagnostics.server", () => ({
+  recordOnboardingApiEvent: () => undefined,
 }));
 
 describe("POST /api/onboarding/generate-identity-options", () => {
@@ -44,7 +52,8 @@ describe("POST /api/onboarding/generate-identity-options", () => {
         preferredName: "Alex",
         ingredientIds: ["dad"],
         userWrittenWords: "I am trying to be more present at home",
-      })
+      }),
+      expect.anything()
     );
   });
 
@@ -64,7 +73,8 @@ describe("POST /api/onboarding/generate-identity-options", () => {
     expect(generateMock).toHaveBeenCalledWith(
       expect.objectContaining({
         userWrittenWords: "becoming a steadier dad",
-      })
+      }),
+      expect.anything()
     );
   });
 

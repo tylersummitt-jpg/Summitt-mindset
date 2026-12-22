@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { hashCheckoutBinding } from "@/lib/stripe-first-checkout/binding";
 
-type StoredIntent = Record<string, string | null>;
+type StoredIntent = Record<string, string | boolean | null>;
 
 let table: StoredIntent[] = [];
 let failWrites = false;
@@ -37,6 +37,14 @@ function query(rows: StoredIntent[]) {
       current = current.filter((row) => row[column] == value);
       return api;
     },
+    or(expression: string) {
+      if (expression.includes("return_context_bound")) {
+        current = current.filter(
+          (row) => row.return_context_bound == null || row.return_context_bound === "false" || row.return_context_bound === false
+        );
+      }
+      return api;
+    },
     order() {
       return api;
     },
@@ -58,6 +66,10 @@ function query(rows: StoredIntent[]) {
         }
         if (patch) {
           for (const row of current) {
+            if ("return_context_bound" in patch) {
+              Object.assign(row, patch);
+              continue;
+            }
             const column = Object.keys(patch).find((key) => key !== "updated_at");
             if (!column || row[column] != null) continue;
             Object.assign(row, patch);
@@ -145,6 +157,45 @@ describe("signup diagnostics", () => {
     expect(table[0]?.return_seen_at).toBeNull();
     await recordCheckoutReturn({ bindingCookie: SECRET, sessionId: SESSION });
     expect(table[0]?.return_seen_at).toBeTruthy();
+  });
+
+  it("lets a later bound return supersede earlier unbound browser context", async () => {
+    await recordCheckoutReturn({
+      bindingCookie: undefined,
+      sessionId: SESSION,
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Instagram",
+      bound: false,
+    });
+    expect(table[0]?.return_context_bound).toBe(false);
+    expect(table[0]?.return_in_app_host).toBe("instagram");
+    await recordCheckoutReturn({
+      bindingCookie: SECRET,
+      sessionId: SESSION,
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/120.0.0.0",
+      bound: true,
+    });
+    expect(table[0]?.return_context_bound).toBe(true);
+    expect(table[0]?.return_platform_family).toBe("mac");
+    expect(table[0]?.return_unbound_at).toBeTruthy();
+  });
+
+  it("does not let an unbound return overwrite trusted bound browser context", async () => {
+    await recordCheckoutReturn({
+      bindingCookie: SECRET,
+      sessionId: SESSION,
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/120.0.0.0",
+      bound: true,
+    });
+    expect(table[0]?.return_context_bound).toBe(true);
+    await recordCheckoutReturn({
+      bindingCookie: undefined,
+      sessionId: SESSION,
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Instagram",
+      bound: false,
+    });
+    expect(table[0]?.return_context_bound).toBe(true);
+    expect(table[0]?.return_platform_family).toBe("mac");
+    expect(table[0]?.return_unbound_at).toBeTruthy();
   });
 
   it("contains a diagnostic write failure", async () => {
@@ -287,8 +338,9 @@ describe("signup diagnostics", () => {
     expect(confirmRoute).toContain("noteAuthObserved");
     expect(continuePage).toContain("noteSignInRedirectIssued");
     expect(continuePage).toContain("redirect(signInUrlPreservingInternalRedirect");
-    expect(returnPage).toContain("notFound()");
+    expect(returnPage).toContain("CheckoutSignInRecovery");
     expect(returnPage).toContain("recordCheckoutReturn");
+    expect(returnPage).not.toContain("notFound()");
     expect(linkRoute).toContain('status: 503');
     expect(activateRoute).toContain("noteActivateRetry");
     expect(hold).toContain('if (hold === "retry")');

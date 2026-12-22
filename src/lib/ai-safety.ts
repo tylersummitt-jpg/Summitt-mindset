@@ -112,7 +112,8 @@ export type ModerationSafeResult =
  */
 export async function assertTextSafeForBrand(
   openai: OpenAI,
-  text: string
+  text: string,
+  signal?: AbortSignal
 ): Promise<ModerationSafeResult> {
   const trimmed = (text || "").trim();
   if (!trimmed) return { ok: true };
@@ -122,16 +123,20 @@ export async function assertTextSafeForBrand(
   }
 
   try {
-    const mod = await openai.moderations.create({
-      model: "omni-moderation-latest",
-      input: trimmed.slice(0, 32000),
-    });
+    const mod = await openai.moderations.create(
+      {
+        model: "omni-moderation-latest",
+        input: trimmed.slice(0, 32000),
+      },
+      signal ? { signal } : undefined
+    );
     const flagged = mod.results?.[0]?.flagged === true;
     if (flagged) {
       return { ok: false, reason: "moderation" };
     }
     return { ok: true };
   } catch (err) {
+    if (signal?.aborted) throw err;
     console.error("[ai-safety] moderation API error (fail open):", err);
     return { ok: true };
   }
@@ -144,7 +149,8 @@ export async function assertTextSafeForBrand(
 export async function sanitizeModelOutput(
   openai: OpenAI,
   text: string,
-  fallback: string
+  fallback: string,
+  signal?: AbortSignal
 ): Promise<string> {
   const trimmed = (text || "").trim();
   if (!trimmed) return fallback;
@@ -154,14 +160,18 @@ export async function sanitizeModelOutput(
   }
 
   try {
-    const mod = await openai.moderations.create({
-      model: "omni-moderation-latest",
-      input: trimmed.slice(0, 32000),
-    });
+    const mod = await openai.moderations.create(
+      {
+        model: "omni-moderation-latest",
+        input: trimmed.slice(0, 32000),
+      },
+      signal ? { signal } : undefined
+    );
     if (mod.results?.[0]?.flagged === true) {
       return fallback;
     }
   } catch (err) {
+    if (signal?.aborted) throw err;
     console.error("[ai-safety] output moderation error (fail open):", err);
   }
 

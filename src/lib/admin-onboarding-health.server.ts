@@ -5,11 +5,16 @@ import {
   cadenceRequired,
   classifyFirstTextEvidence,
   classifyOnboardingCommunicationState,
+  adminIdentityIsComplete,
   classifyOnboardingSetupState,
   resolveFirstScheduledOpportunity,
   type OnboardingHealthMember,
   type OnboardingHealthView,
 } from "@/lib/admin-onboarding-health";
+import type {
+  OnboardingCheckoutRecord,
+  UnresolvedCheckoutIntent,
+} from "@/lib/admin-onboarding-health-display";
 import { extractPrimaryEmail } from "@/lib/quotes-book-fulfillment-reminder";
 import { resolvePreferredName } from "@/lib/resolve-preferred-name";
 import {
@@ -25,6 +30,9 @@ import { readSchedulingPreferencesByClerkIds } from "@/lib/v2-sms-comms-preferen
 
 const CHUNK = 100;
 const PAGE = 250;
+const CHECKOUT_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+const CHECKOUT_BILLING_NOTE =
+  "Recorded checkout milestones are signup facts. They are not current Stripe billing truth.";
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
 type ReceiptRow = {
@@ -283,13 +291,25 @@ export async function loadOnboardingHealth(now = new Date()): Promise<Onboarding
 
   const memberIds = [...new Set([...clerkById.keys(), ...receipts.keys(), ...unreadableReceiptIds])];
   if (memberIds.length === 0) {
-    return { status: "ready", clerkListAvailable, members: [] };
+    const checkout = await readRecentCheckoutFacts([], now);
+    return {
+      status: "ready",
+      clerkListAvailable,
+      members: [],
+      unresolvedCheckouts: checkout.unresolved,
+      checkoutReadAvailable: checkout.ok,
+    };
   }
 
   const [profiles, commitments, identities, audiences, prefs] = await Promise.all([
-    readInChunks<{ clerk_user_id: string; preferred_name: string | null; identity_anchor_text: string | null }>(
+    readInChunks<{
+      clerk_user_id: string;
+      preferred_name: string | null;
+      identity_anchor_text: string | null;
+      active_identity_version_id: string | null;
+    }>(
       "user_profiles",
-      "clerk_user_id,preferred_name,identity_anchor_text",
+      "clerk_user_id,preferred_name,identity_anchor_text,active_identity_version_id",
       memberIds,
     ),
     readInChunks<{ clerk_user_id: string; id: string; status: string }>(
@@ -350,10 +370,7 @@ export async function loadOnboardingHealth(now = new Date()): Promise<Onboarding
           : "pending"
         : "absent";
     const setupState = classifyOnboardingSetupState({
-      hasIdentity: Boolean(
-        (typeof profile?.preferred_name === "string" && profile.preferred_name.trim()) ||
-          (typeof profile?.identity_anchor_text === "string" && profile.identity_anchor_text.trim()),
-      ),
+      hasIdentity: adminIdentityIsComplete(profile),
       hasGoal: goalsById.get(clerkUserId) === true,
       onboardingCompleted: clerk?.onboardingCompleted === true,
       receipt: receiptState,
@@ -623,5 +640,80 @@ export async function loadOnboardingHealth(now = new Date()): Promise<Onboarding
     return rank(a.setupState) - rank(b.setupState) || a.clerkUserId.localeCompare(b.clerkUserId);
   });
 
-  return { status: "ready", clerkListAvailable, members };
+  const checkout = await readRecentCheckoutFacts(members.map((member) => member.clerkUserId), now);
+  if (checkout.ok) {
+    for (const member of members) {
+      member.checkout = checkout.byClerk.get(member.clerkUserId) ?? null;
+    }
+  }
+
+  return {
+    status: "ready",
+    clerkListAvailable,
+    members,
+    unresolvedCheckouts: checkout.unresolved,
+    checkoutReadAvailable: checkout.ok,
+  };
+}
+
+function milestone(value: string | null | undefined): "recorded" | "not_recorded" {
+  return typeof value === "string" && value.trim() ? "recorded" : "not_recorded";
+}
+
+async function readRecentCheckoutFacts(
+  clerkUserIds: string[],
+  now: Date
+): Promise<{
+  ok: boolean;
+  byClerk: Map<string, OnboardingCheckoutRecord>;
+  unresolved: UnresolvedCheckoutIntent[];
+}> {
+  const since = new Date(now.getTime() - CHECKOUT_WINDOW_MS).toISOString();
+  const rows: unknown[] = [];
+  for (let from = 0; from < PAGE * 20; from += PAGE) {
+    const { data, error } = await supabaseServer
+      .from("checkout_browser_intents")
+      .select(
+        "id, clerk_user_id, stripe_trial_confirmed_at, clerk_user_provisioned_at, session_started_at, onboarding_reached_at, hold_released_at"
+      )
+      .eq("livemode", true)
+      .gte("stripe_trial_confirmed_at", since)
+      .order("stripe_trial_confirmed_at", { ascending: false })
+      .range(from, from + PAGE - 1);
+    if (error || !Array.isArray(data)) {
+      return { ok: false, byClerk: new Map(), unresolved: [] };
+    }
+    rows.push(...data);
+    if (data.length < PAGE) break;
+  }
+  const wanted = new Set(clerkUserIds);
+  const byClerk = new Map<string, OnboardingCheckoutRecord>();
+  const unresolved: UnresolvedCheckoutIntent[] = [];
+  for (const raw of rows) {
+    if (!raw || typeof raw !== "object") continue;
+    const row = raw as Record<string, unknown>;
+    const confirmedAt = typeof row.stripe_trial_confirmed_at === "string" ? row.stripe_trial_confirmed_at : "";
+    if (!confirmedAt) continue;
+    const clerkUserId = typeof row.clerk_user_id === "string" ? row.clerk_user_id : "";
+    if (!clerkUserId) {
+      if (typeof row.id === "string" && unresolved.length < 40) {
+        unresolved.push({
+          intentId: row.id,
+          confirmedAt,
+          label: "Account not provisioned",
+        });
+      }
+      continue;
+    }
+    if (!wanted.has(clerkUserId) || byClerk.has(clerkUserId)) continue;
+    byClerk.set(clerkUserId, {
+      trialConfirmed: "recorded",
+      accountProvisioned: milestone(typeof row.clerk_user_provisioned_at === "string" ? row.clerk_user_provisioned_at : null),
+      sessionStarted: milestone(typeof row.session_started_at === "string" ? row.session_started_at : null),
+      onboardingReached: milestone(typeof row.onboarding_reached_at === "string" ? row.onboarding_reached_at : null),
+      holdReleased: milestone(typeof row.hold_released_at === "string" ? row.hold_released_at : null),
+      billingNote: CHECKOUT_BILLING_NOTE,
+    });
+  }
+  return { ok: true, byClerk, unresolved };
 }

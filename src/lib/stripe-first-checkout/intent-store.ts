@@ -15,6 +15,10 @@ import { googleClickIdFromPair } from "@/lib/marketing-attribution-pure";
 import type { GoogleClickIdType } from "@/lib/marketing-attribution-pure";
 import { supabaseServer } from "@/lib/supabase-server";
 import { isCheckoutSessionId } from "@/lib/checkout-tracking";
+import {
+  classifyOnboardingClient,
+  type OnboardingClientClassification,
+} from "@/lib/onboarding-journey-diagnostics";
 import { unixFromIso } from "@/lib/stripe-first-checkout/hold-decision";
 import type { HoldIntentView } from "@/lib/stripe-first-checkout/hold-decision";
 
@@ -57,6 +61,17 @@ export type CheckoutBrowserIntent = {
   meta_fbp: string | null;
   client_ip: string | null;
   client_user_agent: string | null;
+  start_client_shell?: string | null;
+  start_device_class?: string | null;
+  start_browser_family?: string | null;
+  start_platform_family?: string | null;
+  start_in_app_host?: string | null;
+  return_client_shell?: string | null;
+  return_device_class?: string | null;
+  return_browser_family?: string | null;
+  return_platform_family?: string | null;
+  return_in_app_host?: string | null;
+  return_context_bound?: boolean | null;
   google_click_id_type: GoogleClickIdType | null;
   google_click_id: string | null;
   request_country: string | null;
@@ -201,6 +216,82 @@ export async function loadIntentBySubscriptionId(
   }
   const row = data?.[0];
   return (row as CheckoutBrowserIntent | undefined) ?? null;
+}
+
+function coarseContextPatch(
+  prefix: "start" | "return",
+  classified: OnboardingClientClassification
+): Record<string, string> {
+  return {
+    [`${prefix}_client_shell`]: classified.clientShell,
+    [`${prefix}_device_class`]: classified.deviceClass,
+    [`${prefix}_browser_family`]: classified.browserFamily,
+    [`${prefix}_platform_family`]: classified.platformFamily,
+    [`${prefix}_in_app_host`]: classified.inAppHost,
+  };
+}
+
+/**
+ * Stores coarse checkout-start classification only. The raw user agent is not
+ * written here. Match-field cleanup does not clear these columns.
+ */
+export async function saveCheckoutStartClientContext(
+  intentId: string,
+  userAgent: string | null | undefined
+): Promise<void> {
+  try {
+    const id = intentId.trim();
+    if (!id) return;
+    const existing = await loadIntentById(id);
+    if (!existing || existing.start_platform_family) return;
+    const classified = classifyOnboardingClient(userAgent);
+    const { error } = await supabaseServer
+      .from("checkout_browser_intents")
+      .update({
+        ...coarseContextPatch("start", classified),
+        updated_at: nowIso(),
+      })
+      .eq("id", id)
+      .is("start_platform_family", null);
+    if (error) logIntentError("save_start_context", error.code);
+  } catch {
+    console.warn("[stripe-first] checkout start context save failed");
+  }
+}
+
+/**
+ * Stores return classification. A bound observation may supersede an earlier
+ * unbound return. An unbound observation never overwrites trusted bound context.
+ * bound=false is not ownership evidence.
+ */
+export async function saveCheckoutReturnClientContext(args: {
+  intentId?: string | null;
+  sessionId?: string | null;
+  userAgent: string | null | undefined;
+  bound: boolean;
+}): Promise<void> {
+  try {
+    const classified = classifyOnboardingClient(args.userAgent);
+    const patch = {
+      ...coarseContextPatch("return", classified),
+      return_context_bound: args.bound,
+      updated_at: nowIso(),
+    };
+    let query = supabaseServer.from("checkout_browser_intents").update(patch);
+    if (args.bound) {
+      query = query.or("return_context_bound.is.null,return_context_bound.eq.false");
+    } else {
+      query = query.is("return_platform_family", null).or("return_context_bound.is.null,return_context_bound.eq.false");
+    }
+    if (args.intentId) query = query.eq("id", args.intentId);
+    else if (args.sessionId && isCheckoutSessionId(args.sessionId)) {
+      query = query.eq("stripe_checkout_session_id", args.sessionId);
+    } else return;
+    const { error } = await query;
+    if (error) logIntentError("save_return_context", error.code);
+  } catch {
+    console.warn("[stripe-first] checkout return context save failed");
+  }
 }
 
 /**

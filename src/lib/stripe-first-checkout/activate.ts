@@ -79,6 +79,7 @@ import {
   confirmStripeTrial,
   deleteUnstartedLiveIntent,
   insertCheckoutIntent,
+  saveCheckoutStartClientContext,
   liveCanaryIntentExists,
   loadConfirmedIntentsForEmail,
   loadIntentByBindingHash,
@@ -352,6 +353,11 @@ export async function beginHostedCheckout(args: {
     await captureGoogleClickId(intent.id, args.request);
   }
   await captureCheckoutRequestCountry(intent.id, args.request);
+  try {
+    await saveCheckoutStartClientContext(intent.id, args.request.headers.get("user-agent"));
+  } catch {
+    console.warn("[stripe-first] checkout start context capture failed");
+  }
 
   const origin = resolveStripeCheckoutReturnOrigin(args.request);
   const stripe = stripeClient();

@@ -54,7 +54,7 @@ export async function PUT(req: Request) {
     diagnosticUserId = userId;
 
     const note = (
-      outcome: "request_received" | "validation_blocked" | "save_failed",
+      outcome: "request_received" | "validation_blocked" | "save_failed" | "save_succeeded",
       errorCode: OnboardingDiagnosticErrorCode = "none"
     ) => recordOnboardingApiEvent({ request: req, clerkUserId: userId, step: "identity", outcome, errorCode });
 
@@ -223,6 +223,7 @@ export async function PUT(req: Request) {
       return NextResponse.json({ error: UI_SAVE_GENERIC }, { status: 500 });
     }
 
+    await note("save_succeeded");
     return Response.json({
       ok: true,
       versionId: result.versionId,

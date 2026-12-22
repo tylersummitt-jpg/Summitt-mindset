@@ -4,13 +4,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("server-only", () => ({}));
 
-const { rpcMock, purgeMetaMock, presenceMock, clearCheckoutMatchMock, suppressGoogleMock } =
+const { rpcMock, purgeMetaMock, presenceMock, clearCheckoutMatchMock, suppressGoogleMock, deleteReminderMock } =
   vi.hoisted(() => ({
     rpcMock: vi.fn(),
     purgeMetaMock: vi.fn(),
     presenceMock: vi.fn(),
     clearCheckoutMatchMock: vi.fn(),
     suppressGoogleMock: vi.fn(),
+    deleteReminderMock: vi.fn(),
   }));
 
 vi.mock("@/lib/supabase-server", () => ({
@@ -35,6 +36,11 @@ vi.mock("@/lib/stripe-first-checkout/intent-store", () => ({
 vi.mock("@/lib/google-ads/conversion-ledger", () => ({
   suppressGoogleAdsConversionsForClerkUser: (...args: unknown[]) =>
     suppressGoogleMock(...args),
+}));
+
+vi.mock("@/lib/onboarding-unfinished-setup-reminder.server", () => ({
+  deleteUnfinishedSetupRemindersForClerkUser: (...args: unknown[]) =>
+    deleteReminderMock(...args),
 }));
 
 import {
@@ -597,6 +603,8 @@ describe("account deletion Meta CAPI identifier cleanup", () => {
     clearCheckoutMatchMock.mockResolvedValue(undefined);
     suppressGoogleMock.mockReset();
     suppressGoogleMock.mockResolvedValue(undefined);
+    deleteReminderMock.mockReset();
+    deleteReminderMock.mockResolvedValue(undefined);
   });
 
   it("documents canonical RPC DELETE without replacing the live purge function", () => {
@@ -608,6 +616,7 @@ describe("account deletion Meta CAPI identifier cleanup", () => {
     const snippetSql = readFileSync(PURGE_SNIPPET_MIGRATION, "utf8");
     expect(helper).toContain("purgeMetaCapiWebIdentifiersForUser");
     expect(helper).toContain("clearCheckoutMatchFieldsForClerkUser");
+    expect(helper).toContain("deleteUnfinishedSetupRemindersForClerkUser");
     expect(helper).toContain("metaCapiWebIdentifiersPresenceForUser");
     expect(helper).toContain("meta_capi_web_identifiers_purge_incomplete");
     expect(tableSql).not.toContain(
@@ -643,6 +652,7 @@ describe("account deletion Meta CAPI identifier cleanup", () => {
     expect(purgeMetaMock).toHaveBeenCalledWith("user_abc");
     expect(presenceMock).toHaveBeenCalledWith("user_abc");
     expect(clearCheckoutMatchMock).toHaveBeenCalledWith("user_abc");
+    expect(deleteReminderMock).toHaveBeenCalledWith("user_abc");
     expect(suppressGoogleMock).toHaveBeenCalledWith("user_abc");
   });
 

@@ -18,7 +18,24 @@ import {
 
 export const dynamic = "force-dynamic";
 
-function GoalLoadError(): ReactElement {
+function noteGoalLoadFailure(clerkUserId: string): void {
+  try {
+    scheduleOnboardingDiagnostic({
+      clerkUserId,
+      step: "goal",
+      outcome: "load_failed",
+      errorCode: "render_failed",
+      journeyId: "server",
+      attemptId: crypto.randomUUID(),
+      source: "server",
+    });
+  } catch {
+    // A missing diagnostic must not hide the reload message.
+  }
+}
+
+function GoalLoadError({ clerkUserId }: { clerkUserId: string }): ReactElement {
+  noteGoalLoadFailure(clerkUserId);
   return (
     <div>
       <OnboardingProgress currentStep={2} />
@@ -66,7 +83,7 @@ export default async function CommitmentPage(): Promise<ReactElement> {
     .maybeSingle();
 
   if (profileError) {
-    return <GoalLoadError />;
+    return <GoalLoadError clerkUserId={user.id} />;
   }
 
   const { data: proposedRows, error: proposedError } = await supabaseServer
@@ -77,7 +94,7 @@ export default async function CommitmentPage(): Promise<ReactElement> {
     .is("member_deleted_at", null);
 
   if (proposedError || !Array.isArray(proposedRows) || proposedRows.length > 1) {
-    return proposedRows && proposedRows.length > 1 ? <GoalUnsupportedError /> : <GoalLoadError />;
+    return proposedRows && proposedRows.length > 1 ? <GoalUnsupportedError /> : <GoalLoadError clerkUserId={user.id} />;
   }
 
   const proposedCommitment = proposedRows[0] ?? null;
@@ -102,7 +119,7 @@ export default async function CommitmentPage(): Promise<ReactElement> {
       .maybeSingle();
 
     if (intakeError) {
-      return <GoalLoadError />;
+      return <GoalLoadError clerkUserId={user.id} />;
     }
     if (!intakeRow) {
       intakeMissing = true;
@@ -127,7 +144,7 @@ export default async function CommitmentPage(): Promise<ReactElement> {
       .maybeSingle();
 
     if (coherenceError) {
-      return <GoalLoadError />;
+      return <GoalLoadError clerkUserId={user.id} />;
     }
     if (!coherenceRow) {
       coherenceMissing = true;
@@ -141,7 +158,7 @@ export default async function CommitmentPage(): Promise<ReactElement> {
       .eq("commitment_id", proposedCommitment.id);
 
     if (eventError || !Array.isArray(events)) {
-      return <GoalLoadError />;
+      return <GoalLoadError clerkUserId={user.id} />;
     }
     const created = events.filter(
       (event) =>
@@ -169,7 +186,7 @@ export default async function CommitmentPage(): Promise<ReactElement> {
       .eq("clerk_user_id", user.id)
       .maybeSingle();
     if (identityError) {
-      return <GoalLoadError />;
+      return <GoalLoadError clerkUserId={user.id} />;
     }
     const versionAnchor =
       typeof identityVersion?.identity_anchor_text === "string"
@@ -185,7 +202,7 @@ export default async function CommitmentPage(): Promise<ReactElement> {
       normalizeOnboardingGoalText(profile?.identity_anchor_text) !==
         normalizeOnboardingGoalText(versionAnchor)
     ) {
-      return <GoalLoadError />;
+      return <GoalLoadError clerkUserId={user.id} />;
     }
     identityAnchor = versionAnchor;
   }
@@ -271,7 +288,7 @@ export default async function CommitmentPage(): Promise<ReactElement> {
         reviewBinding: intake.review_binding,
       };
     } else {
-      return <GoalLoadError />;
+      return <GoalLoadError clerkUserId={user.id} />;
     }
   }
 

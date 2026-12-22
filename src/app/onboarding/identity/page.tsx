@@ -18,7 +18,24 @@ import IdentityClient from "./identity-client";
 
 export const dynamic = "force-dynamic";
 
-function IdentityLoadError(): ReactElement {
+function noteIdentityLoadFailure(clerkUserId: string): void {
+  try {
+    scheduleOnboardingDiagnostic({
+      clerkUserId,
+      step: "identity",
+      outcome: "load_failed",
+      errorCode: "render_failed",
+      journeyId: "server",
+      attemptId: crypto.randomUUID(),
+      source: "server",
+    });
+  } catch {
+    // A missing diagnostic must not hide the reload message.
+  }
+}
+
+function IdentityLoadError({ clerkUserId }: { clerkUserId: string }): ReactElement {
+  noteIdentityLoadFailure(clerkUserId);
   return (
     <div>
       <OnboardingProgress currentStep={1} />
@@ -55,7 +72,7 @@ export default async function IdentityPage(): Promise<ReactElement> {
     .maybeSingle();
 
   if (profileError) {
-    return <IdentityLoadError />;
+    return <IdentityLoadError clerkUserId={user.id} />;
   }
 
   const versionId =
@@ -71,15 +88,15 @@ export default async function IdentityPage(): Promise<ReactElement> {
       .limit(1);
 
     if (historyError || !Array.isArray(historyRows)) {
-      return <IdentityLoadError />;
+      return <IdentityLoadError clerkUserId={user.id} />;
     }
     if (historyRows.length > 0) {
-      return <IdentityLoadError />;
+      return <IdentityLoadError clerkUserId={user.id} />;
     }
 
     const people = await loadActiveOnboardingImportantPeople(user.id);
     if (!people.ok) {
-      return <IdentityLoadError />;
+      return <IdentityLoadError clerkUserId={user.id} />;
     }
 
     const saveStart: OnboardingIdentitySaveStart = {
@@ -118,7 +135,7 @@ export default async function IdentityPage(): Promise<ReactElement> {
     .maybeSingle();
 
   if (versionError) {
-    return <IdentityLoadError />;
+    return <IdentityLoadError clerkUserId={user.id} />;
   }
 
   const identityUpdatedAt = preserveExactTimestamp(version?.updated_at);
@@ -140,12 +157,12 @@ export default async function IdentityPage(): Promise<ReactElement> {
     typeof version.use_mine_anyway !== "boolean" ||
     typeof profile?.preferred_name !== "string"
   ) {
-    return <IdentityLoadError />;
+    return <IdentityLoadError clerkUserId={user.id} />;
   }
 
   const people = await loadActiveOnboardingImportantPeople(user.id);
   if (!people.ok) {
-    return <IdentityLoadError />;
+    return <IdentityLoadError clerkUserId={user.id} />;
   }
   const importantPeople = people.people;
 

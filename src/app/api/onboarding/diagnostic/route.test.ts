@@ -77,6 +77,52 @@ describe("POST /api/onboarding/diagnostic", () => {
     expect(recordMock).not.toHaveBeenCalled();
   });
 
+  it("records generation fallback and validation failures without personal text", async () => {
+    const fallback = await POST(
+      request({
+        step: "identity",
+        outcome: "generation_fallback_used",
+        errorCode: "none",
+        attemptId: "attempt_1",
+        journeyId: "journey_1",
+        identity: "I am becoming someone private",
+      })
+    );
+    expect(fallback.status).toBe(204);
+    expect(recordMock).toHaveBeenCalledWith(
+      expect.objectContaining({ outcome: "generation_fallback_used", errorCode: "none" })
+    );
+    expect(JSON.stringify(recordMock.mock.calls[0])).not.toContain("private");
+
+    recordMock.mockClear();
+    const blocked = await POST(
+      request({
+        step: "goal",
+        outcome: "validation_blocked",
+        errorCode: "invalid_input",
+        attemptId: "attempt_2",
+        journeyId: "journey_1",
+      })
+    );
+    expect(blocked.status).toBe(204);
+    expect(recordMock).toHaveBeenCalledWith(
+      expect.objectContaining({ outcome: "validation_blocked", errorCode: "invalid_input" })
+    );
+
+    recordMock.mockClear();
+    const dropped = await POST(
+      request({
+        step: "identity",
+        outcome: "validation_blocked",
+        errorCode: "none",
+        attemptId: "attempt_3",
+        journeyId: "journey_1",
+      })
+    );
+    expect(dropped.status).toBe(204);
+    expect(recordMock).not.toHaveBeenCalled();
+  });
+
   it("still returns 204 when the recorder throws", async () => {
     recordMock.mockRejectedValue(new Error("db down"));
     const res = await POST(

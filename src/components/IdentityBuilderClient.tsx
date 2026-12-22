@@ -33,6 +33,7 @@ import {
   type ImportantPersonRow,
   type OnboardingPeopleFieldKey,
 } from "@/lib/onboarding-identity-ui";
+import { ONBOARDING_GENERATION_CLIENT_DEADLINE_MS } from "@/lib/onboarding-generation-deadlines";
 import {
   isOnboardingGoalUuid,
   normalizeOnboardingGoalText,
@@ -181,6 +182,11 @@ export function IdentityBuilderClient({
 
   const identityEditorRef = useRef<HTMLTextAreaElement>(null);
   const pendingGeneratedEditorFocus = useRef(false);
+  const generationEpoch = useRef(0);
+  const manualEpoch = useRef(0);
+  const generationLock = useRef(false);
+  const generationController = useRef<AbortController | null>(null);
+  const interactionNoted = useRef(false);
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -216,10 +222,15 @@ export function IdentityBuilderClient({
     !showEditorTextarea &&
     editorMode === "closed";
 
-  const canContinue =
-    normalizeOnboardingFormText(preferredName, mode === "onboarding").length > 0 &&
-    hasFinalIdentity &&
-    !(showWeakPanel && !weakAccept);
+  const continueRequirement = !normalizeOnboardingFormText(preferredName, mode === "onboarding")
+    ? "Add what Coach Pat should call you before continuing."
+    : !hasFinalIdentity
+      ? "Choose or write an identity statement before continuing."
+      : showWeakPanel && !weakAccept
+        ? "Confirm this identity, or edit it, before continuing."
+        : null;
+
+  const canContinue = continueRequirement == null;
 
   useEffect(() => {
     if (mode !== "onboarding") return;
@@ -228,7 +239,21 @@ export function IdentityBuilderClient({
       outcome: "client_initialized",
       attemptId: newOnboardingAttemptId(),
     });
+    return () => {
+      generationEpoch.current += 1;
+      generationController.current?.abort();
+    };
   }, [mode]);
+
+  function noteInteraction() {
+    if (mode !== "onboarding" || interactionNoted.current) return;
+    interactionNoted.current = true;
+    reportOnboardingClient({
+      step: "identity",
+      outcome: "interaction_started",
+      attemptId: newOnboardingAttemptId(),
+    });
+  }
 
   useEffect(() => {
     if (!pendingGeneratedEditorFocus.current || editorMode !== "edit") return;
@@ -269,26 +294,63 @@ export function IdentityBuilderClient({
     setGeneratedOptions([]);
   }
 
+  function discardInFlightGeneration() {
+    generationEpoch.current += 1;
+    manualEpoch.current += 1;
+    generationLock.current = false;
+    generationController.current?.abort();
+    generationController.current = null;
+    setGenerating(false);
+  }
+
   async function handleGenerate() {
+    if (generationLock.current) return;
+    generationLock.current = true;
+    noteInteraction();
     setError(null);
     setShowWeakPanel(false);
     setWeakAccept(false);
 
     const name = normalizeText(preferredName);
     if (!name) {
+      generationLock.current = false;
       setError("Add what Coach Pat should call you.");
       return;
     }
     if (ingredientIds.length === 0) {
+      generationLock.current = false;
       setError("Choose at least one identity ingredient first.");
       return;
     }
 
     if (showLeadServeField && peopleFields.leadServeText.trim().length > ONBOARDING_TEAM_NAME_MAX) {
+      generationLock.current = false;
       setError("Keep who you lead or serve to 120 characters.");
       return;
     }
+    const epoch = ++generationEpoch.current;
+    const manualAtStart = manualEpoch.current;
+    const attemptId = mode === "onboarding" ? newOnboardingAttemptId() : null;
+    const noteGeneration = (
+      outcome:
+        | "generation_attempted"
+        | "generation_succeeded"
+        | "generation_failed"
+        | "generation_timed_out"
+        | "generation_fallback_used",
+      errorCode: "none" | "generation_failed" | "timed_out" = "none"
+    ) => {
+      if (!attemptId) return;
+      reportOnboardingClient({ step: "identity", outcome, errorCode, attemptId });
+    };
+    const controller = mode === "onboarding" ? new AbortController() : null;
+    generationController.current = controller;
+    const timer =
+      controller == null
+        ? null
+        : window.setTimeout(() => controller.abort(), ONBOARDING_GENERATION_CLIENT_DEADLINE_MS);
     setGenerating(true);
+    noteGeneration("generation_attempted");
     try {
       const draftWords =
         resumeIdentity && normalizeText(identityAnchor)
@@ -304,8 +366,17 @@ export function IdentityBuilderClient({
       }
       const res = await fetch(generateEndpoint, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(mode === "onboarding"
+            ? {
+                ...onboardingDiagnosticHeaders(attemptId ?? newOnboardingAttemptId()),
+                "x-onboarding-generation-deadline": "1",
+              }
+            : {}),
+        },
         credentials: "include",
+        signal: controller?.signal,
         body: JSON.stringify({
           preferred_name: name,
           ingredient_ids: ingredientIds,
@@ -316,8 +387,11 @@ export function IdentityBuilderClient({
       });
       const data = (await res.json().catch(() => ({}))) as {
         options?: unknown;
+        source?: unknown;
       };
+      if (epoch !== generationEpoch.current || manualEpoch.current !== manualAtStart) return;
       if (!res.ok) {
+        noteGeneration("generation_failed", "generation_failed");
         markGenerationFailed();
         return;
       }
@@ -327,22 +401,41 @@ export function IdentityBuilderClient({
               typeof option === "string" && normalizeText(option).length >= 12
           )
         : [];
+      if (epoch !== generationEpoch.current || manualEpoch.current !== manualAtStart) return;
       if (options.length === 0) {
+        noteGeneration("generation_failed", "generation_failed");
         markGenerationFailed();
         return;
+      }
+      if (data.source === "fallback") {
+        noteGeneration("generation_fallback_used");
+      } else if (data.source === "model") {
+        noteGeneration("generation_succeeded");
       }
       setGenerationFailed(false);
       setGeneratedOptions(options);
       setHasGeneratedOnce(true);
       setEditorMode("closed");
     } catch {
+      if (epoch !== generationEpoch.current || manualEpoch.current !== manualAtStart) return;
+      if (controller?.signal.aborted) {
+        noteGeneration("generation_timed_out", "timed_out");
+      } else {
+        noteGeneration("generation_failed", "generation_failed");
+      }
       markGenerationFailed();
     } finally {
-      setGenerating(false);
+      if (timer != null) window.clearTimeout(timer);
+      if (epoch === generationEpoch.current) {
+        generationLock.current = false;
+        generationController.current = null;
+        setGenerating(false);
+      }
     }
   }
 
   function useGeneratedOption(option: string) {
+    discardInFlightGeneration();
     setIdentityAnchor(option);
     setSelectedGeneratedOption(option);
     setIntakeOrigin("generated");
@@ -352,6 +445,7 @@ export function IdentityBuilderClient({
   }
 
   function editGeneratedOption(option: string) {
+    discardInFlightGeneration();
     setIdentityAnchor(option);
     setSelectedGeneratedOption(option);
     setIntakeOrigin("user_written");
@@ -362,6 +456,8 @@ export function IdentityBuilderClient({
   }
 
   function startWriteOwn() {
+    noteInteraction();
+    discardInFlightGeneration();
     setIdentityAnchor("");
     setSelectedGeneratedOption(null);
     setEditorMode("write-own");
@@ -371,12 +467,14 @@ export function IdentityBuilderClient({
   }
 
   function startEditSavedIdentity() {
+    discardInFlightGeneration();
     setEditorMode("edit");
     setIntakeOrigin("user_written");
     setShowWeakPanel(false);
   }
 
   function useSuggestion(suggestion: string) {
+    discardInFlightGeneration();
     setIdentityAnchor(suggestion);
     setSelectedGeneratedOption(null);
     setIntakeOrigin("generated");
@@ -388,7 +486,7 @@ export function IdentityBuilderClient({
   async function handleContinue() {
     setError(null);
     const attemptId = mode === "onboarding" ? newOnboardingAttemptId() : null;
-    const note = (outcome: "submission_attempted" | "validation_blocked" | "client_error" | "step_advanced", errorCode: "none" | "missing_name" | "missing_anchor" | "weak_anchor" | "request_failed" = "none") => {
+    const note = (outcome: "submission_attempted" | "validation_blocked" | "client_error" | "step_advanced", errorCode: "none" | "missing_name" | "missing_anchor" | "weak_anchor" | "invalid_input" | "request_failed" = "none") => {
       if (!attemptId) return;
       reportOnboardingClient({ step: "identity", outcome, errorCode, attemptId });
     };
@@ -442,7 +540,7 @@ export function IdentityBuilderClient({
           ambiguous: intent.ambiguous,
         });
         setError(intent.error);
-        note("validation_blocked");
+        note("validation_blocked", "invalid_input");
         return;
       }
       onboardingPeople = intent.people;
@@ -454,7 +552,7 @@ export function IdentityBuilderClient({
     if (mode === "app_edit") {
       if (showLeadServeField && peopleFields.leadServeText.trim().length > ONBOARDING_TEAM_NAME_MAX) {
         setError("Keep who you lead or serve to 120 characters.");
-        note("validation_blocked");
+        note("validation_blocked", "invalid_input");
         return;
       }
       if (!showLeadServeField) {
@@ -586,6 +684,7 @@ export function IdentityBuilderClient({
         <input
           type="text"
           value={preferredName}
+          onFocus={noteInteraction}
           onChange={(e) => setPreferredName(e.target.value)}
           className="w-full border rounded-lg p-4 text-sm"
           placeholder="Your first name or nickname"
@@ -794,19 +893,17 @@ export function IdentityBuilderClient({
                 type="button"
                 onClick={handleGenerate}
                 disabled={generating || ingredientIds.length === 0}
-                className="w-full sm:w-auto bg-[var(--brand)] text-white px-5 py-3 rounded-md text-sm font-semibold disabled:opacity-50"
+                className="min-h-11 w-full sm:w-auto bg-[var(--brand)] text-white px-5 py-3 rounded-md text-sm font-semibold disabled:opacity-50"
               >
                 {generating ? "Generating…" : "Generate identity statements"}
               </button>
-              {showGenerationFailureEscape ? (
-                <button
-                  type="button"
-                  onClick={startWriteOwn}
-                  className="px-4 py-2 rounded-md border text-sm font-medium"
-                >
-                  Write my own
-                </button>
-              ) : null}
+              <button
+                type="button"
+                onClick={startWriteOwn}
+                className="min-h-11 px-4 py-3 rounded-md border text-sm font-medium"
+              >
+                Write my own
+              </button>
             </div>
             {ingredientIds.length === 0 ? (
               <p className="text-xs text-gray-500">Choose at least one identity ingredient first.</p>
@@ -889,6 +986,7 @@ export function IdentityBuilderClient({
               ref={identityEditorRef}
               value={identityAnchor}
               onChange={(e) => {
+                discardInFlightGeneration();
                 setIdentityAnchor(e.target.value);
                 setIntakeOrigin("user_written");
                 setSelectedGeneratedOption(null);
@@ -920,7 +1018,7 @@ export function IdentityBuilderClient({
             <button
               type="button"
               onClick={startWriteOwn}
-              className="px-4 py-2 rounded-md border text-sm font-medium"
+              className="min-h-11 px-4 py-3 rounded-md border text-sm font-medium"
             >
               Write my own
             </button>
@@ -987,14 +1085,19 @@ export function IdentityBuilderClient({
         <Link href={backHref} className="text-gray-600 text-sm underline">
           {backLabel}
         </Link>
-        <button
-          type="button"
-          onClick={handleContinue}
-          disabled={saving || !canContinue}
-          className="flex-1 bg-[var(--brand)] text-white py-3 rounded-md font-semibold disabled:opacity-50"
-        >
-          {saving ? "Saving…" : continueLabel}
-        </button>
+        <div className="flex-1 space-y-2">
+          <button
+            type="button"
+            onClick={handleContinue}
+            disabled={saving || !canContinue}
+            className="min-h-11 w-full bg-[var(--brand)] text-white py-3 rounded-md font-semibold disabled:opacity-50"
+          >
+            {saving ? "Saving…" : continueLabel}
+          </button>
+          {!saving && continueRequirement ? (
+            <p className="text-sm text-gray-600">{continueRequirement}</p>
+          ) : null}
+        </div>
       </div>
     </div>
   );

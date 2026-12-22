@@ -45,6 +45,25 @@ export function OnboardingHealthSection({ view }: { view: OnboardingHealthView }
             <p>The currently subscribed Clerk list could not be read. Pending receipts are still shown.</p>
           ) : null}
           {view.members.length === 0 ? <p>No onboarding-health members are currently listed.</p> : null}
+          {view.checkoutReadAvailable === false ? (
+            <p>Recent checkout milestones could not be read. That is not proof a checkout is missing.</p>
+          ) : null}
+          {(view.unresolvedCheckouts ?? []).length > 0 ? (
+            <div className="space-y-2 rounded border border-gray-100 px-3 py-2">
+              <p className="font-medium text-gray-900">Confirmed checkouts without an account</p>
+              <p className="text-xs text-gray-600">
+                These are separate from subscribed members. A missing account is not a completed setup.
+              </p>
+              {(view.unresolvedCheckouts ?? []).map((checkout) => (
+                <div key={checkout.intentId} className="text-xs text-gray-700">
+                  <p>
+                    {checkout.label}. Confirmed {checkout.confirmedAt}. Intent {checkout.intentId}.
+                  </p>
+                  <AdminJourneyButton intentId={checkout.intentId} />
+                </div>
+              ))}
+            </div>
+          ) : null}
           <div className="flex flex-wrap items-center gap-3 text-xs text-gray-600">
             <label>
               Search{" "}
@@ -91,6 +110,18 @@ export function OnboardingHealthSection({ view }: { view: OnboardingHealthView }
                 ) : null}
                 <p className="text-xs text-gray-500">Clerk ID {member.clerkUserId}</p>
                 <p>{ONBOARDING_HEALTH_SETUP_LABEL[member.setupState]}</p>
+                {member.checkout ? (
+                  <p className="text-xs text-gray-600">
+                    Checkout recorded. Account {member.checkout.accountProvisioned}. Session{" "}
+                    {member.checkout.sessionStarted}. Onboarding {member.checkout.onboardingReached}. Hold release{" "}
+                    {member.checkout.holdReleased}. {member.checkout.billingNote}
+                  </p>
+                ) : view.checkoutReadAvailable === true ? (
+                  <p className="text-xs text-gray-500">
+                    No checkout milestone was observed in the last 14 days. That is missing recent evidence, not a failed setup and not proof the customer left.
+                  </p>
+                ) : null}
+                <AdminJourneyButton clerkUserId={member.clerkUserId} />
                 <p>{ONBOARDING_HEALTH_COMMUNICATION_LABEL[member.communicationState]}</p>
                 {member.lastRecoveryOutcome ? (
                   <p className="text-xs text-gray-500">
@@ -135,6 +166,188 @@ export function OnboardingHealthSection({ view }: { view: OnboardingHealthView }
         </>
       )}
     </section>
+  );
+}
+
+type JourneyCursor = { at: string; id: string };
+type JourneyItem = { at: string | null; label: string; detail: string; kind: string; authority: string };
+type JourneyPayload = {
+  intentId: string | null;
+  correlationNote: string;
+  browserNote: string;
+  reminderNote: string;
+  currentStateNote: string;
+  completenessNote: string;
+  items: JourneyItem[];
+  checkouts: Array<{ intentId: string; createdAt: string | null; confirmedAt: string | null }>;
+  earlierDiagnostics: JourneyCursor | null;
+  earlierFailures: JourneyCursor | null;
+  earlierCheckouts: JourneyCursor | null;
+};
+
+function mergeJourneyItems(current: JourneyItem[], incoming: JourneyItem[]): JourneyItem[] {
+  const seen = new Set(current.map((item) => `${item.at ?? ""}|${item.label}|${item.detail}`));
+  const merged = [...current];
+  for (const item of incoming) {
+    const key = `${item.at ?? ""}|${item.label}|${item.detail}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(item);
+  }
+  return merged.sort((a, b) => String(a.at ?? "").localeCompare(String(b.at ?? "")));
+}
+
+function AdminJourneyButton({
+  clerkUserId,
+  intentId,
+}: {
+  clerkUserId?: string;
+  intentId?: string;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [journey, setJourney] = useState<JourneyPayload | null>(null);
+
+  async function inspect(extra?: {
+    selectedIntentId?: string;
+    diagnosticBefore?: JourneyCursor | null;
+    failureBefore?: JourneyCursor | null;
+    checkoutBefore?: JourneyCursor | null;
+    append?: boolean;
+  }) {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const params = new URLSearchParams();
+      if (clerkUserId) params.set("clerkUserId", clerkUserId);
+      const selectedIntentId = extra?.selectedIntentId ?? intentId ?? journey?.intentId ?? undefined;
+      if (selectedIntentId) params.set("intentId", selectedIntentId);
+      if (extra?.diagnosticBefore) {
+        params.set("diagnosticBeforeAt", extra.diagnosticBefore.at);
+        params.set("diagnosticBeforeId", extra.diagnosticBefore.id);
+      }
+      if (extra?.failureBefore) {
+        params.set("failureBeforeAt", extra.failureBefore.at);
+        params.set("failureBeforeId", extra.failureBefore.id);
+      }
+      if (extra?.checkoutBefore) {
+        params.set("checkoutBeforeAt", extra.checkoutBefore.at);
+        params.set("checkoutBeforeId", extra.checkoutBefore.id);
+      }
+      const response = await fetch(`/api/admin/onboarding-health?${params.toString()}`);
+      const body = (await response.json()) as { ok?: boolean; error?: string; journey?: JourneyPayload };
+      if (!response.ok || !body.journey) {
+        setError(body.error ?? "Journey could not be read.");
+        return;
+      }
+      setJourney((current) => {
+        if (!extra?.append || !current) return body.journey ?? null;
+        const next = body.journey!;
+        const earlierDiagnostics = extra.diagnosticBefore ? next.earlierDiagnostics : current.earlierDiagnostics;
+        const earlierFailures = extra.failureBefore ? next.earlierFailures : current.earlierFailures;
+        const earlierCheckouts = extra.checkoutBefore ? next.earlierCheckouts : current.earlierCheckouts;
+        const partial = Boolean(earlierDiagnostics || earlierFailures || earlierCheckouts);
+        return {
+          ...next,
+          currentStateNote: next.currentStateNote,
+          completenessNote: partial
+            ? "This page is not the complete customer journey. Earlier retained events exist and can be retrieved."
+            : next.completenessNote,
+          items: mergeJourneyItems(current.items, next.items),
+          checkouts: extra.checkoutBefore
+            ? [
+                ...current.checkouts,
+                ...next.checkouts.filter((row) => !current.checkouts.some((seen) => seen.intentId === row.intentId)),
+              ]
+            : current.checkouts,
+          earlierDiagnostics,
+          earlierFailures,
+          earlierCheckouts,
+        };
+      });
+    } catch {
+      setError("Journey could not be read.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="mt-2">
+      <button
+        type="button"
+        className="rounded border border-gray-300 px-2 py-1 text-xs text-gray-800 disabled:opacity-50"
+        disabled={busy}
+        onClick={() => void inspect()}
+      >
+        {busy ? "Loading journey…" : "Inspect journey"}
+      </button>
+      {error ? <p className="mt-1 text-xs text-gray-600">{error}</p> : null}
+      {journey ? (
+        <div className="mt-2 space-y-1 text-xs text-gray-700">
+          <p>{journey.currentStateNote}</p>
+          <p>{journey.completenessNote}</p>
+          <p>{journey.correlationNote}</p>
+          <p>{journey.browserNote}</p>
+          <p>{journey.reminderNote}</p>
+          {journey.checkouts.length > 1 || journey.earlierCheckouts ? (
+            <div className="space-y-1">
+              <p>Retained checkout records for this inspection:</p>
+              {journey.checkouts.map((checkout) => (
+                <button
+                  key={checkout.intentId}
+                  type="button"
+                  className="mr-2 rounded border border-gray-300 px-2 py-1 text-xs text-gray-800"
+                  onClick={() => void inspect({ selectedIntentId: checkout.intentId })}
+                >
+                  Inspect checkout {checkout.intentId}
+                </button>
+              ))}
+            </div>
+          ) : null}
+          {journey.items.length === 0 ? (
+            <p>No chronological events were observed. That is not proof the customer left.</p>
+          ) : (
+            journey.items.map((item, index) => (
+              <p key={`${item.label}-${item.at ?? "none"}-${index}`}>
+                {item.at ?? "time unknown"} · {item.label} · {item.authority} · {item.kind}. {item.detail}
+              </p>
+            ))
+          )}
+          {journey.earlierDiagnostics ? (
+            <button
+              type="button"
+              className="rounded border border-gray-300 px-2 py-1 text-xs text-gray-800 disabled:opacity-50"
+              disabled={busy}
+              onClick={() => void inspect({ diagnosticBefore: journey.earlierDiagnostics, append: true })}
+            >
+              Load earlier diagnostic events
+            </button>
+          ) : null}
+          {journey.earlierFailures ? (
+            <button
+              type="button"
+              className="rounded border border-gray-300 px-2 py-1 text-xs text-gray-800 disabled:opacity-50"
+              disabled={busy}
+              onClick={() => void inspect({ failureBefore: journey.earlierFailures, append: true })}
+            >
+              Load earlier technical failures
+            </button>
+          ) : null}
+          {journey.earlierCheckouts ? (
+            <button
+              type="button"
+              className="rounded border border-gray-300 px-2 py-1 text-xs text-gray-800 disabled:opacity-50"
+              disabled={busy}
+              onClick={() => void inspect({ checkoutBefore: journey.earlierCheckouts, append: true })}
+            >
+              Load earlier checkout records
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
   );
 }
 

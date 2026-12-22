@@ -203,6 +203,8 @@ describe("GoalBuilderClient onboarding", () => {
       backHref: "/onboarding/identity",
     });
     expect(html).toMatch(CONTINUE_DISABLED);
+    expect(html).toContain("Choose a focus area before continuing.");
+    expect(html).toContain("Make it your own");
   });
 
   it("enables Continue after selecting a recommended goal", () => {

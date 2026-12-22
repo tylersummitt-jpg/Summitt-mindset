@@ -7,6 +7,7 @@ import {
   markOnboardingReachedForClerkUser,
   markSignupDiagnostic,
   markUnboundCheckoutReturn,
+  saveCheckoutReturnClientContext,
 } from "@/lib/stripe-first-checkout/intent-store";
 
 /**
@@ -53,13 +54,34 @@ export async function noteUnboundCheckoutReturn(
 export async function recordCheckoutReturn(args: {
   bindingCookie: string | undefined;
   sessionId: string | undefined;
+  userAgent?: string | null;
+  bound?: boolean;
 }): Promise<void> {
   try {
-    if (hostedCompletionBrowserPresent(args.bindingCookie)) {
+    const bound =
+      args.bound ?? hostedCompletionBrowserPresent(args.bindingCookie);
+    if (bound && args.bindingCookie) {
       await noteBoundCheckoutReturn(args.bindingCookie);
+      try {
+        const intent = await loadIntentByBindingHash(hashCheckoutBinding(args.bindingCookie));
+        if (intent) {
+          await saveCheckoutReturnClientContext({
+            intentId: intent.id,
+            userAgent: args.userAgent,
+            bound: true,
+          });
+        }
+      } catch {
+        console.warn("[stripe-first] signup diagnostic failed");
+      }
       return;
     }
     await noteUnboundCheckoutReturn(args.sessionId);
+    await saveCheckoutReturnClientContext({
+      sessionId: args.sessionId,
+      userAgent: args.userAgent,
+      bound: false,
+    });
   } catch {
     console.warn("[stripe-first] signup diagnostic failed");
   }

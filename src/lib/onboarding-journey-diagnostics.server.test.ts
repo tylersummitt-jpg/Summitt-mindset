@@ -13,8 +13,11 @@ vi.mock("@/lib/supabase-server", () => ({
       return {
         select: () => ({
           eq: () => ({
+            eq: () => ({
+              gte: async () => ({ count: rateCount, error: null }),
+              eq: async () => ({ count: 0, error: null }),
+            }),
             gte: async () => ({ count: rateCount, error: null }),
-            eq: async () => ({ count: 0, error: null }),
           }),
         }),
         insert: async (row: Record<string, unknown>) => {
@@ -94,14 +97,23 @@ describe("recordOnboardingDiagnostic", () => {
     ).resolves.toBeUndefined();
   });
 
-  it("drops events over the per-minute cap", async () => {
+  it("drops client events over the per-minute cap and still writes a server outcome", async () => {
     rateCount = 30;
     await recordOnboardingDiagnostic({
       ...base,
-      outcome: "step_reached",
+      outcome: "client_initialized",
       attemptId: "attempt_a",
+      source: "client",
     });
     expect(inserts).toHaveLength(0);
+    await recordOnboardingDiagnostic({
+      ...base,
+      outcome: "save_succeeded",
+      attemptId: "attempt_server",
+      source: "server",
+    });
+    expect(inserts).toHaveLength(1);
+    expect(inserts[0]?.outcome).toBe("save_succeeded");
   });
 
   it("schedules a slow write without waiting for it", async () => {

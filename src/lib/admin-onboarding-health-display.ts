@@ -40,6 +40,24 @@ export type OnboardingHealthFirstText = {
   detail: string;
 };
 
+export type OnboardingCheckoutMilestone = "recorded" | "not_recorded";
+
+export type OnboardingCheckoutRecord = {
+  trialConfirmed: OnboardingCheckoutMilestone;
+  accountProvisioned: OnboardingCheckoutMilestone;
+  sessionStarted: OnboardingCheckoutMilestone;
+  onboardingReached: OnboardingCheckoutMilestone;
+  holdReleased: OnboardingCheckoutMilestone;
+  /** Recorded signup facts. Not current Stripe billing truth. */
+  billingNote: string;
+};
+
+export type UnresolvedCheckoutIntent = {
+  intentId: string;
+  confirmedAt: string;
+  label: "Account not provisioned";
+};
+
 export type OnboardingHealthMember = {
   clerkUserId: string;
   displayName: string;
@@ -51,7 +69,12 @@ export type OnboardingHealthMember = {
   lastRecoveryAt: string | null;
   firstText: OnboardingHealthFirstText;
   resumeEligible: boolean;
+  checkout?: OnboardingCheckoutRecord | null;
 };
+
+export function missingRecentCheckoutNote(): string {
+  return "No checkout milestone was observed in the last 14 days. That is missing recent evidence, not a failed setup and not proof the customer left.";
+}
 
 export function onboardingHealthMemberMatchesSearch(
   member: Pick<OnboardingHealthMember, "clerkUserId" | "displayName" | "email">,
@@ -69,6 +92,8 @@ export type OnboardingHealthView =
       status: "ready";
       clerkListAvailable: boolean;
       members: OnboardingHealthMember[];
+      unresolvedCheckouts?: UnresolvedCheckoutIntent[];
+      checkoutReadAvailable?: boolean;
     };
 
 export const ONBOARDING_HEALTH_PAGE_SIZE = 40;

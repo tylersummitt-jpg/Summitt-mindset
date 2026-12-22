@@ -63,4 +63,25 @@ describe("generateIdentityOptions server fallback", () => {
     expect(result).toEqual(expected);
     expect(chatCreateMock).not.toHaveBeenCalled();
   });
+
+  it("aborts a hung OpenAI call at the onboarding deadline and returns the fallback", async () => {
+    chatCreateMock.mockImplementation(
+      (_body: unknown, options?: { signal?: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () => {
+            const error = new Error("aborted");
+            error.name = "AbortError";
+            reject(error);
+          });
+        })
+    );
+    const { generateIdentityOptionsDetailed } = await import("@/lib/onboarding-generation");
+    const ctx = {
+      preferredName: "Alex",
+      ingredientIds: ["dad", "discipline"] as Array<"dad" | "discipline">,
+    };
+    const result = await generateIdentityOptionsDetailed(ctx, { deadlineMs: 20 });
+    expect(result.source).toBe("fallback");
+    expect(result.options).toEqual(buildDeterministicIdentityOptions(ctx));
+  });
 });

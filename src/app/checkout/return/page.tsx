@@ -1,10 +1,10 @@
 import { Suspense } from "react";
-import { cookies } from "next/headers";
-import { notFound } from "next/navigation";
+import { cookies, headers } from "next/headers";
 
+import { CheckoutSignInRecovery } from "@/app/checkout/checkout-sign-in-recovery";
 import { HostedTestReturnClient } from "@/app/checkout/hosted-test/return/hosted-test-return-client";
+import { checkoutBindingAccess } from "@/lib/stripe-first-checkout/binding-recovery";
 import { CHECKOUT_BINDING_COOKIE } from "@/lib/stripe-first-checkout/constants";
-import { hostedCompletionBrowserPresent } from "@/lib/stripe-first-checkout/credentials";
 import { recordCheckoutReturn } from "@/lib/stripe-first-checkout/signup-diagnostics";
 
 export const dynamic = "force-dynamic";
@@ -23,9 +23,15 @@ export default async function PublicCheckoutReturnPage({
   const binding = jar.get(CHECKOUT_BINDING_COOKIE)?.value;
   const params = await searchParams;
   const sessionId = typeof params.session_id === "string" ? params.session_id : undefined;
-  await recordCheckoutReturn({ bindingCookie: binding, sessionId });
-  if (!hostedCompletionBrowserPresent(binding)) {
-    notFound();
+  const access = await checkoutBindingAccess(binding);
+  await recordCheckoutReturn({
+    bindingCookie: binding,
+    sessionId,
+    userAgent: (await headers()).get("user-agent"),
+    bound: access === "bound",
+  });
+  if (access === "recovery") {
+    return <CheckoutSignInRecovery />;
   }
   return (
     <Suspense fallback={<div className="px-6 py-16 text-sm text-gray-700">Loading checkout…</div>}>

@@ -15,7 +15,13 @@ describe("onboarding client classification", () => {
       classifyOnboardingClient(
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
       )
-    ).toEqual({ clientShell: "browser", deviceClass: "desktop", browserFamily: "chrome" });
+    ).toEqual({
+      clientShell: "browser",
+      deviceClass: "desktop",
+      browserFamily: "chrome",
+      platformFamily: "mac",
+      inAppHost: "none",
+    });
     expect(
       classifyOnboardingClient(
         "Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 Version/17.0 Safari/605.1.15"
@@ -68,7 +74,21 @@ describe("onboarding client classification", () => {
       clientShell: "unknown",
       deviceClass: "unknown",
       browserFamily: "none",
+      platformFamily: "unknown",
+      inAppHost: "unknown",
     });
+    expect(
+      classifyOnboardingClient("Mozilla/5.0 (iPhone) AppleWebKit Mobile Instagram Safari/604.1")
+        .inAppHost
+    ).toBe("instagram");
+    expect(classifyOnboardingClient("Mozilla/5.0 (iPhone) FBAN/FBIOS Safari/604.1").inAppHost).toBe(
+      "facebook"
+    );
+    expect(
+      classifyOnboardingClient(
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1"
+      ).platformFamily
+    ).toBe("iphone");
   });
 });
 
@@ -113,6 +133,17 @@ describe("onboarding diagnostic identity and retries", () => {
     expect(clientDiagnosticPairingAllowed("validation_blocked", "missing_name")).toBe(true);
     expect(clientDiagnosticPairingAllowed("submission_attempted", "none")).toBe(true);
     expect(clientDiagnosticPairingAllowed("client_error", "request_failed")).toBe(true);
+    expect(clientDiagnosticPairingAllowed("validation_blocked", "invalid_input")).toBe(true);
+    expect(clientDiagnosticPairingAllowed("generation_attempted", "none")).toBe(true);
+    expect(clientDiagnosticPairingAllowed("generation_succeeded", "none")).toBe(true);
+    expect(clientDiagnosticPairingAllowed("generation_fallback_used", "none")).toBe(true);
+    expect(clientDiagnosticPairingAllowed("generation_failed", "generation_failed")).toBe(true);
+    expect(clientDiagnosticPairingAllowed("generation_failed", "none")).toBe(false);
+    expect(clientDiagnosticPairingAllowed("generation_timed_out", "timed_out")).toBe(true);
+    expect(clientDiagnosticPairingAllowed("generation_timed_out", "none")).toBe(false);
+    expect(clientDiagnosticPairingAllowed("interaction_started", "none")).toBe(true);
+    expect(clientDiagnosticPairingAllowed("acknowledgment_attempted", "none")).toBe(true);
+    expect(clientDiagnosticPairingAllowed("save_succeeded", "none")).toBe(false);
   });
 });
 

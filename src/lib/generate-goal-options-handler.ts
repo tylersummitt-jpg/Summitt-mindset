@@ -1,18 +1,28 @@
 import "server-only";
 
 import { loadIdentityEditDraft } from "@/lib/load-identity-edit-draft";
-import { generateGoalOptions } from "@/lib/onboarding-generation";
+import {
+  generateGoalOptionsDetailed,
+  type OnboardingGenerationRequest,
+  type OnboardingGenerationSource,
+} from "@/lib/onboarding-generation";
 import { sanitizeGoalOptions } from "@/lib/onboarding-goal-quality";
 import { isGoalAreaId } from "@/lib/onboarding-goal-templates";
 import type { GoalPersonalizationInput } from "@/lib/onboarding-goal-personalization";
 
 export type GenerateGoalOptionsResult =
-  | { ok: true; options: { title: string; behaviorStatement: string }[] }
+  | {
+      ok: true;
+      options: { title: string; behaviorStatement: string }[];
+      source: OnboardingGenerationSource;
+      deadlineExceeded: boolean;
+    }
   | { ok: false; status: number; error: string };
 
 export async function handleGenerateGoalOptionsRequest(
   clerkUserId: string,
-  areaIdRaw: string
+  areaIdRaw: string,
+  request?: OnboardingGenerationRequest
 ): Promise<GenerateGoalOptionsResult> {
   if (!isGoalAreaId(areaIdRaw)) {
     return { ok: false, status: 400, error: "Choose a focus area first." };
@@ -33,9 +43,13 @@ export async function handleGenerateGoalOptionsRequest(
     identityAnchor,
   };
 
-  let rawOptions: { title: string; behaviorStatement: string }[];
+  let generated: {
+    options: { title: string; behaviorStatement: string }[];
+    source: OnboardingGenerationSource;
+    deadlineExceeded: boolean;
+  };
   try {
-    rawOptions = await generateGoalOptions(areaIdRaw, personalizationContext);
+    generated = await generateGoalOptionsDetailed(areaIdRaw, personalizationContext, request);
   } catch (err) {
     console.error("[generate-goal-options] generation failed", err);
     return {
@@ -45,7 +59,7 @@ export async function handleGenerateGoalOptionsRequest(
     };
   }
 
-  const options = sanitizeGoalOptions(rawOptions, identityAnchor, 5);
+  const options = sanitizeGoalOptions(generated.options, identityAnchor, 5);
   if (options.length === 0) {
     return {
       ok: false,
@@ -54,5 +68,10 @@ export async function handleGenerateGoalOptionsRequest(
     };
   }
 
-  return { ok: true, options };
+  return {
+    ok: true,
+    options,
+    source: generated.source,
+    deadlineExceeded: generated.deadlineExceeded === true,
+  };
 }

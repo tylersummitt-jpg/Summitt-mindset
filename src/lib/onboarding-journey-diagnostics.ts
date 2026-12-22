@@ -7,6 +7,7 @@
 export const ONBOARDING_DIAGNOSTIC_STEPS = [
   "identity",
   "goal",
+  "review",
   "texts",
   "complete",
   "film_room",
@@ -15,10 +16,21 @@ export const ONBOARDING_DIAGNOSTIC_STEPS = [
 export const ONBOARDING_DIAGNOSTIC_OUTCOMES = [
   "step_reached",
   "client_initialized",
+  "interaction_started",
+  "generation_attempted",
+  "generation_succeeded",
+  "generation_failed",
+  "generation_timed_out",
+  "generation_fallback_used",
+  "load_failed",
   "submission_attempted",
   "validation_blocked",
   "request_received",
+  "save_succeeded",
   "save_failed",
+  "acknowledgment_attempted",
+  "acknowledgment_succeeded",
+  "acknowledgment_failed",
   "client_error",
   "step_advanced",
   "completion_attempted",
@@ -48,6 +60,8 @@ export const ONBOARDING_DIAGNOSTIC_ERROR_CODES = [
   "request_failed",
   "render_failed",
   "account_deletion",
+  "timed_out",
+  "generation_failed",
 ] as const;
 
 export const ONBOARDING_CLIENT_SHELLS = [
@@ -69,10 +83,35 @@ export const ONBOARDING_BROWSER_FAMILIES = [
   "none",
 ] as const;
 
+export const ONBOARDING_PLATFORM_FAMILIES = [
+  "iphone",
+  "ipad",
+  "android",
+  "mac",
+  "windows",
+  "other",
+  "unknown",
+] as const;
+
+export const ONBOARDING_IN_APP_HOSTS = [
+  "facebook",
+  "instagram",
+  "other",
+  "none",
+  "unknown",
+] as const;
+
 export const CLIENT_ONBOARDING_OUTCOMES = [
   "client_initialized",
+  "interaction_started",
+  "generation_attempted",
+  "generation_succeeded",
+  "generation_failed",
+  "generation_timed_out",
+  "generation_fallback_used",
   "submission_attempted",
   "validation_blocked",
+  "acknowledgment_attempted",
   "client_error",
   "step_advanced",
   "completion_attempted",
@@ -89,12 +128,16 @@ export type OnboardingDiagnosticErrorCode = (typeof ONBOARDING_DIAGNOSTIC_ERROR_
 export type OnboardingClientShell = (typeof ONBOARDING_CLIENT_SHELLS)[number];
 export type OnboardingDeviceClass = (typeof ONBOARDING_DEVICE_CLASSES)[number];
 export type OnboardingBrowserFamily = (typeof ONBOARDING_BROWSER_FAMILIES)[number];
+export type OnboardingPlatformFamily = (typeof ONBOARDING_PLATFORM_FAMILIES)[number];
+export type OnboardingInAppHost = (typeof ONBOARDING_IN_APP_HOSTS)[number];
 export type ClientOnboardingOutcome = (typeof CLIENT_ONBOARDING_OUTCOMES)[number];
 
 export type OnboardingClientClassification = {
   clientShell: OnboardingClientShell;
   deviceClass: OnboardingDeviceClass;
   browserFamily: OnboardingBrowserFamily;
+  platformFamily: OnboardingPlatformFamily;
+  inAppHost: OnboardingInAppHost;
 };
 
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
@@ -112,6 +155,8 @@ const CLIENT_ERROR_CODES = new Set<OnboardingDiagnosticErrorCode>([
   "missing_consent",
   "request_failed",
   "render_failed",
+  "timed_out",
+  "generation_failed",
 ]);
 
 export function isOnboardingDiagnosticStep(value: unknown): value is OnboardingDiagnosticStep {
@@ -157,6 +202,17 @@ export function clientDiagnosticPairingAllowed(
   if (outcome === "client_error") {
     return errorCode === "request_failed" || errorCode === "render_failed";
   }
+  if (outcome === "generation_failed") return errorCode === "generation_failed";
+  if (outcome === "generation_timed_out") return errorCode === "timed_out";
+  if (
+    outcome === "generation_attempted" ||
+    outcome === "generation_succeeded" ||
+    outcome === "generation_fallback_used" ||
+    outcome === "interaction_started" ||
+    outcome === "acknowledgment_attempted"
+  ) {
+    return errorCode === "none";
+  }
   return errorCode === "none";
 }
 
@@ -196,7 +252,13 @@ export function classifyOnboardingClient(
   userAgent: string | null | undefined
 ): OnboardingClientClassification {
   if (typeof userAgent !== "string" || userAgent.trim().length === 0) {
-    return { clientShell: "unknown", deviceClass: "unknown", browserFamily: "none" };
+    return {
+      clientShell: "unknown",
+      deviceClass: "unknown",
+      browserFamily: "none",
+      platformFamily: "unknown",
+      inAppHost: "unknown",
+    };
   }
   const ua = userAgent;
   let clientShell: OnboardingClientShell = "browser";
@@ -215,5 +277,38 @@ export function classifyOnboardingClient(
   else if (/Firefox\/|FxiOS/i.test(ua)) browserFamily = "firefox";
   else if (/Safari\//i.test(ua)) browserFamily = "safari";
 
-  return { clientShell, deviceClass, browserFamily };
+  let platformFamily: OnboardingPlatformFamily = "other";
+  if (/iPad/i.test(ua)) platformFamily = "ipad";
+  else if (/iPhone/i.test(ua)) platformFamily = "iphone";
+  else if (/Android/i.test(ua)) platformFamily = "android";
+  else if (/Windows/i.test(ua)) platformFamily = "windows";
+  else if (/Macintosh|Mac OS X/i.test(ua)) platformFamily = "mac";
+
+  let inAppHost: OnboardingInAppHost = "none";
+  if (/Instagram/i.test(ua)) inAppHost = "instagram";
+  else if (/FBAN|FBAV|FB_IAB|Facebook/i.test(ua)) inAppHost = "facebook";
+  else if (clientShell === "in_app_browser") inAppHost = "other";
+
+  return { clientShell, deviceClass, browserFamily, platformFamily, inAppHost };
+}
+
+export function checkoutBrowserContextChanged(
+  start: Pick<OnboardingClientClassification, "platformFamily" | "browserFamily" | "clientShell" | "inAppHost"> | null,
+  later: Pick<OnboardingClientClassification, "platformFamily" | "browserFamily" | "clientShell" | "inAppHost"> | null
+): boolean | null {
+  if (!start || !later) return null;
+  if (
+    start.platformFamily === "unknown" ||
+    later.platformFamily === "unknown" ||
+    start.browserFamily === "none" ||
+    later.browserFamily === "none"
+  ) {
+    return null;
+  }
+  return (
+    start.platformFamily !== later.platformFamily ||
+    start.browserFamily !== later.browserFamily ||
+    start.clientShell !== later.clientShell ||
+    start.inAppHost !== later.inAppHost
+  );
 }

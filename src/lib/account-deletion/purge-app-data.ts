@@ -271,6 +271,19 @@ export async function purgeAppDataForDeletion(
         };
       }
       try {
+        const { deleteUnfinishedSetupRemindersForClerkUser } = await import(
+          "@/lib/onboarding-unfinished-setup-reminder.server"
+        );
+        await deleteUnfinishedSetupRemindersForClerkUser(clerkUserId);
+      } catch {
+        console.warn("[purgeAppDataForDeletion] unfinished setup reminder cleanup failed");
+        return {
+          ok: false,
+          code: "internal_error",
+          message: "unfinished_setup_reminder_purge_incomplete",
+        };
+      }
+      try {
         const { suppressGoogleAdsConversionsForClerkUser } = await import(
           "@/lib/google-ads/conversion-ledger"
         );

@@ -38,7 +38,13 @@ function fail(status: number, code: string, error: string): Response {
 function note(
   req: Request,
   clerkUserId: string,
-  outcome: "request_received" | "validation_blocked" | "save_failed" | "step_advanced",
+  outcome:
+    | "request_received"
+    | "validation_blocked"
+    | "save_failed"
+    | "step_advanced"
+    | "completion_attempted"
+    | "completion_failed",
   errorCode: OnboardingDiagnosticErrorCode = "none"
 ): void {
   try {
@@ -101,6 +107,7 @@ function notePutResult(
     note(req, clerkUserId, "validation_blocked", "invalid_input");
     return;
   }
+  note(req, clerkUserId, "completion_failed", "server");
   if (
     reason === "unauthenticated" ||
     reason === "blocked_due_to_deletion" ||
@@ -251,6 +258,7 @@ export async function PUT(req: Request) {
         return fail(409, "stale", "This setup form is out of date. Check my setup.");
       }
 
+      note(req, userId, "completion_attempted");
       const result = await runFinishSetup(userId, {
         kind: "submit",
         renderedMemberId: parsed.renderedMemberId,
@@ -286,6 +294,7 @@ export async function PUT(req: Request) {
         return fail(409, "recheck", "Check my setup to see the current status.");
       }
 
+      note(req, userId, "completion_attempted");
       const result = await runFinishSetup(userId, {
         kind: "resume",
         renderedMemberId: parsed.renderedMemberId,

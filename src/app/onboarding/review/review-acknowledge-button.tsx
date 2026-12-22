@@ -8,6 +8,11 @@ import {
   onboardingReviewDisplayPayload,
   type OnboardingReviewDisplayFacts,
 } from "@/lib/onboarding-review-revision";
+import {
+  newOnboardingAttemptId,
+  onboardingDiagnosticHeaders,
+  reportOnboardingClient,
+} from "@/lib/onboarding-journey-diagnostics-client";
 
 export default function ReviewAcknowledgeButton({
   displayFacts,
@@ -30,11 +35,17 @@ export default function ReviewAcknowledgeButton({
     if (loading) return;
     setError(null);
     setLoading(true);
+    const attemptId = newOnboardingAttemptId();
+    reportOnboardingClient({
+      step: "review",
+      outcome: "acknowledgment_attempted",
+      attemptId,
+    });
 
     try {
       const res = await fetch("/api/onboarding/review", {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: onboardingDiagnosticHeaders(attemptId),
         credentials: "include",
         body: JSON.stringify(onboardingReviewDisplayPayload(displayFacts)),
       });

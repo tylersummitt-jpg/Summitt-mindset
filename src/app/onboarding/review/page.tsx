@@ -2,6 +2,8 @@ import type { ReactElement } from "react";
 import { currentUser } from "@clerk/nextjs/server";
 import { redirect } from "next/navigation";
 import Link from "next/link";
+import { headers } from "next/headers";
+import { scheduleOnboardingDiagnostic } from "@/lib/onboarding-journey-diagnostics.server";
 import { requireOnboardingSobPath } from "@/lib/onboarding-sob-page-guard";
 import { supabaseServer } from "@/lib/supabase-server";
 import { shouldShowReviewCoachPatNote } from "@/lib/onboarding-coherence";
@@ -15,7 +17,32 @@ import ReviewAcknowledgeButton from "./review-acknowledge-button";
 
 export const dynamic = "force-dynamic";
 
-function ReviewLoadError({ message }: { message: string }): ReactElement {
+function noteReviewLoadFailure(clerkUserId: string): void {
+  try {
+    scheduleOnboardingDiagnostic({
+      clerkUserId,
+      step: "review",
+      outcome: "load_failed",
+      errorCode: "render_failed",
+      journeyId: "server",
+      attemptId: crypto.randomUUID(),
+      source: "server",
+    });
+  } catch {
+    // A missing diagnostic must not hide the reload message.
+  }
+}
+
+function ReviewLoadError({
+  clerkUserId,
+  message,
+  recordFailure = true,
+}: {
+  clerkUserId: string;
+  message: string;
+  recordFailure?: boolean;
+}): ReactElement {
+  if (recordFailure) noteReviewLoadFailure(clerkUserId);
   return (
     <div className="space-y-6">
       <h1 className="text-3xl font-bold">Review your setup</h1>
@@ -33,6 +60,15 @@ export default async function ReviewPage(): Promise<ReactElement> {
 
   const md = (user.publicMetadata || {}) as Record<string, unknown>;
   await requireOnboardingSobPath(user.id, md, "/onboarding/review");
+  scheduleOnboardingDiagnostic({
+    clerkUserId: user.id,
+    step: "review",
+    outcome: "step_reached",
+    journeyId: "server",
+    attemptId: crypto.randomUUID(),
+    userAgent: (await headers()).get("user-agent"),
+    source: "server",
+  });
 
   const { data: profile, error: profileError } = await supabaseServer
     .from("user_profiles")
@@ -41,7 +77,7 @@ export default async function ReviewPage(): Promise<ReactElement> {
     .maybeSingle();
 
   if (profileError) {
-    return <ReviewLoadError message="Could not load Review. Reload this page to try again." />;
+    return <ReviewLoadError clerkUserId={user.id} message="Could not load Review. Reload this page to try again." />;
   }
 
   const idSrc =
@@ -60,7 +96,7 @@ export default async function ReviewPage(): Promise<ReactElement> {
       .eq("clerk_user_id", user.id)
       .maybeSingle();
     if (identityError) {
-      return <ReviewLoadError message="Could not load Review. Reload this page to try again." />;
+      return <ReviewLoadError clerkUserId={user.id} message="Could not load Review. Reload this page to try again." />;
     }
     const versionAnchor =
       typeof identityVersion?.identity_anchor_text === "string"
@@ -88,11 +124,11 @@ export default async function ReviewPage(): Promise<ReactElement> {
     .is("member_deleted_at", null);
 
   if (proposedError || !Array.isArray(proposedRows)) {
-    return <ReviewLoadError message="Could not load Review. Reload this page to try again." />;
+    return <ReviewLoadError clerkUserId={user.id} message="Could not load Review. Reload this page to try again." />;
   }
   if (proposedRows.length !== 1) {
     return (
-      <ReviewLoadError message="Review cannot approve this setup. Go to My Current Goal to continue." />
+      <ReviewLoadError clerkUserId={user.id} recordFailure={false} message="Review cannot approve this setup. Go to My Current Goal to continue." />
     );
   }
 
@@ -106,11 +142,11 @@ export default async function ReviewPage(): Promise<ReactElement> {
     .maybeSingle();
 
   if (intakeError) {
-    return <ReviewLoadError message="Could not load Review. Reload this page to try again." />;
+    return <ReviewLoadError clerkUserId={user.id} message="Could not load Review. Reload this page to try again." />;
   }
   if (!intake || intake.clerk_user_id !== user.id) {
     return (
-      <ReviewLoadError message="Review cannot approve this setup. Go to My Current Goal to continue." />
+      <ReviewLoadError clerkUserId={user.id} recordFailure={false} message="Review cannot approve this setup. Go to My Current Goal to continue." />
     );
   }
 
@@ -121,11 +157,11 @@ export default async function ReviewPage(): Promise<ReactElement> {
     .maybeSingle();
 
   if (coherenceError) {
-    return <ReviewLoadError message="Could not load Review. Reload this page to try again." />;
+    return <ReviewLoadError clerkUserId={user.id} message="Could not load Review. Reload this page to try again." />;
   }
   if (!coherence || coherence.clerk_user_id !== user.id) {
     return (
-      <ReviewLoadError message="Review cannot approve this setup. Go to My Current Goal to continue." />
+      <ReviewLoadError clerkUserId={user.id} recordFailure={false} message="Review cannot approve this setup. Go to My Current Goal to continue." />
     );
   }
 

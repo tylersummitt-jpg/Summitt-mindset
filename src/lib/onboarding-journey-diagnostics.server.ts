@@ -45,6 +45,7 @@ async function countRecent(clerkUserId: string): Promise<number | null> {
     .from(TABLE)
     .select("id", { count: "exact", head: true })
     .eq("clerk_user_id", clerkUserId)
+    .eq("source", "client")
     .gte("recorded_at", since);
   if (error) return null;
   return typeof count === "number" ? count : 0;
@@ -86,10 +87,10 @@ async function writeOnboardingDiagnostic(input: RecordOnboardingDiagnosticInput)
   });
   if (idempotencyKey.length > 200) return;
 
-  if (!input.oncePerMember) {
+  if (!input.oncePerMember && input.source === "client") {
     const recent = await countRecent(clerkUserId);
     if (recent != null && recent >= ONBOARDING_DIAGNOSTIC_RATE_LIMIT_PER_MINUTE) return;
-    if (input.source === "client" && journeyId !== "server") {
+    if (journeyId !== "server") {
       const journeyCount = await countJourney(clerkUserId, journeyId);
       if (journeyCount != null && journeyCount >= ONBOARDING_DIAGNOSTIC_JOURNEY_CAP) return;
     }
@@ -107,6 +108,8 @@ async function writeOnboardingDiagnostic(input: RecordOnboardingDiagnosticInput)
     client_shell: classified.clientShell,
     device_class: classified.deviceClass,
     browser_family: classified.browserFamily,
+    platform_family: classified.platformFamily,
+    in_app_host: classified.inAppHost,
     source: input.source,
     idempotency_key: idempotencyKey,
   });

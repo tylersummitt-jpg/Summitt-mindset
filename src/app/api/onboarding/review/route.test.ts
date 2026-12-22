@@ -15,6 +15,10 @@ vi.mock("@/lib/onboarding-save-identity", () => ({
   runSobAcknowledgeOnboardingReview: (...args: unknown[]) => acknowledgeMock(...args),
 }));
 
+vi.mock("@/lib/onboarding-journey-diagnostics.server", () => ({
+  recordOnboardingApiEvent: () => undefined,
+}));
+
 const COMMITMENT_ID = "22222222-2222-4222-8222-222222222222";
 const IDENTITY_VERSION = "11111111-1111-4111-8111-111111111111";
 

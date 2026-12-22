@@ -1,7 +1,7 @@
 "use client";
 
 import type { ReactElement } from "react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   newOnboardingAttemptId,
   onboardingDiagnosticHeaders,
@@ -28,6 +28,7 @@ import {
   validateCommitmentTitleIntake,
 } from "@/lib/v2-commitment-intake-validation";
 import { UseMineAnywayPanel } from "@/components/onboarding-sob/use-mine-anyway";
+import { ONBOARDING_GENERATION_CLIENT_DEADLINE_MS } from "@/lib/onboarding-generation-deadlines";
 import {
   isOnboardingGoalUuid,
   onboardingGoalSaveStartPayload,
@@ -218,6 +219,11 @@ export default function GoalBuilderClient({
   );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const generationEpoch = useRef(0);
+  const manualEpoch = useRef(0);
+  const generationLock = useRef(false);
+  const generationController = useRef<AbortController | null>(null);
+  const interactionNoted = useRef(false);
 
   const focusAreas = useMemo(
     () => getVisibleFocusAreas(anchorLower, showAllFocusAreas),
@@ -303,22 +309,81 @@ export default function GoalBuilderClient({
     return { blocked: false, code: null };
   }
 
+  function noteInteraction() {
+    if (isAppEdit || interactionNoted.current) return;
+    interactionNoted.current = true;
+    reportOnboardingClient({
+      step: "goal",
+      outcome: "interaction_started",
+      attemptId: newOnboardingAttemptId(),
+    });
+  }
+
+  function discardInFlightGeneration() {
+    generationEpoch.current += 1;
+    manualEpoch.current += 1;
+    generationLock.current = false;
+    generationController.current?.abort();
+    generationController.current = null;
+    setGenerating(false);
+  }
+
   async function handleGenerateMore() {
+    if (generationLock.current) return;
     if (!selectedAreaId) {
       setError("Choose a focus area first.");
       return;
     }
+    generationLock.current = true;
+    noteInteraction();
+    const epoch = ++generationEpoch.current;
+    const manualAtStart = manualEpoch.current;
+    const bounded = !isAppEdit;
+    const attemptId = bounded ? newOnboardingAttemptId() : null;
+    const noteGeneration = (
+      outcome:
+        | "generation_attempted"
+        | "generation_succeeded"
+        | "generation_failed"
+        | "generation_timed_out"
+        | "generation_fallback_used",
+      errorCode: "none" | "generation_failed" | "timed_out" = "none"
+    ) => {
+      if (!attemptId) return;
+      reportOnboardingClient({ step: "goal", outcome, errorCode, attemptId });
+    };
+    const controller = bounded ? new AbortController() : null;
+    generationController.current = controller;
+    const timer =
+      controller == null
+        ? null
+        : window.setTimeout(() => controller.abort(), ONBOARDING_GENERATION_CLIENT_DEADLINE_MS);
     setGenerating(true);
     setError(null);
+    noteGeneration("generation_attempted");
     try {
       const res = await fetch(resolvedGenerateEndpoint, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(bounded && attemptId
+            ? {
+                ...onboardingDiagnosticHeaders(attemptId),
+                "x-onboarding-generation-deadline": "1",
+              }
+            : {}),
+        },
         credentials: "include",
+        signal: controller?.signal,
         body: JSON.stringify({ selected_area_id: selectedAreaId }),
       });
-      const data = await res.json().catch(() => ({}));
+      const data = (await res.json().catch(() => ({}))) as {
+        options?: unknown;
+        source?: unknown;
+      };
+      if (epoch !== generationEpoch.current || manualEpoch.current !== manualAtStart) return;
       if (!res.ok) {
+        noteGeneration("generation_failed", "generation_failed");
         setError(GENERATE_FAILURE_MESSAGE);
         return;
       }
@@ -327,16 +392,28 @@ export default function GoalBuilderClient({
         anchor,
         5
       );
+      if (epoch !== generationEpoch.current || manualEpoch.current !== manualAtStart) return;
       if (options.length === 0) {
+        noteGeneration("generation_failed", "generation_failed");
         setError(GENERATE_FAILURE_MESSAGE);
         return;
       }
+      if (data.source === "fallback") noteGeneration("generation_fallback_used");
+      else if (data.source === "model") noteGeneration("generation_succeeded");
       setGeneratedGoals(options);
       setIntakeOrigin("generated");
     } catch {
+      if (epoch !== generationEpoch.current || manualEpoch.current !== manualAtStart) return;
+      if (controller?.signal.aborted) noteGeneration("generation_timed_out", "timed_out");
+      else noteGeneration("generation_failed", "generation_failed");
       setError(GENERATE_FAILURE_MESSAGE);
     } finally {
-      setGenerating(false);
+      if (timer != null) window.clearTimeout(timer);
+      if (epoch === generationEpoch.current) {
+        generationLock.current = false;
+        generationController.current = null;
+        setGenerating(false);
+      }
     }
   }
 
@@ -344,6 +421,7 @@ export default function GoalBuilderClient({
     g: { title: string; behaviorStatement: string; templateId?: string | null },
     origin: "recommended" | "template" | "generated"
   ) {
+    discardInFlightGeneration();
     setTitle(g.title);
     setBehaviorStatement(g.behaviorStatement);
     setSelectedTemplateId(g.templateId ?? null);
@@ -366,6 +444,7 @@ export default function GoalBuilderClient({
   }
 
   function selectFocusArea(id: GoalFocusAreaId) {
+    noteInteraction();
     setSelectedAreaId(id);
     setGeneratedGoals([]);
     setError(null);
@@ -378,6 +457,10 @@ export default function GoalBuilderClient({
       outcome: "client_initialized",
       attemptId: newOnboardingAttemptId(),
     });
+    return () => {
+      generationEpoch.current += 1;
+      generationController.current?.abort();
+    };
   }, [isAppEdit]);
 
   async function handleContinue() {
@@ -493,11 +576,17 @@ export default function GoalBuilderClient({
     }
   }
 
-  const canContinue =
-    (Boolean(selectedAreaId) || currentGoalKeepsItsArea) &&
-    title.trim().length > 0 &&
-    behaviorStatement.trim().length > 0 &&
-    !(Boolean(warnMessage) && !weakAccept);
+  const continueRequirement =
+    !(Boolean(selectedAreaId) || currentGoalKeepsItsArea)
+      ? "Choose a focus area before continuing."
+      : title.trim().length === 0
+        ? "Add a short name for this goal before continuing."
+        : behaviorStatement.trim().length === 0
+          ? "Add what you agreed to do before continuing."
+          : warnMessage && !weakAccept
+            ? "Confirm this goal, or edit it, before continuing."
+            : null;
+  const canContinue = continueRequirement == null;
 
   return (
     <div className="space-y-8 text-gray-900">
@@ -620,7 +709,10 @@ export default function GoalBuilderClient({
         <input
           type="text"
           value={title}
+          onFocus={noteInteraction}
           onChange={(e) => {
+            noteInteraction();
+            discardInFlightGeneration();
             setTitle(e.target.value);
             setIntakeOrigin("user_written");
             setSelectedTemplateId(null);
@@ -632,6 +724,7 @@ export default function GoalBuilderClient({
         <textarea
           value={behaviorStatement}
           onChange={(e) => {
+            discardInFlightGeneration();
             setBehaviorStatement(e.target.value);
             setIntakeOrigin("user_written");
           }}
@@ -679,14 +772,19 @@ export default function GoalBuilderClient({
         <Link href={backHref} className="goal-form-link text-sm font-medium text-gray-900 underline">
           {backLabel}
         </Link>
-        <button
-          type="button"
-          onClick={handleContinue}
-          disabled={saving || !canContinue}
-          className="flex-1 rounded-md bg-[var(--brand)] py-3 font-semibold text-white disabled:opacity-50"
-        >
-          {saving ? "Saving…" : continueLabel}
-        </button>
+        <div className="flex-1 space-y-2">
+          <button
+            type="button"
+            onClick={handleContinue}
+            disabled={saving || !canContinue}
+            className="min-h-11 w-full rounded-md bg-[var(--brand)] py-3 font-semibold text-white disabled:opacity-50"
+          >
+            {saving ? "Saving…" : continueLabel}
+          </button>
+          {!saving && continueRequirement ? (
+            <p className="text-sm text-gray-600">{continueRequirement}</p>
+          ) : null}
+        </div>
       </div>
     </div>
   );
