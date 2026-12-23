@@ -124,6 +124,7 @@ import {
   classifySummittMembership,
   resolvePlanFromSubscription,
 } from "@/lib/summitt-subscription-membership";
+import { classifyOnboardingClient } from "@/lib/onboarding-journey-diagnostics";
 
 export type ActivateResult =
   | { status: "ticket"; ticket: string }
@@ -152,6 +153,55 @@ function stripeClient(): Stripe {
   const key = process.env.STRIPE_SECRET_KEY;
   if (!key) throw new Error("missing_stripe");
   return new Stripe(key);
+}
+
+/**
+ * Bounded Facebook Android app identifier pairs used by the Facebook app
+ * in-app browser. Accidental FBAN/FB4A substrings are not enough.
+ */
+const FACEBOOK_ANDROID_APP_IDENTIFIER =
+  /(?:^|[^A-Za-z0-9_])(?:FBAN\/FB4A|FB_IAB\/FB4A)(?![A-Za-z0-9_])/i;
+
+/**
+ * Positive Facebook Android in-app evidence only. Generic FB version tokens,
+ * Messenger, Instagram, Facebook Lite, and the word Facebook are not enough.
+ */
+function shouldExcludeCashAppFromFacebookAndroidCheckout(args: {
+  publicCheckout: boolean;
+  userAgent: string | null;
+}): boolean {
+  if (args.publicCheckout !== true) return false;
+  const ua = args.userAgent;
+  if (typeof ua !== "string" || ua.trim().length === 0) return false;
+  if (/Instagram|Orca|Messenger/i.test(ua)) return false;
+  if (!FACEBOOK_ANDROID_APP_IDENTIFIER.test(ua)) return false;
+  const classified = classifyOnboardingClient(ua);
+  return (
+    classified.clientShell === "in_app_browser" &&
+    classified.platformFamily === "android" &&
+    classified.inAppHost === "facebook"
+  );
+}
+
+function stripeErrorField(err: unknown, key: string): unknown {
+  if (!err || typeof err !== "object" || !(key in err)) return undefined;
+  return (err as Record<string, unknown>)[key];
+}
+
+/** Structured exclusion-parameter validation failure only. Message text is ignored. */
+function isDefinitiveCashAppExclusionParameterRejection(err: unknown): boolean {
+  const statusCode = stripeErrorField(err, "statusCode");
+  const rawType = stripeErrorField(err, "rawType");
+  const type = stripeErrorField(err, "type");
+  const param = stripeErrorField(err, "param");
+  if (statusCode !== 400) return false;
+  if (rawType !== "invalid_request_error" && type !== "StripeInvalidRequestError") {
+    return false;
+  }
+  return (
+    param === "excluded_payment_method_types" ||
+    param === "excluded_payment_method_types[0]"
+  );
 }
 
 function assertHostedCredentials(): "test" | "canary" {
@@ -361,95 +411,134 @@ export async function beginHostedCheckout(args: {
 
   const origin = resolveStripeCheckoutReturnOrigin(args.request);
   const stripe = stripeClient();
+  const excludeCashApp = shouldExcludeCashAppFromFacebookAndroidCheckout({
+    publicCheckout,
+    userAgent: args.request.headers.get("user-agent"),
+  });
+  const createParams: Stripe.Checkout.SessionCreateParams = {
+    mode: "subscription",
+    line_items: [{ price: priceId, quantity: 1 }],
+    allow_promotion_codes: args.plan === "partner_annual" ? false : true,
+    custom_text: { submit: { message: submitMessage(args.plan) } },
+    metadata: {
+      [INTENT_METADATA_KEY]: intent.id,
+      plan: args.plan,
+      ...(canary ? { [CANARY_METADATA_KEY]: CANARY_METADATA_VALUE } : {}),
+      ...(publicCheckout
+        ? { [PUBLIC_CHECKOUT_FLOW_KEY]: PUBLIC_CHECKOUT_FLOW_VALUE }
+        : {}),
+      ...(visitorId ? { visitorId } : {}),
+      ...(experimentId && experimentVariant
+        ? { experimentId, experimentVariant }
+        : {}),
+      ...(args.attribution?.utmSource ? { utm_source: args.attribution.utmSource } : {}),
+      ...(args.attribution?.utmMedium ? { utm_medium: args.attribution.utmMedium } : {}),
+      ...(args.attribution?.utmCampaign ? { utm_campaign: args.attribution.utmCampaign } : {}),
+      ...(args.attribution?.utmContent ? { utm_content: args.attribution.utmContent } : {}),
+      ...(args.attribution?.sourceNormalized
+        ? { sourceNormalized: args.attribution.sourceNormalized }
+        : {}),
+      ...(personalVideoId ? { personalVideoId } : {}),
+      ...(acquisitionJourneyId
+        ? { [ACQUISITION_JOURNEY_METADATA_KEY]: acquisitionJourneyId }
+        : {}),
+      ...(acquisitionCampaignId
+        ? { [ACQUISITION_CAMPAIGN_METADATA_KEY]: acquisitionCampaignId }
+        : {}),
+      ...(partnerKey
+        ? { partner: partnerKey, partner_channel: partnerChannel ?? "unknown" }
+        : {}),
+    },
+    subscription_data: {
+      trial_period_days: 7,
+      metadata: {
+        [INTENT_METADATA_KEY]: intent.id,
+        plan: args.plan,
+        [HOLD_METADATA_KEY]: "pending",
+        ...(canary ? { [CANARY_METADATA_KEY]: CANARY_METADATA_VALUE } : {}),
+        ...(publicCheckout
+          ? { [PUBLIC_CHECKOUT_FLOW_KEY]: PUBLIC_CHECKOUT_FLOW_VALUE }
+          : {}),
+        ...(visitorId ? { visitorId } : {}),
+        ...(experimentId && experimentVariant
+          ? { experimentId, experimentVariant }
+          : {}),
+        ...(personalVideoId ? { personalVideoId } : {}),
+        ...(acquisitionJourneyId
+          ? { [ACQUISITION_JOURNEY_METADATA_KEY]: acquisitionJourneyId }
+          : {}),
+        ...(acquisitionCampaignId
+          ? { [ACQUISITION_CAMPAIGN_METADATA_KEY]: acquisitionCampaignId }
+          : {}),
+        ...(partnerKey
+          ? { partner: partnerKey, partner_channel: partnerChannel ?? "unknown" }
+          : {}),
+      },
+    },
+    success_url: `${origin}${
+      publicCheckout ? PUBLIC_CHECKOUT_RETURN_PATH : HOSTED_TEST_RETURN_PATH
+    }?session_id={CHECKOUT_SESSION_ID}`,
+    cancel_url: publicCheckout
+      ? `${origin}/checkout/start?canceled=1${
+          args.plan === "annual"
+            ? "&plan=annual"
+            : args.plan === "partner_annual" && partnerKey
+              ? `&plan=partner_annual&partner=${encodeURIComponent(partnerKey)}&channel=${encodeURIComponent(partnerChannel ?? "unknown")}`
+              : ""
+        }${
+          acquisitionJourneyToken
+            ? `&${ACQUISITION_JOURNEY_QUERY}=${encodeURIComponent(acquisitionJourneyToken)}`
+            : ""
+        }${
+          acquisitionCampaignToken
+            ? `&${ACQUISITION_CAMPAIGN_QUERY}=${encodeURIComponent(acquisitionCampaignToken)}`
+            : ""
+        }`
+      : `${origin}/checkout/hosted-test?canceled=1`,
+  };
+  const idempotencyKey = checkoutSessionIdempotencyKey(intent.id);
   let session: Stripe.Checkout.Session | null = null;
   try {
-    session = await stripe.checkout.sessions.create(
-      {
-        mode: "subscription",
-        line_items: [{ price: priceId, quantity: 1 }],
-        allow_promotion_codes: args.plan === "partner_annual" ? false : true,
-        custom_text: { submit: { message: submitMessage(args.plan) } },
-        metadata: {
-          [INTENT_METADATA_KEY]: intent.id,
-          plan: args.plan,
-          ...(canary ? { [CANARY_METADATA_KEY]: CANARY_METADATA_VALUE } : {}),
-          ...(publicCheckout
-            ? { [PUBLIC_CHECKOUT_FLOW_KEY]: PUBLIC_CHECKOUT_FLOW_VALUE }
-            : {}),
-          ...(visitorId ? { visitorId } : {}),
-          ...(experimentId && experimentVariant
-            ? { experimentId, experimentVariant }
-            : {}),
-          ...(args.attribution?.utmSource ? { utm_source: args.attribution.utmSource } : {}),
-          ...(args.attribution?.utmMedium ? { utm_medium: args.attribution.utmMedium } : {}),
-          ...(args.attribution?.utmCampaign ? { utm_campaign: args.attribution.utmCampaign } : {}),
-          ...(args.attribution?.utmContent ? { utm_content: args.attribution.utmContent } : {}),
-          ...(args.attribution?.sourceNormalized
-            ? { sourceNormalized: args.attribution.sourceNormalized }
-            : {}),
-          ...(personalVideoId ? { personalVideoId } : {}),
-          ...(acquisitionJourneyId
-            ? { [ACQUISITION_JOURNEY_METADATA_KEY]: acquisitionJourneyId }
-            : {}),
-          ...(acquisitionCampaignId
-            ? { [ACQUISITION_CAMPAIGN_METADATA_KEY]: acquisitionCampaignId }
-            : {}),
-          ...(partnerKey
-            ? { partner: partnerKey, partner_channel: partnerChannel ?? "unknown" }
-            : {}),
-        },
-        subscription_data: {
-          trial_period_days: 7,
-          metadata: {
-            [INTENT_METADATA_KEY]: intent.id,
-            plan: args.plan,
-            [HOLD_METADATA_KEY]: "pending",
-            ...(canary ? { [CANARY_METADATA_KEY]: CANARY_METADATA_VALUE } : {}),
-            ...(publicCheckout
-              ? { [PUBLIC_CHECKOUT_FLOW_KEY]: PUBLIC_CHECKOUT_FLOW_VALUE }
-              : {}),
-            ...(visitorId ? { visitorId } : {}),
-            ...(experimentId && experimentVariant
-              ? { experimentId, experimentVariant }
-              : {}),
-            ...(personalVideoId ? { personalVideoId } : {}),
-            ...(acquisitionJourneyId
-              ? { [ACQUISITION_JOURNEY_METADATA_KEY]: acquisitionJourneyId }
-              : {}),
-            ...(acquisitionCampaignId
-              ? { [ACQUISITION_CAMPAIGN_METADATA_KEY]: acquisitionCampaignId }
-              : {}),
-            ...(partnerKey
-              ? { partner: partnerKey, partner_channel: partnerChannel ?? "unknown" }
-              : {}),
-          },
-        },
-        success_url: `${origin}${
-          publicCheckout ? PUBLIC_CHECKOUT_RETURN_PATH : HOSTED_TEST_RETURN_PATH
-        }?session_id={CHECKOUT_SESSION_ID}`,
-        cancel_url: publicCheckout
-          ? `${origin}/checkout/start?canceled=1${
-              args.plan === "annual"
-                ? "&plan=annual"
-                : args.plan === "partner_annual" && partnerKey
-                  ? `&plan=partner_annual&partner=${encodeURIComponent(partnerKey)}&channel=${encodeURIComponent(partnerChannel ?? "unknown")}`
-                  : ""
-            }${
-              acquisitionJourneyToken
-                ? `&${ACQUISITION_JOURNEY_QUERY}=${encodeURIComponent(acquisitionJourneyToken)}`
-                : ""
-            }${
-              acquisitionCampaignToken
-                ? `&${ACQUISITION_CAMPAIGN_QUERY}=${encodeURIComponent(acquisitionCampaignToken)}`
-                : ""
-            }`
-          : `${origin}/checkout/hosted-test?canceled=1`,
-      },
-      {
-        idempotencyKey: checkoutSessionIdempotencyKey(intent.id),
+    try {
+      session = await stripe.checkout.sessions.create(
+        excludeCashApp
+          ? { ...createParams, excluded_payment_method_types: ["cashapp"] }
+          : createParams,
+        { idempotencyKey }
+      );
+      if (excludeCashApp) {
+        console.info("[stripe-first] targeted cash app exclusion applied", {
+          intent_id: intent.id,
+        });
       }
-    );
+    } catch (createErr) {
+      if (
+        excludeCashApp &&
+        session == null &&
+        isDefinitiveCashAppExclusionParameterRejection(createErr)
+      ) {
+        console.warn("[stripe-first] cash app exclusion parameter rejected", {
+          intent_id: intent.id,
+        });
+        try {
+          session = await stripe.checkout.sessions.create(createParams, {
+            idempotencyKey,
+          });
+          console.info("[stripe-first] cash app exclusion fallback succeeded", {
+            intent_id: intent.id,
+          });
+        } catch (fallbackErr) {
+          console.error("[stripe-first] cash app exclusion fallback failed", {
+            intent_id: intent.id,
+          });
+          throw fallbackErr;
+        }
+      } else {
+        throw createErr;
+      }
+    }
 
+    if (!session) throw new Error("stripe_create_failed");
     if (!session.url || session.livemode !== livemode) {
       const expired = session.id
         ? await stripe.checkout.sessions
