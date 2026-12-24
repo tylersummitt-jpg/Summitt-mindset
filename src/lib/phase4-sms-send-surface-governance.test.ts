@@ -245,9 +245,18 @@ describe("Phase 4.0 — production SMS send surface allowlist (4G)", () => {
     const unexpected = chunked.filter((h) => !reviewed.has(h.file));
     expect(unexpected).toEqual([]);
     const manual = fs.readFileSync(path.join(REPO_ROOT, "src/lib/admin-manual-pat-answers.ts"), "utf8");
+    const twilio = fs.readFileSync(path.join(REPO_ROOT, "src/lib/twilio.ts"), "utf8");
     const review = fs.readFileSync(path.join(REPO_ROOT, "src/lib/sms-opt-out-review-hold.ts"), "utf8");
-    expect(manual.indexOf("checkInboundCoachSmsEligibility")).toBeLessThan(manual.indexOf("sendSMSChunked"));
-    expect(manual.indexOf("readClerkMembershipProjection")).toBeLessThan(manual.indexOf("sendSMSChunked"));
+    const sendSmsStart = manual.indexOf("await sendSMS({");
+    expect(sendSmsStart).toBeGreaterThan(0);
+    const sendSmsBlock = manual.slice(sendSmsStart, manual.indexOf("} catch (sendErr)", sendSmsStart));
+    expect(sendSmsBlock).toContain("beforeCreate:");
+    expect(sendSmsBlock).toContain("readClerkMembershipProjection");
+    expect(sendSmsBlock).toContain("v2_authorize_manual_pat_answer_dispatch");
+    expect(twilio).toContain("if (beforeCreate) await beforeCreate();");
+    expect(twilio.indexOf("if (beforeCreate) await beforeCreate();")).toBeLessThan(
+      twilio.indexOf("client.messages.create")
+    );
     expect(review).toContain("SMS_OPT_OUT_REVIEW_ACK_BODY");
     expect(review).not.toContain("commitAndSendInboundCoachReply");
     expect(review).not.toContain('status: "sent"');

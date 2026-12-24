@@ -41,7 +41,10 @@ describe("APP-041B2a final pre-send gate (wire)", () => {
   it("does not throw a retry after eligibility cancel", () => {
     const eligFail = sendBlock.indexOf("if (!eligibility.ok)");
     expect(eligFail).toBeGreaterThan(0);
-    const after = sendBlock.slice(eligFail, eligFail + 280);
+    const nextGate = sendBlock.indexOf("const sendConsent", eligFail);
+    expect(nextGate).toBeGreaterThan(eligFail);
+    const after = sendBlock.slice(eligFail, nextGate);
+    expect(after).toContain('status: "cancelled"');
     expect(after).toContain("return;");
     expect(after).not.toContain("throw ");
   });

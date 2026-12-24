@@ -244,6 +244,19 @@ const commitment = {
   title: "Lift",
 } as ActiveV2CommitmentRow;
 
+const YES_CONFIDENCE_QUOTE = "I was an insecure young coach. I had to project confidence.";
+
+function groundedYesWriter(body: string, sourceId = "PAT_0339", quote = YES_CONFIDENCE_QUOTE) {
+  return {
+    ok: true as const,
+    body,
+    needs_manual_pat_answer: false,
+    needs_manual_pat_answer_explicit: true,
+    used_pat_sources: [{ source_id: sourceId, supporting_quote: quote }],
+    capture: { retry_occurred: false },
+  };
+}
+
 function recordedItems(): Array<Record<string, unknown>> {
   return recordAccomplishments.mock.calls.flatMap(
     (call) => (call[0] as { items: Array<Record<string, unknown>> }).items
@@ -3360,6 +3373,7 @@ describe("runInboundSolRelationshipTurn", () => {
       retrieval_status: "ok" as const,
       excerpts: [
         {
+          source_id: "PAT_0457",
           book_id: "sum_it_up",
           section_title: "CHAPTER 8",
           text: "What do you think, Ty-man?",
@@ -3395,6 +3409,9 @@ describe("runInboundSolRelationshipTurn", () => {
       capture: { retry_occurred: false },
     });
 
+    writeInboundSolBody.mockResolvedValue(
+      groundedYesWriter("You asked me that straight. I'll answer it straight.", "PAT_0457", "What do you think, Ty-man?")
+    );
     const result = await runInboundSolRelationshipTurn(turnArgs("SMty", inbound));
     expect(result.shouldSend).toBe(true);
     expect(getPatEvidenceForSms).toHaveBeenCalledTimes(1);
@@ -3573,6 +3590,7 @@ describe("runInboundSolRelationshipTurn", () => {
         retrieval_status: "ok",
         excerpts: [
           {
+            source_id: "PAT_0048",
             book_id: "reach_for_the_summit",
             section_title: "CHAPTER 4",
             text: "Communication is paramount in a game or pressure situation.",
@@ -3618,6 +3636,7 @@ describe("runInboundSolRelationshipTurn", () => {
         retrieval_status: "ok",
         excerpts: [
           {
+            source_id: "PAT_0339",
             book_id: "sum_it_up",
             section_title: "SUM IT UP CHAPTER 4",
             text: "I was an insecure young coach. I had to project confidence.",
@@ -3632,12 +3651,9 @@ describe("runInboundSolRelationshipTurn", () => {
         inbound_sol_pat_global_ids: "PAT_0339",
       },
     });
-    writeInboundSolBody.mockResolvedValue({
-      ok: true,
-      body: "Absolutely. Early on I had to project a confidence I was still building.",
-      needs_manual_pat_answer: false,
-      capture: { retry_occurred: false },
-    });
+    writeInboundSolBody.mockResolvedValue(
+      groundedYesWriter("Absolutely. Early on I had to project a confidence I was still building.")
+    );
     runInboundSolBriefInterpreter.mockResolvedValue({
       ok: true,
       brief: brief({ requires_pat_personal_knowledge: "yes" }),
@@ -3652,6 +3668,122 @@ describe("runInboundSolRelationshipTurn", () => {
     expect(result.forensics.inbound_sol_needs_manual_pat_answer).toBeUndefined();
     expect(writeInboundSolBody).toHaveBeenCalledTimes(1);
     expect(getPatEvidenceForSms).toHaveBeenCalledTimes(1);
+  });
+
+  it("YES missing, unknown, invented, or mixed grounding parks instead of sending", async () => {
+    const packet = {
+      required: true as const,
+      retrieval_status: "ok" as const,
+      excerpts: [
+        {
+          source_id: "PAT_0339",
+          book_id: "sum_it_up",
+          section_title: "SUM IT UP CHAPTER 4",
+          text: YES_CONFIDENCE_QUOTE,
+        },
+      ],
+    };
+    getPatEvidenceForSms.mockResolvedValue({
+      packet,
+      forensics: {
+        inbound_sol_pat_retrieval_attempted: true,
+        inbound_sol_pat_evidence_present: true,
+        inbound_sol_pat_source_count: 1,
+        inbound_sol_pat_retrieval_error: null,
+        inbound_sol_pat_global_ids: "PAT_0339",
+      },
+    });
+    runInboundSolBriefInterpreter.mockResolvedValue({
+      ok: true,
+      brief: brief({ requires_pat_personal_knowledge: "yes" }),
+      capture: { retry_occurred: false },
+    });
+
+    const cases = [
+      {
+        body: "Early on I was still finding my footing.",
+        needs_manual_pat_answer: false,
+        used_pat_sources: [{ source_id: "PAT_0339", supporting_quote: YES_CONFIDENCE_QUOTE }],
+      },
+      {
+        ...groundedYesWriter("Early on I was still finding my footing."),
+        used_pat_sources: undefined,
+      },
+      groundedYesWriter("Early on I was still finding my footing.", "PAT_UNKNOWN", YES_CONFIDENCE_QUOTE),
+      groundedYesWriter("Early on I was still finding my footing.", "PAT_0339", "I woke the team at 5:30 A.M."),
+      {
+        ...groundedYesWriter("Early on I was still finding my footing."),
+        used_pat_sources: [
+          { source_id: "PAT_0339", supporting_quote: YES_CONFIDENCE_QUOTE },
+          { source_id: "PAT_UNKNOWN", supporting_quote: YES_CONFIDENCE_QUOTE },
+        ],
+      },
+    ];
+
+    for (const [index, written] of cases.entries()) {
+      writeInboundSolBody.mockResolvedValue({
+        ok: true,
+        capture: { retry_occurred: false },
+        ...written,
+      });
+      const result = await runInboundSolRelationshipTurn(
+        turnArgs(`SMground${index}`, "Did you struggle with confidence early in your coaching career?")
+      );
+      expect(result.shouldSend).toBe(false);
+      expect(result.noSendReason).toBe("manual_pat_answer_needed");
+      expect(result.body).toBeNull();
+    }
+  });
+
+  it("mixed authorized Goal Win plus unsupported personal question persists the win once and parks", async () => {
+    getPatEvidenceForSms.mockResolvedValue({
+      packet: {
+        required: true,
+        retrieval_status: "ok",
+        excerpts: [
+          {
+            source_id: "PAT_0048",
+            book_id: "reach_for_the_summit",
+            section_title: "CHAPTER 4",
+            text: "Communication is paramount in a game or pressure situation.",
+          },
+        ],
+      },
+      forensics: {
+        inbound_sol_pat_retrieval_attempted: true,
+        inbound_sol_pat_evidence_present: true,
+        inbound_sol_pat_source_count: 1,
+        inbound_sol_pat_retrieval_error: null,
+        inbound_sol_pat_global_ids: "PAT_0048",
+      },
+    });
+    writeInboundSolBody.mockResolvedValue({
+      ok: true,
+      body: "Yes. Championship games brought pressure and nerves.",
+      needs_manual_pat_answer: false,
+      capture: { retry_occurred: false },
+    });
+    runInboundSolBriefInterpreter.mockResolvedValue({
+      ok: true,
+      brief: brief({
+        requires_pat_personal_knowledge: "yes",
+        accountability_interpretation: {
+          relevance: "central",
+          outcome: "completed",
+          confidence: "high",
+          evidence: "I walked 20 minutes today.",
+        },
+      }),
+      capture: { retry_occurred: false },
+    });
+    const result = await runInboundSolRelationshipTurn(
+      turnArgs("SMmixed", "I walked 20 minutes today. Also, did you ever get nervous before a championship game?")
+    );
+    expect(recordedItems().map((item) => item.kind)).toEqual(["goal_win"]);
+    expect(recordAccomplishments).toHaveBeenCalledTimes(1);
+    expect(result.shouldSend).toBe(false);
+    expect(result.noSendReason).toBe("manual_pat_answer_needed");
+    expect(writeInboundSolBody).toHaveBeenCalledTimes(1);
   });
 
   it("NO / UNKNOWN cannot produce manual_pat_answer_needed even if the writer flags it", async () => {

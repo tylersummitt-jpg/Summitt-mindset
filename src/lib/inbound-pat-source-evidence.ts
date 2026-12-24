@@ -16,6 +16,7 @@ export const PAT_SMS_TOP_K = 6 as const;
 export const PAT_SMS_MAX_EXCERPTS = 6 as const;
 
 export type PatSourceEvidenceExcerpt = {
+  source_id?: string;
   book_id: string;
   section_title: string;
   text: string;
@@ -155,6 +156,7 @@ export function assemblePatSmsEvidence(args: {
     if (seen.has(hit.globalId)) continue;
     seen.add(hit.globalId);
     excerpts.push({
+      source_id: hit.globalId,
       book_id: hit.bookId,
       section_title: hit.sectionTitle,
       text: hit.text,

@@ -21,9 +21,9 @@ function adminErrorResponse(err: unknown) {
 export async function GET() {
   try {
     await requireTylerAdmin();
-    const rows = await listManualPatAnswers();
+    const listed = await listManualPatAnswers();
     return NextResponse.json(
-      { ok: true, rows },
+      { ok: true, rows: listed.rows, recentAccepted: listed.recentAccepted },
       { headers: { "Cache-Control": "no-store" } }
     );
   } catch (err) {

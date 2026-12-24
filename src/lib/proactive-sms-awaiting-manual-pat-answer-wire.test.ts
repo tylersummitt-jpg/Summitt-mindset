@@ -103,10 +103,15 @@ describe("proactive M/E/W awaiting-manual-pat-answer suppression wire", () => {
 
     const inboundCron = fs.readFileSync(CRON_INBOUND, "utf8");
     expect(inboundCron).toContain('.in("status", ["pending", "failed", "reply_ready"])');
-    const followupGate = inboundCron.indexOf("if (await hasAwaitingManualPatAnswer(userId))");
-    const solTurn = inboundCron.indexOf("await runInboundSolRelationshipTurn({");
-    expect(followupGate).toBeGreaterThan(0);
-    expect(solTurn).toBeGreaterThan(followupGate);
+    expect(inboundCron).not.toContain("hasAwaitingManualPatAnswer");
+    expect(inboundCron).toContain("await runInboundSolRelationshipTurn({");
+    const ttoSend = fs.readFileSync(
+      path.join(ROOT, "src/lib/tyler-text-overview-send.ts"),
+      "utf8"
+    );
+    const prepare = ttoSend.slice(ttoSend.indexOf("async function prepareScheduledDailyDelivery"));
+    expect(prepare).not.toContain("hasAwaitingManualPatAnswer");
+    expect(prepare).toContain("hasAwaitingSmsOptOutReview");
 
     expect(daily).toContain("shouldSkipDailyForActiveInboundThread");
     expect(daily).toContain("memberHasRecentInboundAccountabilityExchange");

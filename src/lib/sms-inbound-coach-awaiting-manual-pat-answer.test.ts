@@ -25,10 +25,10 @@ function solMainBlock(src: string): string {
 function solNoSendBlock(src: string): string {
   const block = solMainBlock(src);
   const noSend = block.indexOf("if (!solTurn.shouldSend || !solTurn.body?.trim())");
-  const replyReady = block.indexOf('status: "reply_ready"');
+  const sendPath = block.indexOf("const inboundReplyBody", noSend);
   expect(noSend).toBeGreaterThan(0);
-  expect(replyReady).toBeGreaterThan(noSend);
-  return block.slice(noSend, replyReady);
+  expect(sendPath).toBeGreaterThan(noSend);
+  return block.slice(noSend, sendPath);
 }
 
 /** Full no-send branch, including the goal-change fallback that writes reply_ready before the generic cancel. */
@@ -73,8 +73,8 @@ describe("commit 2 — durable awaiting_manual_pat_answer job state", () => {
     const manualStart = noSend.indexOf('solTurn.noSendReason === "manual_pat_answer_needed"');
     const elseIdx = noSend.indexOf("} else {", manualStart);
     const manual = noSend.slice(manualStart, elseIdx);
-    expect(manual).toContain('status: "awaiting_manual_pat_answer"');
-    expect(manual).toContain("replyBody: null");
+    expect(manual).toContain("parkInboundForManualPatAnswer");
+    expect(src).toContain('v2_park_inbound_for_manual_pat_answer');
     expect(manual).not.toContain('status: "cancelled"');
     expect(manual).not.toContain('status: "failed"');
     expect(manual).not.toContain('status: "needs_manual_review"');
@@ -109,7 +109,7 @@ describe("commit 2 — durable awaiting_manual_pat_answer job state", () => {
     expect(reclaim).toContain('.eq("status", "sending")');
     expect(reclaim).not.toContain("awaiting_manual_pat_answer");
 
-    const processStart = src.indexOf("async function processJob(claimedJob: JobRow)");
+    const processStart = src.indexOf("export async function processJob(claimedJob: JobRow)");
     const processEnd = src.indexOf("export async function GET(req: Request)");
     const processFn = src.slice(processStart, processEnd);
     expect(processFn).toContain('if (job.status === "awaiting_manual_pat_answer")');
@@ -119,7 +119,19 @@ describe("commit 2 — durable awaiting_manual_pat_answer job state", () => {
     );
     expect(idempotentReturn).toBeGreaterThan(0);
     expect(processFn.indexOf("return;", idempotentReturn)).toBeGreaterThan(idempotentReturn);
-    expect(processFn.indexOf("runInboundSolRelationshipTurn")).toBeGreaterThan(idempotentReturn);
+    expect(processFn.indexOf("handleV2SmsInboundCoachJob")).toBeGreaterThan(idempotentReturn);
+    expect(processFn.indexOf("runDirectInboundSol")).toBeGreaterThan(idempotentReturn);
+    const handleV2 = src.slice(
+      src.indexOf("async function handleV2SmsInboundCoachJob"),
+      src.indexOf("export async function processJob(claimedJob: JobRow)")
+    );
+    const directSol = src.slice(
+      src.indexOf("async function runDirectInboundSol"),
+      src.indexOf("async function adoptAuthoritativeOrdinaryGoal")
+    );
+    expect(handleV2).toContain("await runInboundSolRelationshipTurn({");
+    expect(directSol).toContain("await runInboundSolRelationshipTurn({");
+    expect(processFn).not.toContain("await runInboundSolRelationshipTurn({");
 
     const failCatch = get.slice(get.indexOf("} catch (err)"));
     expect(failCatch).toContain('status: terminal ? "needs_manual_review" : "failed"');
@@ -127,7 +139,12 @@ describe("commit 2 — durable awaiting_manual_pat_answer job state", () => {
     expect(failCatch).not.toContain("runInboundSolRelationshipTurn");
 
     const noSend = solNoSendBlock(src);
-    const afterManualPark = noSend.slice(noSend.indexOf("replyBody: null"));
+    const parkStart = noSend.indexOf("parkInboundForManualPatAnswer");
+    const fallbackIdx = noSend.indexOf("tryBuildAuthorizedGoalChangeWriterFailureFallback", parkStart);
+    expect(parkStart).toBeGreaterThan(0);
+    expect(fallbackIdx).toBeGreaterThan(parkStart);
+    const afterManualPark = noSend.slice(parkStart, fallbackIdx);
+    expect(afterManualPark).toContain("return;");
     expect(afterManualPark).not.toContain("await runInboundSolRelationshipTurn");
     expect(afterManualPark).not.toContain("writeInboundSolBody");
     expect(afterManualPark).not.toContain("commitAndSendInboundCoachReply");
@@ -169,18 +186,25 @@ describe("commit 2 — durable awaiting_manual_pat_answer job state", () => {
 
   it("F: normal grounded Pat reply still uses reply_ready then commitAndSend", () => {
     const block = solMainBlock(src);
-    const noSendEnd = block.indexOf("return;", block.indexOf("if (!solTurn.shouldSend"));
-    const sendPath = block.slice(noSendEnd);
+    const sendPath = block.slice(block.indexOf("const inboundReplyBody"));
     expect(sendPath).toContain("applyOrdinaryInboundRepeatedCoachEmojiHygiene");
-    expect(sendPath).toContain("reply_body: inboundReplyBody");
-    expect(sendPath).toContain('status: "reply_ready"');
-    expect(sendPath).toContain('.eq("status", "processing")');
+    expect(sendPath).toContain("persistOwnedReplyReady");
+    expect(sendPath).toContain("replyBody: inboundReplyBody");
+    expect(src).toContain('.eq("status", "processing")');
+    expect(src).toContain('.eq("member_turn_token", token)');
     expect(sendPath).toContain("commitAndSendInboundCoachReply");
     expect(sendPath).toContain("inbound_sol_main_sent");
     expect(sendPath).not.toContain("awaiting_manual_pat_answer");
-    const sendClaim = src.slice(src.indexOf("async function commitAndSendInboundCoachReply"));
-    expect(sendClaim).toContain('.eq("status", "reply_ready")');
-    expect(sendClaim).toContain('status: "sending"');
+    const sendClaim = src.slice(src.indexOf("export async function commitAndSendInboundCoachReply"));
+    expect(sendClaim).toContain('rpc("v2_begin_ordinary_inbound_send"');
+    expect(sendClaim).toContain('claimedSend.status === "sending"');
+    expect(sendClaim).toContain('status: "reply_ready"');
+    const persistReady = src.slice(
+      src.indexOf("async function persistOwnedReplyReady"),
+      src.indexOf("async function parkInboundForManualPatAnswer")
+    );
+    expect(persistReady).toContain('status: "reply_ready"');
+    expect(persistReady).toContain('.eq("status", "processing")');
   });
 
   it("G: NO/UNKNOWN ordinary inbound still cannot produce manual_pat_answer_needed", () => {
@@ -199,7 +223,8 @@ describe("commit 2 — durable awaiting_manual_pat_answer job state", () => {
     );
     expect(safetyFn).toContain("classifyInboundSmsSafetyTier");
     expect(safetyFn).toContain('status: "cancelled"');
-    expect(safetyFn).not.toContain("awaiting_manual_pat_answer");
+    expect(safetyFn).toContain("awaiting_manual_pat_answer");
+    expect(safetyFn).toContain("inbound_safety_stale_or_parked_sid");
     expect(safetyFn).not.toContain("runInboundSolRelationshipTurn");
     expect(twilioInbound).toContain("isStopCommand(body)");
     const postStart = twilioInbound.indexOf("export async function POST");
@@ -251,7 +276,12 @@ describe("commit 2 — durable awaiting_manual_pat_answer job state", () => {
 
   it("telemetry uses existing last_error / log / compact no_send_reason seams only", () => {
     const manual = solNoSendBranch(src);
-    expect(manual).toContain('tag: "inbound_sol_awaiting_manual_pat_answer"');
+    const parkHelper = src.slice(
+      src.indexOf("async function parkInboundForManualPatAnswer"),
+      src.indexOf("function finalVoiceSkipLastError")
+    );
+    expect(parkHelper).toContain("v2_park_inbound_for_manual_pat_answer");
+    expect(manual).toContain("parkInboundForManualPatAnswer");
     expect(manual).toContain("[sms-inbound-coach] inbound_sol_awaiting_manual_pat_answer");
     expect(manual).toContain("insertInboundTurnTelemetryBestEffort");
     expect(manual).toContain("visibleSentIntended: false");
@@ -259,6 +289,83 @@ describe("commit 2 — durable awaiting_manual_pat_answer job state", () => {
     expect(turn).toContain("no_send_reason: noSendReason");
     expect(src).not.toContain("create table");
     expect(src).not.toContain("from(\"sms_manual_pat");
+  });
+});
+
+describe("manual Pat workflow migration and remaining live handoff paths", () => {
+  const src = fs.readFileSync(ROUTE, "utf8");
+  const migration = fs.readFileSync(
+    path.join(MIGRATIONS_DIR, "20261224120000_manual_pat_answers_workflow.sql"),
+    "utf8"
+  );
+
+  it("adds provenance without stamping existing waiting questions", () => {
+    expect(migration).toContain("ADD COLUMN IF NOT EXISTS manual_pat_parked_at timestamptz");
+    expect(migration).toContain("This migration does not stamp existing waiting");
+    const withoutFunctions = migration.replace(
+      /CREATE OR REPLACE FUNCTION[\s\S]*?\$\$;/g,
+      ""
+    );
+    expect(withoutFunctions).not.toMatch(
+      /UPDATE\s+public\.sms_inbound_coach_jobs[\s\S]{0,200}manual_pat_parked_at/i
+    );
+    expect(migration).toContain("v2_park_inbound_for_manual_pat_answer");
+    expect(migration).toContain("v2_begin_manual_pat_answer_send");
+    expect(migration).toContain("v2_authorize_manual_pat_answer_dispatch");
+    expect(migration).toContain("v2_reject_manual_pat_answer_send");
+    expect(migration).toContain("manual_pat_send_rejected:' || md5(p_turn_token::text)");
+    expect(migration).toContain("manual_pat_send_rejected:' || md5(OLD.member_turn_token::text)");
+    expect(migration).toContain("NEW.last_error IS DISTINCT FROM OLD.last_error");
+    expect(migration).toContain("v2_mark_manual_pat_answer_uncertain");
+    expect(migration).toContain("v2_accept_manual_pat_answer_send");
+    expect(migration).toContain("sms_inbound_coach_jobs_manual_pat_marked_state");
+    expect(migration).toContain("v2_manual_pat_deletion_suppress_authorized");
+    expect(migration).toContain("account_deletion_sms_suppress");
+    expect(migration).toContain("OLD.status = 'awaiting_manual_pat_answer'");
+    expect(migration).toContain("v2_manual_pat_identity_frozen");
+    expect(migration).toContain("p_turn_token uuid");
+    expect(migration).toContain("DROP FUNCTION IF EXISTS public.v2_begin_manual_pat_answer_send(text, text)");
+    expect(migration).toContain("orchestration_version = 1");
+    expect(migration).toContain("status = 'suppressing_sms'");
+    expect(migration).toContain("current_step = 'suppressing_sms'");
+    expect(migration).toContain("OLD.manual_pat_parked_at IS NULL AND NEW.manual_pat_parked_at IS NULL");
+    expect(withoutFunctions).not.toMatch(
+      /UPDATE\s+public\.sms_inbound_coach_jobs[\s\S]{0,200}manual_pat_parked_at/i
+    );
+  });
+
+  it("safety dispatch requires original token, live lease, and existing hold", () => {
+    const safetyFn = src.slice(
+      src.indexOf("async function processInboundSmsSafetyShortCircuit"),
+      src.indexOf("async function runBlockerPendingPreCaptureGate")
+    );
+    expect(safetyFn).toContain("ownedBeforeSafety.member_turn_token !== originalToken");
+    expect(safetyFn).toContain("v2_hold_inbound_member_turn");
+    expect(safetyFn).toContain("leaseUntil <= Date.now()");
+    expect(safetyFn).toContain("memberTurnToken: originalToken || null");
+    expect(safetyFn).not.toContain("hasAwaitingManualPatAnswer");
+  });
+
+  it("failed park uses owned review instead of leaving the turn reclaimable", () => {
+    const helperStart = src.indexOf("async function parkInboundForManualPatAnswer");
+    const helper = src.slice(helperStart, src.indexOf("function finalVoiceSkipLastError"));
+    expect(helper).toContain("needs_manual_review");
+    expect(helper).toContain("expectedStatuses: [\"processing\"]");
+    expect(helper).toContain("memberTurnToken: token");
+    expect(helper).toContain("v2_hold_inbound_member_turn");
+    expect(helper).not.toContain("runInboundSolRelationshipTurn");
+  });
+
+  it("parks Direct Sol and pending goal-change Sol instead of cancelling or falling back", () => {
+    const direct = src.slice(src.indexOf("async function runDirectInboundSol"));
+    expect(direct).toContain('solTurn.noSendReason === "manual_pat_answer_needed"');
+    expect(direct).toContain("parkInboundForManualPatAnswer");
+    const pending = src.slice(src.indexOf("async function sendSolGoalChangeOwnedPendingInboundReply"));
+    expect(pending).toContain('solTurn.noSendReason === "manual_pat_answer_needed"');
+    expect(pending).toContain("parkInboundForManualPatAnswer");
+    expect(pending.indexOf("parkInboundForManualPatAnswer")).toBeLessThan(
+      pending.indexOf("persistOwnedReplyReady")
+    );
   });
 });
 
@@ -270,30 +377,11 @@ describe("park-means-park — follow-up inbound while awaiting manual Pat", () =
     "utf8"
   );
 
-  function followupGateBlock(): string {
+  it("1: a waiting personal question does not cancel the next Sol-main inbound", () => {
     const block = solMainBlock(src);
-    const gate = block.indexOf("if (await hasAwaitingManualPatAnswer(userId))");
-    const solTurn = block.indexOf("const solTurn = await runInboundSolRelationshipTurn({");
-    expect(gate).toBeGreaterThan(0);
-    expect(solTurn).toBeGreaterThan(gate);
-    return block.slice(gate, solTurn);
-  }
-
-  it("1: new Sol-main inbound cancels terminally; no turn, send, or notify", () => {
-    const gate = followupGateBlock();
-    expect(src).toContain('from "@/lib/has-awaiting-manual-pat-answer"');
-    expect(gate).toContain('status: "cancelled"');
-    expect(gate).toContain("nextRetry: farFutureIso()");
-    expect(gate).toContain('tag: "inbound_sol_awaiting_manual_pat_answer_blocks_followup"');
-    expect(gate).toContain("return;");
-    expect(gate).not.toContain("runInboundSolRelationshipTurn");
-    expect(gate).not.toContain("notifyManualPatAnswerNeeded");
-    expect(gate).not.toContain("commitAndSendInboundCoachReply");
-    expect(gate).not.toContain("sendSMSChunked");
-    expect(gate).not.toContain('status: "awaiting_manual_pat_answer"');
-    expect(gate).not.toContain('status: "pending"');
-    expect(gate).not.toContain('status: "failed"');
-    expect(gate).not.toContain('status: "sent"');
+    expect(src).not.toContain("hasAwaitingManualPatAnswer");
+    expect(block).not.toContain("inbound_sol_awaiting_manual_pat_answer_blocks_followup");
+    expect(block).toContain("const solTurn = await runInboundSolRelationshipTurn({");
   });
 
   it("2: STOP/HELP/safety remain ahead of the Sol-main gate", () => {

@@ -62,14 +62,29 @@ describe("admin manual Pat answers API auth", () => {
     );
     const res = await POST(new Request("http://localhost/api/admin/manual-pat-answers/SMpark1/send", {
       method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reply_body: "Yes." }),
     }), { params: Promise.resolve({ messageSid: "SMpark1" }) });
     expect(res.status).toBe(403);
     expect(sendMock).not.toHaveBeenCalled();
   });
 
+  it("non-admin GET-by-SID is denied", async () => {
+    const err = Object.assign(new Error("FORBIDDEN"), { status: 403 });
+    requireTylerAdminMock.mockRejectedValueOnce(err);
+    const { GET } = await import("@/app/api/admin/manual-pat-answers/[messageSid]/route");
+    const res = await GET(new Request("http://localhost/api/admin/manual-pat-answers/SMpark1"), {
+      params: Promise.resolve({ messageSid: "SMpark1" }),
+    });
+    expect(res.status).toBe(403);
+  });
+
   it("admin GET lists rows", async () => {
     requireTylerAdminMock.mockResolvedValue({ userId: "tyler" });
-    listMock.mockResolvedValue([{ messageSid: "SMpark1", question: "Did you?" }]);
+    listMock.mockResolvedValue({
+      rows: [{ messageSid: "SMpark1", question: "Did you?" }],
+      recentAccepted: [],
+    });
     const { GET } = await import("@/app/api/admin/manual-pat-answers/route");
     const res = await GET();
     expect(res.status).toBe(200);

@@ -3,7 +3,6 @@ import { getClerkUser, listClerkUsersByIds } from "@/lib/clerk-rest";
 import { readClerkMembershipProjection } from "@/lib/member-entitlement-gate";
 import type { DailySmsBuilt } from "@/lib/daily-sms-build";
 import { evaluateScheduledDeliveryGrace } from "@/lib/daily-sms-scheduling";
-import { hasAwaitingManualPatAnswer } from "@/lib/has-awaiting-manual-pat-answer";
 import { resolveAccountSmsTimezone } from "@/lib/sms-account-schedule";
 import {
   proactiveOwnerForSendSlot,
@@ -1748,7 +1747,6 @@ async function prepareScheduledDailyDelivery(args: {
   const deletion = await evaluateOutboundSmsForAccountDeletion(clerkUserId);
   if (deletion.decision === "blocked_due_to_deletion") return { outcome: "blocked", reason: "account_deletion" };
   if (deletion.decision !== "allowed") return { outcome: "unresolved", reason: "deletion_unresolved" };
-  if (await hasAwaitingManualPatAnswer(clerkUserId)) return { outcome: "blocked", reason: "awaiting_manual_pat_answer" };
   if (await hasAwaitingSmsOptOutReview(clerkUserId)) return { outcome: "blocked", reason: "awaiting_sms_opt_out_review" };
 
   const identity = await supabaseServer

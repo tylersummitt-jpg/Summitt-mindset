@@ -100,16 +100,16 @@ describe("newest conversation send ownership", () => {
     expect(production).not.toContain("ensureCurrentTtoDraftFreshForSend(");
     const send = read("src/lib/tyler-text-overview-send.ts");
     const prepare = send.slice(send.indexOf("async function prepareScheduledDailyDelivery"));
-    expect(prepare.indexOf("hasAwaitingManualPatAnswer")).toBeGreaterThan(-1);
+    expect(prepare.indexOf("hasAwaitingManualPatAnswer")).toBe(-1);
     expect(prepare.indexOf("hasAwaitingSmsOptOutReview")).toBeGreaterThan(-1);
-    expect(prepare.indexOf("hasAwaitingManualPatAnswer")).toBeLessThan(prepare.indexOf("scheduledDailyBodyAuthorization"));
+    expect(prepare.indexOf("hasAwaitingSmsOptOutReview")).toBeLessThan(prepare.indexOf("scheduledDailyBodyAuthorization"));
     expect(read("src/app/api/cron/evening-sms/route.ts")).not.toContain(
       "sendEveningTtoAuthoritativeCronSend"
     );
     expect(weekly).not.toContain("await sendSMS(");
     expect(prepare.indexOf("evaluateOutboundSmsForAccountDeletion")).toBeGreaterThan(-1);
     expect(prepare.indexOf("evaluateOutboundSmsForAccountDeletion")).toBeLessThan(
-      prepare.indexOf("hasAwaitingManualPatAnswer")
+      prepare.indexOf("hasAwaitingSmsOptOutReview")
     );
     expect(prepare.indexOf("stopped_at")).toBeLessThan(
       prepare.indexOf("scheduledDailyBodyAuthorization")

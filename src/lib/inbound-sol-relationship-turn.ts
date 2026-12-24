@@ -47,6 +47,7 @@ import {
   INBOUND_SOL_WRITER_MODEL,
   INBOUND_SOL_WRITER_REASONING_EFFORT,
   writeInboundSolBody,
+  validatePatPersonalAnswerGrounding,
   type InboundSolAccomplishmentFact,
 } from "@/lib/inbound-sol-writer";
 import {
@@ -1972,6 +1973,28 @@ export async function runInboundSolRelationshipTurn(args: {
         inbound_sol_needs_manual_pat_answer: true,
       },
     });
+  }
+
+  if (brief.inbound.requires_pat_personal_knowledge === "yes") {
+    const grounding = validatePatPersonalAnswerGrounding({
+      packet: patSourceEvidence,
+      body: written.body,
+      needsManualPatAnswer: written.needs_manual_pat_answer,
+      needsManualPatAnswerExplicit: written.needs_manual_pat_answer_explicit === true,
+      usedPatSources: written.used_pat_sources,
+    });
+    if (!grounding.ok) {
+      return noSend("manual_pat_answer_needed", {
+        packet,
+        brief,
+        persistResult,
+        winResult,
+        forensics: {
+          ...baseForensics,
+          inbound_sol_needs_manual_pat_answer: true,
+        },
+      });
+    }
   }
 
   const photoRequested =

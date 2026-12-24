@@ -202,9 +202,9 @@ describe("opt-out review hold wiring", () => {
   });
 
   it("an open review does not cancel the next inbound reply", () => {
-    const gate = route.indexOf("inbound_sol_awaiting_manual_pat_answer_blocks_followup");
-    const block = route.slice(gate - 500, gate);
-    expect(block).toContain("hasAwaitingManualPatAnswer");
+    const solTurn = route.indexOf("const solTurn = await runInboundSolRelationshipTurn({");
+    const block = route.slice(solTurn - 800, solTurn);
+    expect(block).not.toContain("hasAwaitingManualPatAnswer");
     expect(block).not.toContain("hasAwaitingSmsOptOutReview");
     expect(block).not.toContain("awaiting_sms_opt_out_review");
   });

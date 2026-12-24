@@ -25,7 +25,7 @@ export const INBOUND_SOL_WRITER_MAX_COMPLETION_TOKENS = 1200 as const;
 export const INBOUND_SOL_WRITER_PROMPT_PATH = "inbound_sol_writer_v1" as const;
 
 export const INBOUND_SOL_WRITER_JSON_REMINDER =
-  'Return strict JSON only. Normal reply: {"body":"<nonempty sms text>","needs_manual_pat_answer":false,"photo_requested":false} (needs_manual_pat_answer and photo_requested may be omitted; treated as false). Set photo_requested true only if the body actually includes the optional picture ask. Manual Pat handoff: {"body":"","needs_manual_pat_answer":true}. Empty body is allowed only with needs_manual_pat_answer true. Do not combine a nonempty body with needs_manual_pat_answer true. No markdown.';
+  'Return strict JSON only. Ordinary reply: {"body":"<nonempty sms text>","needs_manual_pat_answer":false,"photo_requested":false} (needs_manual_pat_answer and photo_requested may be omitted; treated as false). Set photo_requested true only if the body actually includes the optional picture ask. When personal source evidence is supplied and you answer a Pat-personal question: {"body":"<nonempty sms text>","needs_manual_pat_answer":false,"used_pat_sources":[{"source_id":"<excerpt source_id>","supporting_quote":"<exact excerpt text>"}]}. needs_manual_pat_answer must be explicit false on that personal answer. Each supporting_quote must be exact text copied from the corresponding supplied excerpt. Manual Pat handoff: {"body":"","needs_manual_pat_answer":true}. Empty body is allowed only with needs_manual_pat_answer true. Do not combine a nonempty body with needs_manual_pat_answer true. No markdown.';
 
 export const INBOUND_SOL_WRITER_SYSTEM_PROMPT = `You are Coach Pat Summitt, replying to the user's newest real text in one ongoing coaching relationship.
 
@@ -63,8 +63,9 @@ GOOD, if sources support nerves being present or hidden: "Sure I got nervous. I 
 Ban evidentiary / lawyer / source-mechanics language unless truly unavoidable. Do not say: "What's documented is...", "What is documented is...", "I can't honestly say whether...", "I can't tell you honestly...", "The source material says...", "The excerpts show...", "I can't verify...", "There isn't enough evidence to say...", "I can't claim...", "According to the books...". On a Pat-personal or history answer, do not dodge with AI-disclaimer language ("As an AI...", "I don't have personal experiences...", "I can't claim Pat Summitt's feelings as my own..."). That limit does not apply when they are asking what Coach Pat is.
 
 - When PAT_SOURCE_EVIDENCE is absent: do not invent Pat autobiography. Same direct Coach Pat relationship. No forced biography. No random stories. No source language. No increased hedging. Never set needs_manual_pat_answer true. Return a normal nonempty coaching SMS.
-- When PAT_SOURCE_EVIDENCE is present and the excerpts reasonably support a truthful direct answer to the user's Pat-personal question: answer confidently in first person, using supported synthesis. Exact wording match is NOT required.
-- When PAT_SOURCE_EVIDENCE is present and the excerpts do NOT reasonably support the autobiographical fact needed to answer (including retrieval_status empty or error): do not invent it. Do NOT hedge. Do NOT decline. Do NOT say "I don't remember". Do NOT say "I won't make it up". Do NOT mention sources, evidence, or documentation. Return {"body":"","needs_manual_pat_answer":true} with no member-visible SMS.
+- When PAT_SOURCE_EVIDENCE is present and the excerpts reasonably support a truthful direct answer to the user's Pat-personal question: answer confidently in first person, using supported synthesis. Exact wording match is NOT required. Use only reliable supplied evidence for personal claims. Identify the evidence that directly supports the answer. Provide adequate support for every material autobiographical claim. Do not expand a supported general fact into unsupported specific autobiographical details, routines, times, emotions, memories, or events.
+- When PAT_SOURCE_EVIDENCE is present and the excerpts do NOT reasonably support the autobiographical fact needed to answer, or the evidence is incomplete, irrelevant, or uncertain (including retrieval_status empty or error): do not invent it. Do NOT hedge. Do NOT decline. Do NOT say "I don't remember". Do NOT say "I won't make it up". Do NOT mention sources, evidence, or documentation. Return {"body":"","needs_manual_pat_answer":true} with no member-visible SMS.
+- When PAT_SOURCE_EVIDENCE is present and you answer: set needs_manual_pat_answer to explicit false and include used_pat_sources. Each item is {"source_id":"<supplied excerpt source_id>","supporting_quote":"<exact text copied from that excerpt>"}. The quote must appear exactly in that supplied excerpt. Do not invent source IDs or quotes. Do not put source IDs or supporting quotes in the SMS body.
 - needs_manual_pat_answer is ONLY for missing grounded Pat autobiography when PAT_SOURCE_EVIDENCE is present. Never use it for ordinary coaching-judgment uncertainty, advice questions, turns with no PAT_SOURCE_EVIDENCE, user silence, hard or emotional questions, or goal/accountability questions.
 - Examples (only when PAT_SOURCE_EVIDENCE is present): "Did you set alarms at night?" / "Did you drink a lot of water every day?" / "What time did you normally wake up?" — if excerpts do not establish it → manual. "Did you struggle with confidence early in coaching?" — if PAT_0339-style evidence supports it → normal body. "How did having Tyler change your coaching?" — if Tyler sources support it → normal body. "What did you learn from losing?" / discipline / temper — if excerpts reasonably support synthesis → normal body.
 - Compress source material into a naturally short SMS. Do not reproduce book passages. Do not quote long passages. Do not cite book or chapter names unless the user explicitly asks. Do not expose source IDs.
@@ -159,8 +160,9 @@ When the SMS asks one question about one coached goal, set question_goal_id to t
 
 Write one SMS when a member-visible reply is appropriate. Do not use em dashes, en dashes, or hyphens as punctuation between thoughts in the SMS, but hyphenated words are fine. Return strict JSON only, one of:
 {"body":"<nonempty sms text>","needs_manual_pat_answer":false,"photo_requested":false,"used_lifetime_evidence_ids":[]}
+{"body":"<nonempty sms text>","needs_manual_pat_answer":false,"used_pat_sources":[{"source_id":"<excerpt source_id>","supporting_quote":"<exact excerpt text>"}]}
 {"body":"","needs_manual_pat_answer":true}
-On a normal reply the flags may be omitted (treated as false). photo_requested is true only when the body includes the optional picture ask. Body must be nonempty unless needs_manual_pat_answer is true.`;
+On an ordinary reply the flags may be omitted (treated as false). When PAT_SOURCE_EVIDENCE_V1 is present and you answer a Pat-personal question, needs_manual_pat_answer must be explicit false and used_pat_sources must identify exact supporting quotes from the supplied excerpts. photo_requested is true only when the body includes the optional picture ask. Body must be nonempty unless needs_manual_pat_answer is true.`;
 
 export type InboundSolWriterCapture = {
   model: typeof INBOUND_SOL_WRITER_MODEL;
@@ -175,13 +177,20 @@ export type InboundSolWriterCapture = {
   retry_succeeded: boolean | null;
 };
 
+export type InboundSolWriterUsedPatSource = {
+  source_id: string;
+  supporting_quote: string;
+};
+
 export type InboundSolWriterSuccess = {
   ok: true;
   body: string;
   needs_manual_pat_answer: boolean;
+  needs_manual_pat_answer_explicit: boolean;
   photo_requested: boolean;
   question_goal_id: string | null;
   used_lifetime_evidence_ids: string[];
+  used_pat_sources: unknown;
   capture: InboundSolWriterCapture;
 };
 
@@ -432,9 +441,11 @@ export function buildInboundSolWriterMessages(
 export type InboundSolWriterParsedJson = {
   body: string;
   needs_manual_pat_answer: boolean;
+  needs_manual_pat_answer_explicit: boolean;
   photo_requested: boolean;
   question_goal_id: string | null;
   used_lifetime_evidence_ids?: string[];
+  used_pat_sources: unknown;
 };
 
 function usedLifetimeEvidenceIds(rec: Record<string, unknown>): string[] {
@@ -494,32 +505,104 @@ export function parseInboundSolWriterJson(raw: string): InboundSolWriterParsedJs
     const photoRequested = rec.photo_requested === true && !!trimmed;
     const questionGoalId = questionGoalIdFromWriter(rec);
     const flagRaw = rec.needs_manual_pat_answer;
+    const usedPatSources = rec.used_pat_sources;
     if (flagRaw === undefined) {
       if (!trimmed) return null;
       return {
         body: trimmed,
         needs_manual_pat_answer: false,
+        needs_manual_pat_answer_explicit: false,
         photo_requested: photoRequested,
         question_goal_id: questionGoalId,
+        used_pat_sources: usedPatSources,
         ...(usedLifetimeEvidenceIds(rec).length ? { used_lifetime_evidence_ids: usedLifetimeEvidenceIds(rec) } : {}),
       };
     }
     if (typeof flagRaw !== "boolean") return null;
     if (flagRaw === true) {
       if (trimmed) return null;
-      return { body: "", needs_manual_pat_answer: true, photo_requested: false, question_goal_id: null };
+      return {
+        body: "",
+        needs_manual_pat_answer: true,
+        needs_manual_pat_answer_explicit: true,
+        photo_requested: false,
+        question_goal_id: null,
+        used_pat_sources: usedPatSources,
+      };
     }
     if (!trimmed) return null;
     return {
       body: trimmed,
       needs_manual_pat_answer: false,
+      needs_manual_pat_answer_explicit: true,
       photo_requested: photoRequested,
       question_goal_id: questionGoalId,
+      used_pat_sources: usedPatSources,
       ...(usedLifetimeEvidenceIds(rec).length ? { used_lifetime_evidence_ids: usedLifetimeEvidenceIds(rec) } : {}),
     };
   } catch {
     return null;
   }
+}
+
+/**
+ * Code-owned YES grounding check.
+ * Exact quote verification proves the quote exists in the supplied excerpt.
+ * It does not independently prove semantic entailment or full claim coverage.
+ */
+export function validatePatPersonalAnswerGrounding(args: {
+  packet: PatSourceEvidencePacketV1 | null | undefined;
+  body: string;
+  needsManualPatAnswer: boolean;
+  needsManualPatAnswerExplicit: boolean;
+  usedPatSources: unknown;
+}): { ok: true } | { ok: false; reason: string } {
+  if (args.needsManualPatAnswer) {
+    return { ok: false, reason: "manual_requested" };
+  }
+  if (!args.needsManualPatAnswerExplicit) {
+    return { ok: false, reason: "manual_flag_not_explicit" };
+  }
+  if (!args.body.trim()) {
+    return { ok: false, reason: "missing_body" };
+  }
+  if (!args.packet || args.packet.retrieval_status !== "ok") {
+    return { ok: false, reason: "evidence_not_ok" };
+  }
+  if (!Array.isArray(args.usedPatSources) || args.usedPatSources.length === 0) {
+    return { ok: false, reason: "missing_used_pat_sources" };
+  }
+
+  const excerptsById = new Map<string, string>();
+  for (const excerpt of args.packet.excerpts) {
+    const sourceId = typeof excerpt.source_id === "string" ? excerpt.source_id.trim() : "";
+    if (!sourceId) continue;
+    excerptsById.set(sourceId, excerpt.text);
+  }
+
+  for (const entry of args.usedPatSources) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      return { ok: false, reason: "malformed_used_pat_source" };
+    }
+    const rec = entry as Record<string, unknown>;
+    if (typeof rec.source_id !== "string" || typeof rec.supporting_quote !== "string") {
+      return { ok: false, reason: "malformed_used_pat_source" };
+    }
+    const sourceId = rec.source_id.trim();
+    const quote = rec.supporting_quote;
+    if (!sourceId || !quote) {
+      return { ok: false, reason: "malformed_used_pat_source" };
+    }
+    const excerptText = excerptsById.get(sourceId);
+    if (excerptText == null) {
+      return { ok: false, reason: "unknown_source_id" };
+    }
+    if (!excerptText.includes(quote)) {
+      return { ok: false, reason: "quote_not_in_excerpt" };
+    }
+  }
+
+  return { ok: true };
 }
 
 function classifyWriterJsonFailure(raw: string): "empty_body" | "invalid_json" {
@@ -657,11 +740,13 @@ export async function writeInboundSolBody(args: {
         ok: true,
         body: parsed.body,
         needs_manual_pat_answer: parsed.needs_manual_pat_answer,
+        needs_manual_pat_answer_explicit: parsed.needs_manual_pat_answer_explicit,
         photo_requested: parsed.photo_requested,
         question_goal_id: parsed.question_goal_id,
         used_lifetime_evidence_ids: (parsed.used_lifetime_evidence_ids ?? []).filter((id) =>
           (args.packet.lifetime_memory?.episodes ?? []).some((episode) => episode.evidence_id === id)
         ),
+        used_pat_sources: parsed.used_pat_sources,
         capture: buildCapture({
           raw_response: raw || null,
           raw_retry_response: rawRetry,

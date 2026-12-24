@@ -19,20 +19,50 @@ function adminErrorResponse(err: unknown) {
 }
 
 export async function POST(
-  _req: Request,
+  req: Request,
   context: { params: Promise<{ messageSid: string }> }
 ) {
   try {
     await requireTylerAdmin();
     const { messageSid } = await context.params;
-    const result = await sendManualPatCoachReply(messageSid);
+
+    let body: unknown;
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json(
+        { ok: false, error: "Reviewed answer is required." },
+        { status: 400 }
+      );
+    }
+
+    if (
+      body == null ||
+      typeof body !== "object" ||
+      !("reply_body" in body) ||
+      typeof (body as { reply_body: unknown }).reply_body !== "string"
+    ) {
+      return NextResponse.json(
+        { ok: false, error: "Reviewed answer is required." },
+        { status: 400 }
+      );
+    }
+
+    const result = await sendManualPatCoachReply({
+      messageSid,
+      replyBody: (body as { reply_body: string }).reply_body,
+    });
     if (!result.ok) {
-      return NextResponse.json({ ok: false, error: result.error }, { status: result.status });
+      return NextResponse.json(
+        { ok: false, error: result.error, uiState: result.uiState ?? null },
+        { status: result.status }
+      );
     }
     return NextResponse.json({
       ok: true,
       outboundMessageSid: result.outboundMessageSid,
       sentAt: result.sentAt,
+      providerAccepted: true,
     });
   } catch (err) {
     console.error("[admin/manual-pat-answers] POST send failed", err);

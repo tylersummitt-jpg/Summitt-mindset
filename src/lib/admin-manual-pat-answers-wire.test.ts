@@ -53,30 +53,27 @@ describe("admin manual Pat answers wire", () => {
   });
 
   it("14/15: send has no OpenAI, FVG, North Star, or reply_ready hop", () => {
-    expect(helper).toContain('status: "sending"');
-    expect(helper).toContain(".eq(\"status\", MANUAL_PAT_ANSWER_STATUS)");
+    expect(helper).toContain("v2_begin_manual_pat_answer_send");
+    expect(helper).toContain("p_turn_token: attemptToken");
+    expect(helper).toContain("randomUUID()");
+    expect(helper).toContain("v2_authorize_manual_pat_answer_dispatch");
+    expect(helper.indexOf("readClerkMembershipProjection")).toBeLessThan(
+      helper.indexOf("v2_authorize_manual_pat_answer_dispatch")
+    );
     expect(helper).not.toMatch(/status:\s*"reply_ready"/);
     expect(helper).not.toContain("openai");
     expect(helper).not.toContain("chat.completions");
     expect(helper).not.toContain("applyFinalVoiceOwnershipGate");
     expect(helper).not.toContain("finalizeNorthStar");
     expect(helper).not.toContain("writeInboundSolBody");
-    expect(helper).toContain("sendSMSChunked");
-    expect(helper).toContain("checkInboundCoachSmsEligibility");
-    expect(helper).toContain('expectedJobStatuses: ["sending"]');
+    expect(helper).toContain("sendSMS(");
+    expect(helper).not.toContain("sendSMSChunked");
   });
 
   it("22: send failure reverts to awaiting, not failed/pending/reply_ready", () => {
-    expect(helper).toContain("revertSendingToAwaiting");
-    expect(helper).toContain('status: MANUAL_PAT_ANSWER_STATUS');
-    const revertFn = helper.slice(
-      helper.indexOf("async function revertSendingToAwaiting"),
-      helper.indexOf("async function cancelJob")
-    );
-    expect(revertFn).toContain("status: MANUAL_PAT_ANSWER_STATUS");
-    expect(revertFn).not.toContain('status: "failed"');
-    expect(revertFn).not.toContain('status: "pending"');
-    expect(revertFn).not.toMatch(/status:\s*"reply_ready"/);
+    expect(helper).toContain("v2_reject_manual_pat_answer_send");
+    expect(helper).toContain("v2_mark_manual_pat_answer_uncertain");
+    expect(helper).not.toContain("revertSendingToAwaiting");
     expect(helper).not.toMatch(/status:\s*"(failed|pending|reply_ready)"/);
   });
 
@@ -124,7 +121,8 @@ describe("admin manual Pat answers wire", () => {
     expect(dash).toContain('"Save"');
     expect(dash).toContain('"Send"');
     expect(dash).toContain('"Saved."');
-    expect(dash).toContain('"Sent."');
+    expect(dash).toContain("Accepted by provider. This is not handset delivery.");
+    expect(dash).toContain("reply_body: persisted");
     expect(dash).toContain("merged[row.messageSid] = row.replyBody");
     expect(dash).not.toContain("regenerate");
     expect(dash).not.toContain("machine_should_send");

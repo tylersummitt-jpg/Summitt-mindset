@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
 
-import { saveManualPatDraft } from "@/lib/admin-manual-pat-answers";
+import {
+  readManualPatAnswerStatus,
+  saveManualPatDraft,
+} from "@/lib/admin-manual-pat-answers";
 import { requireTylerAdmin } from "@/lib/auth/require-tyler-admin";
 
 export const runtime = "nodejs";
@@ -16,6 +19,27 @@ function adminErrorResponse(err: unknown) {
       : 500;
   const message = err instanceof Error ? err.message : "unknown_error";
   return NextResponse.json({ ok: false, error: message }, { status });
+}
+
+export async function GET(
+  _req: Request,
+  context: { params: Promise<{ messageSid: string }> }
+) {
+  try {
+    await requireTylerAdmin();
+    const { messageSid } = await context.params;
+    const result = await readManualPatAnswerStatus(messageSid);
+    if (!result.ok) {
+      return NextResponse.json({ ok: false, error: result.error }, { status: result.status });
+    }
+    return NextResponse.json(
+      { ok: true, row: result.card },
+      { headers: { "Cache-Control": "no-store" } }
+    );
+  } catch (err) {
+    console.error("[admin/manual-pat-answers] GET status failed", err);
+    return adminErrorResponse(err);
+  }
 }
 
 export async function PATCH(

@@ -161,6 +161,7 @@ describe("assemblePatSmsEvidence (fixture ranked hits — no live retrieval)", (
     ];
     const assembled = assemblePatSmsEvidence({ scoredHits: hits.slice(0, 2) });
     expect(assembled.globalIds).toEqual(["PAT_0245", "PAT_0246"]);
+    expect(assembled.excerpts.map((excerpt) => excerpt.source_id)).toEqual(["PAT_0245", "PAT_0246"]);
     expect(assembled.globalIds).not.toContain("PAT_0244");
     expect(assembled.globalIds).not.toContain("PAT_0247");
   });
@@ -291,6 +292,7 @@ describe("assemblePatSmsEvidence (fixture ranked hits — no live retrieval)", (
     });
     const assembled = assemblePatSmsEvidence({ scoredHits: [hit] });
     expect(assembled.excerpts[0]).toEqual({
+      source_id: "PAT_OK",
       book_id: "sum_it_up",
       section_title: "CHAPTER 1",
       text: LONG(100, "k"),
@@ -323,6 +325,7 @@ describe("getPatEvidenceForSms (mocked embed/score — no live OpenAI)", () => {
     expect(result.packet.required).toBe(true);
     expect(result.packet.retrieval_status).toBe("ok");
     expect(result.packet.excerpts).toHaveLength(1);
+    expect(result.packet.excerpts[0]?.source_id).toBe("PAT_OK");
     expect(result.forensics.inbound_sol_pat_retrieval_attempted).toBe(true);
     expect(result.forensics.inbound_sol_pat_global_ids).toBe("PAT_OK");
   });

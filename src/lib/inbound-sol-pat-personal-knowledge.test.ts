@@ -100,6 +100,7 @@ describe("commit 1 Pat personal-knowledge flag — isolation", () => {
     expect(turn).toContain("args.goalChangeConfirmationAuthorization ?? null");
     expect(turn).toContain("goalChangeConfirmationAuthorization: goalChangeAuthorization");
     expect(turn).toContain('noSend("manual_pat_answer_needed"');
+    expect(turn).toContain("validatePatPersonalAnswerGrounding");
     expect(turn).toContain("writer_manual_pat_flag_without_yes");
     expect(turn.split("writeInboundSolBody({").length - 1).toBe(1);
     expect(turn.split("runInboundSolBriefInterpreter({").length - 1).toBe(1);

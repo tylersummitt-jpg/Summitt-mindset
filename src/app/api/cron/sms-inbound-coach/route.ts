@@ -557,7 +557,6 @@ import { applyFinalVoiceOwnershipGate, type VoiceOwnershipResult } from "@/lib/v
 import { isAppleMessengerTapbackLine } from "@/lib/sms-imessage-reaction";
 import { notifyManualPatAnswerNeeded } from "@/lib/notify-manual-pat-answer";
 import { notifySmsOptOutReviewNeeded } from "@/lib/notify-sms-opt-out-review";
-import { hasAwaitingManualPatAnswer } from "@/lib/has-awaiting-manual-pat-answer";
 import {
   AWAITING_SMS_OPT_OUT_REVIEW_STATUS,
   sendSmsOptOutReviewAcknowledgment,
@@ -656,6 +655,8 @@ type JobRow = {
   outbound_message_sid: string | null;
   created_at?: string;
   member_turn_token?: string | null;
+  member_turn_lease_until?: string | null;
+  manual_pat_parked_at?: string | null;
 };
 
 async function northStarGatePersistBodyAsync(
@@ -778,7 +779,8 @@ async function cancelContractConsentAckNoSend(args: {
       ...args.extraLastError,
     }).slice(0, 1900),
     nextRetry: farFutureIso(),
-  });
+      memberTurnToken: args.job.member_turn_token,
+    });
 
   console.warn(`[sms-inbound-coach] ${args.lastErrorTag}`, {
     message_sid: args.job.message_sid,
@@ -1001,38 +1003,17 @@ async function persistContractConsentAckReplyReadyAndSend(args: {
     meaningShadow: contractConsentMeaningShadow,
   };
   const now = new Date().toISOString();
-  const { data: persistedLane } = await supabaseServer
-    .from("sms_inbound_coach_jobs")
-    .update({
-      reply_body: args.gatedBody,
-      status: "reply_ready",
-      next_retry_at: now,
-      updated_at: now,
-      last_error: null,
-    })
-    .eq("message_sid", args.job.message_sid)
-    .eq("status", "processing")
-    .select()
-    .maybeSingle();
+  const persistedLane = await persistOwnedReplyReady({
+    job: args.job,
+    replyBody: args.gatedBody,
+    nowIso: now,
+  });
 
   if (!persistedLane) {
-    const j2 = await loadJob(args.job.message_sid);
-    if (j2?.reply_body?.trim()) {
-      await maybePersistInboundWinRecognitionBundle({
-        bundle: args.winRecognition,
-        clerkUserId: args.userId,
-        messageSid: args.job.message_sid,
-        activeCommitmentId: args.commitment.id,
-        fallbackOccurredAtIso: args.job.created_at ?? null,
-        branch: "contract_consent_ack",
-      });
-      await commitAndSendInboundRelationshipCoachReply(j2, args.userId, contractAckThreadMemoryCtx);
-      return { ok: true, sentBody: j2.reply_body.trim() };
-    }
     throw new Error("contract_consent_ack_reply_ready_persist_failed");
   }
 
-  const fresh = (await loadJob(args.job.message_sid)) ?? args.job;
+  const fresh = persistedLane;
   await maybePersistInboundWinRecognitionBundle({
     bundle: args.winRecognition,
     clerkUserId: args.userId,
@@ -1350,6 +1331,7 @@ async function persistAdaptiveProposalConsentClarificationAndSend(args: {
       status: "cancelled",
       lastError: cancelArgs.lastError,
       nextRetry: farFutureIso(),
+      memberTurnToken: args.job.member_turn_token,
     });
     console.warn(`[sms-inbound-coach] ${cancelArgs.logTag}`, {
       message_sid: args.job.message_sid,
@@ -1485,6 +1467,7 @@ async function persistAdaptiveProposalConsentClarificationAndSend(args: {
         }),
       }).slice(0, 1900),
       nextRetry: farFutureIso(),
+      memberTurnToken: args.job.member_turn_token,
     });
     console.warn("[sms-inbound-coach] adaptive_proposal_consent_clarification_unified_guard_no_send", {
       message_sid: args.job.message_sid,
@@ -1511,6 +1494,7 @@ async function persistAdaptiveProposalConsentClarificationAndSend(args: {
         }),
       }).slice(0, 1900),
       nextRetry: farFutureIso(),
+      memberTurnToken: args.job.member_turn_token,
     });
     console.warn("[sms-inbound-coach] adaptive_proposal_consent_clarification_post_unified_truth_no_send", {
       message_sid: args.job.message_sid,
@@ -1537,42 +1521,17 @@ async function persistAdaptiveProposalConsentClarificationAndSend(args: {
     }),
   };
   const now = new Date().toISOString();
-  const { data: persistedLane } = await supabaseServer
-    .from("sms_inbound_coach_jobs")
-    .update({
-      reply_body: gatedBody,
-      status: "reply_ready",
-      next_retry_at: now,
-      updated_at: now,
-      last_error: null,
-    })
-    .eq("message_sid", args.job.message_sid)
-    .eq("status", "processing")
-    .select()
-    .maybeSingle();
+  const persistedLane = await persistOwnedReplyReady({
+    job: args.job,
+    replyBody: gatedBody,
+    nowIso: now,
+  });
 
   if (!persistedLane) {
-    const j2 = await loadJob(args.job.message_sid);
-    if (j2?.reply_body?.trim()) {
-      await maybePersistInboundWinRecognitionBundle({
-        bundle: winRecognition,
-        clerkUserId: args.userId,
-        messageSid: args.job.message_sid,
-        activeCommitmentId: args.commitment.id,
-        fallbackOccurredAtIso: args.job.created_at ?? null,
-        branch: "adaptive_proposal_consent_clarification",
-      });
-      await commitAndSendInboundRelationshipCoachReply(
-        j2,
-        args.userId,
-        adaptiveClarificationThreadMemoryCtx
-      );
-      return { ok: true, sentBody: j2.reply_body.trim() };
-    }
     throw new Error("adaptive_proposal_consent_clarification_reply_ready_persist_failed");
   }
 
-  const fresh = (await loadJob(args.job.message_sid)) ?? args.job;
+  const fresh = persistedLane;
   await maybePersistInboundWinRecognitionBundle({
     bundle: winRecognition,
     clerkUserId: args.userId,
@@ -1870,7 +1829,10 @@ async function markJobFinal(args: {
   attemptCount?: number;
   nextRetry?: string;
   replyBody?: string | null;
-}) {
+  memberTurnToken?: string | null;
+  expectedStatuses?: string[];
+  requireUnclaimed?: boolean;
+}): Promise<boolean> {
   const patch: Record<string, unknown> = {
     status: args.status,
     updated_at: new Date().toISOString(),
@@ -1888,16 +1850,199 @@ async function markJobFinal(args: {
     patch.reply_body = args.replyBody;
   }
 
-  await supabaseServer
+  let update = supabaseServer
     .from("sms_inbound_coach_jobs")
     .update(patch)
     .eq("message_sid", args.messageSid);
+  const token = typeof args.memberTurnToken === "string" ? args.memberTurnToken.trim() : "";
+  if (token) {
+    update = update.eq("member_turn_token", token);
+  } else if (args.requireUnclaimed) {
+    update = update.is("member_turn_token", null);
+  }
+  if (args.expectedStatuses && args.expectedStatuses.length > 0) {
+    update = update.in("status", args.expectedStatuses);
+  }
+  const written = await update.select("message_sid");
+  const ok = !written.error && Array.isArray(written.data) && written.data.length === 1;
+  if (!ok) {
+    console.warn("[sms-inbound-coach] mark_job_final_lost", {
+      message_sid: args.messageSid,
+      status: args.status,
+      owned: Boolean(token),
+    });
+    return false;
+  }
 
   await finalizeMeaningShadowAfterJobTerminal({
     messageSid: args.messageSid,
     jobStatus: args.status,
     lastError: args.lastError ?? null,
   });
+  return true;
+}
+
+async function persistOwnedReplyReady(args: {
+  job: JobRow;
+  replyBody: string;
+  nowIso: string;
+}): Promise<JobRow | null> {
+  const token = typeof args.job.member_turn_token === "string" ? args.job.member_turn_token.trim() : "";
+  if (!token) return null;
+  const written = await supabaseServer
+    .from("sms_inbound_coach_jobs")
+    .update({
+      reply_body: args.replyBody,
+      status: "reply_ready",
+      next_retry_at: args.nowIso,
+      updated_at: args.nowIso,
+      last_error: null,
+    })
+    .eq("message_sid", args.job.message_sid)
+    .eq("status", "processing")
+    .eq("member_turn_token", token)
+    .select()
+    .maybeSingle();
+  if (written.data) return written.data as JobRow;
+  const latest = await loadJob(args.job.message_sid);
+  if (
+    latest &&
+    latest.member_turn_token === token &&
+    latest.status === "reply_ready" &&
+    (latest.reply_body || "") === args.replyBody &&
+    !latest.sent_at &&
+    !latest.outbound_message_sid
+  ) {
+    return latest;
+  }
+  return null;
+}
+
+async function parkInboundForManualPatAnswer(args: {
+  job: JobRow;
+  preferredName?: string | null;
+  question: string;
+}): Promise<boolean> {
+  const token = typeof args.job.member_turn_token === "string" ? args.job.member_turn_token.trim() : "";
+  if (!token) return false;
+
+  await supabaseServer.rpc("v2_hold_inbound_member_turn", {
+    p_message_sid: args.job.message_sid,
+    p_turn_token: token,
+    p_renew_seconds: 240,
+    p_expected_clerk_user_id: args.job.clerk_user_id,
+  });
+
+  const readParked = async (): Promise<boolean> => {
+    const latest = await loadJob(args.job.message_sid);
+    return (
+      latest?.status === "awaiting_manual_pat_answer" &&
+      Boolean(latest.manual_pat_parked_at) &&
+      !latest.member_turn_token &&
+      !latest.sent_at &&
+      !latest.outbound_message_sid
+    );
+  };
+
+  let outcome: { ok?: boolean; outcome?: string } | null = null;
+  let committed = false;
+  for (let attempt = 0; attempt < 2 && !committed; attempt += 1) {
+    const parked = await supabaseServer.rpc("v2_park_inbound_for_manual_pat_answer", {
+      p_message_sid: args.job.message_sid,
+      p_turn_token: token,
+    });
+    outcome = (parked.data ?? null) as { ok?: boolean; outcome?: string } | null;
+    committed =
+      !parked.error &&
+      outcome?.ok === true &&
+      (outcome.outcome === "parked" || outcome.outcome === "already_parked");
+    if (!committed) committed = await readParked();
+    if (!committed && outcome?.outcome === "lease_expired") break;
+    if (!committed) {
+      const latest = await loadJob(args.job.message_sid);
+      if (
+        !latest ||
+        latest.member_turn_token !== token ||
+        latest.status !== "processing" ||
+        latest.sent_at ||
+        latest.outbound_message_sid
+      ) {
+        break;
+      }
+    }
+  }
+  if (!committed) {
+    console.warn("[sms-inbound-coach] manual_pat_park_unconfirmed", {
+      message_sid: args.job.message_sid,
+      error: outcome?.outcome ?? null,
+    });
+    const latest = await loadJob(args.job.message_sid);
+    if (
+      latest &&
+      latest.member_turn_token === token &&
+      latest.status === "processing" &&
+      !latest.sent_at &&
+      !latest.outbound_message_sid
+    ) {
+      const leaseUntil =
+        typeof latest.member_turn_lease_until === "string"
+          ? Date.parse(latest.member_turn_lease_until)
+          : NaN;
+      const leaseLive = Number.isFinite(leaseUntil) && leaseUntil > Date.now();
+      if (leaseLive) {
+        await markJobFinal({
+          messageSid: args.job.message_sid,
+          status: "needs_manual_review",
+          lastError: JSON.stringify({
+            tag: "inbound_sol_manual_pat_park_unconfirmed",
+            no_send_reason: "manual_pat_answer_needed",
+          }),
+          nextRetry: farFutureIso(),
+          memberTurnToken: token,
+          expectedStatuses: ["processing"],
+        });
+      } else {
+        // Expired leftover ownership: owner guard allows a token change only after expiry.
+        await supabaseServer
+          .from("sms_inbound_coach_jobs")
+          .update({
+            status: "needs_manual_review",
+            last_error: JSON.stringify({
+              tag: "inbound_sol_manual_pat_park_unconfirmed",
+              no_send_reason: "manual_pat_answer_needed",
+            }),
+            next_retry_at: farFutureIso(),
+            updated_at: new Date().toISOString(),
+            member_turn_token: null,
+            member_turn_lease_until: null,
+          })
+          .eq("message_sid", args.job.message_sid)
+          .eq("status", "processing")
+          .eq("member_turn_token", token)
+          .is("sent_at", null)
+          .is("outbound_message_sid", null);
+      }
+    }
+    return false;
+  }
+  if (outcome?.outcome === "already_parked") return true;
+  try {
+    await notifyManualPatAnswerNeeded({
+      preferredName:
+        typeof args.preferredName === "string" && args.preferredName.trim()
+          ? args.preferredName.trim()
+          : null,
+      question: args.question,
+      messageSid: args.job.message_sid,
+      occurredAt: args.job.created_at ?? new Date().toISOString(),
+    });
+  } catch (notifyErr) {
+    console.warn("[sms-inbound-coach] manual_pat_answer_notification_failed", {
+      message_sid: args.job.message_sid,
+      error: notifyErr instanceof Error ? notifyErr.message : String(notifyErr),
+    });
+  }
+  return true;
 }
 
 function finalVoiceSkipLastError(
@@ -2311,6 +2456,7 @@ async function attemptPreWriterExplicitOutcomePersist(
 async function cancelInboundV3LaneNoSendWithExplicitOutcomePersist(args: {
   lane: InboundV3RelationshipLaneResult;
   messageSid: string;
+  memberTurnToken?: string | null;
   persist: InboundOutcomePersistOrchestrationArgs;
   laneExtras?: Record<string, unknown>;
   preWriterTelemetry?: Record<string, unknown> | null;
@@ -2334,6 +2480,7 @@ async function cancelInboundV3LaneNoSendWithExplicitOutcomePersist(args: {
       ...telemetry,
     }),
     nextRetry: farFutureIso(),
+    memberTurnToken: args.memberTurnToken,
   });
   console.warn(`[sms-inbound-coach] ${args.logKey}`, args.logContext);
   return persistResult;
@@ -2413,6 +2560,7 @@ async function finishExceptionalProtectiveStop(args: {
       lastError: JSON.stringify({
         tag: "exceptional_lane_sms_opt_out_review_already_open",
       }).slice(0, 1900),
+      memberTurnToken: args.job.member_turn_token,
     });
   }
 }
@@ -3057,6 +3205,7 @@ async function processV2NormalInboundOutcome(
         await cancelInboundV3LaneNoSendWithExplicitOutcomePersist({
           lane: openLaneRes,
           messageSid: job.message_sid,
+        memberTurnToken: job.member_turn_token,
           preWriterTelemetry: preWriterTelemetryOq,
           persist: {
             branch: "open_question",
@@ -3185,6 +3334,7 @@ async function processV2NormalInboundOutcome(
             ...persistTelemetryOqFvg,
           }),
           nextRetry: farFutureIso(),
+          memberTurnToken: job.member_turn_token,
         });
         console.warn("[sms-inbound-coach] v3_open_question_final_voice_suppressed", {
           message_sid: job.message_sid,
@@ -3270,6 +3420,7 @@ async function processV2NormalInboundOutcome(
             }
           ),
           nextRetry: farFutureIso(),
+          memberTurnToken: job.member_turn_token,
         });
         console.warn("[sms-inbound-coach] open_question_final_body_guard_blocked", {
           message_sid: job.message_sid,
@@ -3279,19 +3430,11 @@ async function processV2NormalInboundOutcome(
       }
       gatedOqBody = finalGuardsOq.body;
       const nowV3 = new Date().toISOString();
-      const { data: persistedV3 } = await supabaseServer
-        .from("sms_inbound_coach_jobs")
-        .update({
-          reply_body: gatedOqBody,
-          status: "reply_ready",
-          next_retry_at: nowV3,
-          updated_at: nowV3,
-          last_error: null,
-        })
-        .eq("message_sid", job.message_sid)
-        .eq("status", "processing")
-        .select()
-        .maybeSingle();
+      const persistedV3 = await persistOwnedReplyReady({
+        job,
+        replyBody: gatedOqBody,
+        nowIso: nowV3,
+      });
 
       const openQuestionThreadMemoryCtx = {
         commitmentId: commitment.id,
@@ -3315,69 +3458,6 @@ async function processV2NormalInboundOutcome(
       };
 
       if (!persistedV3) {
-        const j3 = await loadJob(job.message_sid);
-        if (j3?.reply_body?.trim()) {
-          const oqPersistEarly = await tryPersistInboundAccountabilityOutcomeBeforeSend({
-            branch: "open_question",
-            job,
-            userId,
-            commitment,
-            userMessage,
-            eventType,
-            normalizedHint,
-            gatedDecision: V3_REFINE_ONLY_GATED,
-            recentEvents,
-            timezone,
-            effectiveBehavior,
-            turnUnderstandingContext: inboundTurnUnderstandingCtx,
-            payloadJson: {
-              ...finalGuardsOq.tuGuard.metadata,
-              ...(finalGuardsOq.truthGuard?.metadata ?? {}),
-            },
-          });
-          const oqConfirmedUserYesEarly = confirmedUserYesWinContextFromPersistResult({
-            persistStatus: oqPersistEarly.status,
-            eventType:
-              oqPersistEarly.status === "inserted" || oqPersistEarly.status === "duplicate"
-                ? oqPersistEarly.eventType
-                : null,
-            eventId: oqPersistEarly.status === "inserted" ? oqPersistEarly.eventId : null,
-            commitmentId: commitment.id,
-            effectiveAsk: effectiveBehavior,
-            behaviorStatement: commitment.behavior_statement,
-            inboundMessage: userMessage,
-          });
-          if (inboundWinRecognitionBundle?.result.has_win || oqConfirmedUserYesEarly) {
-            try {
-              await persistInboundRecognizedWinsBeforeSend({
-                clerkUserId: userId,
-                messageSid: job.message_sid,
-                activeCommitmentId: commitment.id,
-                activeCommitmentClerkUserId: userId,
-                recognition: inboundWinRecognitionBundle?.result ?? {
-                  version: "win_v1",
-                  has_win: false,
-                  wins: [],
-                },
-                fallbackOccurredAtIso: job.created_at ?? null,
-                confirmedUserYes: oqConfirmedUserYesEarly,
-              });
-            } catch (winPersistErr) {
-              console.warn("[win_persist_failed]", {
-                message_sid: job.message_sid,
-                schema_version: "win_v1",
-                branch: "open_question",
-                error:
-                  winPersistErr instanceof Error
-                    ? winPersistErr.message.slice(0, 120)
-                    : "unknown",
-              });
-            }
-          }
-          await commitAndSendInboundRelationshipCoachReply(j3, userId, openQuestionThreadMemoryCtx);
-          await recordV2SendTimeProfileInboundEngagement(userId, timezone, new Date());
-          return;
-        }
         throw new Error("v3_open_question_reply_ready_persist_failed");
       }
 
@@ -3438,8 +3518,7 @@ async function processV2NormalInboundOutcome(
           });
         }
       }
-      const freshV3 = (await loadJob(job.message_sid)) ?? job;
-      await commitAndSendInboundRelationshipCoachReply(freshV3, userId, openQuestionThreadMemoryCtx);
+      await commitAndSendInboundRelationshipCoachReply(persistedV3, userId, openQuestionThreadMemoryCtx);
       await recordV2SendTimeProfileInboundEngagement(userId, timezone, new Date());
       console.info("[sms-inbound-coach] open_question_answer_lane_sent", {
         message_sid: job.message_sid,
@@ -3886,6 +3965,7 @@ async function processV2NormalInboundOutcome(
             ...lanePersistTelemetryCb,
           }),
           nextRetry: farFutureIso(),
+          memberTurnToken: job.member_turn_token,
         });
         console.warn("[sms-inbound-coach] conversation_brain_legacy_disabled_lane_no_send", {
           message_sid: job.message_sid,
@@ -3950,6 +4030,7 @@ async function processV2NormalInboundOutcome(
             conversation_brain_fallback_facts_summary: cbSlimFactsSummary,
           }),
           nextRetry: farFutureIso(),
+          memberTurnToken: job.member_turn_token,
         });
         console.warn("[sms-inbound-coach] legacy_fallback_final_voice_suppressed", {
           message_sid: job.message_sid,
@@ -4043,6 +4124,7 @@ async function processV2NormalInboundOutcome(
             }
           ),
           nextRetry: farFutureIso(),
+          memberTurnToken: job.member_turn_token,
         });
         console.warn("[sms-inbound-coach] legacy_fallback_final_body_guard_blocked", {
           message_sid: job.message_sid,
@@ -4079,19 +4161,11 @@ async function processV2NormalInboundOutcome(
       });
 
       const nowFb = new Date().toISOString();
-      const { data: persistedFb } = await supabaseServer
-        .from("sms_inbound_coach_jobs")
-        .update({
-          reply_body: legacyFinalBody,
-          status: "reply_ready",
-          next_retry_at: nowFb,
-          updated_at: nowFb,
-          last_error: null,
-        })
-        .eq("message_sid", job.message_sid)
-        .eq("status", "processing")
-        .select()
-        .maybeSingle();
+      const persistedFb = await persistOwnedReplyReady({
+        job,
+        replyBody: legacyFinalBody,
+        nowIso: nowFb,
+      });
 
       const legacyFallbackThreadMemoryCtx = {
         commitmentId: commitment.id,
@@ -4111,25 +4185,10 @@ async function processV2NormalInboundOutcome(
       };
 
       if (!persistedFb) {
-        const jfb = await loadJob(job.message_sid);
-        if (jfb?.reply_body?.trim()) {
-          await maybePersistInboundWinRecognitionBundle({
-            bundle: inboundWinRecognitionBundle,
-            clerkUserId: userId,
-            messageSid: job.message_sid,
-            activeCommitmentId: commitment.id,
-            fallbackOccurredAtIso: job.created_at ?? null,
-            branch: "conversation_brain_legacy_fallback",
-            confirmedUserYes: legacyConfirmedUserYes,
-          });
-          await commitAndSendInboundRelationshipCoachReply(jfb, userId, legacyFallbackThreadMemoryCtx);
-          await recordV2SendTimeProfileInboundEngagement(userId, timezone, new Date());
-          return;
-        }
         throw new Error("v2_reply_ready_persist_failed");
       }
 
-      const freshFb = (await loadJob(job.message_sid)) ?? job;
+      const freshFb = persistedFb;
       await maybePersistInboundWinRecognitionBundle({
         bundle: inboundWinRecognitionBundle,
         clerkUserId: userId,
@@ -4810,6 +4869,7 @@ async function processV2NormalInboundOutcome(
       await cancelInboundV3LaneNoSendWithExplicitOutcomePersist({
         lane: pivotLaneRes,
         messageSid: job.message_sid,
+      memberTurnToken: job.member_turn_token,
         persist: {
           branch: "central_pivot",
           job,
@@ -4886,6 +4946,7 @@ async function processV2NormalInboundOutcome(
           should_send: false,
         }),
         nextRetry: farFutureIso(),
+        memberTurnToken: job.member_turn_token,
       });
       console.warn("[sms-inbound-coach] pivot_final_voice_suppressed", {
         message_sid: job.message_sid,
@@ -4965,24 +5026,17 @@ async function processV2NormalInboundOutcome(
           }
         ),
         nextRetry: farFutureIso(),
+        memberTurnToken: job.member_turn_token,
       });
       return;
     }
     gatedPivot = finalGuardsPivot.body;
     const nowPivot = new Date().toISOString();
-    const { data: persistedPivot } = await supabaseServer
-      .from("sms_inbound_coach_jobs")
-      .update({
-        reply_body: gatedPivot,
-        status: "reply_ready",
-        next_retry_at: nowPivot,
-        updated_at: nowPivot,
-        last_error: null,
-      })
-      .eq("message_sid", job.message_sid)
-      .eq("status", "processing")
-      .select()
-      .maybeSingle();
+    const persistedPivot = await persistOwnedReplyReady({
+      job,
+      replyBody: gatedPivot,
+      nowIso: nowPivot,
+    });
 
     const centralBrainPivotThreadMemoryCtx = {
       commitmentId: commitment.id,
@@ -5003,47 +5057,6 @@ async function processV2NormalInboundOutcome(
     };
 
     if (!persistedPivot) {
-      const j2 = await loadJob(job.message_sid);
-      if (j2?.reply_body?.trim()) {
-        const pivotPersistEarly = await tryPersistInboundAccountabilityOutcomeBeforeSend({
-          branch: "central_pivot",
-          job,
-          userId,
-          commitment,
-          userMessage,
-          eventType,
-          normalizedHint,
-          gatedDecision,
-          recentEvents,
-          timezone,
-          effectiveBehavior,
-          proofMeta: accountabilityProofMoment,
-          turnUnderstandingContext: inboundTurnUnderstandingCtx,
-        });
-        await maybePersistInboundWinRecognitionBundle({
-          bundle: inboundWinRecognitionBundle,
-          clerkUserId: userId,
-          messageSid: job.message_sid,
-          activeCommitmentId: commitment.id,
-          fallbackOccurredAtIso: job.created_at ?? null,
-          branch: "central_brain_pivot",
-          confirmedUserYes: confirmedUserYesWinContextFromPersistResult({
-            persistStatus: pivotPersistEarly.status,
-            eventType:
-              pivotPersistEarly.status === "inserted" || pivotPersistEarly.status === "duplicate"
-                ? pivotPersistEarly.eventType
-                : null,
-            eventId: pivotPersistEarly.status === "inserted" ? pivotPersistEarly.eventId : null,
-            commitmentId: commitment.id,
-            effectiveAsk: effectiveBehavior,
-            behaviorStatement: commitment.behavior_statement,
-            inboundMessage: userMessage,
-          }),
-        });
-        await commitAndSendInboundRelationshipCoachReply(j2, userId, centralBrainPivotThreadMemoryCtx);
-        await recordV2SendTimeProfileInboundEngagement(userId, timezone, new Date());
-        return;
-      }
       throw new Error("v2_reply_ready_persist_failed");
     }
 
@@ -5062,7 +5075,7 @@ async function processV2NormalInboundOutcome(
       proofMeta: accountabilityProofMoment,
       turnUnderstandingContext: inboundTurnUnderstandingCtx,
     });
-    const freshPivot = (await loadJob(job.message_sid)) ?? job;
+    const freshPivot = persistedPivot;
     await maybePersistInboundWinRecognitionBundle({
       bundle: inboundWinRecognitionBundle,
       clerkUserId: userId,
@@ -5261,6 +5274,7 @@ async function processV2NormalInboundOutcome(
         await cancelInboundV3LaneNoSendWithExplicitOutcomePersist({
           lane: arcLaneRes,
           messageSid: job.message_sid,
+        memberTurnToken: job.member_turn_token,
           persist: {
             branch: "arc_clarify",
             job,
@@ -5338,6 +5352,7 @@ async function processV2NormalInboundOutcome(
             should_send: false,
           }),
           nextRetry: farFutureIso(),
+          memberTurnToken: job.member_turn_token,
         });
         console.warn("[sms-inbound-coach] arc_clarify_final_voice_suppressed", {
           message_sid: job.message_sid,
@@ -5418,24 +5433,17 @@ async function processV2NormalInboundOutcome(
             }
           ),
           nextRetry: farFutureIso(),
+          memberTurnToken: job.member_turn_token,
         });
         return;
       }
       gatedClarify = finalGuardsArc.body;
       const nowArc = new Date().toISOString();
-      const { data: persistedArc } = await supabaseServer
-        .from("sms_inbound_coach_jobs")
-        .update({
-          reply_body: gatedClarify,
-          status: "reply_ready",
-          next_retry_at: nowArc,
-          updated_at: nowArc,
-          last_error: null,
-        })
-        .eq("message_sid", job.message_sid)
-        .eq("status", "processing")
-        .select()
-        .maybeSingle();
+      const persistedArc = await persistOwnedReplyReady({
+        job,
+        replyBody: gatedClarify,
+        nowIso: nowArc,
+      });
 
       const arcClarifyThreadMemoryCtx = {
         commitmentId: commitment.id,
@@ -5459,48 +5467,6 @@ async function processV2NormalInboundOutcome(
         isClearAccountabilityCompletionReply(userMessage) ? "none" : "arc_clarify_only";
 
       if (!persistedArc) {
-        const j2 = await loadJob(job.message_sid);
-        if (j2?.reply_body?.trim()) {
-          const arcPersistEarly = await tryPersistInboundAccountabilityOutcomeBeforeSend({
-            branch: "arc_clarify",
-            laneExclusion: arcClarifyLaneExclusion,
-            job,
-            userId,
-            commitment,
-            userMessage,
-            eventType,
-            normalizedHint,
-            gatedDecision,
-            recentEvents,
-            timezone,
-            effectiveBehavior,
-            proofMeta: accountabilityProofMoment,
-            turnUnderstandingContext: inboundTurnUnderstandingCtx,
-          });
-          await maybePersistInboundWinRecognitionBundle({
-            bundle: inboundWinRecognitionBundle,
-            clerkUserId: userId,
-            messageSid: job.message_sid,
-            activeCommitmentId: commitment.id,
-            fallbackOccurredAtIso: job.created_at ?? null,
-            branch: "arc_clarify",
-            confirmedUserYes: confirmedUserYesWinContextFromPersistResult({
-              persistStatus: arcPersistEarly.status,
-              eventType:
-                arcPersistEarly.status === "inserted" || arcPersistEarly.status === "duplicate"
-                  ? arcPersistEarly.eventType
-                  : null,
-              eventId: arcPersistEarly.status === "inserted" ? arcPersistEarly.eventId : null,
-              commitmentId: commitment.id,
-              effectiveAsk: effectiveBehavior,
-              behaviorStatement: commitment.behavior_statement,
-              inboundMessage: userMessage,
-            }),
-          });
-          await commitAndSendInboundRelationshipCoachReply(j2, userId, arcClarifyThreadMemoryCtx);
-          await recordV2SendTimeProfileInboundEngagement(userId, timezone, new Date());
-          return;
-        }
         throw new Error("v2_reply_ready_persist_failed");
       }
 
@@ -5520,7 +5486,7 @@ async function processV2NormalInboundOutcome(
         proofMeta: accountabilityProofMoment,
         turnUnderstandingContext: inboundTurnUnderstandingCtx,
       });
-      const freshArc = (await loadJob(job.message_sid)) ?? job;
+      const freshArc = persistedArc;
       await maybePersistInboundWinRecognitionBundle({
         bundle: inboundWinRecognitionBundle,
         clerkUserId: userId,
@@ -5594,8 +5560,8 @@ async function processV2NormalInboundOutcome(
         timezone,
         now: job.created_at ? new Date(job.created_at) : new Date(),
         recentExactThread: goalChangeRecentExactThread,
-        memberTurnToken: job.member_turn_token ?? null,
-      });
+      memberTurnToken: job.member_turn_token ?? null,
+    });
       commitment = solGoalChangePendingOpen.commitment;
       goalChangeConfirmationAuthorization = solGoalChangePendingOpen.authorization;
       console.info("[sol-goal-change-pending-open]", {
@@ -5633,43 +5599,6 @@ async function processV2NormalInboundOutcome(
         conversationBrainControlTurnActive: conversationBrainControlTurn != null,
       })
     ) {
-      if (await hasAwaitingManualPatAnswer(userId)) {
-        await markJobFinal({
-          messageSid: job.message_sid,
-          status: "cancelled",
-          lastError: JSON.stringify({
-            tag: "inbound_sol_awaiting_manual_pat_answer_blocks_followup",
-            no_send_reason: "awaiting_manual_pat_answer",
-          }).slice(0, 1900),
-          nextRetry: farFutureIso(),
-        });
-        console.warn(
-          "[sms-inbound-coach] inbound_sol_awaiting_manual_pat_answer_blocks_followup",
-          {
-            message_sid: job.message_sid,
-            clerk_user_id: userId,
-            commitment_id: commitment.id,
-          }
-        );
-        await insertInboundTurnTelemetryBestEffort({
-          commitmentId: commitment.id,
-          clerkUserId: userId,
-          messageSid: job.message_sid,
-          rawBody: userMessage,
-          replyBody: "",
-          coachingMoveSource: "inbound_sol_relationship_turn",
-          laneMetadata: {
-            inbound_sol_main: true,
-            inbound_sol_awaiting_manual_pat_answer_blocks_followup: true,
-          },
-          routePurpose: "normal_inbound_reply",
-          branchName: "inbound_sol_main",
-          visibleSentIntended: false,
-          branch: "main",
-        });
-        return;
-      }
-
       const solTurn = await runInboundSolRelationshipTurn({
         clerkUserId: userId,
         timezone,
@@ -5683,7 +5612,7 @@ async function processV2NormalInboundOutcome(
         classifierNormalizedHint: normalizedHint ?? null,
         exclusiveLaneOwnsTurn: textingSoftOptOutHoldJudgment,
         relationshipBoundaryTurn: textingSoftOptOutHoldJudgment,
-        memberTurnToken: job.member_turn_token ?? null,
+      memberTurnToken: job.member_turn_token ?? null,
         pendingConfirmationConflict: isSmsInboundPendingResolutionActionable(commitment),
         receivedAt: job.created_at ?? null,
         currentTurnMessageSids: [...splitSuppressedMessageSids, job.message_sid],
@@ -5750,6 +5679,7 @@ async function processV2NormalInboundOutcome(
               tag: "inbound_sol_sms_opt_out_review_already_open",
               no_send_reason: solTurn.noSendReason,
             }).slice(0, 1900),
+            memberTurnToken: job.member_turn_token,
           });
           await insertInboundTurnTelemetryBestEffort({
             commitmentId: commitment.id,
@@ -5790,7 +5720,8 @@ async function processV2NormalInboundOutcome(
               updated_at: new Date().toISOString(),
             })
             .eq("message_sid", job.message_sid)
-            .eq("status", "processing");
+            .eq("status", "processing")
+            .eq("member_turn_token", job.member_turn_token ?? "");
           return;
         }
         const recovered = await protectExceptionalLaneStop({
@@ -5803,8 +5734,8 @@ async function processV2NormalInboundOutcome(
           latestInboundText: userMessage,
           receivedAt: job.created_at ?? null,
           currentTurnMessageSids: [...splitSuppressedMessageSids, job.message_sid],
-          memberTurnToken: job.member_turn_token ?? null,
-        });
+        memberTurnToken: job.member_turn_token ?? null,
+      });
         if (recovered.action === "protective_stop") {
           await finishExceptionalProtectiveStop({ job, userId, userMessage });
           return;
@@ -5822,7 +5753,8 @@ async function processV2NormalInboundOutcome(
             updated_at: new Date().toISOString(),
           })
           .eq("message_sid", job.message_sid)
-          .eq("status", "processing");
+          .eq("status", "processing")
+          .eq("member_turn_token", job.member_turn_token ?? "");
         return;
       }
 
@@ -5832,51 +5764,31 @@ async function processV2NormalInboundOutcome(
           return;
         }
         if (solTurn.noSendReason === "manual_pat_answer_needed") {
-          await markJobFinal({
-            messageSid: job.message_sid,
-            status: "awaiting_manual_pat_answer",
-            lastError: JSON.stringify({
-              tag: "inbound_sol_awaiting_manual_pat_answer",
-              no_send_reason: solTurn.noSendReason,
-              persist_status: solTurn.persistResult.status,
-              ...solLaneMetadata,
-            }).slice(0, 1900),
-            nextRetry: farFutureIso(),
-            replyBody: null,
+          const parked = await parkInboundForManualPatAnswer({
+            job,
+            preferredName,
+            question: userMessage || job.raw_body || "",
           });
           console.warn("[sms-inbound-coach] inbound_sol_awaiting_manual_pat_answer", {
             message_sid: job.message_sid,
             commitment_id: commitment.id,
             no_send_reason: solTurn.noSendReason,
+            parked,
           });
-          try {
-            const parked = await loadJob(job.message_sid);
-            if (parked?.status === "awaiting_manual_pat_answer") {
-              await notifyManualPatAnswerNeeded({
-                preferredName:
-                  typeof preferredName === "string" && preferredName.trim()
-                    ? preferredName.trim()
-                    : null,
-                question: userMessage || job.raw_body || "",
-                messageSid: job.message_sid,
-                occurredAt: job.created_at ?? new Date().toISOString(),
-              });
-            } else {
-              console.warn(
-                "[sms-inbound-coach] manual_pat_answer_notification_failed",
-                {
-                  message_sid: job.message_sid,
-                  reason: "park_unconfirmed",
-                  status: parked?.status ?? null,
-                }
-              );
-            }
-          } catch (notifyErr) {
-            console.warn("[sms-inbound-coach] manual_pat_answer_notification_failed", {
-              message_sid: job.message_sid,
-              error: notifyErr instanceof Error ? notifyErr.message : String(notifyErr),
-            });
-          }
+          await insertInboundTurnTelemetryBestEffort({
+            commitmentId: commitment.id,
+            clerkUserId: userId,
+            messageSid: job.message_sid,
+            rawBody: userMessage,
+            replyBody: "",
+            coachingMoveSource: "inbound_sol_relationship_turn",
+            laneMetadata: solLaneMetadata,
+            routePurpose: "normal_inbound_reply",
+            branchName: "inbound_sol_main",
+            visibleSentIntended: false,
+            branch: "main",
+          });
+          return;
         } else {
           const pendingAskFallbackRaw = tryBuildAuthorizedGoalChangeWriterFailureFallback(
             goalChangeConfirmationAuthorization
@@ -5894,19 +5806,11 @@ async function processV2NormalInboundOutcome(
               goal_change_body_safety_reason: guardedFallback.reason,
             };
             const nowFallback = new Date().toISOString();
-            const { data: persistedFallback } = await supabaseServer
-              .from("sms_inbound_coach_jobs")
-              .update({
-                reply_body: fallbackBody,
-                status: "reply_ready",
-                next_retry_at: nowFallback,
-                updated_at: nowFallback,
-                last_error: null,
-              })
-              .eq("message_sid", job.message_sid)
-              .eq("status", "processing")
-              .select()
-              .maybeSingle();
+            const persistedFallback = await persistOwnedReplyReady({
+              job,
+              replyBody: fallbackBody,
+              nowIso: nowFallback,
+            });
 
             const fallbackThreadMemory: InboundCoachReplyThreadMemoryContext = {
               commitmentId: commitment.id,
@@ -5929,17 +5833,10 @@ async function processV2NormalInboundOutcome(
             });
 
             if (!persistedFallback) {
-              const j2 = await loadJob(job.message_sid);
-              if (j2?.reply_body?.trim()) {
-                await commitAndSendInboundCoachReply(j2, userId, fallbackThreadMemory);
-                await recordV2SendTimeProfileInboundEngagement(userId, timezone, new Date());
-                return;
-              }
               throw new Error("v2_reply_ready_persist_failed");
             }
 
-            const freshFallback = (await loadJob(job.message_sid)) ?? job;
-            await commitAndSendInboundCoachReply(freshFallback, userId, fallbackThreadMemory);
+            await commitAndSendInboundCoachReply(persistedFallback, userId, fallbackThreadMemory);
             await recordV2SendTimeProfileInboundEngagement(userId, timezone, new Date());
             console.info("[sms-inbound-coach] inbound_sol_main_pending_ask_fallback", {
               message_sid: job.message_sid,
@@ -5962,6 +5859,7 @@ async function processV2NormalInboundOutcome(
               ...solLaneMetadata,
             }).slice(0, 1900),
             nextRetry: farFutureIso(),
+            memberTurnToken: job.member_turn_token,
           });
           console.warn("[sms-inbound-coach] inbound_sol_main_no_send", {
             message_sid: job.message_sid,
@@ -5991,19 +5889,11 @@ async function processV2NormalInboundOutcome(
       });
 
       const nowSol = new Date().toISOString();
-      const { data: persistedSol } = await supabaseServer
-        .from("sms_inbound_coach_jobs")
-        .update({
-          reply_body: inboundReplyBody,
-          status: "reply_ready",
-          next_retry_at: nowSol,
-          updated_at: nowSol,
-          last_error: null,
-        })
-        .eq("message_sid", job.message_sid)
-        .eq("status", "processing")
-        .select()
-        .maybeSingle();
+      const persistedSol = await persistOwnedReplyReady({
+        job,
+        replyBody: inboundReplyBody,
+        nowIso: nowSol,
+      });
 
       const solThreadMemory: InboundCoachReplyThreadMemoryContext = {
         commitmentId:
@@ -6032,17 +5922,10 @@ async function processV2NormalInboundOutcome(
       });
 
       if (!persistedSol) {
-        const j2 = await loadJob(job.message_sid);
-        if (j2?.reply_body?.trim()) {
-          await commitAndSendInboundCoachReply(j2, userId, solThreadMemory);
-          await recordV2SendTimeProfileInboundEngagement(userId, timezone, new Date());
-          return;
-        }
         throw new Error("v2_reply_ready_persist_failed");
       }
 
-      const freshSol = (await loadJob(job.message_sid)) ?? job;
-      await commitAndSendInboundCoachReply(freshSol, userId, solThreadMemory);
+      await commitAndSendInboundCoachReply(persistedSol, userId, solThreadMemory);
       await recordV2SendTimeProfileInboundEngagement(userId, timezone, new Date());
       console.info("[sms-inbound-coach] inbound_sol_main_sent", {
         message_sid: job.message_sid,
@@ -6487,6 +6370,7 @@ async function processV2NormalInboundOutcome(
       await cancelInboundV3LaneNoSendWithExplicitOutcomePersist({
         lane: laneRes,
         messageSid: job.message_sid,
+      memberTurnToken: job.member_turn_token,
         preWriterTelemetry: preWriterTelemetryMain,
         persist: {
           branch: "main",
@@ -6654,6 +6538,7 @@ async function processV2NormalInboundOutcome(
           heuristic_commitment_change_intent: isLikelyCommitmentChangeIntentTurn(userMessage),
         }).slice(0, 1900),
         nextRetry: farFutureIso(),
+        memberTurnToken: job.member_turn_token,
       });
       console.error("[sms-inbound-coach] inbound_active_coaching_legacy_else_invariant", {
         message_sid: job.message_sid,
@@ -7331,6 +7216,7 @@ async function processV2NormalInboundOutcome(
         }
       ),
       nextRetry: farFutureIso(),
+      memberTurnToken: job.member_turn_token,
     });
     console.warn("[sms-inbound-coach] main_inbound_final_body_guard_blocked", {
       message_sid: job.message_sid,
@@ -7648,6 +7534,7 @@ async function processV2NormalInboundOutcome(
         inboundRelationshipLane != null ? { inbound_v3_lane_metadata: inboundRelationshipLane.metadata } : null
       ),
       nextRetry: farFutureIso(),
+      memberTurnToken: job.member_turn_token,
     });
     console.warn("[sms-inbound-coach] normal_inbound_final_voice_suppressed", {
       message_sid: job.message_sid,
@@ -7658,19 +7545,11 @@ async function processV2NormalInboundOutcome(
   }
 
   const now = new Date().toISOString();
-  const { data: persisted } = await supabaseServer
-    .from("sms_inbound_coach_jobs")
-    .update({
-      reply_body: finalReplyBody,
-      status: "reply_ready",
-      next_retry_at: now,
-      updated_at: now,
-      last_error: null,
-    })
-    .eq("message_sid", job.message_sid)
-    .eq("status", "processing")
-    .select()
-    .maybeSingle();
+  const persisted = await persistOwnedReplyReady({
+    job,
+    replyBody: finalReplyBody,
+    nowIso: now,
+  });
 
   const commsPrefAction = commsPrefsTurn?.parse.action ?? "none";
   let meaningShadow: MeaningInterpreterShadowScheduleArgs;
@@ -7761,19 +7640,11 @@ async function processV2NormalInboundOutcome(
   };
 
   if (!persisted) {
-    const j2 = await loadJob(job.message_sid);
-    if (j2?.reply_body?.trim()) {
-      await insertInboundTurnTelemetryBestEffort(mainInboundTurnTelemetryArgs);
-      await commitAndSendInboundCoachReply(j2, userId, inboundV3ThreadMemory);
-      await recordV2SendTimeProfileInboundEngagement(userId, timezone, new Date());
-      return;
-    }
     throw new Error("v2_reply_ready_persist_failed");
   }
 
-  const fresh = (await loadJob(job.message_sid)) ?? job;
   await insertInboundTurnTelemetryBestEffort(mainInboundTurnTelemetryArgs);
-  await commitAndSendInboundCoachReply(fresh, userId, inboundV3ThreadMemory);
+  await commitAndSendInboundCoachReply(persisted, userId, inboundV3ThreadMemory);
   await recordV2SendTimeProfileInboundEngagement(userId, timezone, new Date());
 }
 
@@ -8632,6 +8503,7 @@ async function persistInboundV3RelationshipLaneReplyReadyAndSend(args: {
         branch_migrated_to_lane: true,
       }),
       nextRetry: farFutureIso(),
+      memberTurnToken: args.job.member_turn_token,
     });
     const laneNoSendReason = lane.noSendReason ?? "inbound_lane_no_send";
     const { memoryTruth: memoryTruthLane, pendingTruth: pendingTruthLane, refreshTruth: refreshTruthLane } =
@@ -8713,6 +8585,7 @@ async function persistInboundV3RelationshipLaneReplyReadyAndSend(args: {
         should_send: false,
       }),
       nextRetry: farFutureIso(),
+      memberTurnToken: args.job.member_turn_token,
     });
     const fvgNoSendReason = voicePack.voice.skipReason ?? "final_voice_gate_no_send";
     const { memoryTruth: memoryTruthFvg, pendingTruth: pendingTruthFvg, refreshTruth: refreshTruthFvg } =
@@ -8872,6 +8745,7 @@ async function persistInboundV3RelationshipLaneReplyReadyAndSend(args: {
           }
         ),
         nextRetry: farFutureIso(),
+        memberTurnToken: args.job.member_turn_token,
       });
       const { memoryTruth: memoryTruthUnified, pendingTruth: pendingTruthUnified, refreshTruth: refreshTruthUnified } =
         await runInboundLaneNoSendTruthPoliciesIfConfigured({
@@ -8915,37 +8789,16 @@ async function persistInboundV3RelationshipLaneReplyReadyAndSend(args: {
     meaningShadow: args.meaningShadow ?? null,
   };
   const now = new Date().toISOString();
-  const { data: persistedLane } = await supabaseServer
-    .from("sms_inbound_coach_jobs")
-    .update({
-      reply_body: gatedBody,
-      status: "reply_ready",
-      next_retry_at: now,
-      updated_at: now,
-      last_error: null,
-    })
-    .eq("message_sid", args.job.message_sid)
-    .eq("status", "processing")
-    .select()
-    .maybeSingle();
+  const persistedLane = await persistOwnedReplyReady({
+    job: args.job,
+    replyBody: gatedBody,
+    nowIso: now,
+  });
 
   if (!persistedLane) {
-    const j2 = await loadJob(args.job.message_sid);
-    if (j2?.reply_body?.trim()) {
-      await maybePersistInboundWinRecognitionBundle({
-        bundle: args.winRecognition,
-        clerkUserId: args.userId,
-        messageSid: args.job.message_sid,
-        activeCommitmentId: args.commitment.id,
-        fallbackOccurredAtIso: args.job.created_at ?? null,
-        branch: args.branchName,
-      });
-      await commitAndSendInboundCoachReply(j2, args.userId, threadMemoryCtx);
-      return { ok: true, sentBody: j2.reply_body.trim() };
-    }
     throw new Error(`${args.logTag}_reply_ready_persist_failed`);
   }
-  const fresh = (await loadJob(args.job.message_sid)) ?? args.job;
+  const fresh = persistedLane;
   await maybePersistInboundWinRecognitionBundle({
     bundle: args.winRecognition,
     clerkUserId: args.userId,
@@ -9609,6 +9462,7 @@ async function sendSolGoalChangeOwnedPendingInboundReply(args: {
   let body = fallbackGuarded.body;
   let photoRequested = false;
   let candidatePhotoTargetWinId: string | null = null;
+  let manualPatNeeded = false;
   let laneMetadata: Record<string, unknown> = {
     ...args.forensics,
     [args.laneTag]: true,
@@ -9648,7 +9502,9 @@ async function sendSolGoalChangeOwnedPendingInboundReply(args: {
       goalChangeConfirmationAuthorization: authorization,
     });
     laneMetadata = { ...laneMetadata, ...solTurn.forensics };
-    if (solTurn.shouldSend && solTurn.body?.trim()) {
+    if (solTurn.noSendReason === "manual_pat_answer_needed") {
+      manualPatNeeded = true;
+    } else if (solTurn.shouldSend && solTurn.body?.trim()) {
       body = solTurn.body.trim();
     }
     photoRequested = solTurn.photoRequested === true;
@@ -9661,25 +9517,25 @@ async function sendSolGoalChangeOwnedPendingInboundReply(args: {
     });
   }
 
+  if (manualPatNeeded) {
+    await parkInboundForManualPatAnswer({
+      job,
+      question: inboundRaw || job.raw_body || "",
+    });
+    return;
+  }
+
   const pauseNotice = await exceptionalPauseConfirmationForJob(job.message_sid);
   if (pauseNotice && !body.includes(pauseNotice)) {
     body = `${body.trim()}\n\n${pauseNotice}`.trim();
   }
 
   const now = new Date().toISOString();
-  const { data: persisted } = await supabaseServer
-    .from("sms_inbound_coach_jobs")
-    .update({
-      reply_body: body,
-      status: "reply_ready",
-      next_retry_at: now,
-      updated_at: now,
-      last_error: null,
-    })
-    .eq("message_sid", job.message_sid)
-    .eq("status", "processing")
-    .select()
-    .maybeSingle();
+  const persisted = await persistOwnedReplyReady({
+    job,
+    replyBody: body,
+    nowIso: now,
+  });
 
   const threadMemory: InboundCoachReplyThreadMemoryContext = {
     commitmentId: commitment.id,
@@ -9704,17 +9560,10 @@ async function sendSolGoalChangeOwnedPendingInboundReply(args: {
   });
 
   if (!persisted) {
-    const j2 = await loadJob(job.message_sid);
-    if (j2?.reply_body?.trim()) {
-      await commitAndSendInboundCoachReply(j2, userId, threadMemory);
-      await recordV2SendTimeProfileInboundEngagement(userId, timezone, new Date());
-      return;
-    }
     throw new Error(`${args.branchName}_reply_ready_persist_failed`);
   }
 
-  const fresh = (await loadJob(job.message_sid)) ?? job;
-  await commitAndSendInboundCoachReply(fresh, userId, threadMemory);
+  await commitAndSendInboundCoachReply(persisted, userId, threadMemory);
   await recordV2SendTimeProfileInboundEngagement(userId, timezone, new Date());
 }
 
@@ -10996,6 +10845,36 @@ async function processInboundSmsSafetyShortCircuit(
 
   const safetyBody = buildInboundSmsSafetyReplyBody(safety);
   let outboundSid: string | null = null;
+  const originalToken =
+    typeof job.member_turn_token === "string" ? job.member_turn_token.trim() : "";
+  const ownedBeforeSafety = await loadJob(job.message_sid);
+  if (
+    !originalToken ||
+    !ownedBeforeSafety ||
+    ownedBeforeSafety.status === "awaiting_manual_pat_answer" ||
+    Boolean(ownedBeforeSafety.manual_pat_parked_at) ||
+    ownedBeforeSafety.member_turn_token !== originalToken ||
+    !["processing", "generating_reply", "reply_ready"].includes(ownedBeforeSafety.status)
+  ) {
+    console.info("[sms-inbound-coach] inbound_safety_stale_or_parked_sid", {
+      message_sid: job.message_sid,
+      status: ownedBeforeSafety?.status ?? null,
+    });
+    return true;
+  }
+  const heldSafety = await supabaseServer.rpc("v2_hold_inbound_member_turn", {
+    p_message_sid: job.message_sid,
+    p_turn_token: originalToken,
+    p_renew_seconds: 240,
+    p_expected_clerk_user_id: userId,
+  });
+  if (heldSafety.error || heldSafety.data !== true) {
+    console.info("[sms-inbound-coach] inbound_safety_stale_or_parked_sid", {
+      message_sid: job.message_sid,
+      status: ownedBeforeSafety.status,
+    });
+    return true;
+  }
 
   if (
     safety.shouldSendSafetyReply &&
@@ -11037,12 +10916,34 @@ async function processInboundSmsSafetyShortCircuit(
           status: "cancelled",
           lastError: eligibility.lastErrorCode,
           nextRetry: farFutureIso(),
+        memberTurnToken: originalToken || null,
+          expectedStatuses: ["processing", "generating_reply", "reply_ready", "sending"],
         });
         console.info("[sms-inbound-coach] inbound_safety_send_blocked", {
           ...safety.logSafe,
           clerk_user_id: userId,
           reason: eligibility.reason,
           safety_reply_sent: false,
+        });
+        return true;
+      }
+      const ownedAtDispatch = await loadJob(job.message_sid);
+      const leaseUntil =
+        typeof ownedAtDispatch?.member_turn_lease_until === "string"
+          ? Date.parse(ownedAtDispatch.member_turn_lease_until)
+          : NaN;
+      if (
+        !ownedAtDispatch ||
+        ownedAtDispatch.status === "awaiting_manual_pat_answer" ||
+        Boolean(ownedAtDispatch.manual_pat_parked_at) ||
+        ownedAtDispatch.member_turn_token !== originalToken ||
+        !["processing", "generating_reply", "reply_ready"].includes(ownedAtDispatch.status) ||
+        !Number.isFinite(leaseUntil) ||
+        leaseUntil <= Date.now()
+      ) {
+        console.info("[sms-inbound-coach] inbound_safety_stale_or_parked_sid", {
+          message_sid: job.message_sid,
+          status: ownedAtDispatch?.status ?? null,
         });
         return true;
       }
@@ -11109,6 +11010,8 @@ async function processInboundSmsSafetyShortCircuit(
       outbound_message_sid: outboundSid,
     }),
     nextRetry: farFutureIso(),
+    memberTurnToken: originalToken || null,
+    expectedStatuses: ["processing", "generating_reply", "reply_ready", "sending"],
   });
 
   console.info("[sms-inbound-coach] inbound_safety_cron_short_circuit", {
@@ -11289,6 +11192,7 @@ async function handleV2SmsInboundCoachJob(
       status: "cancelled",
       lastError: "imessage_tapback_suppressed",
       nextRetry: farFutureIso(),
+      memberTurnToken: job.member_turn_token,
     });
     console.log("[sms-inbound-coach] suppressed_apple_tapback_inbound", job.message_sid);
     return;
@@ -11531,6 +11435,7 @@ async function runDirectInboundSol(args: {
       status: "cancelled",
       lastError: "imessage_tapback_suppressed",
       nextRetry: farFutureIso(),
+      memberTurnToken: args.job.member_turn_token,
     });
     return;
   }
@@ -11564,22 +11469,24 @@ async function runDirectInboundSol(args: {
     await holdUnsentContaminatedLifetimeSnapshot(args.job);
     return;
   }
+  if (solTurn.noSendReason === "manual_pat_answer_needed") {
+    await parkInboundForManualPatAnswer({
+      job: args.job,
+      question: args.job.raw_body || "",
+    });
+    return;
+  }
   if (solTurn.shouldSend && solTurn.body?.trim()) {
     const now = new Date().toISOString();
-    await supabaseServer
-      .from("sms_inbound_coach_jobs")
-      .update({
-        reply_body: solTurn.body.trim(),
-        status: "reply_ready",
-        next_retry_at: now,
-        updated_at: now,
-        last_error: null,
-      })
-      .eq("message_sid", args.job.message_sid)
-      .eq("status", "processing")
-      .eq("member_turn_token", args.job.member_turn_token ?? "");
-    const fresh = (await loadJob(args.job.message_sid)) ?? args.job;
-    await commitAndSendInboundCoachReply(fresh, args.userId, {
+    const persisted = await persistOwnedReplyReady({
+      job: args.job,
+      replyBody: solTurn.body.trim(),
+      nowIso: now,
+    });
+    if (!persisted) {
+      throw new Error("direct_sol_reply_ready_persist_failed");
+    }
+    await commitAndSendInboundCoachReply(persisted, args.userId, {
       commitmentId: "",
       temporaryConfirmationCommitmentId: solTurn.temporaryConfirmationCommitmentId ?? null,
     });
@@ -11590,6 +11497,8 @@ async function runDirectInboundSol(args: {
     status: "cancelled",
     lastError: solTurn.noSendReason ?? "zero_goal_no_send",
     nextRetry: farFutureIso(),
+    memberTurnToken: args.job.member_turn_token,
+    expectedStatuses: ["processing"],
   });
 }
 
@@ -11688,7 +11597,15 @@ export async function commitAndSendInboundCoachReply(
     return;
   }
   if (authority?.ok === true) {
-    sendClaim = ((await loadJob(job.message_sid)) as JobRow | null) ?? null;
+    const claimedSend = ((await loadJob(job.message_sid)) as JobRow | null) ?? null;
+    if (
+      claimedSend &&
+      claimedSend.status === "sending" &&
+      claimedSend.member_turn_token === job.member_turn_token &&
+      (claimedSend.reply_body || "") === (job.reply_body || "")
+    ) {
+      sendClaim = claimedSend;
+    }
   }
 
   if (!sendClaim) {
@@ -11711,7 +11628,7 @@ export async function commitAndSendInboundCoachReply(
   }
 
   if (!isTwilioReady()) {
-    await supabaseServer
+    let revert = supabaseServer
       .from("sms_inbound_coach_jobs")
       .update({
         status: "reply_ready",
@@ -11721,10 +11638,19 @@ export async function commitAndSendInboundCoachReply(
       })
       .eq("message_sid", job.message_sid)
       .eq("status", "sending");
+    if (job.member_turn_token) revert = revert.eq("member_turn_token", job.member_turn_token);
+    await revert;
     throw new Error("twilio_not_configured");
   }
 
   const latestForSend = (await loadJob(job.message_sid)) ?? job;
+  if (
+    latestForSend.member_turn_token !== job.member_turn_token ||
+    (latestForSend.reply_body || "") !== (job.reply_body || "") ||
+    latestForSend.status !== "sending"
+  ) {
+    return;
+  }
   const toPhone = latestForSend.from_phone;
   const bodyToSend = (latestForSend.reply_body || "").trim() || replyBody;
 
@@ -11741,6 +11667,8 @@ export async function commitAndSendInboundCoachReply(
       status: "cancelled",
       lastError: eligibility.lastErrorCode,
       nextRetry: farFutureIso(),
+      memberTurnToken: job.member_turn_token,
+      expectedStatuses: ["sending"],
     });
     return;
   }
@@ -11757,7 +11685,7 @@ export async function commitAndSendInboundCoachReply(
       sendConsentError.code === "PGRST202" ||
       /does not exist|schema cache/i.test(sendConsentError.message ?? ""));
   if (sendConsentMissing) {
-    await supabaseServer
+    let revert = supabaseServer
       .from("sms_inbound_coach_jobs")
       .update({
         status: "reply_ready",
@@ -11767,6 +11695,8 @@ export async function commitAndSendInboundCoachReply(
       })
       .eq("message_sid", job.message_sid)
       .eq("status", "sending");
+    if (job.member_turn_token) revert = revert.eq("member_turn_token", job.member_turn_token);
+    await revert;
     throw new Error("sms_send_authority_unavailable");
   }
   if (sendConsentError || sendConsent.data !== "ok") {
@@ -11775,13 +11705,15 @@ export async function commitAndSendInboundCoachReply(
       status: "cancelled",
       lastError: sendConsent.data === "receipt_missing" ? "receipt_missing" : "sms_consent",
       nextRetry: farFutureIso(),
+      memberTurnToken: job.member_turn_token,
+      expectedStatuses: ["sending"],
     });
     return;
   }
 
   const membership = await readClerkMembershipProjection(userId);
   if (membership.status === "lookup_failed") {
-    await supabaseServer
+    let revert = supabaseServer
       .from("sms_inbound_coach_jobs")
       .update({
         status: "reply_ready",
@@ -11791,6 +11723,8 @@ export async function commitAndSendInboundCoachReply(
       })
       .eq("message_sid", job.message_sid)
       .eq("status", "sending");
+    if (job.member_turn_token) revert = revert.eq("member_turn_token", job.member_turn_token);
+    await revert;
     return;
   }
   if (membership.status !== "entitled") {
@@ -11799,6 +11733,8 @@ export async function commitAndSendInboundCoachReply(
       status: "cancelled",
       lastError: "not_subscribed",
       nextRetry: farFutureIso(),
+      memberTurnToken: job.member_turn_token,
+      expectedStatuses: ["sending"],
     });
     return;
   }
@@ -11839,7 +11775,8 @@ export async function commitAndSendInboundCoachReply(
         last_error: "lifetime_boundary_blocks_unsent_reply",
       })
       .eq("message_sid", job.message_sid)
-      .eq("status", "sending");
+      .eq("status", "sending")
+      .eq("member_turn_token", job.member_turn_token ?? "");
     return;
   }
 
@@ -11887,6 +11824,8 @@ export async function commitAndSendInboundCoachReply(
         status: "cancelled",
         lastError: disposition.lastError,
         nextRetry: farFutureIso(),
+        memberTurnToken: job.member_turn_token,
+        expectedStatuses: ["sending"],
       });
       console.warn("[sms-inbound-coach] send cancelled (account deletion)", {
         message_sid: job.message_sid,
@@ -11919,7 +11858,7 @@ export async function commitAndSendInboundCoachReply(
       ? sendResult.firstSid
       : null;
 
-  const { error: sidErr } = await supabaseServer
+  let sidWrite = supabaseServer
     .from("sms_inbound_coach_jobs")
     .update({
       outbound_message_sid: sid,
@@ -11927,9 +11866,11 @@ export async function commitAndSendInboundCoachReply(
     })
     .eq("message_sid", job.message_sid)
     .eq("status", "sending");
+  if (turnToken) sidWrite = sidWrite.eq("member_turn_token", turnToken);
+  const { error: sidErr } = await sidWrite;
 
   if (sidErr) {
-    await supabaseServer
+    let incomplete = supabaseServer
       .from("sms_inbound_coach_jobs")
       .update({
         status: "provider_uncertain",
@@ -11939,6 +11880,8 @@ export async function commitAndSendInboundCoachReply(
       })
       .eq("message_sid", job.message_sid)
       .eq("status", "sending");
+    if (turnToken) incomplete = incomplete.eq("member_turn_token", turnToken);
+    await incomplete;
     return;
   }
 
@@ -11959,7 +11902,7 @@ export async function commitAndSendInboundCoachReply(
   }
 
   const acceptedAt = new Date().toISOString();
-  const { error: finalErr } = await supabaseServer
+  let sentWrite = supabaseServer
     .from("sms_inbound_coach_jobs")
     .update({
       status: "sent",
@@ -11970,9 +11913,11 @@ export async function commitAndSendInboundCoachReply(
     .eq("message_sid", job.message_sid)
     .eq("status", "sending")
     .is("sent_at", null);
+  if (turnToken) sentWrite = sentWrite.eq("member_turn_token", turnToken);
+  const { error: finalErr } = await sentWrite;
 
   if (finalErr) {
-    await supabaseServer
+    let incompleteFinal = supabaseServer
       .from("sms_inbound_coach_jobs")
       .update({
         status: "provider_uncertain",
@@ -11982,6 +11927,8 @@ export async function commitAndSendInboundCoachReply(
       })
       .eq("message_sid", job.message_sid)
       .eq("status", "sending");
+    if (turnToken) incompleteFinal = incompleteFinal.eq("member_turn_token", turnToken);
+    await incompleteFinal;
     return;
   }
 
@@ -12179,6 +12126,8 @@ export async function processJob(claimedJob: JobRow): Promise<void> {
       status: "cancelled",
       lastError: "identity_missing",
       nextRetry: farFutureIso(),
+      memberTurnToken: job.member_turn_token,
+      expectedStatuses: ["processing"],
     });
     return;
   }
@@ -12190,6 +12139,8 @@ export async function processJob(claimedJob: JobRow): Promise<void> {
       status: "cancelled",
       lastError: "sms_disabled",
       nextRetry: farFutureIso(),
+      memberTurnToken: job.member_turn_token,
+      expectedStatuses: ["processing"],
     });
     return;
   }
@@ -12216,6 +12167,8 @@ export async function processJob(claimedJob: JobRow): Promise<void> {
       status: "cancelled",
       lastError: consentOutcome === "receipt_missing" ? "receipt_missing" : "sms_consent",
       nextRetry: farFutureIso(),
+      memberTurnToken: job.member_turn_token,
+      expectedStatuses: ["processing"],
     });
     return;
   }
@@ -12228,6 +12181,8 @@ export async function processJob(claimedJob: JobRow): Promise<void> {
       status: "cancelled",
       lastError: "clerk_sms_disabled",
       nextRetry: farFutureIso(),
+      memberTurnToken: job.member_turn_token,
+      expectedStatuses: ["processing"],
     });
     return;
   }
@@ -12238,6 +12193,8 @@ export async function processJob(claimedJob: JobRow): Promise<void> {
       status: "cancelled",
       lastError: "not_subscribed",
       nextRetry: farFutureIso(),
+      memberTurnToken: job.member_turn_token,
+      expectedStatuses: ["processing"],
     });
     return;
   }
@@ -12251,6 +12208,8 @@ export async function processJob(claimedJob: JobRow): Promise<void> {
       status: "cancelled",
       lastError: "account_deleting",
       nextRetry: farFutureIso(),
+      memberTurnToken: job.member_turn_token,
+      expectedStatuses: ["processing"],
     });
     return;
   }
@@ -12265,6 +12224,8 @@ export async function processJob(claimedJob: JobRow): Promise<void> {
       status: "cancelled",
       lastError: "onboarding_incomplete",
       nextRetry: farFutureIso(),
+      memberTurnToken: job.member_turn_token,
+      expectedStatuses: ["processing"],
     });
     return;
   }
@@ -12307,7 +12268,9 @@ export async function processJob(claimedJob: JobRow): Promise<void> {
     status: "cancelled",
     lastError: "v2_only_no_active_commitment",
     nextRetry: farFutureIso(),
-  });
+      memberTurnToken: job.member_turn_token,
+      expectedStatuses: ["processing"],
+    });
   return;
 }
 
@@ -12546,6 +12509,8 @@ export async function GET(req: Request) {
         status: "cancelled",
         lastError: "account_deleting",
         nextRetry: farFutureIso(),
+        requireUnclaimed: true,
+        expectedStatuses: ["pending", "failed", "reply_ready"],
       });
       continue;
     }
@@ -12582,7 +12547,7 @@ export async function GET(req: Request) {
         !(failState.reply_body || "").trim();
 
       if (orphanedCoach) {
-        await supabaseServer
+        let orphanUpdate = supabaseServer
           .from("sms_inbound_coach_jobs")
           .update({
             status: "needs_manual_review",
@@ -12594,7 +12559,14 @@ export async function GET(req: Request) {
             next_retry_at: farFutureIso(),
             updated_at: new Date().toISOString(),
           })
-          .eq("message_sid", claimedJob.message_sid);
+          .eq("message_sid", claimedJob.message_sid)
+          .eq("status", "generating_reply")
+          .is("sent_at", null)
+          .is("outbound_message_sid", null);
+        if (claimedJob.member_turn_token) {
+          orphanUpdate = orphanUpdate.eq("member_turn_token", claimedJob.member_turn_token);
+        }
+        await orphanUpdate;
         console.error(
           "[sms-inbound-coach] needs_manual_review orphan generating_reply",
           claimedJob.message_sid
@@ -12615,11 +12587,13 @@ export async function GET(req: Request) {
             : computeNextRetryIso(nextAttempt),
           updated_at: new Date().toISOString(),
         })
-        .eq("message_sid", claimedJob.message_sid);
+        .eq("message_sid", claimedJob.message_sid)
+        .in("status", ["processing", "generating_reply", "reply_ready"])
+        .is("sent_at", null)
+        .is("outbound_message_sid", null);
       if (claimedJob.member_turn_token) {
         failureUpdate = failureUpdate.eq("member_turn_token", claimedJob.member_turn_token);
       }
-      failureUpdate = failureUpdate.neq("status", "provider_uncertain").neq("status", "sent");
       await failureUpdate;
 
       if (terminal) {

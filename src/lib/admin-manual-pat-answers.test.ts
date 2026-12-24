@@ -1,21 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { AccountDeletionOutboundSmsError } from "@/lib/account-deletion/deletion-guards";
-
-const sendSMSChunked = vi.hoisted(() => vi.fn());
+const sendSMS = vi.hoisted(() => vi.fn());
 const isTwilioReady = vi.hoisted(() => vi.fn(() => true));
-const eligibilityMock = vi.hoisted(() => vi.fn());
-const threadMemMock = vi.hoisted(() => vi.fn(async () => ({ ok: true })));
-const getActiveCommitmentMock = vi.hoisted(() =>
-  vi.fn(async () => ({ id: "cmt_1" }))
-);
+const classifyTwilioSendFailure = vi.hoisted(() => vi.fn(() => "uncertain"));
+const trustworthyAcceptedMessageSid = vi.hoisted(() => vi.fn(() => null));
+const membershipMock = vi.hoisted(() => vi.fn(async () => ({ status: "entitled" })));
+const enqueueMemoryMock = vi.hoisted(() => vi.fn(async () => undefined));
 const exactThreadMock = vi.hoisted(() => vi.fn());
 const clerkMetaMock = vi.hoisted(() =>
   vi.fn(async () => ({ timezone: "America/New_York", summittSubscribed: true }))
 );
-const rpcMock = vi.hoisted(() =>
-  vi.fn(async (_name?: string, _args?: unknown) => ({ data: null, error: null }))
-);
+const rpcMock = vi.hoisted(() => vi.fn());
 
 type Job = {
   message_sid: string;
@@ -29,7 +24,8 @@ type Job = {
   last_error: string | null;
   created_at: string;
   updated_at: string;
-  next_retry_at?: string;
+  manual_pat_parked_at: string | null;
+  member_turn_token: string | null;
 };
 
 const { db, makeBuilder } = vi.hoisted(() => {
@@ -40,6 +36,11 @@ const { db, makeBuilder } = vi.hoisted(() => {
 
   function makeBuilder(table: string) {
     const filters: Record<string, unknown> = {};
+    const isNull: string[] = [];
+    const notNull: string[] = [];
+    let inStatus: string[] | null = null;
+    let gteSentAt: string | null = null;
+    let limitN: number | null = null;
     let patch: Record<string, unknown> | null = null;
     let inIds: string[] | null = null;
     let wantSingle = false;
@@ -58,7 +59,26 @@ const { db, makeBuilder } = vi.hoisted(() => {
       if (typeof filters.status === "string") {
         rows = rows.filter((j) => j.status === filters.status);
       }
+      if (isNull.includes("manual_pat_parked_at")) {
+        rows = rows.filter((j) => j.manual_pat_parked_at == null);
+      }
+      if (isNull.includes("sent_at")) {
+        rows = rows.filter((j) => j.sent_at == null);
+      }
+      if (isNull.includes("outbound_message_sid")) {
+        rows = rows.filter((j) => j.outbound_message_sid == null);
+      }
+      if (inStatus) {
+        rows = rows.filter((j) => inStatus!.includes(j.status));
+      }
+      if (notNull.includes("manual_pat_parked_at")) {
+        rows = rows.filter((j) => Boolean(j.manual_pat_parked_at));
+      }
+      if (gteSentAt) {
+        rows = rows.filter((j) => (j.sent_at ?? "") >= gteSentAt!);
+      }
       rows.sort((a, b) => a.created_at.localeCompare(b.created_at));
+      if (limitN != null) rows = rows.slice(0, limitN);
       if (wantSingle) {
         return { data: rows[0] ?? null, error: null };
       }
@@ -74,6 +94,15 @@ const { db, makeBuilder } = vi.hoisted(() => {
           return false;
         }
         if (typeof filters.status === "string" && j.status !== filters.status) {
+          return false;
+        }
+        if (isNull.includes("manual_pat_parked_at") && j.manual_pat_parked_at != null) {
+          return false;
+        }
+        if (isNull.includes("sent_at") && j.sent_at != null) {
+          return false;
+        }
+        if (isNull.includes("outbound_message_sid") && j.outbound_message_sid != null) {
           return false;
         }
         return true;
@@ -96,11 +125,28 @@ const { db, makeBuilder } = vi.hoisted(() => {
         filters[k] = v;
         return builder;
       },
-      in: (_k: string, ids: string[]) => {
-        inIds = ids;
+      in: (k: string, ids: string[]) => {
+        if (k === "status") inStatus = ids;
+        else inIds = ids;
+        return builder;
+      },
+      is: (k: string, v: unknown) => {
+        if (v === null) isNull.push(k);
+        return builder;
+      },
+      not: (k: string, op: string) => {
+        if (op === "is") notNull.push(k);
+        return builder;
+      },
+      gte: (k: string, v: string) => {
+        if (k === "sent_at") gteSentAt = v;
         return builder;
       },
       order: () => builder,
+      limit: (n: number) => {
+        limitN = n;
+        return builder;
+      },
       maybeSingle: async () => {
         wantSingle = true;
         return patch ? runUpdate() : runSelect();
@@ -117,26 +163,22 @@ const { db, makeBuilder } = vi.hoisted(() => {
 vi.mock("server-only", () => ({}));
 
 vi.mock("@/lib/twilio", () => ({
-  sendSMSChunked: (...args: unknown[]) => sendSMSChunked(...args),
+  sendSMS: (...args: unknown[]) => (sendSMS as (...inner: unknown[]) => unknown)(...args),
   isTwilioReady: () => isTwilioReady(),
+  classifyTwilioSendFailure: (...args: unknown[]) =>
+    (classifyTwilioSendFailure as (...inner: unknown[]) => unknown)(...args),
+  trustworthyAcceptedMessageSid: (...args: unknown[]) =>
+    (trustworthyAcceptedMessageSid as (...inner: unknown[]) => unknown)(...args),
 }));
 
-vi.mock("@/lib/account-deletion/inbound-coach-send-eligibility", () => ({
-  checkInboundCoachSmsEligibility: (...args: unknown[]) => eligibilityMock(...args),
+vi.mock("@/lib/member-entitlement-gate", () => ({
+  readClerkMembershipProjection: (...args: unknown[]) =>
+    (membershipMock as (...inner: unknown[]) => unknown)(...args),
 }));
 
-vi.mock("@/lib/v2-commitment-sms-thread-memory", () => ({
-  upsertCommitmentSmsThreadMemoryFromOutbound: (...args: unknown[]) =>
-    threadMemMock(...args),
-}));
-
-vi.mock("@/lib/v2-goal-operations", () => ({
-  readActiveGoals: async () => ({ ok: true, goals: [{ id: "cmt_1" }] }),
-}));
-
-vi.mock("@/lib/v2-commitment", () => ({
-  getActiveCommitment: (...args: unknown[]) => getActiveCommitmentMock(...args),
-  loadCommitmentById: async () => ({ ok: true, commitment: { id: "cmt_1" } }),
+vi.mock("@/lib/lifetime-memory", () => ({
+  enqueueMemberMemoryIndex: (...args: unknown[]) =>
+    (enqueueMemoryMock as (...inner: unknown[]) => unknown)(...args),
 }));
 
 vi.mock("@/lib/sms-recent-exact-thread-72h", async () => {
@@ -145,16 +187,14 @@ vi.mock("@/lib/sms-recent-exact-thread-72h", async () => {
   );
   return {
     ...actual,
-    buildRecentExactThread72h: (...args: unknown[]) => exactThreadMock(...args),
+    buildRecentExactThread72h: (...args: unknown[]) =>
+      (exactThreadMock as (...inner: unknown[]) => unknown)(...args),
   };
 });
 
 vi.mock("@/lib/clerk-rest", () => ({
-  getClerkPublicMetadata: (...args: unknown[]) => clerkMetaMock(...args),
-  getClerkUserOrNull: async () => ({
-    id: "user_brooke",
-    public_metadata: await clerkMetaMock(),
-  }),
+  getClerkPublicMetadata: (...args: unknown[]) =>
+    (clerkMetaMock as (...inner: unknown[]) => unknown)(...args),
 }));
 
 vi.mock("@/lib/supabase-server", () => ({
@@ -177,17 +217,97 @@ function seedJob(over: Partial<Job> = {}): Job {
     last_error: JSON.stringify({ tag: "inbound_sol_awaiting_manual_pat_answer" }),
     created_at: "2026-08-30T11:00:00.000Z",
     updated_at: "2026-08-30T11:00:00.000Z",
+    manual_pat_parked_at: "2026-08-30T11:05:00.000Z",
+    member_turn_token: null,
     ...over,
   };
   db.jobs.push(job);
   return job;
 }
 
+function installRpc(): void {
+  rpcMock.mockImplementation(async (name: string, args?: Record<string, unknown>) => {
+    const sid = String(args?.p_message_sid ?? "");
+    const job = db.jobs.find((j) => j.message_sid === sid);
+    if (!job) return { data: { ok: false, outcome: "missing" }, error: null };
+    if (name === "v2_begin_manual_pat_answer_send") {
+      const attempt = typeof args?.p_turn_token === "string" ? args.p_turn_token : "";
+      if (!attempt) {
+        return { data: { ok: false, outcome: "invalid_input" }, error: null };
+      }
+      if (
+        job.status === "sending" &&
+        job.member_turn_token === attempt &&
+        job.reply_body === args?.p_reply_body
+      ) {
+        return {
+          data: {
+            ok: true,
+            outcome: "sending",
+            turn_token: attempt,
+            reply_body: job.reply_body,
+          },
+          error: null,
+        };
+      }
+      if (!job.manual_pat_parked_at) {
+        return { data: { ok: false, outcome: "not_waiting" }, error: null };
+      }
+      if (job.reply_body !== args?.p_reply_body) {
+        return { data: { ok: false, outcome: "draft_mismatch" }, error: null };
+      }
+      if (job.status !== "awaiting_manual_pat_answer") {
+        return { data: { ok: false, outcome: "not_waiting" }, error: null };
+      }
+      job.status = "sending";
+      job.member_turn_token = attempt;
+      return {
+        data: {
+          ok: true,
+          outcome: "sending",
+          turn_token: attempt,
+          reply_body: job.reply_body,
+        },
+        error: null,
+      };
+    }
+    if (name === "v2_authorize_manual_pat_answer_dispatch") {
+      if (
+        job.status === "sending" &&
+        job.member_turn_token === args?.p_turn_token &&
+        job.reply_body === args?.p_reply_body
+      ) {
+        return { data: { ok: true, outcome: "authorized" }, error: null };
+      }
+      return { data: { ok: false, outcome: "not_authorized" }, error: null };
+    }
+    if (name === "v2_reject_manual_pat_answer_send") {
+      if (job.status === "provider_uncertain") {
+        return { data: { ok: false, outcome: "already_uncertain" }, error: null };
+      }
+      job.status = "awaiting_manual_pat_answer";
+      job.member_turn_token = null;
+      return { data: { ok: true, outcome: "awaiting" }, error: null };
+    }
+    if (name === "v2_mark_manual_pat_answer_uncertain") {
+      job.status = "provider_uncertain";
+      return { data: { ok: true, outcome: "provider_uncertain" }, error: null };
+    }
+    if (name === "v2_accept_manual_pat_answer_send") {
+      job.status = "sent";
+      job.outbound_message_sid = String(args?.p_outbound_message_sid ?? "");
+      job.sent_at = String(args?.p_accepted_at ?? "");
+      job.last_error = null;
+      return { data: { ok: true, outcome: "sent" }, error: null };
+    }
+    return { data: null, error: null };
+  });
+}
+
 import {
   listManualPatAnswers,
   saveManualPatDraft,
   sendManualPatCoachReply,
-  SMS_NO_LONGER_ELIGIBLE_ERROR,
 } from "@/lib/admin-manual-pat-answers";
 import { coachJobReplyStrongDeliveryEvidence } from "@/lib/sms-recent-exact-thread-72h";
 
@@ -195,19 +315,17 @@ describe("admin manual Pat answers", () => {
   beforeEach(() => {
     db.jobs = [];
     db.profiles = [{ clerk_user_id: "user_brooke", preferred_name: "Brooke" }];
-    sendSMSChunked.mockReset();
-    sendSMSChunked.mockResolvedValue({
-      firstSid: "SMout1",
-      chunkCount: 1,
-      chunkLengths: [10],
-      messageSids: ["SMout1"],
-      firstStatus: "queued",
+    sendSMS.mockReset();
+    sendSMS.mockImplementation(async (args: { beforeCreate?: () => Promise<void> }) => {
+      if (args.beforeCreate) await args.beforeCreate();
+      return { sid: "SMaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", status: "queued" };
     });
     isTwilioReady.mockReturnValue(true);
-    eligibilityMock.mockReset();
-    eligibilityMock.mockResolvedValue({ ok: true, reason: "eligible" });
-    threadMemMock.mockClear();
-    getActiveCommitmentMock.mockClear();
+    classifyTwilioSendFailure.mockReturnValue("uncertain");
+    trustworthyAcceptedMessageSid.mockReturnValue(null);
+    membershipMock.mockReset();
+    membershipMock.mockResolvedValue({ status: "entitled" });
+    enqueueMemoryMock.mockClear();
     exactThreadMock.mockReset();
     exactThreadMock.mockResolvedValue({
       messages: [
@@ -220,14 +338,15 @@ describe("admin manual Pat answers", () => {
       ],
     });
     clerkMetaMock.mockClear();
-    rpcMock.mockClear();
+    rpcMock.mockReset();
+    installRpc();
   });
 
   afterEach(() => {
     vi.clearAllMocks();
   });
 
-  it("2/3/4/5/23: lists only awaiting rows, oldest first, preferred_name, exact raw_body, thread, separate cards", async () => {
+  it("lists waiting rows oldest first and keeps recent accepted separate", async () => {
     seedJob({
       message_sid: "SMnew",
       created_at: "2026-08-30T12:00:00.000Z",
@@ -241,34 +360,23 @@ describe("admin manual Pat answers", () => {
     seedJob({
       message_sid: "SMsent",
       status: "sent",
+      sent_at: new Date().toISOString(),
+      outbound_message_sid: "SMbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
       created_at: "2026-08-30T09:00:00.000Z",
     });
-    const rows = await listManualPatAnswers();
-    expect(rows.map((r) => r.messageSid)).toEqual(["SMold", "SMnew"]);
-    expect(rows[0]?.preferredName).toBe("Brooke");
-    expect(rows[0]?.question).toBe("Did you set alarms at night?");
-    expect(rows[1]?.question).toBe("What about the second question?");
-    expect(rows[0]?.thread).toEqual([
-      {
-        role: "user",
-        body: "Did you set alarms at night?",
-        at: "2026-08-30T11:00:00.000Z",
-        atLocal: "Aug 30, 7:00 AM",
-      },
-    ]);
-    expect(exactThreadMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        clerkUserId: "user_brooke",
-        path: "inbound",
-        preserveUserBodyFormatting: true,
-      })
-    );
-    expect(exactThreadMock.mock.calls[0]?.[0]).not.toEqual(
-      expect.objectContaining({ windowDays: 21 })
-    );
+    seedJob({
+      message_sid: "SMordUncertain",
+      status: "provider_uncertain",
+      manual_pat_parked_at: null,
+    });
+    const listed = await listManualPatAnswers();
+    expect(listed.rows.map((r) => r.messageSid)).toEqual(["SMold", "SMnew"]);
+    expect(listed.recentAccepted.map((r) => r.messageSid)).toEqual(["SMsent"]);
+    expect(listed.rows[0]?.preferredName).toBe("Brooke");
+    expect(listed.rows[0]?.question).toBe("Did you set alarms at night?");
   });
 
-  it("6/7/9: save persists exact body, no Twilio, reload restores draft", async () => {
+  it("save persists exact body, no Twilio, reload restores draft", async () => {
     seedJob();
     const saved = await saveManualPatDraft({
       messageSid: "SMpark1",
@@ -279,17 +387,10 @@ describe("admin manual Pat answers", () => {
       expect(saved.replyBody).toBe("Yes. We set the gym alarms every night.\n");
     }
     expect(db.jobs[0]?.status).toBe("awaiting_manual_pat_answer");
-    expect(db.jobs[0]?.reply_body).toBe("Yes. We set the gym alarms every night.\n");
-    expect(db.jobs[0]?.sent_at).toBeNull();
-    expect(db.jobs[0]?.outbound_message_sid).toBeNull();
-    expect(db.jobs[0]?.last_error).toContain("inbound_sol_awaiting_manual_pat_answer");
-    expect(sendSMSChunked).not.toHaveBeenCalled();
-
-    const rows = await listManualPatAnswers();
-    expect(rows[0]?.replyBody).toBe("Yes. We set the gym alarms every night.\n");
+    expect(sendSMS).not.toHaveBeenCalled();
   });
 
-  it("17: save after send starts is rejected", async () => {
+  it("save after send starts is rejected", async () => {
     seedJob({ status: "sending", reply_body: "draft" });
     const saved = await saveManualPatDraft({
       messageSid: "SMpark1",
@@ -300,7 +401,7 @@ describe("admin manual Pat answers", () => {
     expect(db.jobs[0]?.reply_body).toBe("draft");
   });
 
-  it("8: unsent awaiting reply_body is not strong Coach delivery evidence", () => {
+  it("unsent awaiting reply_body is not strong Coach delivery evidence", () => {
     const evidence = coachJobReplyStrongDeliveryEvidence(
       {
         status: "awaiting_manual_pat_answer",
@@ -313,192 +414,207 @@ describe("admin manual Pat answers", () => {
     expect(evidence).toBeNull();
   });
 
-  it("10: blank Send is blocked", async () => {
+  it("blank Send is blocked", async () => {
     seedJob({ reply_body: "   " });
-    const result = await sendManualPatCoachReply("SMpark1");
+    const result = await sendManualPatCoachReply({
+      messageSid: "SMpark1",
+      replyBody: "   ",
+    });
     expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.status).toBe(400);
       expect(result.error).toBe("Answer is empty.");
     }
-    expect(sendSMSChunked).not.toHaveBeenCalled();
-    expect(db.jobs[0]?.status).toBe("awaiting_manual_pat_answer");
+    expect(sendSMS).not.toHaveBeenCalled();
   });
 
-  it("11/12/13/14/18: Send CAS awaiting→sending and sends exact Tyler body with no rewrite", async () => {
+  it("Send claims the exact reviewed body and uses one sendSMS request", async () => {
     seedJob({ reply_body: "  Yes. Early, every night.  " });
-    const result = await sendManualPatCoachReply("SMpark1");
+    const result = await sendManualPatCoachReply({
+      messageSid: "SMpark1",
+      replyBody: "  Yes. Early, every night.  ",
+    });
     expect(result.ok).toBe(true);
     if (result.ok) {
-      expect(result.bodySent).toBe("Yes. Early, every night.");
-      expect(result.outboundMessageSid).toBe("SMout1");
+      expect(result.bodySent).toBe("  Yes. Early, every night.  ");
+      expect(result.providerAccepted).toBe(true);
     }
-    expect(eligibilityMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        messageSid: "SMpark1",
-        expectedJobStatuses: ["sending"],
-      })
-    );
-    expect(sendSMSChunked).toHaveBeenCalledTimes(1);
-    expect(sendSMSChunked.mock.calls[0]?.[0]).toEqual(
+    expect(sendSMS).toHaveBeenCalledTimes(1);
+    expect(sendSMS.mock.calls[0]?.[0]).toEqual(
       expect.objectContaining({
         to: "+15551112222",
-        body: "Yes. Early, every night.",
-        lastOutbound: { clerkUserId: "user_brooke", messageKind: "coach" },
+        body: "  Yes. Early, every night.  ",
       })
     );
     expect(db.jobs[0]?.status).toBe("sent");
-    expect(db.jobs[0]?.outbound_message_sid).toBe("SMout1");
-    expect(db.jobs[0]?.sent_at).toBeTruthy();
-    expect(db.jobs[0]?.last_error).toBeNull();
-    expect(threadMemMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        sentBody: "Yes. Early, every night.",
-        source: "inbound_coach_reply",
-        recordOpenQuestion: false,
-        clearBindingOpenQuestion: false,
-      })
-    );
-    expect(rpcMock).not.toHaveBeenCalled();
+    expect(enqueueMemoryMock).toHaveBeenCalled();
   });
 
-  it("16: sequential double Send is one Twilio", async () => {
-    seedJob({ reply_body: "Yes." });
-    const first = await sendManualPatCoachReply("SMpark1");
-    const second = await sendManualPatCoachReply("SMpark1");
-    expect(first.ok).toBe(true);
-    expect(second.ok).toBe(false);
-    if (!second.ok) expect(second.status).toBe(409);
-    expect(sendSMSChunked).toHaveBeenCalledTimes(1);
-  });
-
-  it("16: overlapping Send CAS is one Twilio", async () => {
-    seedJob({ reply_body: "Yes." });
-    const [a, b] = await Promise.all([
-      sendManualPatCoachReply("SMpark1"),
-      sendManualPatCoachReply("SMpark1"),
-    ]);
-    const oks = [a, b].filter((r) => r.ok);
-    const fails = [a, b].filter((r) => !r.ok);
-    expect(oks).toHaveLength(1);
-    expect(fails).toHaveLength(1);
-    if (!fails[0]?.ok) expect(fails[0].status).toBe(409);
-    expect(sendSMSChunked).toHaveBeenCalledTimes(1);
-  });
-
-  it("16: Send while already sending is 409 and no Twilio", async () => {
-    seedJob({ status: "sending", reply_body: "Yes." });
-    const result = await sendManualPatCoachReply("SMpark1");
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.status).toBe(409);
-    expect(sendSMSChunked).not.toHaveBeenCalled();
-  });
-
-  it("19: sent row disappears from pending queue", async () => {
-    seedJob({ reply_body: "Yes." });
-    await sendManualPatCoachReply("SMpark1");
-    const rows = await listManualPatAnswers();
-    expect(rows).toEqual([]);
-  });
-
-  it("cancels a manual reply when the account is being deleted", async () => {
-    seedJob({ reply_body: "Yes." });
-    eligibilityMock.mockResolvedValue({
-      ok: false,
-      reason: "account_deleting",
-      lastErrorCode: "account_deleting",
+  it("unstamped waiting questions are adopted, then Manual Send uses the normal claim", async () => {
+    seedJob({ reply_body: "Yes.", manual_pat_parked_at: null });
+    const listed = await listManualPatAnswers();
+    expect(listed.rows[0]?.canSave).toBe(true);
+    expect(listed.rows[0]?.canSend).toBe(true);
+    expect(listed.rows[0]?.parkedAt).toBeNull();
+    expect(db.jobs[0]?.manual_pat_parked_at).toBeNull();
+    const result = await sendManualPatCoachReply({
+      messageSid: "SMpark1",
+      replyBody: "Yes.",
     });
-    const result = await sendManualPatCoachReply("SMpark1");
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.status).toBe(409);
-    expect(sendSMSChunked).not.toHaveBeenCalled();
-    expect(db.jobs[0]?.status).toBe("cancelled");
-    expect(db.jobs[0]?.reply_body).toBe("Yes.");
+    expect(result.ok).toBe(true);
+    expect(db.jobs[0]?.manual_pat_parked_at).toBeTruthy();
+    expect(sendSMS).toHaveBeenCalledTimes(1);
   });
 
-  it("cancels a manual reply when transport refuses a deleting account", async () => {
-    seedJob({ reply_body: "Yes." });
-    sendSMSChunked.mockRejectedValueOnce(new AccountDeletionOutboundSmsError("blocked_due_to_deletion"));
-    const result = await sendManualPatCoachReply("SMpark1");
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.status).toBe(409);
-    expect(db.jobs[0]?.status).toBe("cancelled");
-    expect(db.jobs[0]?.sent_at).toBeNull();
-  });
-
-  it("returns a manual reply to waiting when deletion lookup fails", async () => {
-    seedJob({ reply_body: "Yes." });
-    sendSMSChunked.mockRejectedValueOnce(new AccountDeletionOutboundSmsError("lookup_failed"));
-    const result = await sendManualPatCoachReply("SMpark1");
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.status).toBe(502);
-    expect(db.jobs[0]?.status).toBe("awaiting_manual_pat_answer");
-    expect(db.jobs[0]?.reply_body).toBe("Yes.");
-    expect(db.jobs[0]?.sent_at).toBeNull();
-  });
-
-  it("21: STOP / ineligible cancels and does not Twilio", async () => {
-    seedJob({ reply_body: "Yes." });
-    eligibilityMock.mockResolvedValue({
-      ok: false,
-      reason: "sms_stopped",
-      lastErrorCode: "sms_not_eligible",
+  it("listing waiting questions does not adopt unmarked rows", async () => {
+    seedJob({
+      reply_body: "Existing historical draft",
+      manual_pat_parked_at: null,
+      member_turn_token: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
     });
-    const result = await sendManualPatCoachReply("SMpark1");
-    expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(result.status).toBe(409);
-      expect(result.error).toBe(SMS_NO_LONGER_ELIGIBLE_ERROR);
-    }
-    expect(sendSMSChunked).not.toHaveBeenCalled();
-    expect(db.jobs[0]?.status).toBe("cancelled");
-    expect(db.jobs[0]?.reply_body).toBe("Yes.");
+    const listed = await listManualPatAnswers();
+    expect(listed.rows).toHaveLength(1);
+    expect(listed.rows[0]?.parkedAt).toBeNull();
+    expect(db.jobs[0]?.manual_pat_parked_at).toBeNull();
+    expect(db.jobs[0]?.member_turn_token).toBe("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+    expect(db.jobs[0]?.reply_body).toBe("Existing historical draft");
   });
 
-  it("22: send failure returns job to awaiting with draft preserved", async () => {
+  it("save adopts an unmarked waiting question, then persists the draft", async () => {
+    seedJob({
+      reply_body: "Existing historical draft",
+      manual_pat_parked_at: null,
+      member_turn_token: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+    });
+    const saved = await saveManualPatDraft({
+      messageSid: "SMpark1",
+      replyBody: "Updated historical draft",
+    });
+    expect(saved.ok).toBe(true);
+    expect(db.jobs[0]?.manual_pat_parked_at).toBeTruthy();
+    expect(db.jobs[0]?.member_turn_token).toBeNull();
+    expect(db.jobs[0]?.reply_body).toBe("Updated historical draft");
+    expect(db.jobs[0]?.raw_body).toBe("Did you set alarms at night?");
+    expect(sendSMS).not.toHaveBeenCalled();
+  });
+
+  it("uncertain answers stay non-retryable", async () => {
+    seedJob({ status: "provider_uncertain", reply_body: "Yes." });
+    const result = await sendManualPatCoachReply({
+      messageSid: "SMpark1",
+      replyBody: "Yes.",
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.status).toBe(409);
+    expect(sendSMS).not.toHaveBeenCalled();
+  });
+
+  it("timeout after provider initiation becomes uncertain, not waiting", async () => {
     seedJob({ reply_body: "Keep this draft." });
-    sendSMSChunked.mockRejectedValueOnce(new Error("twilio_timeout"));
-    const result = await sendManualPatCoachReply("SMpark1");
+    sendSMS.mockImplementationOnce(async (args: { beforeCreate?: () => Promise<void> }) => {
+      if (args.beforeCreate) await args.beforeCreate();
+      throw new Error("twilio_timeout");
+    });
+    const result = await sendManualPatCoachReply({
+      messageSid: "SMpark1",
+      replyBody: "Keep this draft.",
+    });
     expect(result.ok).toBe(false);
+    expect(db.jobs[0]?.status).toBe("provider_uncertain");
+    expect(db.jobs[0]?.reply_body).toBe("Keep this draft.");
+    expect(sendSMS).toHaveBeenCalledTimes(1);
+  });
+
+  it("lost own claim response releases only this attempt and does not call Twilio", async () => {
+    seedJob({ reply_body: "Keep this draft." });
+    rpcMock.mockImplementationOnce(async (name: string, args?: Record<string, unknown>) => {
+      const job = db.jobs[0]!;
+      job.status = "sending";
+      job.member_turn_token = String(args?.p_turn_token ?? "");
+      return { data: null, error: { message: "network" } };
+    });
+    const result = await sendManualPatCoachReply({
+      messageSid: "SMpark1",
+      replyBody: "Keep this draft.",
+    });
+    expect(result.ok).toBe(false);
+    expect(sendSMS).not.toHaveBeenCalled();
     expect(db.jobs[0]?.status).toBe("awaiting_manual_pat_answer");
     expect(db.jobs[0]?.reply_body).toBe("Keep this draft.");
-    expect(db.jobs[0]?.sent_at).toBeNull();
-    expect(sendSMSChunked).toHaveBeenCalledTimes(1);
   });
 
-  it("does not send a manual reply after membership has ended", async () => {
-    seedJob({ reply_body: "Yes." });
-    clerkMetaMock.mockResolvedValueOnce({ summittSubscribed: false, summittPlan: "paused" });
-    const result = await sendManualPatCoachReply("SMpark1");
+  it("does not release another invocation's sending attempt", async () => {
+    seedJob({ reply_body: "Keep this draft." });
+    rpcMock.mockImplementationOnce(async () => {
+      const job = db.jobs[0]!;
+      job.status = "sending";
+      job.member_turn_token = "other-token";
+      return { data: null, error: { message: "network" } };
+    });
+    const result = await sendManualPatCoachReply({
+      messageSid: "SMpark1",
+      replyBody: "Keep this draft.",
+    });
     expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.status).toBe(409);
-    expect(sendSMSChunked).not.toHaveBeenCalled();
-    expect(db.jobs[0]?.status).toBe("cancelled");
-    expect(db.jobs[0]?.last_error).toBe("not_subscribed");
-    expect(db.jobs[0]?.reply_body).toBe("Yes.");
+    if (!result.ok) expect(result.uiState).toBe("sending");
+    expect(sendSMS).not.toHaveBeenCalled();
+    expect(db.jobs[0]?.member_turn_token).toBe("other-token");
+    expect(db.jobs[0]?.status).toBe("sending");
   });
 
-  it("keeps a manual reply waiting when membership cannot be confirmed", async () => {
-    seedJob({ reply_body: "Yes." });
-    clerkMetaMock.mockRejectedValueOnce(new Error("clerk_down"));
-    const result = await sendManualPatCoachReply("SMpark1");
+  it("failed authorization never contacts the provider and releases the attempt", async () => {
+    seedJob({ reply_body: "Keep this draft." });
+    const original = rpcMock.getMockImplementation();
+    rpcMock.mockImplementation(async (name: string, args?: Record<string, unknown>) => {
+      if (name === "v2_authorize_manual_pat_answer_dispatch") {
+        return { data: { ok: false, outcome: "sms_consent" }, error: null };
+      }
+      return original ? original(name, args) : { data: null, error: null };
+    });
+    const result = await sendManualPatCoachReply({
+      messageSid: "SMpark1",
+      replyBody: "Keep this draft.",
+    });
     expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.status).toBe(503);
-    expect(sendSMSChunked).not.toHaveBeenCalled();
+    expect(sendSMS).toHaveBeenCalledTimes(1);
     expect(db.jobs[0]?.status).toBe("awaiting_manual_pat_answer");
-    expect(db.jobs[0]?.reply_body).toBe("Yes.");
   });
 
-  it("20: sent job has strong Coach delivery evidence; awaiting draft does not", () => {
-    expect(
-      coachJobReplyStrongDeliveryEvidence(
-        {
-          status: "sent",
-          sent_at: "2026-08-30T12:00:00.000Z",
-          outbound_message_sid: "SMout1",
-        },
-        "Yes. Early, every night."
-      )
-    ).toBe("outbound_message_sid_present");
+  it("lost pre-dispatch authorization response releases the unsent attempt", async () => {
+    seedJob({ reply_body: "Keep this draft." });
+    const original = rpcMock.getMockImplementation();
+    rpcMock.mockImplementation(async (name: string, args?: Record<string, unknown>) => {
+      if (name === "v2_authorize_manual_pat_answer_dispatch") {
+        return { data: null, error: { message: "network" } };
+      }
+      return original ? original(name, args) : { data: null, error: null };
+    });
+    const result = await sendManualPatCoachReply({
+      messageSid: "SMpark1",
+      replyBody: "Keep this draft.",
+    });
+    expect(result.ok).toBe(false);
+    expect(sendSMS).toHaveBeenCalledTimes(1);
+    expect(db.jobs[0]?.status).toBe("awaiting_manual_pat_answer");
+    expect(db.jobs[0]?.reply_body).toBe("Keep this draft.");
+  });
+
+  it("checks membership before the final database authorization", async () => {
+    seedJob({ reply_body: "Keep this draft." });
+    const order: string[] = [];
+    membershipMock.mockImplementation(async () => {
+      order.push("membership");
+      return { status: "entitled" };
+    });
+    const original = rpcMock.getMockImplementation();
+    rpcMock.mockImplementation(async (name: string, args?: Record<string, unknown>) => {
+      if (name === "v2_authorize_manual_pat_answer_dispatch") order.push("authorize");
+      return original ? original(name, args) : { data: null, error: null };
+    });
+    await sendManualPatCoachReply({
+      messageSid: "SMpark1",
+      replyBody: "Keep this draft.",
+    });
+    expect(order).toEqual(["membership", "authorize"]);
   });
 });

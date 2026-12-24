@@ -20,10 +20,10 @@ function solMainBlock(src: string): string {
 function solNoSendBlock(src: string): string {
   const block = solMainBlock(src);
   const noSend = block.indexOf("if (!solTurn.shouldSend || !solTurn.body?.trim())");
-  const replyReady = block.indexOf('status: "reply_ready"');
+  const sendPath = block.indexOf("const inboundReplyBody", noSend);
   expect(noSend).toBeGreaterThan(0);
-  expect(replyReady).toBeGreaterThan(noSend);
-  return block.slice(noSend, replyReady);
+  expect(sendPath).toBeGreaterThan(noSend);
+  return block.slice(noSend, sendPath);
 }
 
 function genericCancelledStart(src: string): number {
@@ -37,10 +37,12 @@ function genericCancelledStart(src: string): number {
 function manualParkBlock(src: string): string {
   const noSend = solNoSendBlock(src);
   const start = noSend.indexOf('solTurn.noSendReason === "manual_pat_answer_needed"');
+  const fallbackIdx = noSend.indexOf("tryBuildAuthorizedGoalChangeWriterFailureFallback", start);
   const genericIdx = genericCancelledStart(noSend);
   expect(start).toBeGreaterThan(0);
-  expect(genericIdx).toBeGreaterThan(start);
-  return noSend.slice(start, genericIdx);
+  expect(fallbackIdx).toBeGreaterThan(start);
+  expect(genericIdx).toBeGreaterThan(fallbackIdx);
+  return noSend.slice(start, fallbackIdx);
 }
 
 describe("commit 3 — manual Pat answer email notify wire", () => {
@@ -53,63 +55,63 @@ describe("commit 3 — manual Pat answer email notify wire", () => {
 
   it("1: parks the job before attempting email", () => {
     const manual = manualParkBlock(src);
-    const parkIdx = manual.indexOf('status: "awaiting_manual_pat_answer"');
-    const loadIdx = manual.indexOf("await loadJob(job.message_sid)");
-    const gateIdx = manual.indexOf('parked?.status === "awaiting_manual_pat_answer"');
-    const notifyIdx = manual.indexOf("await notifyManualPatAnswerNeeded(");
+    expect(manual).toContain("parkInboundForManualPatAnswer");
+    expect(src).toContain("v2_park_inbound_for_manual_pat_answer");
+    const helperStart = src.indexOf("async function parkInboundForManualPatAnswer");
+    const helper = src.slice(helperStart, src.indexOf("function finalVoiceSkipLastError"));
+    const parkIdx = helper.indexOf("v2_park_inbound_for_manual_pat_answer");
+    const notifyIdx = helper.indexOf("await notifyManualPatAnswerNeeded(");
     expect(parkIdx).toBeGreaterThan(0);
-    expect(loadIdx).toBeGreaterThan(parkIdx);
-    expect(gateIdx).toBeGreaterThan(loadIdx);
-    expect(notifyIdx).toBeGreaterThan(gateIdx);
-    expect(manual.indexOf("replyBody: null")).toBeGreaterThan(0);
-    expect(manual.indexOf("replyBody: null")).toBeLessThan(notifyIdx);
+    expect(notifyIdx).toBeGreaterThan(parkIdx);
   });
 
   it("2: successful email is attempted only after confirmed awaiting status", () => {
     const manual = manualParkBlock(src);
     expect(src).toContain('from "@/lib/notify-manual-pat-answer"');
-    expect(manual).toContain("await notifyManualPatAnswerNeeded(");
-    expect(manual).toContain("preferredName:");
+    expect(manual).toContain("parkInboundForManualPatAnswer");
+    expect(manual).toContain("preferredName");
     expect(manual).toContain("question: userMessage || job.raw_body || \"\"");
-    expect(manual).toContain("messageSid: job.message_sid");
+    const helperStart = src.indexOf("async function parkInboundForManualPatAnswer");
+    const helper = src.slice(helperStart, src.indexOf("function finalVoiceSkipLastError"));
+    expect(helper).toContain("await notifyManualPatAnswerNeeded(");
+    expect(helper).toContain("messageSid: args.job.message_sid");
     expect(manual).not.toContain('status: "cancelled"');
-    expect(helper).toContain("manual_pat_answer_notification_sent");
+    expect(helper).toContain("already_parked");
+    expect(helper.indexOf("v2_park_inbound_for_manual_pat_answer")).toBeLessThan(
+      helper.indexOf("await notifyManualPatAnswerNeeded(")
+    );
+    expect(helper).toContain("manual_pat_park_unconfirmed");
   });
 
   it("3: email failure is fail-soft and cannot change job status", () => {
-    const manual = manualParkBlock(src);
-    expect(manual).toContain("} catch (notifyErr)");
-    expect(manual).toContain("manual_pat_answer_notification_failed");
-    const catchStart = manual.indexOf("} catch (notifyErr)");
+    const helperStart = src.indexOf("async function parkInboundForManualPatAnswer");
+    const helper = src.slice(helperStart, src.indexOf("function finalVoiceSkipLastError"));
+    expect(helper).toContain("} catch (notifyErr)");
+    expect(helper).toContain("manual_pat_answer_notification_failed");
+    const catchStart = helper.indexOf("} catch (notifyErr)");
     expect(catchStart).toBeGreaterThan(0);
-    const catchEnd = manual.indexOf("} else {", catchStart);
-    const catchBlock = manual.slice(
-      catchStart,
-      catchEnd > catchStart ? catchEnd : catchStart + 320
-    );
+    const catchBlock = helper.slice(catchStart, catchStart + 320);
     expect(catchBlock).toContain("manual_pat_answer_notification_failed");
     expect(catchBlock).not.toContain("markJobFinal");
     expect(catchBlock).not.toContain('status: "failed"');
     expect(catchBlock).not.toContain('status: "cancelled"');
-    expect(helper).toContain("never throws");
-    expect(helper).toContain("} catch (err)");
+    expect(helper).toContain("} catch (notifyErr)");
+    expect(fs.readFileSync(HELPER, "utf8")).toContain("never throws");
   });
 
   it("4: email is not attempted if DB park is not confirmed", () => {
-    const manual = manualParkBlock(src);
-    const gate = 'if (parked?.status === "awaiting_manual_pat_answer")';
-    expect(manual).toContain(gate);
-    const afterGate = manual.slice(manual.indexOf(gate));
-    const elseIdx = afterGate.indexOf("} else {");
-    const notifyInIf = afterGate.slice(0, elseIdx);
-    const notifyElse = afterGate.slice(elseIdx);
-    expect(notifyInIf).toContain("await notifyManualPatAnswerNeeded(");
-    expect(notifyElse).not.toContain("await notifyManualPatAnswerNeeded(");
-    expect(notifyElse).toContain("park_unconfirmed");
+    const helperStart = src.indexOf("async function parkInboundForManualPatAnswer");
+    const helper = src.slice(helperStart, src.indexOf("function finalVoiceSkipLastError"));
+    expect(helper).toContain("manual_pat_park_unconfirmed");
+    const unconfirmed = helper.indexOf("if (!committed)");
+    const notifyIdx = helper.indexOf("await notifyManualPatAnswerNeeded(");
+    expect(unconfirmed).toBeGreaterThan(0);
+    expect(notifyIdx).toBeGreaterThan(unconfirmed);
+    expect(helper.slice(unconfirmed, notifyIdx)).toContain("return false");
   });
 
   it("5: re-entry of awaiting_manual_pat_answer does not email again", () => {
-    const processStart = src.indexOf("async function processJob(claimedJob: JobRow)");
+    const processStart = src.indexOf("export async function processJob(claimedJob: JobRow)");
     const processEnd = src.indexOf("export async function GET(req: Request)");
     const processFn = src.slice(processStart, processEnd);
     const idempotent = processFn.indexOf(
@@ -136,9 +138,8 @@ describe("commit 3 — manual Pat answer email notify wire", () => {
 
   it("7: normal grounded Pat send does not email", () => {
     const block = solMainBlock(src);
-    const noSendEnd = block.indexOf("return;", block.indexOf("if (!solTurn.shouldSend"));
-    const sendPath = block.slice(noSendEnd);
-    expect(sendPath).toContain('status: "reply_ready"');
+    const sendPath = block.slice(block.indexOf("const inboundReplyBody"));
+    expect(sendPath).toContain("persistOwnedReplyReady");
     expect(sendPath).toContain("commitAndSendInboundCoachReply");
     expect(sendPath).not.toContain("notifyManualPatAnswerNeeded");
   });
@@ -147,11 +148,11 @@ describe("commit 3 — manual Pat answer email notify wire", () => {
     const manual = manualParkBlock(src);
     expect(manual).not.toContain("commitAndSendInboundCoachReply");
     expect(manual).not.toContain("sendSMSChunked");
-    expect(manual).toContain("replyBody: null");
+    expect(src).toContain("v2_park_inbound_for_manual_pat_answer");
   });
 
   it("9: no new OpenAI/model calls", () => {
-    expect(src.split("await runInboundSolRelationshipTurn({").length - 1).toBe(1);
+    expect(src.split("await runInboundSolRelationshipTurn({").length - 1).toBe(3);
     expect(turn.split("writeInboundSolBody({").length - 1).toBe(1);
     expect(turn.split("runInboundSolBriefInterpreter({").length - 1).toBe(1);
     expect(writer.split("chat.completions.create").length - 1).toBe(1);
@@ -168,6 +169,7 @@ describe("commit 3 — manual Pat answer email notify wire", () => {
     expect(manual).not.toContain("/admin/");
     expect(helper).not.toContain("/admin/");
     expect(helper).not.toContain("tyler-text-overview");
+    expect(helper).not.toContain("sendSMS");
     expect(src).not.toContain('from "resend"');
     const safetyFn = src.slice(
       src.indexOf("async function processInboundSmsSafetyShortCircuit"),

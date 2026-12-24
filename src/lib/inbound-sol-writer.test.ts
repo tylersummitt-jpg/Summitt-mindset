@@ -5,6 +5,7 @@ import {
   INBOUND_SOL_WRITER_SYSTEM_PROMPT,
   buildInboundSolWriterMessages,
   parseInboundSolWriterJson,
+  validatePatPersonalAnswerGrounding,
   writeInboundSolBody,
 } from "@/lib/inbound-sol-writer";
 import { parseInboundCoachingBriefV1 } from "@/lib/inbound-sol-coaching-brief";
@@ -155,6 +156,7 @@ const unrelatedEvidence: PatSourceEvidencePacketV1 = {
   retrieval_status: "ok",
   excerpts: [
     {
+      source_id: "PAT_0048",
       book_id: "reach_for_the_summit",
       section_title: "CHAPTER 4",
       text: "Communication is paramount in a game or pressure situation.",
@@ -167,6 +169,7 @@ const confidenceEvidence: PatSourceEvidencePacketV1 = {
   retrieval_status: "ok",
   excerpts: [
     {
+      source_id: "PAT_0339",
       book_id: "sum_it_up",
       section_title: "SUM IT UP CHAPTER 4",
       text: "I was an insecure young coach. I overcompensated. I had to project confidence I did not always feel.",
@@ -183,8 +186,10 @@ describe("parseInboundSolWriterJson", () => {
     ).toEqual({
       body: "Yes. Early on I wondered whether I was ready.",
       needs_manual_pat_answer: false,
+      needs_manual_pat_answer_explicit: true,
       photo_requested: false,
       question_goal_id: null,
+      used_pat_sources: undefined,
     });
   });
 
@@ -192,18 +197,34 @@ describe("parseInboundSolWriterJson", () => {
     expect(parseInboundSolWriterJson(JSON.stringify({ body: "Yes ..." }))).toEqual({
       body: "Yes ...",
       needs_manual_pat_answer: false,
+      needs_manual_pat_answer_explicit: false,
       photo_requested: false,
       question_goal_id: null,
+      used_pat_sources: undefined,
     });
   });
 
   it("C: empty body with needs_manual_pat_answer true is valid manual", () => {
     expect(
       parseInboundSolWriterJson(JSON.stringify({ body: "", needs_manual_pat_answer: true }))
-    ).toEqual({ body: "", needs_manual_pat_answer: true, photo_requested: false, question_goal_id: null });
+    ).toEqual({
+      body: "",
+      needs_manual_pat_answer: true,
+      needs_manual_pat_answer_explicit: true,
+      photo_requested: false,
+      question_goal_id: null,
+      used_pat_sources: undefined,
+    });
     expect(
       parseInboundSolWriterJson(JSON.stringify({ body: "   ", needs_manual_pat_answer: true }))
-    ).toEqual({ body: "", needs_manual_pat_answer: true, photo_requested: false, question_goal_id: null });
+    ).toEqual({
+      body: "",
+      needs_manual_pat_answer: true,
+      needs_manual_pat_answer_explicit: true,
+      photo_requested: false,
+      question_goal_id: null,
+      used_pat_sources: undefined,
+    });
   });
 
   it("D: empty body without the flag is invalid", () => {
@@ -249,8 +270,10 @@ describe("parseInboundSolWriterJson", () => {
     ).toEqual({
       body: "That's a keeper. Got a picture from tonight?",
       needs_manual_pat_answer: false,
+      needs_manual_pat_answer_explicit: false,
       photo_requested: true,
       question_goal_id: null,
+      used_pat_sources: undefined,
     });
     expect(
       parseInboundSolWriterJson(
@@ -401,6 +424,8 @@ describe("writer prompt contract (semantic fixtures, not live GPT)", () => {
     expect(p).toContain("Exact wording match is NOT required");
     expect(p).not.toContain("decline a favorite-team");
     expect(INBOUND_SOL_WRITER_JSON_REMINDER).toContain("needs_manual_pat_answer");
+    expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).toContain("used_pat_sources");
+    expect(INBOUND_SOL_WRITER_SYSTEM_PROMPT).toContain("supporting_quote");
   });
 
   it("authorizes temporary overlay revert copy only from structured proof", () => {
@@ -742,6 +767,74 @@ describe("writer prompt contract (semantic fixtures, not live GPT)", () => {
     expect(pending).toContain('"outcome":"pending"');
     expect(pending).toContain('"pending_operation":"delete"');
     expect(pending).not.toContain('"outcome":"committed"');
+  });
+});
+
+describe("validatePatPersonalAnswerGrounding", () => {
+  const packet = confidenceEvidence;
+  const quote = "I was an insecure young coach.";
+
+  it("accepts explicit false plus exact supplied source and quote", () => {
+    expect(
+      validatePatPersonalAnswerGrounding({
+        packet,
+        body: "Early on I was still finding my footing.",
+        needsManualPatAnswer: false,
+        needsManualPatAnswerExplicit: true,
+        usedPatSources: [{ source_id: "PAT_0339", supporting_quote: quote }],
+      })
+    ).toEqual({ ok: true });
+  });
+
+  it("fails closed on missing fields, unknown IDs, invented quotes, and mixed evidence", () => {
+    expect(
+      validatePatPersonalAnswerGrounding({
+        packet,
+        body: "Early on I was still finding my footing.",
+        needsManualPatAnswer: false,
+        needsManualPatAnswerExplicit: false,
+        usedPatSources: [{ source_id: "PAT_0339", supporting_quote: quote }],
+      }).ok
+    ).toBe(false);
+    expect(
+      validatePatPersonalAnswerGrounding({
+        packet,
+        body: "Early on I was still finding my footing.",
+        needsManualPatAnswer: false,
+        needsManualPatAnswerExplicit: true,
+        usedPatSources: undefined,
+      }).ok
+    ).toBe(false);
+    expect(
+      validatePatPersonalAnswerGrounding({
+        packet,
+        body: "Early on I was still finding my footing.",
+        needsManualPatAnswer: false,
+        needsManualPatAnswerExplicit: true,
+        usedPatSources: [{ source_id: "PAT_UNKNOWN", supporting_quote: quote }],
+      }).ok
+    ).toBe(false);
+    expect(
+      validatePatPersonalAnswerGrounding({
+        packet,
+        body: "Early on I was still finding my footing.",
+        needsManualPatAnswer: false,
+        needsManualPatAnswerExplicit: true,
+        usedPatSources: [{ source_id: "PAT_0339", supporting_quote: "I woke the team at 5:30 A.M." }],
+      }).ok
+    ).toBe(false);
+    expect(
+      validatePatPersonalAnswerGrounding({
+        packet,
+        body: "Early on I was still finding my footing.",
+        needsManualPatAnswer: false,
+        needsManualPatAnswerExplicit: true,
+        usedPatSources: [
+          { source_id: "PAT_0339", supporting_quote: quote },
+          { source_id: "PAT_UNKNOWN", supporting_quote: quote },
+        ],
+      }).ok
+    ).toBe(false);
   });
 });
 
