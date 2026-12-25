@@ -78,6 +78,7 @@ function activeCommitment(overrides: Partial<ActiveV2CommitmentRow> = {}): Activ
     accountability_phase: "active_accountability",
     started_at: "2026-01-01T12:00:00.000Z",
     refresh_session: null,
+    cadence_kind: "daily",
     ...overrides,
   } as ActiveV2CommitmentRow;
 }
@@ -144,7 +145,7 @@ function setupPacketSupabase(args: {
                   status: (row as { status?: string }).status ?? "active",
                   title: row.title ?? "",
                   behavior_statement: row.behavior_statement,
-                  cadence_kind: "daily",
+                  cadence_kind: row.cadence_kind ?? "daily",
                   created_at: row.started_at ?? "2026-01-01T12:00:00.000Z",
                   updated_at: "2026-06-01T12:00:00.000Z",
                   started_at: row.started_at ?? "2026-01-01T12:00:00.000Z",
@@ -1446,6 +1447,23 @@ describe("dayRelationToMessage", () => {
     expect(writer).toContain('"started_at":"2026-01-01T12:00:00.000Z"');
   });
 
+  it("preserves stored non_daily cadence on the coaching packet", async () => {
+    getActiveCommitment.mockResolvedValue(activeCommitment({ cadence_kind: "non_daily" }));
+    setupPacketSupabase({
+      profile: { preferred_name: "Pat" },
+    });
+    const result = await loadMorningRelationshipPacket({
+      clerkUserId: "user_morning",
+      timezone: "America/Chicago",
+      now: NOW,
+      draftForDayKey: "2026-06-22",
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.packet.coached_goals?.[0]?.cadence_kind).toBe("non_daily");
+    expect(proactiveGoalFactsFingerprint(result.packet.coached_goals ?? [])).toContain(";non_daily");
+  });
+
   it("keeps genuine independent accomplishments when newer onboarding milestones would fill the limit", async () => {
     const onboarding = [1, 2, 3, 4].map((index) => ({
       id: `onboard-${index}`,
@@ -1577,6 +1595,133 @@ describe("dayRelationToMessage", () => {
     expect(result).toEqual({ ok: false, error: "database_failure" });
   });
 });
+
+  it("keeps an unknown Goal Win time unknown and does not present noon as the performance clock", async () => {
+    const wins = [
+      {
+        id: "unknown-win",
+        clerk_user_id: "user_morning",
+        commitment_id: "cmt_morning",
+        status: "active",
+        occurred_at: "2026-06-22T17:00:00.000Z",
+        occurred_local_date: "2026-06-22",
+        occurred_time_known: false,
+        action_fact: "Lifted 30 minutes",
+        display_title: "Lifted 30 minutes",
+        win_kind: "goal_win",
+        created_at: "2026-06-22T11:10:00.000Z",
+        updated_at: "2026-06-22T11:10:00.000Z",
+        source_event_id: "evt-unknown",
+      },
+    ];
+    setupPacketSupabase({});
+    const base = supabaseFrom.getMockImplementation()!;
+    supabaseFrom.mockImplementation((table: string) => {
+      if (table === "v2_win") return filteringWins(wins);
+      return base(table);
+    });
+
+    const result = await loadMorningRelationshipPacket({
+      clerkUserId: "user_morning",
+      timezone: TZ,
+      now: NOW,
+      draftForDayKey: "2026-06-22",
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const win = result.packet.coached_goals?.[0]?.recent_accomplishments[0];
+    expect(win).toMatchObject({
+      win_id: "unknown-win",
+      occurred_on: "2026-06-22",
+      occurred_time_known: false,
+      occurred_at: null,
+      recorded_at: "2026-06-22T11:10:00.000Z",
+    });
+    expect(win?.occurred_at).not.toBe("2026-06-22T17:00:00.000Z");
+    expect(proactiveGoalFactsFingerprint(result.packet.coached_goals ?? [])).toContain("@time_unknown");
+  });
+
+  it("keeps a known Goal Win performance time", async () => {
+    const wins = [
+      {
+        id: "known-win",
+        clerk_user_id: "user_morning",
+        commitment_id: "cmt_morning",
+        status: "active",
+        occurred_at: "2026-06-22T11:10:00.000Z",
+        occurred_local_date: "2026-06-22",
+        occurred_time_known: true,
+        action_fact: "Lifted 30 minutes",
+        display_title: "Lifted 30 minutes",
+        win_kind: "goal_win",
+        created_at: "2026-06-22T11:12:00.000Z",
+        updated_at: "2026-06-22T11:12:00.000Z",
+      },
+    ];
+    setupPacketSupabase({});
+    const base = supabaseFrom.getMockImplementation()!;
+    supabaseFrom.mockImplementation((table: string) => {
+      if (table === "v2_win") return filteringWins(wins);
+      return base(table);
+    });
+
+    const result = await loadMorningRelationshipPacket({
+      clerkUserId: "user_morning",
+      timezone: TZ,
+      now: NOW,
+      draftForDayKey: "2026-06-22",
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.packet.coached_goals?.[0]?.recent_accomplishments[0]).toMatchObject({
+      win_id: "known-win",
+      occurred_on: "2026-06-22",
+      occurred_time_known: true,
+      occurred_at: "2026-06-22T11:10:00.000Z",
+      recorded_at: "2026-06-22T11:12:00.000Z",
+    });
+  });
+
+  it("uses the later restore observation as recorded_at instead of original creation", async () => {
+    const wins = [
+      {
+        id: "restored-win",
+        clerk_user_id: "user_morning",
+        commitment_id: "cmt_morning",
+        status: "active",
+        occurred_at: "2026-06-22T17:00:00.000Z",
+        occurred_local_date: "2026-06-22",
+        occurred_time_known: false,
+        action_fact: "Lifted 30 minutes",
+        display_title: "Lifted 30 minutes",
+        win_kind: "goal_win",
+        created_at: "2026-06-22T11:10:00.000Z",
+        updated_at: "2026-06-22T11:40:00.000Z",
+      },
+    ];
+    setupPacketSupabase({});
+    const base = supabaseFrom.getMockImplementation()!;
+    supabaseFrom.mockImplementation((table: string) => {
+      if (table === "v2_win") return filteringWins(wins);
+      return base(table);
+    });
+
+    const result = await loadMorningRelationshipPacket({
+      clerkUserId: "user_morning",
+      timezone: TZ,
+      now: NOW,
+      draftForDayKey: "2026-06-22",
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.packet.coached_goals?.[0]?.recent_accomplishments[0]).toMatchObject({
+      win_id: "restored-win",
+      occurred_on: "2026-06-22",
+      occurred_time_known: false,
+      occurred_at: null,
+      recorded_at: "2026-06-22T11:40:00.000Z",
+    });
+  });
 
 function filteringWins(rows: Array<Record<string, unknown>>) {
   const filters: Array<(row: Record<string, unknown>) => boolean> = [];

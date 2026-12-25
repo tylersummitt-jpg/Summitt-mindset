@@ -16,7 +16,7 @@ import {
   useReverification,
 } from "@clerk/nextjs";
 import { isReverificationCancelledError } from "@clerk/nextjs/errors";
-import Link from "next/link";
+import CanonicalSignOutLink from "@/components/native-app/CanonicalSignOutLink";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import {
@@ -498,9 +498,9 @@ export default function AccountDeletionDangerZone({
           >
             <p className={styles.body}>{message}</p>
             {uiState === "accepted" || uiState === "existing" ? (
-              <Link href="/sign-out" className={styles.secondaryBtn}>
+              <CanonicalSignOutLink className={styles.secondaryBtn}>
                 Sign out
-              </Link>
+              </CanonicalSignOutLink>
             ) : (
               <button
                 type="button"

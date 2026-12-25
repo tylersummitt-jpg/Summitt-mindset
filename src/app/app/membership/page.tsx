@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import CanonicalSignOutLink from "@/components/native-app/CanonicalSignOutLink";
 import { auth, currentUser } from "@clerk/nextjs/server";
 import { redirect } from "next/navigation";
 import AccountDeletionDangerZone from "@/components/account-deletion-danger-zone";
@@ -191,12 +192,9 @@ export default async function AppMembershipPage() {
         className="mt-10 flex flex-col gap-3 text-center text-sm"
         aria-label="Account and legal"
       >
-        <Link
-          href="/sign-out"
-          className="rounded-md border border-[var(--border)] px-4 py-3 text-[var(--text)]"
-        >
+        <CanonicalSignOutLink className="rounded-md border border-[var(--border)] px-4 py-3 text-[var(--text)]">
           Sign out
-        </Link>
+        </CanonicalSignOutLink>
         <a
           href={ACCOUNT_DELETION_SUPPORT_EMAIL_HREF}
           className="underline underline-offset-4 break-all"

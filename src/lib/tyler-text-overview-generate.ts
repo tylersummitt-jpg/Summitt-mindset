@@ -67,6 +67,14 @@ import { scheduledDeliveryTupleIsCoherent } from "@/lib/sms-proactive-schedule";
 import { getDateKeyInTimezone, isValidIanaTimezone, resolveSmsUserTimezone } from "@/lib/timezone";
 import { staleTylerConversationReplacementMetadata } from "@/lib/tto-stale-tyler-replacement";
 import { hashSmsSnippet } from "@/lib/v2-human-visible-sms/validate-human-visible-sms";
+import {
+  considerationFromCoachingLoad,
+  loadCoachingGoalDayReflections,
+  omitGoalDayReflectionBodies,
+  omitGoalDayReflectionBodiesFromMessages,
+  reliableMemberTimeZone,
+  type GoalDayReflectionConsideration,
+} from "@/lib/v2-goal-day-reflection";
 import { sha256Utf8 } from "@/lib/v2-outbound-accountability-question";
 import { resolveUserFullyOnV2ForCutoverMessaging } from "@/lib/v2-cutover-gates";
 import {
@@ -410,6 +418,77 @@ export function mapBuiltToTylerTextOverviewGenerationRow(args: {
   };
 }
 
+function redactGoalDayReflectionDiagnosticMetadata(
+  metadata: Record<string, unknown>
+): Record<string, unknown> {
+  const redacted = omitGoalDayReflectionBodies(metadata);
+  const interpreter = redacted.morning_brief_interpreter_v1;
+  if (interpreter && typeof interpreter === "object" && !Array.isArray(interpreter)) {
+    const capture = { ...(interpreter as Record<string, unknown>) };
+    if (typeof capture.exact_user_message === "string") {
+      const next = omitGoalDayReflectionBodiesFromMessages([
+        { role: "user", content: capture.exact_user_message },
+      ]);
+      if (next.redacted) {
+        capture.exact_user_message = next.messages[0]?.content ?? capture.exact_user_message;
+        capture.reflection_bodies_omitted_from_diagnostic_capture = true;
+        delete capture.exact_input_object;
+      }
+    }
+    redacted.morning_brief_interpreter_v1 = capture;
+  }
+  if (redacted.morning_relationship_packet_v1) {
+    redacted.morning_relationship_packet_v1 = omitGoalDayReflectionBodies(
+      redacted.morning_relationship_packet_v1
+    );
+  }
+  return redacted;
+}
+
+function reliableProactiveReflectionTimeZone(args: {
+  scheduleTimezone: unknown;
+  clerkTimezone: unknown;
+  audienceTimezone: unknown;
+}): string | null {
+  return (
+    reliableMemberTimeZone(args.scheduleTimezone) ??
+    reliableMemberTimeZone(args.clerkTimezone) ??
+    reliableMemberTimeZone(args.audienceTimezone)
+  );
+}
+
+async function attachProactiveGoalDayReflections(args: {
+  packet: MorningRelationshipPacket;
+  clerkUserId: string;
+  timezone: string | null;
+  now: Date;
+}): Promise<{
+  packet: MorningRelationshipPacket;
+  consideration: GoalDayReflectionConsideration;
+}> {
+  if (!args.timezone) {
+    const { goal_day_reflections: _omit, ...rest } = args.packet;
+    void _omit;
+    return { packet: rest, consideration: { status: "unavailable" } };
+  }
+  const loaded = await loadCoachingGoalDayReflections({
+    clerkUserId: args.clerkUserId,
+    rawTimeZone: args.timezone,
+    coachingClock: args.now,
+    includeDayOutcome: true,
+  });
+  const consideration = considerationFromCoachingLoad(loaded);
+  if (loaded.status !== "supplied") {
+    const { goal_day_reflections: _omit, ...rest } = args.packet;
+    void _omit;
+    return { packet: rest, consideration };
+  }
+  return {
+    packet: { ...args.packet, goal_day_reflections: loaded.reflections },
+    consideration,
+  };
+}
+
 export function mapMorningWriterToGenerationRow(args: {
   clerkUserId: string;
   draftForDayKey: string;
@@ -452,7 +531,9 @@ export function mapMorningWriterToGenerationRow(args: {
   notebookVerdictReason?: string;
 }): TylerTextOverviewGenerationInsertRow {
   const sendSlot = args.sendSlot ?? SMS_DAILY_PRODUCTION_SEND_SLOT;
-  const messages = args.success?.messages ?? args.failure?.messages ?? [];
+  const rawMessages = args.success?.messages ?? args.failure?.messages ?? [];
+  const redactedMessages = omitGoalDayReflectionBodiesFromMessages(rawMessages);
+  const messages = redactedMessages.messages;
   const capturePresent = messages.length > 0;
   const machineBody = args.success?.body.trim() || null;
   const writerPromptPath =
@@ -462,8 +543,9 @@ export function mapMorningWriterToGenerationRow(args: {
     args.success?.model?.trim() ||
     args.failure?.model?.trim() ||
     null;
-  const retryMessages =
-    args.success?.retryMessages ?? args.failure?.retryMessages ?? [];
+  const retryMessages = omitGoalDayReflectionBodiesFromMessages(
+    args.success?.retryMessages ?? args.failure?.retryMessages ?? []
+  ).messages;
   const retryOccurred =
     args.success?.retryOccurred === true ||
     args.failure?.retryOccurred === true ||
@@ -526,7 +608,10 @@ export function mapMorningWriterToGenerationRow(args: {
             raw_retry_response: null,
             error: args.success ? null : failureError,
           },
-      ...(args.generationMetadataExtra ?? {}),
+      ...redactGoalDayReflectionDiagnosticMetadata(args.generationMetadataExtra ?? {}),
+      ...(redactedMessages.redacted
+        ? { reflection_bodies_omitted_from_diagnostic_capture: true }
+        : {}),
       ...(generationEffectiveAsk
         ? { [TTO_GENERATION_EFFECTIVE_ASK_KEY]: generationEffectiveAsk }
         : {}),
@@ -867,6 +952,11 @@ export type TtoInputEvidence = {
    * Absent on older evidence and treated as 0. Not a retrieval-order hash.
    */
   memory_boundary_epoch?: number;
+  /**
+   * Optional reflection consideration for this generation.
+   * Absent means a legitimate legacy draft. Malformed values are not legacy.
+   */
+  goal_day_reflections?: GoalDayReflectionConsideration;
 };
 
 export type TtoBodyVersion = {
@@ -1532,6 +1622,7 @@ export function buildTtoInputEvidence(args: {
   conversationReadAt?: string | null;
   excludedSourceIds?: ExactThreadExcludedSource[];
   memoryBoundaryEpoch?: number;
+  goalDayReflections?: GoalDayReflectionConsideration;
 }): TtoInputEvidence {
   const messages = args.packet.exact_thread.messages;
   const last = messages.at(-1) ?? null;
@@ -1576,6 +1667,7 @@ export function buildTtoInputEvidence(args: {
     ...(typeof args.memoryBoundaryEpoch === "number"
       ? { memory_boundary_epoch: args.memoryBoundaryEpoch }
       : {}),
+    ...(args.goalDayReflections ? { goal_day_reflections: args.goalDayReflections } : {}),
   };
 }
 
@@ -2089,6 +2181,9 @@ function failSoftInterpreterInputFromPacket(
       quiet_relationship_eligible: quiet.quiet_relationship_eligible,
     },
     canonical_goal: { text: packet.current_goal.text },
+    ...(packet.goal_day_reflections && packet.goal_day_reflections.length > 0
+      ? { goal_day_reflections: packet.goal_day_reflections }
+      : {}),
     pending_goal_change: packet.hard_state.pending_goal_change,
     available_identity: packet.current_identity.text
       ? { text: packet.current_identity.text }
@@ -2481,7 +2576,7 @@ export async function generateTylerTextOverviewDraftForUser(args: {
   }
 
   const { packet: loadedPacket, commitmentId, conversationReadAt, excludedSourceIds } = packetResult;
-  const packet = await attachSundayCoachingContext({
+  const sundayPacket = await attachSundayCoachingContext({
     packet: withObservedSilence(
       packetWithoutProactiveCompliance(loadedPacket),
       args.now,
@@ -2491,6 +2586,17 @@ export async function generateTylerTextOverviewDraftForUser(args: {
     commitmentId,
     now: args.now,
   });
+  const reflected = await attachProactiveGoalDayReflections({
+    packet: sundayPacket,
+    clerkUserId,
+    timezone: reliableProactiveReflectionTimeZone({
+      scheduleTimezone: commsPrefs?.schedule_timezone,
+      clerkTimezone: md.timezone,
+      audienceTimezone: args.audienceUser.timezone,
+    }),
+    now: args.now,
+  });
+  const packet = reflected.packet;
   const modelPacket: MorningRelationshipPacket = args.reconsideration
     ? { ...packet, existing_saved_text: savedTextForFence(args.reconsideration) }
     : packet;
@@ -2507,6 +2613,7 @@ export async function generateTylerTextOverviewDraftForUser(args: {
     delivery: scheduled ? evidenceDeliveryFromSchedule(scheduled) : args.reconsideration?.delivery,
     conversationReadAt,
     excludedSourceIds,
+    goalDayReflections: reflected.consideration,
   });
   if (
     args.reconsideration &&
@@ -3171,7 +3278,7 @@ export async function generateTylerTextOverviewEveningPreviewForUser(args: {
   }
 
   const { packet: loadedPacket, commitmentId, conversationReadAt, excludedSourceIds } = packetResult;
-  const packet = await attachSundayCoachingContext({
+  const sundayPacket = await attachSundayCoachingContext({
     packet: withObservedSilence(
       packetWithoutProactiveCompliance(loadedPacket),
       now,
@@ -3181,6 +3288,17 @@ export async function generateTylerTextOverviewEveningPreviewForUser(args: {
     commitmentId,
     now,
   });
+  const reflected = await attachProactiveGoalDayReflections({
+    packet: sundayPacket,
+    clerkUserId,
+    timezone: reliableProactiveReflectionTimeZone({
+      scheduleTimezone: commsPrefs?.schedule_timezone,
+      clerkTimezone: md.timezone,
+      audienceTimezone: audienceUser.timezone,
+    }),
+    now,
+  });
+  const packet = reflected.packet;
   const modelPacket: MorningRelationshipPacket = args.reconsideration
     ? { ...packet, existing_saved_text: savedTextForFence(args.reconsideration) }
     : packet;
@@ -3194,6 +3312,7 @@ export async function generateTylerTextOverviewEveningPreviewForUser(args: {
     existingBodySource: args.reconsideration?.expectedBodySource,
     editedByTyler: args.reconsideration?.expectedEditedByTyler,
     editedAt: args.reconsideration?.expectedEditedAt,
+    goalDayReflections: reflected.consideration,
     delivery: scheduled ? evidenceDeliveryFromSchedule(scheduled) : args.reconsideration?.delivery,
     conversationReadAt,
     excludedSourceIds,

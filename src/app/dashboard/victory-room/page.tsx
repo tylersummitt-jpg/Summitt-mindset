@@ -1,4 +1,5 @@
 import { currentUser } from "@clerk/nextjs/server";
+import { headers } from "next/headers";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { UsableScreenMarker } from "@/components/mobile-measurement-client";
@@ -7,6 +8,11 @@ import { VictoryRecentProofSection } from "@/components/VictoryRecentProofSectio
 import { VictoryRoomInfoButton, VICTORY_ROOM_INFO_SLOT_ID } from "@/components/VictoryRoomInfoButton";
 import { CustomerVoiceInvitation } from "@/components/customer-voice/customer-voice-invitation";
 import { VictoryRoomTopCard } from "@/components/VictoryRoomTopCard";
+import {
+  resolveWidgetInstallGuideAudience,
+  shouldShowFirstWinWidgetReminder,
+  VictoryRoomFirstWinWidgetReminder,
+} from "@/components/VictoryRoomWidgetInstallGuide";
 import {
   vrAccentLink,
   vrEvolutionNudge,
@@ -30,11 +36,16 @@ import {
 import { loadVictoryEvolutionNudge } from "@/lib/v2-victory-evolution-nudge";
 import { loadVictoryRoomView } from "@/lib/v2-victory-room-view";
 import { presentActiveGoalCards, type GoalDaySnapshot } from "@/lib/v2-goal-day-completion";
+import { readGoalDayReflections } from "@/lib/v2-goal-day-reflection";
+import { isGoalUuid } from "@/lib/manage-goal-purpose";
+import { isValidOccurredOnDateKey } from "@/lib/v2-win-manual-fields";
 import {
   loadGoalDaySnapshots,
   loadPublicVictoryWinsForUser,
   loadPublicVictoryWinsForUserLocalDay,
+  loadRetainedGoalWinPresenceForUser,
   loadVictoryWinMonthMarkersForUser,
+  type RetainedGoalWinPresence,
 } from "@/lib/v2-win-public-read";
 
 export const dynamic = "force-dynamic";
@@ -43,7 +54,25 @@ type VictoryRoomSearchParams = {
   month?: string;
   day?: string;
   goalsDay?: string;
+  reflectGoal?: string | string[];
 };
+
+function reflectionOpenGoalId(args: {
+  requestedDay: unknown;
+  requestedReflectGoal: unknown;
+  selectedDay: string;
+  todayKey: string;
+  activeGoalIds: readonly string[];
+}): string | null {
+  if (typeof args.requestedReflectGoal !== "string") return null;
+  const goalId = args.requestedReflectGoal.trim().toLowerCase();
+  if (!isGoalUuid(goalId)) return null;
+  if (typeof args.requestedDay !== "string") return null;
+  const requestedDay = args.requestedDay.trim();
+  if (!isValidOccurredOnDateKey(requestedDay) || requestedDay > args.todayKey) return null;
+  if (requestedDay !== args.selectedDay) return null;
+  return args.activeGoalIds.some((id) => id.toLowerCase() === goalId) ? goalId : null;
+}
 
 type PageProps = {
   searchParams?: Promise<VictoryRoomSearchParams>;
@@ -82,6 +111,23 @@ export default async function VictoryRoomPage({ searchParams }: PageProps) {
     readActiveGoals(user.id),
     readCoachedGoalCap(),
   ]);
+  const nativePlatform = await detectSummittMindsetPlatformRequest();
+  const widgetInstallAudience = resolveWidgetInstallGuideAudience(
+    nativePlatform,
+    (await headers()).get("user-agent")
+  );
+  let retainedGoalWins: RetainedGoalWinPresence | null = null;
+  if (widgetInstallAudience && publicWins.summaryCounts?.totalActiveGoalWins === 1) {
+    try {
+      retainedGoalWins = await loadRetainedGoalWinPresenceForUser(user.id);
+    } catch {
+      retainedGoalWins = null;
+    }
+  }
+  const showFirstWinWidgetReminder = shouldShowFirstWinWidgetReminder({
+    retainedGoalWins,
+    activeGoalWins: publicWins.summaryCounts?.totalActiveGoalWins,
+  });
 
   const activeGoals = activeResult.ok ? activeResult.goals : [];
   const cap =
@@ -95,6 +141,27 @@ export default async function VictoryRoomPage({ searchParams }: PageProps) {
       })
     : new Map<string, GoalDaySnapshot>();
   const progressKnown = activeResult.ok && daySnapshots != null;
+  const reflectionRead = await readGoalDayReflections({
+    clerkUserId: user.id,
+    commitmentIds: activeResult.ok ? activeGoals.map((goal) => goal.id) : [],
+    dayKey: selectedGoalDay,
+    timeZone,
+    currentActions: new Map(
+      activeGoals.map((goal) => [
+        goal.id,
+        { behaviorStatement: goal.behaviorStatement, cadenceKind: goal.cadenceKind },
+      ])
+    ),
+  });
+  const expandReflectionGoalId = activeResult.ok
+    ? reflectionOpenGoalId({
+        requestedDay: params.day,
+        requestedReflectGoal: params.reflectGoal,
+        selectedDay: selectedGoalDay,
+        todayKey,
+        activeGoalIds: activeGoals.map((goal) => goal.id),
+      })
+    : null;
   const goalCards = presentActiveGoalCards({
     roster: activeGoals.map((goal) => ({
       id: goal.id,
@@ -130,7 +197,7 @@ export default async function VictoryRoomPage({ searchParams }: PageProps) {
         clerkUserId: user.id,
         metadata: md,
         eventType: "victory_room_visited",
-        platform: memberExperiencePlatform(await detectSummittMindsetPlatformRequest()),
+        platform: memberExperiencePlatform(nativePlatform),
       });
       if (recorded.status === "failed") {
         console.warn("[member-experience] victory room visit was not recorded");
@@ -168,7 +235,17 @@ export default async function VictoryRoomPage({ searchParams }: PageProps) {
           returnToTodayHref={VICTORY_CALENDAR_PATH}
           calendarMonth={calendarState.monthKey}
           calendarMarkers={calendarMarkers}
+          reflections={reflectionRead.ok ? reflectionRead.notes : []}
+          previousReflections={reflectionRead.ok ? reflectionRead.previousNotes : []}
+          reflectionAbsences={reflectionRead.ok ? reflectionRead.absences : []}
+          reflectionsUnavailable={!reflectionRead.ok}
+          expandReflectionGoalId={expandReflectionGoalId}
+          widgetInstallAudience={widgetInstallAudience}
         />
+
+        {showFirstWinWidgetReminder ? (
+          <VictoryRoomFirstWinWidgetReminder audience={widgetInstallAudience} />
+        ) : null}
 
         <VictoryRecentProofSection
           summaryCounts={publicWins.summaryCounts}

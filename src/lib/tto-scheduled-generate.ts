@@ -40,6 +40,10 @@ import {
   type SundayContextEvidence,
   type SundayCoachingContext,
 } from "@/lib/morning-tto-relationship-packet";
+import {
+  readGoalDayReflectionConsiderationFromMetadata,
+  reverifyConsideredGoalDayReflections,
+} from "@/lib/v2-goal-day-reflection";
 import { loadSundayPlannedInterruption } from "@/lib/sms-planned-interruption";
 import {
   loadSundayAccountabilityTape,
@@ -2801,6 +2805,10 @@ export function reconsiderationInputsChanged(args: {
    * Current Sunday tape. "not_sunday" and omitted mean Monday–Saturday: no Sunday read.
    */
   sundayNow?: SundayContextEvidence | "not_sunday";
+  /** Supplied considered reflections are no longer current. Not a schedule keep. */
+  reflectionEvidenceChanged?: boolean;
+  /** Present considered-reflection metadata is malformed or unverifiable. */
+  reflectionEvidenceUnresolved?: boolean;
 }): "unchanged" | "changed" | "unresolved" | "backoff" {
   if (!args.goalReadOk || !args.deliveryReadOk || args.retrieval === "failed") return "unresolved";
   const sundayAgainst = (
@@ -2867,11 +2875,14 @@ export function reconsiderationInputsChanged(args: {
     args.editContextRequiresReconsideration === true ||
     args.requiredTouchChanged === true ||
     boundaryEpochChanged ||
-    args.restrictedDraftSource === true
+    args.restrictedDraftSource === true ||
+    args.reflectionEvidenceChanged === true
   ) {
     return "changed";
   }
-  if (args.exclusionReadFailed === true) return "unresolved";
+  if (args.exclusionReadFailed === true || args.reflectionEvidenceUnresolved === true) {
+    return "unresolved";
+  }
   return "unchanged";
 }
 
@@ -2892,8 +2903,11 @@ export function reconsiderationScheduleOnly(args: {
   consideredSunday?: SundayContextEvidence | null;
   /** A newer memory-boundary epoch requires regeneration. It is not a schedule keep. */
   boundaryEpochChanged?: boolean;
+  /** A supplied considered reflection changed. Schedule-only KEEP is not allowed. */
+  reflectionEvidenceChanged?: boolean;
 }): boolean {
   if (args.boundaryEpochChanged === true) return false;
+  if (args.reflectionEvidenceChanged === true) return false;
   if (args.sundayNow !== "not_sunday") {
     const sunday = sundayContextChanged({
       considered: args.consideredSunday,
@@ -3154,6 +3168,11 @@ export function scheduledDailyBodyAuthorization(args: {
   restrictedDraftSource?: boolean;
   /** The exact-source list could not be confirmed. An empty evidence list does not authorize send. */
   exclusionReadFailed?: boolean;
+  /**
+   * Result of exact considered-reflection verification.
+   * Required when the current body was generated with supplied reflections.
+   */
+  reflectionFreshness?: "current" | "stale" | "unavailable" | "malformed" | "legacy" | "not_required";
 }): { action: "send"; body: string } | { action: "silence"; reason: "intentional_space" | "tyler_blank" } | { action: "hold"; reason: string } {
   const grace = evaluateScheduledDeliveryGrace({
     now: args.now,
@@ -3216,6 +3235,23 @@ export function scheduledDailyBodyAuthorization(args: {
     return {
       action: "hold",
       reason: tyler ? "tyler_memory_boundary_conflict" : "memory_boundary_changed",
+    };
+  }
+  const consideredReflections = readGoalDayReflectionConsiderationFromMetadata(args.metadata);
+  if (consideredReflections === "malformed" || args.reflectionFreshness === "malformed") {
+    return {
+      action: "hold",
+      reason: tyler ? "tyler_goal_day_reflection_conflict" : "goal_day_reflection_malformed",
+    };
+  }
+  if (
+    consideredReflections !== "legacy" &&
+    consideredReflections.status === "supplied" &&
+    args.reflectionFreshness !== "current"
+  ) {
+    return {
+      action: "hold",
+      reason: tyler ? "tyler_goal_day_reflection_conflict" : "goal_day_reflection_unverified",
     };
   }
   if (tyler && !body) return { action: "silence", reason: "tyler_blank" };
@@ -4816,7 +4852,21 @@ async function runScheduledReconsideration(args: {
       continue;
     }
     const sourceExclusions = await readLifetimeSourceExclusions(candidate.occurrence.clerkUserId);
+    const consideredReflections = readGoalDayReflectionConsiderationFromMetadata(metadata ?? null);
+    let reflectionEvidenceChanged = false;
+    let reflectionEvidenceUnresolved = consideredReflections === "malformed";
+    if (consideredReflections !== "legacy" && consideredReflections !== "malformed" && consideredReflections.status === "supplied") {
+      const verified = await reverifyConsideredGoalDayReflections({
+        clerkUserId: candidate.occurrence.clerkUserId,
+        rawTimeZone: liveFacts.timeZone,
+        consideration: consideredReflections,
+      });
+      if (verified === "stale") reflectionEvidenceChanged = true;
+      if (verified === "unavailable") reflectionEvidenceUnresolved = true;
+    }
     const decision = reconsiderationInputsChanged({
+      reflectionEvidenceChanged,
+      reflectionEvidenceUnresolved,
       memoryBoundaryEpoch: boundaryEpoch.ok && !boundaryEpoch.missing ? boundaryEpoch.epoch : undefined,
       restrictedDraftSource: draftRecordsRestrictedSource({
         metadata: metadata ?? null,
@@ -4985,6 +5035,11 @@ async function runScheduledReconsideration(args: {
         recordReconsiderationSkip(diagnostic, "tyler_memory_boundary_held");
         continue;
       }
+      if (reflectionEvidenceChanged && tylerHolds) {
+        noteCandidate(candidate, "goal_day_reflection", "tyler_held");
+        recordReconsiderationSkip(diagnostic, "tyler_goal_day_reflection_held");
+        continue;
+      }
       workable.push({
         ...candidate,
         scheduleOnly: reconsiderationScheduleOnly({
@@ -4998,6 +5053,7 @@ async function runScheduledReconsideration(args: {
           sundayNow,
           consideredSunday: considered?.sunday_context,
           boundaryEpochChanged,
+          reflectionEvidenceChanged,
         }),
         failureCount: reconsiderationFailureCount(metadata),
         preserveTylerEdit: crossOwner.moveBack ? false : tylerHolds,
@@ -5812,9 +5868,8 @@ async function recoverAuthoritativeOccurrences(args: {
         && occurrence.memberLocalDate === memberLocalDate
         && occurrence.state === "ineligible"
       );
-      const deliveryClosed = await memberLocalDeliveryClosed(clerkUserId, memberLocalDate);
-      if (deliveryClosed !== false) continue;
       if (ineligibleBatch && ineligibleOccurrence) {
+        if ((await memberLocalDeliveryClosed(clerkUserId, memberLocalDate)) !== false) continue;
         const { error: reopenError } = await supabaseServer.rpc("tto_generation_batch_patch", {
           p_batch_date: resolved.batchDate,
           p_send_slot: proactiveSendSlotForOwner(resolved.owner),
@@ -5868,6 +5923,7 @@ async function recoverAuthoritativeOccurrences(args: {
         continue;
       }
       if (!windowClosed) continue;
+      if ((await memberLocalDeliveryClosed(clerkUserId, memberLocalDate)) !== false) continue;
       const ran = await runScheduledTtoGeneration({
         now: args.now,
         owner: resolved.owner,

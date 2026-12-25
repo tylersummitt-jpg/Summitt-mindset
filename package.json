@@ -21,6 +21,7 @@
     "@supabase/supabase-js": "^2.89.0",
     "@vercel/oidc": "^4.0.2",
     "@vimeo/player": "^2.30.4",
+    "google-auth-library": "^9.15.1",
     "html-to-image": "^1.11.13",
     "html2canvas": "^1.4.1",
     "image-size": "^2.0.2",

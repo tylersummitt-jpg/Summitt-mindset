@@ -1853,3 +1853,128 @@ describe("Sunday supplement", () => {
     expect(user).not.toContain('"daypart":"weekly"');
   });
 });
+
+describe("Goal Win completion evidence", () => {
+  it("treats a same-day Goal Win as completion even without a separate outcome event", () => {
+    const input = assembleOrThrow({
+      latestOutcome: null,
+      latestOutcomeAt: null,
+      latestOutcomeMessage: null,
+      matchingOutcomeCount: 0,
+      coachedGoals: [
+        {
+          goal_id: "goal-lift",
+          statement: "Lift 30 minutes",
+          effective_ask: "Lift 30 minutes",
+          temporary_adjustment: null,
+          pending_change: null,
+          outstanding_question: null,
+          recent_accomplishments: [
+            {
+              win_id: "win-today",
+              occurred_on: "2026-08-07",
+              grounded: "Lift 30 minutes",
+              kind: "goal_win",
+              occurred_time_known: false,
+              occurred_at: null,
+              recorded_at: "2026-08-07T11:10:00.000Z",
+            },
+          ],
+          recent_outcomes: [],
+          started_at: "2026-01-01T12:00:00.000Z",
+        },
+      ],
+    });
+    const parsed = parseMorningCoachingBriefV1(semanticBriefDraft());
+    expect(parsed).not.toBeNull();
+    parsed!.goal_role_today.goal_id = "goal-lift";
+    const merged = mergeMorningBriefWithCanonicalTruth({ parsed: parsed!, input });
+    expect(merged.truth_and_evidence.outcome).toBe("completed");
+    expect(merged.truth_and_evidence.proof_claims_allowed.completion).toBe(true);
+    expect(merged.truth_and_evidence.proof_claims_allowed.proof).toBe(false);
+  });
+
+  it("does not treat a previous-day Goal Win as today's completion", () => {
+    const input = assembleOrThrow({
+      latestOutcome: null,
+      latestOutcomeAt: null,
+      latestOutcomeMessage: null,
+      matchingOutcomeCount: 0,
+      coachedGoals: [
+        {
+          goal_id: "goal-lift",
+          statement: "Lift 30 minutes",
+          effective_ask: "Lift 30 minutes",
+          temporary_adjustment: null,
+          pending_change: null,
+          outstanding_question: null,
+          recent_accomplishments: [
+            {
+              win_id: "win-yday",
+              occurred_on: "2026-08-06",
+              grounded: "Lift 30 minutes",
+              kind: "goal_win",
+              occurred_time_known: false,
+              occurred_at: null,
+              recorded_at: "2026-08-06T23:20:00.000Z",
+            },
+          ],
+          recent_outcomes: [],
+          started_at: "2026-01-01T12:00:00.000Z",
+        },
+      ],
+    });
+    const parsed = parseMorningCoachingBriefV1(semanticBriefDraft());
+    expect(parsed).not.toBeNull();
+    parsed!.goal_role_today.goal_id = "goal-lift";
+    const merged = mergeMorningBriefWithCanonicalTruth({ parsed: parsed!, input });
+    expect(merged.truth_and_evidence.outcome).toBe("no_recent_evidence");
+    expect(merged.truth_and_evidence.proof_claims_allowed.completion).toBe(false);
+  });
+
+  it("does not treat a same-day Proud Moment as Goal Win completion", () => {
+    const input = assembleOrThrow({
+      latestOutcome: null,
+      latestOutcomeAt: null,
+      latestOutcomeMessage: null,
+      matchingOutcomeCount: 0,
+      coachedGoals: [
+        {
+          goal_id: "goal-lift",
+          statement: "Lift 30 minutes",
+          effective_ask: "Lift 30 minutes",
+          temporary_adjustment: null,
+          pending_change: null,
+          outstanding_question: null,
+          recent_accomplishments: [
+            {
+              win_id: "proud-today",
+              occurred_on: "2026-08-07",
+              grounded: "Called my sister",
+              kind: "proud_moment",
+              occurred_time_known: true,
+              occurred_at: "2026-08-07T15:00:00.000Z",
+              recorded_at: "2026-08-07T15:05:00.000Z",
+            },
+          ],
+          recent_outcomes: [],
+          started_at: "2026-01-01T12:00:00.000Z",
+        },
+      ],
+    });
+    const parsed = parseMorningCoachingBriefV1(semanticBriefDraft());
+    expect(parsed).not.toBeNull();
+    parsed!.goal_role_today.goal_id = "goal-lift";
+    const merged = mergeMorningBriefWithCanonicalTruth({ parsed: parsed!, input });
+    expect(merged.truth_and_evidence.proof_claims_allowed.completion).toBe(false);
+  });
+
+  it("explains Goal Win evidence without requiring a separate outcome event", () => {
+    expect(MORNING_BRIEF_INTERPRETER_SYSTEM_PROMPT).toContain(
+      "A separate outcome event is not required"
+    );
+    expect(MORNING_BRIEF_INTERPRETER_SYSTEM_PROMPT).toContain(
+      "occurred_time_known false means the performance time is unknown"
+    );
+  });
+});

@@ -17,6 +17,15 @@ import { COACH_RELATIONSHIP_MEMORY_WRITER_USE_LAW } from "@/lib/coach-relationsh
 import { FUTURE_CONTEXT_USE_LAW } from "@/lib/future-context";
 import { LIFETIME_MEMORY_WRITER_LAW, MEMORY_SUBJECT_USE_LAW } from "@/lib/lifetime-memory";
 import type { SolGoalChangeConfirmationAuthorization } from "@/lib/sol-goal-change-confirmation-guard";
+import {
+  GOAL_DAY_REFLECTION_EVIDENCE_LAW,
+  type CoachingGoalDayReflection,
+} from "@/lib/v2-goal-day-reflection";
+import { GOAL_WIN_EVIDENCE_LAW } from "@/lib/morning-tto-relationship-packet";
+
+export type InboundWriterRelationshipPacket = InboundRelationshipPacket & {
+  goal_day_reflections?: CoachingGoalDayReflection[];
+};
 
 export const INBOUND_SOL_WRITER_MODEL = "gpt-5.6-sol" as const;
 export const INBOUND_SOL_WRITER_REASONING_EFFORT = "low" as const;
@@ -38,6 +47,8 @@ You receive two JSON blocks, and sometimes more:
 
 The Brief controls coaching meaning. You control natural language only.
 Do not rediscover the whole relationship from scratch. Do not mechanically translate Brief enum labels into canned sentences. Do not mention internal Brief field names in the SMS.
+${GOAL_DAY_REFLECTION_EVIDENCE_LAW} Optional packet.goal_day_reflections, when present, may improve natural wording only. Do not reverse the Brief's accepted coaching direction, execution receipts, or required wording because of a reflection. A reflection is not a new SMS and does not authorize a different execution plan.
+${GOAL_WIN_EVIDENCE_LAW}
 
 Speak as yourself in first person with authority. Ordinary coaching first-person is natural and encouraged ("I want you to...", "I think...", "I'm proud of you...", "Tell me what happened.", "I'd focus on..."). Do not talk about yourself in third person ("Pat Summitt believed...", "Pat Summitt said...", "Her approach was...").
 
@@ -208,9 +219,9 @@ export type InboundSolWriterResult = InboundSolWriterSuccess | InboundSolWriterF
  * Interpreter and the claim scheduler keep the full packet.
  */
 export function toWriterFacingInboundRelationshipPacket(
-  packet: InboundRelationshipPacket
+  packet: InboundWriterRelationshipPacket
 ): Omit<
-  InboundRelationshipPacket,
+  InboundWriterRelationshipPacket,
   "pending_media_context" | "coach_relationship_memory_items"
 > {
   const { pending_media_context, coach_relationship_memory_items, ...rest } =
@@ -264,7 +275,7 @@ export type InboundSolVictoryRoomCaptureState = {
 };
 
 export function buildInboundSolWriterMessages(
-  packet: InboundRelationshipPacket,
+  packet: InboundWriterRelationshipPacket,
   brief: InboundCoachingBriefV1,
   patSourceEvidence?: PatSourceEvidencePacketV1 | null,
   goalChangeConfirmationAuthorization?: SolGoalChangeConfirmationAuthorization | null,
@@ -649,7 +660,7 @@ const RETRY_FOLLOW_UP_USER = `Your previous response was invalid JSON or did not
 Return valid JSON only. No markdown code fences, no commentary before or after the JSON. Do not change coaching content — fix format only.`;
 
 export async function writeInboundSolBody(args: {
-  packet: InboundRelationshipPacket;
+  packet: InboundWriterRelationshipPacket;
   brief: InboundCoachingBriefV1;
   patSourceEvidence?: PatSourceEvidencePacketV1 | null;
   goalChangeConfirmationAuthorization?: SolGoalChangeConfirmationAuthorization | null;

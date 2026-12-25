@@ -431,7 +431,7 @@ describe("APP-041F3 accessibility + UX wiring", () => {
     expect(zone).toContain("spellCheck={false}");
     expect(zone).toContain("ACCOUNT_DELETION_CONFIRM_INSTRUCTION");
     expect(zone).toContain("ACCOUNT_DELETION_FINAL_ACTION");
-    expect(zone).toContain('href="/sign-out"');
+    expect(zone).toContain("CanonicalSignOutLink");
     expect(readFileSync(HELPERS, "utf8")).toContain(
       ACCOUNT_DELETION_CONFIRM_INSTRUCTION
     );

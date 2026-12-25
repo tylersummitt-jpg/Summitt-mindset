@@ -2,8 +2,11 @@ import Link from "next/link";
 import { VrIconChevron, VrIconIdentity } from "@/components/VictoryRoomIcons";
 import {
   VictoryRoomActiveGoals,
+  type GoalDayReflectionView,
   type VictoryRoomGoalRow,
 } from "@/components/VictoryRoomActiveGoals";
+import type { GoalDayReflectionAbsenceView } from "@/components/GoalDayReflection";
+import type { WidgetInstallGuideAudience } from "@/components/VictoryRoomWidgetInstallGuide";
 import type { VictoryRoomProfileIdentity } from "@/lib/v2-victory-room-view";
 
 type VictoryRoomTopCardProps = {
@@ -19,6 +22,12 @@ type VictoryRoomTopCardProps = {
   returnToTodayHref?: string;
   calendarMonth?: string | null;
   calendarMarkers?: Record<string, { count: number; hasGoalWin: boolean; hasProudMoment: boolean }>;
+  reflections?: GoalDayReflectionView[];
+  previousReflections?: GoalDayReflectionView[];
+  reflectionAbsences?: GoalDayReflectionAbsenceView[];
+  reflectionsUnavailable?: boolean;
+  expandReflectionGoalId?: string | null;
+  widgetInstallAudience?: WidgetInstallGuideAudience | null;
 };
 
 const summaryClass =
@@ -37,6 +46,12 @@ export function VictoryRoomTopCard({
   returnToTodayHref,
   calendarMonth,
   calendarMarkers,
+  reflections,
+  previousReflections,
+  reflectionAbsences,
+  reflectionsUnavailable,
+  expandReflectionGoalId = null,
+  widgetInstallAudience = null,
 }: VictoryRoomTopCardProps) {
   const identity = profile.identity_anchor_text?.trim() ?? "";
 
@@ -79,6 +94,12 @@ export function VictoryRoomTopCard({
         returnToTodayHref={returnToTodayHref}
         calendarMonth={calendarMonth}
         calendarMarkers={calendarMarkers}
+        reflections={reflections}
+        previousReflections={previousReflections}
+        reflectionAbsences={reflectionAbsences}
+        reflectionsUnavailable={reflectionsUnavailable}
+        expandReflectionGoalId={expandReflectionGoalId}
+        widgetInstallAudience={widgetInstallAudience}
       />
     </div>
   );

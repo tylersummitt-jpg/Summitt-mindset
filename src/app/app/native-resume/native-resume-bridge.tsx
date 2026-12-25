@@ -6,6 +6,9 @@ type NativeAuthWindow = Window & {
   webkit?: {
     messageHandlers?: Record<string, { postMessage: (body: unknown) => void }>;
   };
+  smNativeAuth?: {
+    postMessage: (body: string) => void;
+  };
 };
 
 export default function NativeResumeBridge({
@@ -17,13 +20,17 @@ export default function NativeResumeBridge({
 }) {
   useEffect(() => {
     const target = window as NativeAuthWindow;
-    target.webkit?.messageHandlers?.smNativeAuth?.postMessage({
+    const payload = {
       kind: "identity",
       userId,
       failed,
       source: "page",
       path: "/app/native-resume",
-    });
+    };
+    target.webkit?.messageHandlers?.smNativeAuth?.postMessage(payload);
+    if (typeof target.smNativeAuth?.postMessage === "function") {
+      target.smNativeAuth.postMessage(JSON.stringify(payload));
+    }
   }, [failed, userId]);
 
   const message = failed

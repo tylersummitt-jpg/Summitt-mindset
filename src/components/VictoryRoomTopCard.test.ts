@@ -13,6 +13,14 @@ vi.mock("next/navigation", () => ({
 }));
 
 import { VictoryRoomTopCard } from "@/components/VictoryRoomTopCard";
+import {
+  resolveWidgetInstallGuideAudience,
+  shouldShowFirstWinWidgetReminder,
+  SUMMITT_MINDSET_APP_STORE_URL,
+  SUMMITT_MINDSET_PLAY_STORE_URL,
+  VictoryRoomFirstWinWidgetReminder,
+  VictoryRoomWidgetInstallGuide,
+} from "@/components/VictoryRoomWidgetInstallGuide";
 import { vrAccentLink, vrFoundationBtn } from "@/components/victory-room-visual";
 
 const TOP_CARD_SRC = fs.readFileSync(
@@ -167,5 +175,101 @@ describe("VictoryRoomTopCard", () => {
     expect(html).not.toContain("/dashboard/update-goal");
     expect(html).toContain("min-h-11");
     expect(vrAccentLink).toContain("text-[#FF892E]");
+  });
+
+  it("places the expandable widget guide immediately beneath My Main Goals", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(VictoryRoomTopCard, {
+        ...baseProps,
+        widgetInstallAudience: "native-ios",
+      })
+    );
+    const main = html.indexOf("My Main Goals");
+    const guide = html.indexOf("Your goals. Right on your Home Screen.");
+    const other = html.indexOf("My Other Goals");
+    expect(main).toBeGreaterThan(-1);
+    expect(guide).toBeGreaterThan(main);
+    expect(other).toBeGreaterThan(guide);
+    expect(html).toContain("Add the Summitt Mindset widget.");
+    expect(html).toContain("Touch and hold the Home Screen.");
+    expect(html).toContain("Tap Edit, then Add Widget.");
+    expect(html).toContain("Choose medium or large and add it.");
+    expect(html).toContain('id="widget-install-guide"');
+    expect(html).toContain("Completed Today");
+    expect(html).toContain("2 Goal Wins");
+  });
+});
+
+describe("Victory Room widget installation guide", () => {
+  it("selects native and phone-browser audiences without guessing desktop", () => {
+    expect(resolveWidgetInstallGuideAudience("ios", "Mozilla/5.0")).toBe("native-ios");
+    expect(resolveWidgetInstallGuideAudience("android", "Mozilla/5.0")).toBe("native-android");
+    expect(
+      resolveWidgetInstallGuideAudience(
+        "none",
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15"
+      )
+    ).toBe("browser-iphone");
+    expect(
+      resolveWidgetInstallGuideAudience(
+        "none",
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Mobile Safari/537.36"
+      )
+    ).toBe("browser-android");
+    expect(
+      resolveWidgetInstallGuideAudience(
+        "none",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+      )
+    ).toBeNull();
+    expect(resolveWidgetInstallGuideAudience("none", null)).toBeNull();
+  });
+
+  it("uses the approved store links and keeps browser shortcuts distinct from the widget", () => {
+    const iphone = renderToStaticMarkup(
+      React.createElement(VictoryRoomWidgetInstallGuide, { audience: "browser-iphone" })
+    );
+    const android = renderToStaticMarkup(
+      React.createElement(VictoryRoomWidgetInstallGuide, { audience: "browser-android" })
+    );
+    expect(SUMMITT_MINDSET_APP_STORE_URL).toBe(
+      "https://apps.apple.com/us/app/summitt-mindset/id6795223891"
+    );
+    expect(SUMMITT_MINDSET_PLAY_STORE_URL).toBe(
+      "https://play.google.com/store/apps/details?id=com.summittmindset.app"
+    );
+    expect(iphone).toContain(SUMMITT_MINDSET_APP_STORE_URL);
+    expect(android).toContain(SUMMITT_MINDSET_PLAY_STORE_URL);
+    expect(iphone).toContain("Open the Summitt Mindset app, sign in, then add the widget");
+    expect(iphone).toContain("A Home Screen shortcut to the website is not the Summitt Mindset widget.");
+    expect(iphone).not.toContain("Add to Home Screen");
+    expect(renderToStaticMarkup(React.createElement(VictoryRoomWidgetInstallGuide, { audience: null }))).toBe(
+      ""
+    );
+  });
+
+  it("shows the first-win reminder only for exactly one retained and one active Goal Win", () => {
+    expect(
+      shouldShowFirstWinWidgetReminder({ retainedGoalWins: "one", activeGoalWins: 1 })
+    ).toBe(true);
+    expect(
+      shouldShowFirstWinWidgetReminder({ retainedGoalWins: "none", activeGoalWins: 0 })
+    ).toBe(false);
+    expect(
+      shouldShowFirstWinWidgetReminder({ retainedGoalWins: "multiple", activeGoalWins: 1 })
+    ).toBe(false);
+    expect(
+      shouldShowFirstWinWidgetReminder({ retainedGoalWins: "one", activeGoalWins: 0 })
+    ).toBe(false);
+    expect(
+      shouldShowFirstWinWidgetReminder({ retainedGoalWins: null, activeGoalWins: 1 })
+    ).toBe(false);
+    const html = renderToStaticMarkup(
+      React.createElement(VictoryRoomFirstWinWidgetReminder, { audience: "native-android" })
+    );
+    expect(html).toContain("Nice work! Keep that momentum going with your Home Screen widget.");
+    expect(html).toContain("How to add the widget");
+    expect(html).toContain('href="#widget-install-guide"');
+    expect(html).not.toContain("Touch and hold an empty area of the Home Screen.");
   });
 });

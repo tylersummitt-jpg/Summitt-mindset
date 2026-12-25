@@ -305,6 +305,18 @@ const handleClerkRequest = clerkMiddleware(async (auth, req) => {
   const authState = await auth();
 
   if (!authState.userId) {
+    const pathname = req.nextUrl.pathname;
+    const hasAuthorizationHeader = req.headers.has("authorization");
+    if (
+      pathname === "/api/v2/goals/main-day" ||
+      pathname === "/api/v2/widget/installations" ||
+      (pathname === "/api/v2/goals/day-completion" && hasAuthorizationHeader)
+    ) {
+      return NextResponse.json(
+        { ok: false, error: "Please sign in again.", reason: "unauthenticated" },
+        { status: 401, headers: { "Cache-Control": "private, no-store" } }
+      );
+    }
     const nativeApp = isNativeSummittMindsetApp(req.headers.get("user-agent"));
     const signInPath = signInPathForClient(nativeApp);
     const signInUrl = new URL(signInPath, req.url);

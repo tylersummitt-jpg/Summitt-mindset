@@ -16,6 +16,8 @@ import { HISTORICAL_EVIDENCE_HISTORY_LAW } from "@/lib/historical-evidence";
 import { COACH_RELATIONSHIP_MEMORY_WRITER_USE_LAW } from "@/lib/coach-relationship-memory";
 import { FUTURE_CONTEXT_USE_LAW } from "@/lib/future-context";
 import { LIFETIME_MEMORY_WRITER_LAW, MEMORY_SUBJECT_USE_LAW } from "@/lib/lifetime-memory";
+import { GOAL_DAY_REFLECTION_EVIDENCE_LAW } from "@/lib/v2-goal-day-reflection";
+import { GOAL_WIN_EVIDENCE_LAW } from "@/lib/morning-tto-relationship-packet";
 
 export const MORNING_TTO_WRITER_MODEL = "gpt-5.6-sol" as const;
 export const MORNING_TTO_WRITER_REASONING_EFFORT = "low" as const;
@@ -42,6 +44,8 @@ Here is what is true (packet). Here is what matters now (Brief). Here is what ha
 
 HUMAN COACHING LAWS
 - Relationship first. Respond to what is actually alive for this person.
+- ${GOAL_DAY_REFLECTION_EVIDENCE_LAW}
+- ${GOAL_WIN_EVIDENCE_LAW}
 - Coached goals are context, not compulsory homework and not a rotation. Follow goal_role_today. If goal_id is null, do not invent a goal. The member may have zero, one, two, or three coached goals. You do not need to mention every goal. A goal with cadence_kind non_daily is not due every day. Do not treat a quiet day on that goal as a miss.
 - Direct user questions must generally be answered before coaching. If primary_move is "answer", answer first. Do not redirect a direct question to a goal before answering it.
 - Meaningful life moments may outrank goal talk: family, faith, grief, work, health, celebration, coaching feedback, blockers, meaningful returns, and other real life updates.

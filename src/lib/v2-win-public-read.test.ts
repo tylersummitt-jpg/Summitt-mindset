@@ -59,6 +59,7 @@ import {
   loadPublicAllWinsForUser,
   loadPublicVictoryWinsForUser,
   loadPublicVictoryWinsForUserLocalDay,
+  loadRetainedGoalWinPresenceForUser,
   GOAL_WIN_MARKER_PAGE_SIZE,
   loadGoalWinMonthMarkersForCommitment,
   loadPublicGoalWinsForCommitmentLocalDay,
@@ -1782,5 +1783,51 @@ describe("loadPublicGoalWinsForCommitmentLocalDay", () => {
         dayKey: "2026-09-14",
       })
     ).resolves.toEqual([]);
+  });
+});
+
+describe("loadRetainedGoalWinPresenceForUser", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    state.lastEqCalls = [];
+    state.lastSelects = [];
+    state.lastLimit = null;
+    state.pageResult = { data: [], error: null };
+    installFromMock();
+  });
+
+  it("requires clerk user id", async () => {
+    await expect(loadRetainedGoalWinPresenceForUser("  ")).rejects.toThrow(
+      /v2_win_public_read_requires_clerk_user_id/
+    );
+  });
+
+  it("distinguishes zero, one, and multiple retained Goal Wins with a two-row bound", async () => {
+    await expect(loadRetainedGoalWinPresenceForUser("user_1")).resolves.toBe("none");
+    expect(state.lastSelects).toEqual(["id"]);
+    expect(state.lastLimit).toBe(2);
+    expect(state.lastEqCalls).toEqual([
+      ["clerk_user_id", "user_1"],
+      ["win_kind", "goal_win"],
+    ]);
+    expect(state.lastEqCalls).not.toContainEqual(["status", "active"]);
+    expect(state.lastEqCalls).not.toContainEqual(["win_kind", "proud_moment"]);
+
+    state.pageResult = { data: [{ id: "win-1", status: "hidden" }], error: null };
+    await expect(loadRetainedGoalWinPresenceForUser("user_1")).resolves.toBe("one");
+
+    state.pageResult = {
+      data: [
+        { id: "win-1", status: "hidden" },
+        { id: "win-2", status: "active" },
+      ],
+      error: null,
+    };
+    await expect(loadRetainedGoalWinPresenceForUser("user_1")).resolves.toBe("multiple");
+  });
+
+  it("returns null when historical evidence is unavailable", async () => {
+    state.pageResult = { data: [], error: { message: "read failed" } };
+    await expect(loadRetainedGoalWinPresenceForUser("user_1")).resolves.toBeNull();
   });
 });

@@ -115,7 +115,7 @@ export function deriveOutcomeSpineFromEvents(
   }
   return {
     latestOutcome: latest.event_type,
-    latestOutcomeAt: latest.occurred_at,
+    latestOutcomeAt: latest.occurred_at || null,
     latestOutcomeMessage: extractOutcomeMessage(latest.payload_json ?? null),
     matchingOutcomeCount: countMatchingLeadingOutcomesFromNewest(eventsNewestFirst),
     hasVerifiedProofMetadata: false,
@@ -211,7 +211,9 @@ function extrasFromCoachedGoals(
   // on the goal objects and do not collapse into one daily result.
   const sole = goals.length === 1 ? goals[0] : null;
   const ordered = sole
-    ? [...sole.recent_outcomes].sort((a, b) => b.occurred_at.localeCompare(a.occurred_at))
+    ? [...sole.recent_outcomes].sort((a, b) =>
+        (b.occurred_at ?? b.recorded_at ?? "").localeCompare(a.occurred_at ?? a.recorded_at ?? "")
+      )
     : [];
   const questions = goals
     .map((goal) => goal.outstanding_question)
@@ -221,7 +223,7 @@ function extrasFromCoachedGoals(
     outcomeSpine: deriveOutcomeSpineFromEvents(
       ordered.map((outcome) => ({
         event_type: outcome.event_type,
-        occurred_at: outcome.occurred_at,
+        occurred_at: outcome.occurred_at ?? "",
         payload_json: null,
       }))
     ),
@@ -338,6 +340,7 @@ export function assembleMorningBriefInterpreterInputFromPacket(args: {
     canonicalGoalText: packet.current_goal.text,
     allowEmptyCanonicalGoal: Array.isArray(packet.coached_goals),
     coachedGoals: packet.coached_goals,
+    goalDayReflections: packet.goal_day_reflections,
     independentAccomplishments: packet.independent_accomplishments,
     savedGoals: packet.saved_goals,
     pendingGoalChange: packet.hard_state.pending_goal_change,

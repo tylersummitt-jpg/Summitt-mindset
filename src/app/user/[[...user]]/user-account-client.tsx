@@ -8,6 +8,7 @@ import {
   useUser,
 } from "@clerk/nextjs";
 import Link from "next/link";
+import CanonicalSignOutLink from "@/components/native-app/CanonicalSignOutLink";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { AccountCustomerVoice } from "@/components/customer-voice/account-customer-voice";
@@ -304,9 +305,9 @@ function AccountTopCard({
               <div className="space-y-5">
                 <AccountMembershipRows />
                 <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
-                  <Link href="/sign-out" className={`${utSecondaryBtn} min-h-12 text-base`}>
+                  <CanonicalSignOutLink className={`${utSecondaryBtn} min-h-12 text-base`}>
                     Sign out
-                  </Link>
+                  </CanonicalSignOutLink>
                   {showSubscribeAgain ? (
                     <Link
                       href={SUBSCRIBE_AGAIN_HREF}

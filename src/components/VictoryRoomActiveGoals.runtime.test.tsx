@@ -40,6 +40,7 @@ function goal(over: Partial<VictoryRoomGoalRow> = {}): VictoryRoomGoalRow {
     fingerprint: FINGERPRINT,
     activeWins: [{ id: WIN, updatedAt: STAMP, title: "Read daily affirmations" }],
     restore: null,
+    goalUpdatedAt: STAMP,
     ...over,
   };
 }
@@ -1832,5 +1833,25 @@ describe("Package C corrections", () => {
     expect(screen.getByText("Paged goal 10")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Hide" })).toBeTruthy();
     expect(calls.filter((call) => call === "POST")).toHaveLength(1);
+  });
+
+  it("keeps Goal Win circles available when the widget guide is present", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn(async () => success({ checked: true, result: "checked", activeGoalWinCount: 1 }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(
+      <VictoryRoomActiveGoals
+        goals={[goal({ completedToday: false, activeWins: [], goalWinCount: 0 })]}
+        {...shell}
+        widgetInstallAudience="native-ios"
+      />
+    );
+    expect(screen.getByText("Your goals. Right on your Home Screen.")).toBeTruthy();
+    expect(screen.getByText("Add the Summitt Mindset widget.")).toBeTruthy();
+    const circle = screen.getByRole("checkbox", { name: /Read daily affirmations/ });
+    expect(circle).toBeTruthy();
+    await user.click(circle);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain("/api/v2/goals/day-completion");
   });
 });

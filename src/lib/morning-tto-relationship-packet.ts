@@ -76,6 +76,15 @@ export type ProactiveGoalAccomplishment = {
   grounded: string;
   /** Stored win_kind. Absent on packets built before this field. */
   kind?: ProactiveAccomplishmentKind | null;
+  /**
+   * False when the performance clock is unknown. Absent on packets built
+   * before this field. A storage placeholder is not a verified occurrence time.
+   */
+  occurred_time_known?: boolean;
+  /** Known performance time. Null when the performance time is unknown. */
+  occurred_at?: string | null;
+  /** When this completion evidence was recorded or last reliably observed. */
+  recorded_at?: string | null;
 };
 
 /** A recent accomplishment with no coached goal. Not another goal. */
@@ -84,13 +93,26 @@ export type ProactiveIndependentAccomplishment = {
   occurred_on: string;
   grounded: string;
   kind: ProactiveAccomplishmentKind | null;
+  occurred_time_known?: boolean;
+  occurred_at?: string | null;
+  recorded_at?: string | null;
 };
 
 export type ProactiveGoalOutcome = {
   id: string;
   event_type: string;
-  occurred_at: string;
+  /** Known occurrence time. Null when the linked Goal Win time is unknown. */
+  occurred_at: string | null;
+  occurred_time_known?: boolean;
+  recorded_at?: string | null;
 };
+
+/**
+ * Narrow Goal Win evidence law for Morning, Evening, and inbound coaching.
+ * Does not change coaching personality or require congratulations.
+ */
+export const GOAL_WIN_EVIDENCE_LAW =
+  "An authoritative active qualifying Goal Win is evidence of accomplishment for its member-local day, whether recorded by SMS, Victory Room, or the widget. A separate outcome event is not required. occurred_on is the accomplishment day. occurred_time_known false means the performance time is unknown; do not treat a storage placeholder, noon, recorded_at, or record creation time as the performance time. recorded_at is when the completion evidence was recorded or last reliably observed. A currently listed Goal Win is currently active; do not assume it was known or active before recorded_at. A previous-day Goal Win is not today's completion. A Proud Moment is not a Goal Win. A reflection alone is neither completion nor a miss. Do not direct the member to complete a same-day goal that already has a qualifying Goal Win as though it remains unfinished. Natural acknowledgment is optional.";
 
 export type ProactiveCoachedGoal = {
   goal_id: string;
@@ -211,10 +233,10 @@ export function proactiveGoalFactsFingerprint(
   if (independent.length === 0) return base;
   const lines = [...independent]
     .sort((a, b) => a.win_id.localeCompare(b.win_id))
-    .map(
-      (item) =>
-        `${item.win_id}@${item.occurred_on}@${proactiveFact(item.grounded)}@${item.kind ?? ""}`
-    );
+    .map((item) => {
+      const base = `${item.win_id}@${item.occurred_on}@${proactiveFact(item.grounded)}@${item.kind ?? ""}`;
+      return appendAccomplishmentTimeFingerprint(base, item);
+    });
   return `${base} || independent:v1 ${lines.join(",")}`;
 }
 
@@ -223,14 +245,11 @@ function proactiveGoalFingerprintLine(goal: ProactiveCoachedGoal): string {
   // Including it would invalidate in-flight drafts.
   const wins = [...goal.recent_accomplishments]
     .sort((a, b) => a.win_id.localeCompare(b.win_id))
-    .map((win) => {
-      const fact = `${win.win_id}@${win.occurred_on}@${proactiveFact(win.grounded)}`;
-      return win.kind === "proud_moment" ? `${fact}@proud_moment` : fact;
-    })
+    .map((win) => proactiveAccomplishmentFingerprint(win))
     .join(",");
   const outcomes = [...goal.recent_outcomes]
     .sort((a, b) => a.id.localeCompare(b.id))
-    .map((outcome) => `${outcome.id}@${outcome.event_type}@${outcome.occurred_at}`)
+    .map((outcome) => proactiveOutcomeFingerprint(outcome))
     .join(",");
   const overlay = goal.temporary_adjustment
     ? `${proactiveFact(goal.temporary_adjustment.ask)}@${goal.temporary_adjustment.expires_at ?? ""}`
@@ -294,6 +313,11 @@ export type MorningRelationshipPacket = {
   saved_goals?: ProactiveSavedGoals;
   /** Stable comparison of the coached-goal facts and future context. Not a ranking. */
   goal_facts_fingerprint?: string;
+  /**
+   * Optional Morning/Evening goal-day reflections. Weekly packets omit this.
+   * Not part of goal_facts_fingerprint.
+   */
+  goal_day_reflections?: import("@/lib/v2-goal-day-reflection").CoachingGoalDayReflection[];
   /**
    * Active plans and circumstances. Omitted only on packets built before this field.
    * A failed read fails the packet. It is never an empty list.
@@ -654,6 +678,57 @@ function proactiveAccomplishmentKind(value: unknown): ProactiveAccomplishmentKin
   return value === "goal_win" || value === "proud_moment" ? value : null;
 }
 
+function isoStamp(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value : null;
+}
+
+function recordedAtFromWinRow(row: { created_at?: unknown; updated_at?: unknown }): string | null {
+  const created = isoStamp(row.created_at);
+  const updated = isoStamp(row.updated_at);
+  if (created && updated) return updated > created ? updated : created;
+  return updated ?? created;
+}
+
+function appendAccomplishmentTimeFingerprint(
+  base: string,
+  win: {
+    occurred_time_known?: boolean;
+    occurred_at?: string | null;
+    recorded_at?: string | null;
+  }
+): string {
+  let fact = base;
+  if (win.occurred_time_known === false) fact += "@time_unknown";
+  else if (typeof win.occurred_at === "string" && win.occurred_at) fact += `@${win.occurred_at}`;
+  if (typeof win.recorded_at === "string" && win.recorded_at) fact += `@${win.recorded_at}`;
+  return fact;
+}
+
+function proactiveAccomplishmentFingerprint(win: ProactiveGoalAccomplishment): string {
+  const fact = `${win.win_id}@${win.occurred_on}@${proactiveFact(win.grounded)}`;
+  const withKind = win.kind === "proud_moment" ? `${fact}@proud_moment` : fact;
+  return appendAccomplishmentTimeFingerprint(withKind, win);
+}
+
+function proactiveOutcomeFingerprint(outcome: ProactiveGoalOutcome): string {
+  const clock = outcome.occurred_at ?? "time_unknown";
+  const fact = `${outcome.id}@${outcome.event_type}@${clock}`;
+  return typeof outcome.recorded_at === "string" && outcome.recorded_at
+    ? `${fact}@${outcome.recorded_at}`
+    : fact;
+}
+
+export function qualifyingSameDayGoalWin(
+  goal: Pick<ProactiveCoachedGoal, "recent_accomplishments">,
+  localDate: string
+): boolean {
+  const day = localDate.trim();
+  if (!day) return false;
+  return goal.recent_accomplishments.some(
+    (win) => win.kind !== "proud_moment" && win.occurred_on === day
+  );
+}
+
 function proactiveAccomplishmentFromRow(
   row: {
     id?: unknown;
@@ -663,6 +738,8 @@ function proactiveAccomplishmentFromRow(
     action_fact?: unknown;
     display_title?: unknown;
     win_kind?: unknown;
+    created_at?: unknown;
+    updated_at?: unknown;
   },
   timeZone: string
 ): ProactiveGoalAccomplishment | null {
@@ -672,11 +749,12 @@ function proactiveAccomplishmentFromRow(
     (typeof row.action_fact === "string" && row.action_fact.trim()) ||
     (typeof row.display_title === "string" && row.display_title.trim()) ||
     "";
+  const timeKnown = row.occurred_time_known !== false;
   const occurred =
     accomplishmentCalendarDay({
       occurredAt: typeof row.occurred_at === "string" ? row.occurred_at : null,
       occurredLocalDate: row.occurred_local_date,
-      occurredTimeKnown: row.occurred_time_known !== false,
+      occurredTimeKnown: timeKnown,
       timeZone,
       timestampFallback: "known_time_only",
     }) ?? "";
@@ -685,6 +763,9 @@ function proactiveAccomplishmentFromRow(
     occurred_on: occurred,
     grounded: grounded.slice(0, 180),
     kind: proactiveAccomplishmentKind(row.win_kind),
+    occurred_time_known: timeKnown,
+    occurred_at: timeKnown && typeof row.occurred_at === "string" ? row.occurred_at : null,
+    recorded_at: recordedAtFromWinRow(row),
   };
 }
 
@@ -696,7 +777,7 @@ export async function recentAccomplishmentsForGoal(
   const { data, error } = await supabaseServer
     .from("v2_win")
     .select(
-      "id, commitment_id, occurred_at, occurred_local_date, occurred_time_known, action_fact, display_title, win_kind"
+      "id, commitment_id, occurred_at, occurred_local_date, occurred_time_known, action_fact, display_title, win_kind, created_at, updated_at, source_event_id"
     )
     .eq("clerk_user_id", clerkUserId)
     .eq("commitment_id", goalId)
@@ -745,7 +826,7 @@ export async function recentIndependentAccomplishments(args: {
   const { data, error } = await supabaseServer
     .from("v2_win")
     .select(
-      "id, commitment_id, occurred_at, occurred_local_date, occurred_time_known, action_fact, display_title, win_kind"
+      "id, commitment_id, occurred_at, occurred_local_date, occurred_time_known, action_fact, display_title, win_kind, created_at, updated_at"
     )
     .eq("clerk_user_id", args.clerkUserId)
     .eq("status", "active")
@@ -765,6 +846,9 @@ export async function recentIndependentAccomplishments(args: {
       occurred_on: win.occurred_on,
       grounded: win.grounded,
       kind: win.kind ?? null,
+      occurred_time_known: win.occurred_time_known,
+      occurred_at: win.occurred_at ?? null,
+      recorded_at: win.recorded_at ?? null,
     });
   }
   return { ok: true, accomplishments };
@@ -796,15 +880,72 @@ export async function recentOutcomesForGoal(
     p_limit: PROACTIVE_OUTCOMES_PER_GOAL,
   });
   if (error) return { ok: false, error: "database_failure" };
-  const outcomes: ProactiveGoalOutcome[] = [];
+  const rawOutcomes: Array<{ id: string; event_type: string; occurred_at: string }> = [];
   for (const row of data ?? []) {
     const id = typeof row.id === "string" ? row.id : "";
     const eventType = typeof row.event_type === "string" ? row.event_type : "";
     const occurredAt = typeof row.occurred_at === "string" ? row.occurred_at : "";
     if (!id || !eventType || !occurredAt) continue;
-    outcomes.push({ id, event_type: eventType, occurred_at: occurredAt });
+    rawOutcomes.push({ id, event_type: eventType, occurred_at: occurredAt });
   }
+  const linked = await unknownTimeOutcomeLinks(clerk, goal, rawOutcomes.map((item) => item.id));
+  if (!linked.ok) return linked;
+  const outcomes: ProactiveGoalOutcome[] = rawOutcomes.map((item) => {
+    const timeKnown = !linked.unknownEventIds.has(item.id);
+    return {
+      id: item.id,
+      event_type: item.event_type,
+      occurred_at: timeKnown ? item.occurred_at : null,
+      occurred_time_known: timeKnown,
+      recorded_at: linked.recordedAtByEventId.get(item.id) ?? null,
+    };
+  });
   return { ok: true, outcomes };
+}
+
+async function unknownTimeOutcomeLinks(
+  clerkUserId: string,
+  goalId: string,
+  eventIds: string[]
+): Promise<
+  | {
+      ok: true;
+      unknownEventIds: Set<string>;
+      recordedAtByEventId: Map<string, string>;
+    }
+  | { ok: false; error: string }
+> {
+  const unknownEventIds = new Set<string>();
+  const recordedAtByEventId = new Map<string, string>();
+  if (eventIds.length === 0) {
+    return { ok: true, unknownEventIds, recordedAtByEventId };
+  }
+  const [{ data: wins, error: winError }, { data: events, error: eventError }] = await Promise.all([
+    supabaseServer
+      .from("v2_win")
+      .select("source_event_id, occurred_time_known, status")
+      .eq("clerk_user_id", clerkUserId)
+      .eq("commitment_id", goalId)
+      .eq("status", "active")
+      .in("source_event_id", eventIds),
+    supabaseServer
+      .from("v2_commitment_event")
+      .select("id, created_at")
+      .eq("clerk_user_id", clerkUserId)
+      .eq("commitment_id", goalId)
+      .in("id", eventIds),
+  ]);
+  if (winError || eventError) return { ok: false, error: "database_failure" };
+  for (const row of wins ?? []) {
+    const eventId = typeof row.source_event_id === "string" ? row.source_event_id : "";
+    if (eventId && row.occurred_time_known === false) unknownEventIds.add(eventId);
+  }
+  for (const row of events ?? []) {
+    const id = typeof row.id === "string" ? row.id : "";
+    const recordedAt = isoStamp(row.created_at);
+    if (id && recordedAt) recordedAtByEventId.set(id, recordedAt);
+  }
+  return { ok: true, unknownEventIds, recordedAtByEventId };
 }
 
 async function outstandingQuestionForGoal(
@@ -878,7 +1019,9 @@ async function proactiveGoalFromCommitment(args: {
       recent_outcomes: outcomes.outcomes,
       overarching_objective: objective.overarchingObjective,
       objective_posture: objective.objectivePosture,
-      cadence_kind: args.commitment.cadence_kind === "non_daily" ? "non_daily" : "daily",
+      ...(args.commitment.cadence_kind === "daily" || args.commitment.cadence_kind === "non_daily"
+        ? { cadence_kind: args.commitment.cadence_kind }
+        : {}),
       started_at: coachingGoalStartedAt(args.commitment.started_at),
     },
   };
@@ -948,7 +1091,9 @@ export async function readProactiveCoachedGoals(args: {
       status: goal.status,
       overarching_objective: goal.overarchingObjective ?? null,
       objective_posture: goal.objectivePosture ?? null,
-      cadence_kind: goal.cadenceKind === "non_daily" ? "non_daily" : "daily",
+      ...(goal.cadenceKind === "daily" || goal.cadenceKind === "non_daily"
+        ? { cadence_kind: goal.cadenceKind }
+        : {}),
     })),
   };
   const asOf =

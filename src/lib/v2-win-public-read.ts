@@ -85,6 +85,9 @@ export type PublicVictoryWinsHomeResult = {
   recentWins: PublicWinDto[];
 };
 
+/** Bounded retained Goal Win presence across every status, including hidden rows. */
+export type RetainedGoalWinPresence = "none" | "one" | "multiple";
+
 export type PublicWinsCursor = {
   occurredAt: string;
   id: string;
@@ -295,6 +298,35 @@ async function countActiveWinsByKindForUser(
     return null;
   }
   return typeof count === "number" ? count : null;
+}
+
+/**
+ * Member-scoped historical Goal Win presence. Counts qualifying goal_win rows
+ * across all goals and statuses, including hidden wins. Reads at most two ids.
+ * Null when the read is unusable — never fake a zero.
+ */
+export async function loadRetainedGoalWinPresenceForUser(
+  clerkUserId: string
+): Promise<RetainedGoalWinPresence | null> {
+  const id = requireClerkUserId(clerkUserId);
+  const { data, error } = await supabaseServer
+    .from("v2_win")
+    .select("id")
+    .eq("clerk_user_id", id)
+    .eq("win_kind", "goal_win")
+    .limit(2);
+
+  if (error) {
+    console.error("[v2-win-public-read] retained goal win presence failed", {
+      clerk_user_id: id,
+      message: error.message,
+    });
+    return null;
+  }
+  if (!Array.isArray(data)) return null;
+  if (data.length === 0) return "none";
+  if (data.length === 1) return "one";
+  return "multiple";
 }
 
 /** Two exact active counts by canonical win_kind. Null if either query is unusable. */

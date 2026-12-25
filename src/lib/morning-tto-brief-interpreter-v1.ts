@@ -25,7 +25,13 @@ import {
   type MorningBriefInterpreterInputV1,
 } from "@/lib/morning-tto-brief-canonical-input-v1";
 import { deriveOutcomeSpineFromEvents } from "@/lib/morning-tto-brief-canonical-load-v1";
-import type { ProactiveCoachedGoal } from "@/lib/morning-tto-relationship-packet";
+import {
+  GOAL_WIN_EVIDENCE_LAW,
+  qualifyingSameDayGoalWin,
+  type ProactiveCoachedGoal,
+  type ProactiveGoalOutcome,
+} from "@/lib/morning-tto-relationship-packet";
+import { GOAL_DAY_REFLECTION_EVIDENCE_LAW } from "@/lib/v2-goal-day-reflection";
 import {
   scrubOpenAiRequestErrorForCapture,
   type ScrubbedOpenAiRequestError,
@@ -79,7 +85,9 @@ Hard rules:
 - Identity is context, not proof of action.
 - Important people may be selected only when naturally relevant to the live conversation or when a specific open question about that known relationship is itself a grounded, useful coaching move. Never infer current events, feelings, or behavior from the person's mere existence.
 - Never name-drop people or identity to prove memory.
-- Coached goals are context, not a compulsory subject and not a rotation. No goal is primary. goal_role_today names at most one of them, and only when that goal is the useful move. goal_id is that goal's id from coached_goals, or null. canonical_goal is that goal's statement, or empty when goal_id is null. Each goal's recent outcomes, outstanding question, recent accomplishments, and pending_change belong to that goal. Consistency and proof for a goal come from that goal's recent outcomes. truth_spine is not a combined daily result when more than one goal is listed. An empty top-level pending_goal_change does not mean no goal has a pending change. Do not choose a goal merely because it is first, newest, or simply active. cadence_kind daily is an every-day agreement. cadence_kind non_daily is not due every day, and a day with no win is not a miss.
+- ${GOAL_DAY_REFLECTION_EVIDENCE_LAW}
+- ${GOAL_WIN_EVIDENCE_LAW}
+- Coached goals are context, not a compulsory subject and not a rotation. No goal is primary. goal_role_today names at most one of them, and only when that goal is the useful move. goal_id is that goal's id from coached_goals, or null. canonical_goal is that goal's statement, or empty when goal_id is null. Each goal's recent outcomes, outstanding question, recent accomplishments, and pending_change belong to that goal. Consistency for a goal comes from that goal's recent outcomes. A qualifying same-day Goal Win is accomplishment evidence even when no separate outcome event exists. truth_spine is not a combined daily result when more than one goal is listed. An empty top-level pending_goal_change does not mean no goal has a pending change. Do not choose a goal merely because it is first, newest, or simply active. cadence_kind daily is an every-day agreement. cadence_kind non_daily is not due every day, and a day with no win is not a miss.
 - independent_accomplishments, when present, are recent accomplishments with no coached goal, including Proud Moments. They are life context, not additional coached goals. A recent accomplishment whose kind is proud_moment is a Proud Moment even when it sits on a coached goal. Do not describe it as a Goal Win. Consider one only when acknowledging it is the useful move. Do not force one into the plan because it exists.
 - Meaningful life moments (family, faith, grief, work, celebration, or other real life updates) may outrank any goal for this message_for day.
 - Answer direct user questions when present.
@@ -415,31 +423,46 @@ function canonicalGoalRoleFromInput(
 /**
  * Merge interpreter semantic judgment with hard canonical overwrites.
  */
-function truthForNamedGoal(goal: ProactiveCoachedGoal): {
+function outcomeSortKey(outcome: ProactiveGoalOutcome): string {
+  return outcome.occurred_at ?? outcome.recorded_at ?? "";
+}
+
+function truthForNamedGoal(
+  goal: ProactiveCoachedGoal,
+  localDate: string
+): {
   latest_user_truth: string | null;
   outcome: MorningCoachingBriefV1["truth_and_evidence"]["outcome"];
   evidence_strength: MorningCoachingBriefV1["truth_and_evidence"]["evidence_strength"];
   consistency_supported: boolean;
   proof_claims_allowed: MorningCoachingBriefV1["truth_and_evidence"]["proof_claims_allowed"];
 } {
-  const ordered = [...goal.recent_outcomes].sort((a, b) => b.occurred_at.localeCompare(a.occurred_at));
+  const ordered = [...goal.recent_outcomes].sort((a, b) =>
+    outcomeSortKey(b).localeCompare(outcomeSortKey(a))
+  );
   const spine = deriveOutcomeSpineFromEvents(
     ordered.map((outcome) => ({
       event_type: outcome.event_type,
-      occurred_at: outcome.occurred_at,
+      occurred_at: outcome.occurred_at ?? "",
       payload_json: null,
     }))
   );
+  const sameDayWin = qualifyingSameDayGoalWin(goal, localDate);
+  const latestIsMiss = spine.latestOutcome === "user_no" || spine.latestOutcome === "user_partial";
+  const winCompletes = sameDayWin && !latestIsMiss;
   const evidence_strength = deriveEvidenceStrengthFromSpine({
-    matchingOutcomeCount: spine.matchingOutcomeCount,
+    matchingOutcomeCount: Math.max(spine.matchingOutcomeCount, winCompletes ? 1 : 0),
     hasVerifiedProofMetadata: spine.hasVerifiedProofMetadata,
   });
+  const proof = buildProofClaimsAllowedFromSpine(spine.latestOutcome, evidence_strength);
   return {
     latest_user_truth: spine.latestOutcomeMessage,
-    outcome: mapSpineOutcomeToBriefOutcome(spine.latestOutcome),
+    outcome: winCompletes ? "completed" : mapSpineOutcomeToBriefOutcome(spine.latestOutcome),
     evidence_strength,
     consistency_supported: deriveConsistencySupportedFromSpine(spine.matchingOutcomeCount),
-    proof_claims_allowed: buildProofClaimsAllowedFromSpine(spine.latestOutcome, evidence_strength),
+    proof_claims_allowed: winCompletes
+      ? { ...proof, completion: true, miss: false, partial: false }
+      : proof,
   };
 }
 
@@ -479,7 +502,7 @@ export function mergeMorningBriefWithCanonicalTruth(args: {
   );
   const goalTruth = input.coached_goals
     ? namedGoal
-      ? truthForNamedGoal(namedGoal)
+      ? truthForNamedGoal(namedGoal, input.message_for.local_date)
       : emptyMemberOutcome()
     : null;
   const spineOutcome = goalTruth?.outcome ?? mapSpineOutcomeToBriefOutcome(input.truth_spine.latest_outcome);

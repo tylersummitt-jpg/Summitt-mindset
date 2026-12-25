@@ -100,6 +100,9 @@ export type InboundRecentAccomplishment = {
   occurred_on: string;
   kind: string | null;
   grounded: string;
+  occurred_time_known?: boolean;
+  occurred_at?: string | null;
+  recorded_at?: string | null;
 };
 
 export type InboundCoachedGoal = {
@@ -503,6 +506,13 @@ async function textScheduleNowForPacket(args: {
   });
 }
 
+function recordedAtFromWinRow(row: Record<string, unknown>): string | null {
+  const created = typeof row.created_at === "string" && row.created_at.trim() ? row.created_at : null;
+  const updated = typeof row.updated_at === "string" && row.updated_at.trim() ? row.updated_at : null;
+  if (created && updated) return updated > created ? updated : created;
+  return updated ?? created;
+}
+
 function inboundAccomplishmentFromRow(
   row: Record<string, unknown>,
   timeZone: string
@@ -519,12 +529,16 @@ function inboundAccomplishmentFromRow(
       timeZone,
       timestampFallback: "known_time_only",
     }) ?? "";
+  const timeKnown = row.occurred_time_known !== false;
   return {
     win_id: String(row.id),
     goal_id: typeof row.commitment_id === "string" ? row.commitment_id : null,
     occurred_on: occurred,
     kind: typeof row.win_kind === "string" ? row.win_kind : null,
     grounded: grounded.slice(0, 180),
+    occurred_time_known: timeKnown,
+    occurred_at: timeKnown && typeof row.occurred_at === "string" ? row.occurred_at : null,
+    recorded_at: recordedAtFromWinRow(row),
   };
 }
 
@@ -538,6 +552,9 @@ function inboundAccomplishmentFromProactive(
     occurred_on: win.occurred_on,
     kind: win.kind === "proud_moment" ? "proud_moment" : "goal_win",
     grounded: win.grounded,
+    occurred_time_known: win.occurred_time_known,
+    occurred_at: win.occurred_at ?? null,
+    recorded_at: win.recorded_at ?? null,
   };
 }
 
@@ -550,7 +567,7 @@ async function loadIndependentInboundAccomplishments(args: {
 > {
   const { data, error } = await supabaseServer
     .from("v2_win")
-    .select("id, commitment_id, occurred_at, occurred_local_date, occurred_time_known, action_fact, display_title, win_kind")
+    .select("id, commitment_id, occurred_at, occurred_local_date, occurred_time_known, action_fact, display_title, win_kind, created_at, updated_at")
     .eq("clerk_user_id", args.clerkUserId)
     .eq("status", "active")
     .is("commitment_id", null)
@@ -799,7 +816,9 @@ export async function loadInboundRelationshipPacket(args: {
       recent_outcomes: outcomesByGoal.get(row.id) ?? [],
       overarching_objective: objective.overarchingObjective,
       objective_posture: objective.objectivePosture,
-      cadence_kind: row.cadence_kind === "non_daily" ? "non_daily" : "daily",
+      ...(row.cadence_kind === "daily" || row.cadence_kind === "non_daily"
+        ? { cadence_kind: row.cadence_kind }
+        : {}),
       started_at: coachingGoalStartedAt(row.started_at),
       updated_at: row.updated_at ?? undefined,
     };
@@ -875,7 +894,9 @@ export async function loadInboundRelationshipPacket(args: {
           pending_candidate: pending?.candidate ?? null,
           overarching_objective: goal.overarchingObjective ?? null,
           objective_posture: goal.objectivePosture ?? null,
-          cadence_kind: goal.cadenceKind === "non_daily" ? "non_daily" : "daily",
+          ...(goal.cadenceKind === "daily" || goal.cadenceKind === "non_daily"
+            ? { cadence_kind: goal.cadenceKind }
+            : {}),
           updated_at: goal.updatedAt,
         };
       }),

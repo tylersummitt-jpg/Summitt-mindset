@@ -49,7 +49,13 @@ import {
   writeInboundSolBody,
   validatePatPersonalAnswerGrounding,
   type InboundSolAccomplishmentFact,
+  type InboundWriterRelationshipPacket,
 } from "@/lib/inbound-sol-writer";
+import {
+  loadCoachingGoalDayReflections,
+  readReliableInboundReceiptStamp,
+  reliableMemberTimeZone,
+} from "@/lib/v2-goal-day-reflection";
 import {
   candidatePhotoTargetWinIdFromPersistResult,
   computePhotoRequestAllowed,
@@ -1923,8 +1929,30 @@ export async function runInboundSolRelationshipTurn(args: {
     if (held.error || held.data !== true) throw new Error("inbound_turn_lost");
   }
 
+  const receiptStamp = await readReliableInboundReceiptStamp({
+    clerkUserId: args.clerkUserId,
+    messageSid: args.messageSid,
+  });
+  const reflectionTimeZone = reliableMemberTimeZone(args.clerkTimezone);
+  let writerPacket: InboundWriterRelationshipPacket = packet;
+  if (receiptStamp && reflectionTimeZone) {
+    const receiptClock = new Date(receiptStamp);
+    if (Number.isFinite(receiptClock.getTime())) {
+      const reflections = await loadCoachingGoalDayReflections({
+        clerkUserId: args.clerkUserId,
+        rawTimeZone: reflectionTimeZone,
+        coachingClock: receiptClock,
+        causalNotAfter: receiptStamp,
+        includeDayOutcome: false,
+      });
+      if (reflections.status === "supplied") {
+        writerPacket = { ...packet, goal_day_reflections: reflections.reflections };
+      }
+    }
+  }
+
   const written = await writeInboundSolBody({
-    packet,
+    packet: writerPacket,
     brief: writerBrief,
     patSourceEvidence,
     goalChangeConfirmationAuthorization: goalChangeAuthorization,

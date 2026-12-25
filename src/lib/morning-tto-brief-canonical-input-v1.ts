@@ -71,6 +71,8 @@ export type MorningBriefInterpreterInputV1 = {
   };
   /** Present on proactive Morning and Evening. Weekly views omit it. */
   coached_goals?: MorningRelationshipPacket["coached_goals"];
+  /** Optional Morning/Evening reflections copied from the packet. */
+  goal_day_reflections?: MorningRelationshipPacket["goal_day_reflections"];
   /** Copied from the packet. Omitted when the member has none. */
   independent_accomplishments?: MorningRelationshipPacket["independent_accomplishments"];
   saved_goals?: MorningRelationshipPacket["saved_goals"];
@@ -251,6 +253,7 @@ export type AssembleMorningBriefInterpreterInputArgs = {
   /** When true, an empty canonical goal is a deliberate zero-goal or multi-goal packet. */
   allowEmptyCanonicalGoal?: boolean;
   coachedGoals?: MorningRelationshipPacket["coached_goals"];
+  goalDayReflections?: MorningRelationshipPacket["goal_day_reflections"];
   savedGoals?: MorningRelationshipPacket["saved_goals"];
   pendingGoalChange: {
     candidate_text: string;
@@ -462,6 +465,9 @@ export function assembleMorningBriefInterpreterInputV1(
     },
     canonical_goal: { text: capValue(goalText ?? "", 400) },
     ...(args.coachedGoals ? { coached_goals: args.coachedGoals } : {}),
+    ...(args.goalDayReflections && args.goalDayReflections.length > 0
+      ? { goal_day_reflections: args.goalDayReflections }
+      : {}),
     ...(args.independentAccomplishments && args.independentAccomplishments.length > 0
       ? { independent_accomplishments: args.independentAccomplishments }
       : {}),

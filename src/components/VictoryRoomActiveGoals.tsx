@@ -18,6 +18,11 @@ import {
   type VictoryRoomGoalRow,
   type VictoryRoomGoalWinChoice,
 } from "@/components/GoalDayCompletion";
+import {
+  GoalDayReflection,
+  type GoalDayReflectionAbsenceView,
+  type GoalDayReflectionView,
+} from "@/components/GoalDayReflection";
 import { GoalObjectiveLine } from "@/components/VictoryGoalCardActions";
 import { VictoryCalendarGrid } from "@/components/VictoryCalendarGrid";
 import {
@@ -28,6 +33,10 @@ import {
   OTHER_GOALS_INFO_QUOTE,
 } from "@/components/VictoryRoomInfoButton";
 import { VrIconCalendar, VrIconChevron, VrIconTrophy } from "@/components/VictoryRoomIcons";
+import {
+  VictoryRoomWidgetInstallGuide,
+  type WidgetInstallGuideAudience,
+} from "@/components/VictoryRoomWidgetInstallGuide";
 import { withVictoryContext } from "@/lib/member-app-home-path";
 
 export type { VictoryRoomGoalRow, VictoryRoomGoalWinChoice };
@@ -43,7 +52,15 @@ type VictoryRoomActiveGoalsProps = {
   returnToTodayHref?: string;
   calendarMonth?: string | null;
   calendarMarkers?: Record<string, { count: number; hasGoalWin: boolean; hasProudMoment: boolean }>;
+  reflections?: GoalDayReflectionView[];
+  previousReflections?: GoalDayReflectionView[];
+  reflectionAbsences?: GoalDayReflectionAbsenceView[];
+  reflectionsUnavailable?: boolean;
+  expandReflectionGoalId?: string | null;
+  widgetInstallAudience?: WidgetInstallGuideAudience | null;
 };
+
+export type { GoalDayReflectionView };
 
 function victoryRoomWinCount(count: number | null | undefined): string | null {
   if (typeof count !== "number" || !Number.isInteger(count) || count < 0) return null;
@@ -51,6 +68,11 @@ function victoryRoomWinCount(count: number | null | undefined): string | null {
 }
 
 const RECONCILE_LIMIT_MS = 4000;
+const GOAL_VERSION_STAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
+
+function authoritativeGoalVersion(value: string | undefined): string | null {
+  return typeof value === "string" && GOAL_VERSION_STAMP_RE.test(value) ? value : null;
+}
 
 function prefersReducedMotion(): boolean {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
@@ -140,6 +162,12 @@ export function VictoryRoomActiveGoals({
   returnToTodayHref,
   calendarMonth,
   calendarMarkers,
+  reflections = [],
+  previousReflections = [],
+  reflectionAbsences = [],
+  reflectionsUnavailable = false,
+  expandReflectionGoalId = null,
+  widgetInstallAudience = null,
 }: VictoryRoomActiveGoalsProps) {
   const [rows, setRows] = useState(goals);
   const [pendingId, setPendingId] = useState<string | null>(null);
@@ -554,13 +582,17 @@ export function VictoryRoomActiveGoals({
   const otherListReady = otherOpen && otherReadyDay === selectedDayKey;
   const visibleOtherRows = otherRows.filter((row) => !selectedDayKey || trackableOther(row, selectedDayKey));
 
-  function goalItem(goal: VictoryRoomGoalRow, circlesEnabled: boolean) {
+  function goalItem(goal: VictoryRoomGoalRow, circlesEnabled: boolean, allowReflection = false) {
     const wins = victoryRoomWinCount(goal.goalWinCount);
     const dayCurrent = !selectedDayKey || !goal.renderedLocalDay || goal.renderedLocalDay === selectedDayKey;
     const showCircle = circlesEnabled && dayCurrent && circleEligible(goal);
     const locked = unverifiedIds.has(goal.id);
     const done = showCircle && goal.completedToday;
     const dayLabel = viewingToday ? "today" : goalsDayLabel;
+    const note =
+      allowReflection && selectedDayKey
+        ? reflections.find((item) => item.commitmentId === goal.id && item.localDate === selectedDayKey) ?? null
+        : null;
     return (
       <li key={goal.id} className="px-3 py-3.5 sm:px-4">
         <div className="flex items-start gap-3">
@@ -582,23 +614,59 @@ export function VictoryRoomActiveGoals({
               className="mb-1 break-words text-sm leading-snug text-stone-400"
             />
             <p className="break-words text-lg font-bold leading-snug text-white">{goal.behaviorStatement}</p>
-            {wins || done ? (
-              <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1">
-                {wins ? (
-                  <p className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#FF892E]">
-                    <VrIconTrophy className="h-4 w-4 shrink-0" />
-                    {wins}
-                  </p>
-                ) : null}
-                {done ? (
-                  <p className="text-sm font-semibold text-[#FF892E]">
-                    {viewingToday ? "Completed Today" : "Completed"}
-                  </p>
-                ) : null}
-              </div>
+            {done ? (
+              <p className="mt-1.5 text-sm font-semibold text-[#FF892E]">
+                {viewingToday ? "Completed Today" : "Completed"}
+              </p>
             ) : null}
           </div>
+          {wins ? (
+            <p className="mt-0.5 inline-flex shrink-0 items-center gap-1.5 text-sm font-semibold text-[#FF892E]">
+              <VrIconTrophy className="h-4 w-4 shrink-0" />
+              {wins}
+            </p>
+          ) : null}
         </div>
+        {allowReflection && dayCurrent && selectedDayKey ? (
+          authoritativeGoalVersion(goal.goalUpdatedAt) ? (
+            <GoalDayReflection
+              key={`${goal.id}:${selectedDayKey}`}
+              goalId={goal.id}
+              dayKey={selectedDayKey}
+              dayLabel={goalsDayLabel || selectedDayKey}
+              checked={Boolean(goal.completedToday)}
+              behaviorStatement={goal.behaviorStatement}
+              cadenceKind={goal.cadenceKind || "daily"}
+              goalUpdatedAt={authoritativeGoalVersion(goal.goalUpdatedAt)!}
+              note={note}
+              absenceRevision={
+                reflectionsUnavailable
+                  ? null
+                  : reflectionAbsences.find((item) => item.commitmentId === goal.id && item.localDate === selectedDayKey)
+                      ?.revision ?? null
+              }
+              loadFailed={reflectionsUnavailable}
+              initiallyOpen={
+                Boolean(expandReflectionGoalId) &&
+                expandReflectionGoalId?.toLowerCase() === goal.id.toLowerCase() &&
+                dayCurrent
+              }
+            />
+          ) : (
+            <div className="mt-3 border-t border-white/10 pt-3">
+              <p role="alert" className="text-sm text-stone-300">
+                That note could not be confirmed. Try again.
+              </p>
+              <button
+                type="button"
+                className="mt-2 inline-flex min-h-11 items-center text-base font-bold text-[#FF892E] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF892E] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0C121D]"
+                onClick={() => void refreshVictorySurfaces()}
+              >
+                Try again
+              </button>
+            </div>
+          )
+        ) : null}
         {dayCurrent && choosingId === goal.id && (goal.activeWins?.length ?? 0) > 1 ? (
           <GoalDayRemovalChooser
             wins={goal.activeWins ?? []}
@@ -646,7 +714,7 @@ export function VictoryRoomActiveGoals({
           </p>
         ) : (
           <ul className="divide-y divide-white/10 overflow-hidden rounded-2xl border border-white/10 bg-[#162131]">
-            {rows.map((goal) => goalItem(goal, progressKnown))}
+            {rows.map((goal) => goalItem(goal, progressKnown, true))}
           </ul>
         )}
         {error ? (
@@ -666,6 +734,55 @@ export function VictoryRoomActiveGoals({
           </div>
         ) : null}
       </section>
+
+      <VictoryRoomWidgetInstallGuide audience={widgetInstallAudience} />
+
+      {selectedDayKey && (previousReflections.length > 0 || reflectionsUnavailable) ? (
+        <details className="rounded-2xl border border-white/10 bg-[#162131] px-4 py-3">
+          <summary className="inline-flex min-h-11 cursor-pointer items-center text-sm font-semibold text-stone-300">
+            Notes from previous goals
+          </summary>
+          <div className="mt-2 space-y-3">
+            {previousReflections.map((note) => (
+              <div key={`${note.commitmentId}:${note.localDate}:${note.id}`}>
+                <p className="break-words text-sm font-semibold text-stone-200">{note.actionStatement}</p>
+                {authoritativeGoalVersion(note.goalUpdatedAt) ? (
+                  <GoalDayReflection
+                    key={`${note.commitmentId}:${selectedDayKey}:previous`}
+                    goalId={note.commitmentId}
+                    dayKey={selectedDayKey}
+                    dayLabel={goalsDayLabel || selectedDayKey}
+                    checked={false}
+                    behaviorStatement={note.actionStatement}
+                    cadenceKind={note.cadenceKind}
+                    goalUpdatedAt={authoritativeGoalVersion(note.goalUpdatedAt)!}
+                    note={note}
+                    absenceRevision={null}
+                    loadFailed={reflectionsUnavailable}
+                    removeOnly
+                  />
+                ) : (
+                  <div className="mt-2">
+                    <p role="alert" className="text-sm text-stone-300">
+                      That note could not be confirmed. Try again.
+                    </p>
+                    <button
+                      type="button"
+                      className="mt-2 inline-flex min-h-11 items-center text-base font-bold text-[#FF892E] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF892E] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0C121D]"
+                      onClick={() => void refreshVictorySurfaces()}
+                    >
+                      Try again
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+            {reflectionsUnavailable && previousReflections.length === 0 ? (
+              <p className="text-sm text-stone-400">Previous notes could not be loaded.</p>
+            ) : null}
+          </div>
+        </details>
+      ) : null}
 
       <section aria-labelledby="other-goals-heading">
         <div className="mb-3 flex items-start justify-between gap-3">

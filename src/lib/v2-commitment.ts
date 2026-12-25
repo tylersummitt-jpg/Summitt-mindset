@@ -316,6 +316,8 @@ function mapRowToActiveV2Commitment(row: Record<string, unknown>): ActiveV2Commi
       row.objective_posture != null && typeof row.objective_posture === "string"
         ? row.objective_posture
         : null,
+    cadence_kind:
+      row.cadence_kind != null && typeof row.cadence_kind === "string" ? row.cadence_kind : null,
   };
 }
 
@@ -326,7 +328,7 @@ export async function getV2CommitmentByIdForCoaching(
   const { data, error } = await supabaseServer
     .from("v2_commitment")
     .select(
-      "id, clerk_user_id, status, behavior_statement, title, success_criteria, blocker_capture_expires_at, blocker_capture_after_event, adaptive_ask_text, adaptive_ask_active_from, adaptive_ask_expires_at, adaptive_proposal_text, adaptive_proposal_created_at, adaptive_proposal_expires_at, accountability_phase, reactivation_entered_at, reactivation_last_sent_at, reactivation_entry_reason_code, refresh_session, commitment_refresh_last_prompted_at, pending_resolution_kind, pending_resolution_created_at, pending_resolution_expires_at, pending_resolution_payload, updated_at, started_at, overarching_objective, objective_posture"
+      "id, clerk_user_id, status, behavior_statement, title, cadence_kind, success_criteria, blocker_capture_expires_at, blocker_capture_after_event, adaptive_ask_text, adaptive_ask_active_from, adaptive_ask_expires_at, adaptive_proposal_text, adaptive_proposal_created_at, adaptive_proposal_expires_at, accountability_phase, reactivation_entered_at, reactivation_last_sent_at, reactivation_entry_reason_code, refresh_session, commitment_refresh_last_prompted_at, pending_resolution_kind, pending_resolution_created_at, pending_resolution_expires_at, pending_resolution_payload, updated_at, started_at, overarching_objective, objective_posture"
     )
     .eq("id", commitmentId)
     .eq("status", "active")

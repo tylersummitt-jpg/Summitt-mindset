@@ -37,6 +37,10 @@ import {
 import { classifyTwilioSendFailure, isTwilioReady, sendSMS, trustworthyAcceptedMessageSid } from "@/lib/twilio";
 import { recordedInstantsMatch, successfulConsiderationEvidence } from "@/lib/tyler-text-overview-generate";
 import {
+  readGoalDayReflectionConsiderationFromMetadata,
+  reverifyConsideredGoalDayReflections,
+} from "@/lib/v2-goal-day-reflection";
+import {
   acceptedSendLifetimeEvidencePatch,
   enqueueMemberMemoryIndex,
   readLifetimeBoundaryGate,
@@ -2014,7 +2018,22 @@ async function prepareScheduledDailyDelivery(args: {
       : "not_sunday";
   const boundaryAtSend = await readLifetimeBoundaryGate(clerkUserId);
   const sourceExclusions = await readLifetimeSourceExclusions(clerkUserId);
+  const consideredReflections = readGoalDayReflectionConsiderationFromMetadata(
+    metadata && typeof metadata === "object" ? (metadata as Record<string, unknown>) : null
+  );
+  let reflectionFreshness: "current" | "stale" | "unavailable" | "malformed" | "legacy" | "not_required" =
+    "not_required";
+  if (consideredReflections === "legacy") reflectionFreshness = "legacy";
+  else if (consideredReflections === "malformed") reflectionFreshness = "malformed";
+  else if (consideredReflections.status === "supplied") {
+    reflectionFreshness = await reverifyConsideredGoalDayReflections({
+      clerkUserId,
+      rawTimeZone: resolved.timeZone,
+      consideration: consideredReflections,
+    });
+  }
   const decision = scheduledDailyBodyAuthorization({
+    reflectionFreshness,
     memoryBoundaryEpoch: boundaryAtSend.ok && !boundaryAtSend.missing ? boundaryAtSend.epoch : undefined,
     memoryBoundaryReadFailed: !boundaryAtSend.ok || boundaryAtSend.missing,
     memoryBoundaryPending: boundaryAtSend.pending,

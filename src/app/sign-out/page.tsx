@@ -3,7 +3,9 @@
 "use client";
 
 import { SignOutButton } from "@clerk/nextjs";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
+import { APP_SIGN_IN_PATH } from "@/lib/app-sign-in/app-sign-in-constants";
+import { signOutRedirectUrl } from "@/lib/native-app/canonical-sign-out";
 import { notifyNativeSignOut } from "@/lib/native-app/native-sign-out-signal";
 
 /**
@@ -19,9 +21,15 @@ import { notifyNativeSignOut } from "@/lib/native-app/native-sign-out-signal";
  * Behavior:
  * - Immediately signs the user out
  * - Sends them back to /
+ * - Android another-email may return only to /app/sign-in
  */
 
 export default function SignOutPage() {
+  const [redirectUrl, setRedirectUrl] = useState<"/" | typeof APP_SIGN_IN_PATH>(
+    "/"
+  );
+  const [redirectReady, setRedirectReady] = useState(false);
+
   /**
    * NOTE:
    * SignOutButton requires a click.
@@ -29,10 +37,17 @@ export default function SignOutPage() {
    */
 
   useEffect(() => {
+    const returnPath = new URLSearchParams(window.location.search).get("return");
+    setRedirectUrl(signOutRedirectUrl(returnPath));
+    setRedirectReady(true);
+  }, []);
+
+  useEffect(() => {
+    if (!redirectReady) return;
     notifyNativeSignOut();
     const btn = document.getElementById("auto-signout-btn");
     if (btn) btn.click();
-  }, []);
+  }, [redirectReady, redirectUrl]);
 
   return (
     <main className="min-h-[80vh] flex items-center justify-center px-6">
@@ -43,7 +58,7 @@ export default function SignOutPage() {
         </p>
 
         {/* This auto-clicks instantly on page load */}
-        <SignOutButton redirectUrl="/">
+        <SignOutButton redirectUrl={redirectUrl}>
           <button
             id="auto-signout-btn"
             className="hidden"
