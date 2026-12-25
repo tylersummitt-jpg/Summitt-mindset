@@ -51,6 +51,10 @@
     {
       "path": "/api/cron/onboarding-unfinished-setup-reminder",
       "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/cron/widget-refresh",
+      "schedule": "* * * * *"
     }
   ]
 }

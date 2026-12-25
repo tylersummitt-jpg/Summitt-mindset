@@ -15,10 +15,34 @@ const FILES = [
 ];
 
 describe("widget refresh foundation scope", () => {
-  it("does not modify Goal Win writers, SMS delivery, OpenAI, or cron registration", () => {
+  it("does not modify Goal Win writers, SMS delivery, or OpenAI, and registers the reviewed widget cron", () => {
     const vercel = readFileSync(join(process.cwd(), "vercel.json"), "utf8");
     expect(vercel).not.toContain("widget-change-detector");
-    expect(vercel).not.toContain("widget-refresh");
+    const parsed = JSON.parse(vercel) as {
+      crons: Array<{ path: string; schedule: string }>;
+    };
+    expect(parsed.crons).toContainEqual({
+      path: "/api/cron/widget-refresh",
+      schedule: "* * * * *",
+    });
+    expect(parsed.crons.filter((cron) => cron.path === "/api/cron/widget-refresh")).toHaveLength(1);
+    expect(parsed.crons).toEqual(
+      expect.arrayContaining([
+        { path: "/api/cron/daily-sms", schedule: "*/5 * * * *" },
+        { path: "/api/cron/evening-sms", schedule: "*/5 * * * *" },
+        { path: "/api/cron/challenge", schedule: "0 * * * *" },
+        { path: "/api/cron/recovery", schedule: "15 * * * *" },
+        { path: "/api/cron/acquisition", schedule: "45 * * * *" },
+        { path: "/api/cron/sms-inbound-coach", schedule: "* * * * *" },
+        { path: "/api/cron/quotes-book-fulfillment", schedule: "0 15 * * *" },
+        { path: "/api/cron/account-deletions", schedule: "*/5 * * * *" },
+        { path: "/api/cron/victory-media", schedule: "* * * * *" },
+        { path: "/api/cron/ad-lab-insights", schedule: "15 11,21 * * *" },
+        { path: "/api/cron/tto-scheduled-generate", schedule: "*/5 * * * *" },
+        { path: "/api/cron/onboarding-finish-setup-resume", schedule: "*/5 * * * *" },
+        { path: "/api/cron/onboarding-unfinished-setup-reminder", schedule: "*/5 * * * *" },
+      ])
+    );
 
     for (const file of FILES) {
       const text = readFileSync(join(process.cwd(), file), "utf8");
